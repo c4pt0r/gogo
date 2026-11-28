@@ -104,6 +104,7 @@ typedef struct BleBoard {
     uint32_t head, tail;        /* byte offsets; head == tail: empty */
     uint32_t lost;              /* events the radio side could not queue */
     bool accepting;             /* a port is open: ble_post queues, else it drops */
+    uint32_t posted;            /* records queued that change the connection's state */
     /* the driver's (VM thread only) */
     Port *port;                 /* the open port, NULL: none; its StreamOut is port->state */
     BleConfig cfg;
@@ -111,6 +112,7 @@ typedef struct BleBoard {
     uint16_t subs;              /* bit k: the phone subscribed to characteristic k */
     bool connected;
     bool seen;                  /* the record at tail has updated the state above */
+    uint32_t applied;           /* of posted, how many have updated it: a Notify waits while they differ */
     uint8_t chr[STREAM_OUT_MAX];   /* the characteristic of each Notify in flight */
     uint64_t retry_at;          /* vm_now: the next try of a held event, notify or owed Done (0: none) */
 } BleBoard;

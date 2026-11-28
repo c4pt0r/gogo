@@ -87,6 +87,7 @@ bool ble_post(BleBoard *b, uint32_t ev, uint32_t arg, const uint8_t *data, uint3
     put32(r + 4, arg);
     if (len) memcpy(r + 8, data, len);
     b->head = ((uint32_t)at + n) % BLE_QUEUE_BYTES;
+    if (ev != BLE_EV_WRITTEN) b->posted++;
     return true;
 }
 
@@ -179,6 +180,7 @@ static void fail_all(struct Vm *vm, Port *p) {
 
 /* What an event says about the connection, once per record. */
 static void apply(struct Vm *vm, Port *p, BleBoard *b, uint32_t ev, uint32_t arg) {
+    if (ev != BLE_EV_WRITTEN) b->applied++;
     switch (ev) {
     case BLE_EV_CONNECTED:
         b->connected = true;
@@ -207,16 +209,35 @@ static void apply(struct Vm *vm, Port *p, BleBoard *b, uint32_t ev, uint32_t arg
 
 /* ---- notifications ---- */
 
+static uint32_t notify_check(const BleBoard *b, uint32_t c, uint32_t len);
+
+/* Events that change the connection's state (Connected, Disconnected,
+ * Subscribed, MTU) are queued but not applied yet: the state the driver
+ * has may be an earlier phone's. */
+static bool state_behind(const BleHal *hal) {
+    hal->lock(hal->ctx);
+    bool behind = hal->board->posted != hal->board->applied;
+    hal->unlock(hal->ctx);
+    return behind;
+}
+
 /* Hands the Notifies in flight to the stack, head first, while it takes
  * them; one it has no buffer for waits for BLE_RETRY_MS, for as long as
- * the connection lasts. */
+ * the connection lasts. Each is checked again against the state now (the
+ * phone may have unsubscribed or changed while it waited). Call only when
+ * the state is not behind the queue. */
 static void push(struct Vm *vm, Port *p, BleBoard *b, uint64_t now) {
     const BleHal *hal = hal_of(p);
     StreamOut *o = out_of(p);
     while (o->n) {
         uint32_t len;
         const uint8_t *d = stream_out_head(vm, o, &len);
-        int r = d ? hal->notify(hal->ctx, b->chr[0], d, len) : GOGO_E_BADARG;
+        uint32_t why = d ? notify_check(b, b->chr[0], len) : GOGO_E_BADARG;
+        if (why) {
+            fail_head(vm, p, b, why);
+            continue;
+        }
+        int r = hal->notify(hal->ctx, b->chr[0], d, len);
         if (r == BLE_AGAIN) {
             if (!b->retry_at || b->retry_at > now + BLE_RETRY_MS) b->retry_at = now + BLE_RETRY_MS;
             return;
@@ -275,8 +296,10 @@ static void src_drain(struct Vm *vm, void *ctx, uint64_t now) {
     if (!stream_out_flush(vm, p, out_of(p))) b->retry_at = now + BLE_RETRY_MS;
     drain_queue(vm, p, b, now);
     /* After the events: a Notify waiting for a buffer fails, not goes out,
-     * once the phone is gone. */
-    push(vm, p, b, now);
+     * once the phone is gone or unsubscribed; while state events still
+     * wait (the owner's mailbox is full, or more than one turn's worth),
+     * it waits too. */
+    if (!state_behind(hal)) push(vm, p, b, now);
     arm_owed(p, b, now);
 }
 
@@ -337,6 +360,7 @@ int ble_open(struct Vm *vm, const struct Actor *owner, Port *p, uint16_t index, 
     if (!port_add_source(vm, &ble_source, p)) return GOGO_E_BUSY;
     hal->lock(hal->ctx);
     b->head = b->tail = 0;
+    b->posted = b->applied = 0;
     b->accepting = true;
     hal->unlock(hal->ctx);
     r = hal->start(hal->ctx, c);
@@ -381,7 +405,13 @@ void ble_command(struct Vm *vm, const struct Actor *from, Port *p, term msg) {
         uint64_t now = vm_now(vm);
         int r = stream_out_accept_data(vm, p, so, o[4], why ? NULL : d, len);
         if (r >= 0) b->chr[n] = (uint8_t)c;
-        if (r == 1) push(vm, p, b, now);
+        /* checked against the state so far; if events wait that may change
+         * it (another phone, an unsubscribe), the source applies them
+         * first and pushes then */
+        if (r == 1) {
+            if (!state_behind(hal)) push(vm, p, b, now);
+            else if (!b->retry_at || b->retry_at > now) b->retry_at = now;
+        }
         arm_owed(p, b, now);
     }
 }
@@ -394,6 +424,7 @@ void ble_close(struct Vm *vm, Port *p) {
     hal->lock(hal->ctx);
     b->accepting = false;
     b->head = b->tail = 0;
+    b->posted = b->applied = 0;
     hal->unlock(hal->ctx);
     stream_out_close(vm, p, out_of(p));
     port_remove_source(vm, &ble_source);
