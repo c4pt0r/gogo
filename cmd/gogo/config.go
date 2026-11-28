@@ -120,6 +120,7 @@ type cfgKey struct {
 	values   []string // if set, the only values allowed
 	giga     bool     // a size that may also take a G suffix (the VM's keys, runtime/board/params.c)
 	min, max uint64   // a size's, int's or pair's range (max 0: the type's own)
+	zeroOK   bool     // a size of 0 (the default) is taken below min
 	about    string
 }
 
@@ -134,7 +135,7 @@ var cfgKeys = []cfgKey{
 	{name: "net.dns", typ: cfgIP, about: "its DNS server"},
 	{name: "fs.flash.size", typ: cfgSize, platform: true, about: "the size of /flash"},
 	{name: "fs.flash.format", typ: cfgString, platform: true, values: []string{"yes"}, about: "deprecated: gogo device format-flash"},
-	{name: "ports.post_bytes", typ: cfgSize, platform: true, max: 64 << 20, about: "the bytes board ports' posts may queue (default 16K on a board, 1M on the host; at most 64M)"},
+	{name: "ports.post_bytes", typ: cfgSize, platform: true, min: 1 << 10, zeroOK: true, max: 64 << 20, about: "the bytes board ports' posts may queue (default 16K on a board, 1M on the host; 1K to 64M, 0: the default)"},
 	{name: "code.mem", typ: cfgSize, platform: true, giga: true, max: 0xFFFFFFFF, about: "the budget for loaded module code (default 64K on a board, 16M on the host)"},
 	{name: "vm.actor_memory", typ: cfgSize, platform: true, giga: true, min: 1 << 10, max: 1 << 30, about: "an actor's default memory limit (default 16K on a board, 1M on the host; at most 256K on a board, 1G on the host)"},
 	{name: "vm.memory", typ: cfgSize, platform: true, giga: true, max: 1 << 48, about: "memory for all actors together (default the arena, 160K, on a board; no limit on the host; 0: none)"},
@@ -220,7 +221,7 @@ func checkSetting(key, value string) error {
 			}
 			return bad("bytes, with an optional K or M suffix, like 65536, 64K or 1M")
 		}
-		if c.max > 0 && (n < c.min || n > c.max) {
+		if c.max > 0 && (n < c.min && !(n == 0 && c.zeroOK) || n > c.max) {
 			return bad(fmt.Sprintf("%s to %s", sizeText(c.min), sizeText(c.max)))
 		}
 	case cfgIP:

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -850,6 +851,26 @@ func TestConfigImportBoardFit(t *testing.T) {
 		}
 		if _, frames, err := run("vm.memory=1M\nvm.max_actors=60000\n", args...); err != nil || frames != want {
 			t.Errorf("dry %v, with more memory: %v, frames %s", dry, err, frames)
+		}
+	}
+}
+
+// A size with zeroOK takes 0 (the default) below its min: ports.post_bytes
+// is 1K to 64M or 0, as the runtime raises a smaller value to 1K.
+func TestConfigSizeZeroOK(t *testing.T) {
+	c, ok := findCfgKey("ports.post_bytes")
+	if !ok || c.min != 1<<10 || !c.zeroOK || c.max != 64<<20 {
+		t.Fatalf("ports.post_bytes: %+v", c)
+	}
+	saved := cfgKeys
+	defer func() { cfgKeys = saved }()
+	c.name = "test.post"
+	cfgKeys = append(slices.Clone(cfgKeys), c)
+	for v, ok := range map[string]bool{"0": true, "1K": true, "1024": true, "64M": true, "1023": false, "1": false, "65M": false} {
+		if err := checkSetting("test.post", v); (err == nil) != ok {
+			t.Errorf("%s: %v", v, err)
+		} else if err != nil && !strings.Contains(err.Error(), "1K to 64M") {
+			t.Errorf("%s: %v", v, err)
 		}
 	}
 }
