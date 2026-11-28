@@ -263,11 +263,15 @@ What happens next:
   `gogo: Wi-Fi setup cancelled, nothing changed` and restarts as before.
 - **Timeout.** After 120 seconds without success the board says `gogo:
   Wi-Fi setup timed out, nothing changed`, restarts and runs as before
-  with its old settings (a join already under way gets up to 30 seconds
-  more). A key still held at that restart does not start another
-  session.
-- **A phone that connects and does nothing** (not the app) is dropped
-  after 20 seconds, so it cannot hold the setup for the whole window.
+  with its old settings. A join already under way at the end gets up to
+  30 seconds more, and if it succeeds the settings are saved as above,
+  even past the 120 seconds. A key still held at that restart does not
+  start another session.
+- **A phone that connects and does not open a session** (the PIN typed
+  and checked) within 60 seconds is dropped, so a stranger cannot hold
+  the setup for the whole window. Once the PIN is accepted, the app may
+  stay connected until the end of the 120 seconds while you type the
+  network name and password.
 
 Every session ends with a restart, so the program starts afresh with the
 radio and its memory in the normal state.

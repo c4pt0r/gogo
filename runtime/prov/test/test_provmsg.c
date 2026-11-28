@@ -1,6 +1,7 @@
 /* The provisioning messages against bytes Python's protobuf produced from
  * network_provisioning's network_config.proto (esp_prov.py's encoder; the
- * credentials are dummies), plus malformed input and the PIN. */
+ * credentials are dummies), plus malformed input, the PIN, the session
+ * handshake's end and the session's clock. */
 #include "test.h"
 #include "provmsg.h"
 #include <string.h>
@@ -126,4 +127,110 @@ TEST(prov_pin) {
     seq_i = 0;
     prov_pin(pin, fake_rnd);
     CHECK(strcmp(pin, "000042") == 0);
+}
+
+/* SessionData from Python's protobuf (protocomm's session.proto): sec 2
+ * Response1 (proofs shortened), Response0, Response1 with a failure
+ * status. */
+TEST(prov_session_ready) {
+    static const uint8_t resp1[] = { 0x10, 0x02, 0x62, 0x11, 0x08, 0x03, 0xba, 0x01, 0x0c, 0x12, 0x04,
+                                     0x00, 0x01, 0x02, 0x03, 0x1a, 0x04, 0x00, 0x01, 0x02, 0x03 };
+    static const uint8_t resp0[] = { 0x10, 0x02, 0x62, 0x11, 0x08, 0x01, 0xaa, 0x01, 0x0c, 0x12, 0x04,
+                                     0x01, 0x01, 0x01, 0x01, 0x1a, 0x04, 0x02, 0x02, 0x02, 0x02 };
+    static const uint8_t failed[] = { 0x10, 0x02, 0x62, 0x0d, 0x08, 0x03, 0xba, 0x01, 0x08,
+                                      0x08, 0x01, 0x12, 0x04, 0x00, 0x01, 0x02, 0x03 };
+    CHECK(prov_session_ready(resp1, sizeof resp1));
+    CHECK(!prov_session_ready(resp0, sizeof resp0));
+    CHECK(!prov_session_ready(failed, sizeof failed));
+    CHECK(!prov_session_ready(resp1, sizeof resp1 - 1));   /* truncated */
+    CHECK(!prov_session_ready(resp1, 0));
+    CHECK(!prov_session_ready(set_msg, sizeof set_msg));
+}
+
+#define S 1000   /* ms */
+
+static ProvClock clock_at(int64_t start) {
+    ProvClock c;
+    memset(&c, 0, sizeof c);
+    c.start_ms = start;
+    return c;
+}
+
+/* The flow a person follows with the phone app: connect, type the PIN,
+ * then the network name and password; the config comes late in the
+ * window. The phone is never dropped once the handshake is done. */
+TEST(prov_session_person_typing) {
+    int64_t t0 = 5000;
+    ProvClock c = clock_at(t0);
+    CHECK_EQ(prov_session_step(&c, t0 + 10 * S), PROV_GO);
+    c.phone = true;
+    c.phone_ms = t0 + 10 * S;                                   /* connects */
+    CHECK_EQ(prov_session_step(&c, t0 + 69 * S), PROV_GO);      /* typing the PIN: 59 s */
+    c.authed = true;                                            /* handshake at 69 s */
+    for (int64_t t = 69; t < 120; t++) CHECK_EQ(prov_session_step(&c, t0 + t * S), PROV_GO);
+    c.applying = true;                                          /* apply at 110 s */
+    CHECK_EQ(prov_session_step(&c, t0 + 111 * S), PROV_GO);
+    c.applying = false;                                         /* joined at 112 s */
+    c.connected = true;
+    c.connected_ms = t0 + 112 * S;
+    CHECK_EQ(prov_session_step(&c, t0 + 113 * S), PROV_GO);
+    c.reported = true;
+    c.reported_ms = t0 + 113 * S;
+    CHECK_EQ(prov_session_step(&c, t0 + 114 * S), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, t0 + 114 * S + 500), PROV_SAVE);
+}
+
+/* A phone that does not finish the handshake is dropped after 60 s, and
+ * again 60 s after the loop said so (the caller resets phone_ms). */
+TEST(prov_session_drop_unauthenticated) {
+    ProvClock c = clock_at(0);
+    c.phone = true;
+    c.phone_ms = 2 * S;
+    CHECK_EQ(prov_session_step(&c, 62 * S - 1), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, 62 * S), PROV_DROP);
+    c.phone_ms = 62 * S;
+    CHECK_EQ(prov_session_step(&c, 63 * S), PROV_GO);
+    c.authed = true;
+    c.phone_ms = 2 * S;
+    CHECK_EQ(prov_session_step(&c, 100 * S), PROV_GO);
+    c.phone = false;
+    c.authed = false;
+    CHECK_EQ(prov_session_step(&c, 100 * S), PROV_GO);
+}
+
+/* The window: nothing joined: a timeout at 120 s; a join under way gets
+ * 30 s more; a join that succeeded in the grace period or just before
+ * the deadline is saved (it used to be thrown away). */
+TEST(prov_session_deadline) {
+    ProvClock c = clock_at(1000);
+    CHECK_EQ(prov_session_step(&c, 1000 + 120 * S - 1), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, 1000 + 120 * S), PROV_TIMEOUT);
+    c.applying = true;                                          /* apply at 118 s */
+    CHECK_EQ(prov_session_step(&c, 1000 + 120 * S), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, 1000 + 149 * S), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, 1000 + 150 * S), PROV_TIMEOUT);
+    c.applying = false;                                         /* joined at 125 s */
+    c.connected = true;
+    c.connected_ms = 1000 + 125 * S;
+    CHECK_EQ(prov_session_step(&c, 1000 + 125 * S + 100), PROV_SAVE);
+    ProvClock d = clock_at(0);                                  /* joined at 119 s, seen at 119.5 */
+    d.connected = true;
+    d.connected_ms = 119 * S;
+    d.reported = true;
+    d.reported_ms = 119 * S + 500;
+    CHECK_EQ(prov_session_step(&d, 119 * S + 900), PROV_GO);
+    CHECK_EQ(prov_session_step(&d, 120 * S), PROV_SAVE);
+}
+
+TEST(prov_session_done_early) {
+    ProvClock c = clock_at(0);
+    c.connected = true;                                         /* the phone went away before it asked */
+    c.connected_ms = 30 * S;
+    CHECK_EQ(prov_session_step(&c, 40 * S - 1), PROV_GO);
+    CHECK_EQ(prov_session_step(&c, 40 * S), PROV_SAVE);
+    ProvClock r = clock_at(0);
+    r.refused = PROV_MAX_REFUSED - 1;
+    CHECK_EQ(prov_session_step(&r, S), PROV_GO);
+    r.refused = PROV_MAX_REFUSED;
+    CHECK_EQ(prov_session_step(&r, S), PROV_REFUSED);
 }

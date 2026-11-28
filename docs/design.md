@@ -1678,8 +1678,12 @@ and `runtime/prov/provmsg.h` hold the details.
   program may have been pressing it, and never after a session's own
   restart (an `RTC_NOINIT` flag, so a stuck key does not loop). Pressing
   the key again, after it was let go, cancels the session; a phone that
-  has not opened a session within 20 s is dropped, so a bystander cannot
-  hold the one connection for the window. The five-refusal bound is per
+  has not finished the security handshake within 60 s of connecting is
+  dropped, so a bystander cannot hold the one connection for the window
+  (the handshake is done when the board sends security 2's SessionResp1,
+  which it does only after checking the phone's proof:
+  `prov_session_ready`; a phone that has done it may stay to the end,
+  while a person types the network's name and password). The five-refusal bound is per
   session, and a session needs a deliberate boot with the key held. The
   PIN and the SRP salt are drawn after the Wi-Fi station is up (the RF
   on: `esp_random` is then a true RNG). An unconfigured board does not
@@ -1694,7 +1698,11 @@ and `runtime/prov/provmsg.h` hold the details.
   and the phone reads Connected or ConnectionFailed with the reason, and
   may send other settings. Once the phone has read Connected, the
   settings are written (password first, then SSID, as `gogo setup`, in
-  one NVS commit) and the board restarts. On timeout (not while a join is
+  one NVS commit) and the board restarts. A join that succeeded is
+  saved whatever the clock says (the phone may not have polled yet when
+  the window ends). The loop's decisions are `prov_session_step`
+  (runtime/prov, tested on the host) over the session's events and
+  times. On timeout (not while a join is
   under way, for up to 30 s more), on cancel or after too many refusals
   nothing is written and it restarts too: every session ends in a restart, so a
   normal boot sets up the radio and the memory the program gets.

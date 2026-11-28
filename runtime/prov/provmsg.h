@@ -24,6 +24,7 @@
 #ifndef GOGO_PROVMSG_H
 #define GOGO_PROVMSG_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -86,5 +87,48 @@ size_t prov_version_json(char *out, size_t cap, int sec_ver, int sec_patch_ver);
  * every PIN is equally likely; rnd is called until it gives an unbiased
  * value. out holds 7 bytes (NUL-terminated). */
 void prov_pin(char out[7], uint32_t (*rnd)(void));
+
+/* Whether a "prov-session" response (protocomm's SessionData) is security
+ * 2's SessionResp1 with status Success: the board has verified the
+ * phone's proof, so the phone knows the PIN and the session is set up.
+ * protocomm sends it only then (a wrong proof gets no response at all). */
+bool prov_session_ready(const uint8_t *resp, size_t n);
+
+/* ---- the session's clock (ble_prov.c's loop) ----
+ *
+ * A session lasts PROV_SESSION_MS; a join under way at the end may run
+ * PROV_APPLY_GRACE_MS more. A phone that has not finished the security
+ * handshake (the PIN typed and checked) PROV_AUTH_MAX_MS after it
+ * connected is dropped, so a stranger cannot hold the only connection;
+ * one that has may stay until the end, while the user types the network
+ * name and password. A join that succeeded is saved, deadline or not. */
+#define PROV_SESSION_MS     120000
+#define PROV_APPLY_GRACE_MS  30000
+#define PROV_AUTH_MAX_MS     60000
+#define PROV_LINGER_MS        1500   /* after the phone saw Connected */
+#define PROV_UNREPORTED_MS   10000   /* joined, but the phone never asked */
+#define PROV_MAX_REFUSED         5   /* refused handshakes (a wrong PIN) */
+
+typedef struct {
+    int64_t start_ms;       /* the session began */
+    bool phone;             /* a phone is connected ... */
+    int64_t phone_ms;       /* ... since (or since it was last told to go) */
+    bool authed;            /* it finished the handshake (prov_session_ready) */
+    bool applying;          /* a join is under way */
+    bool connected;         /* the station joined with the received settings ... */
+    int64_t connected_ms;   /* ... at */
+    bool reported;          /* the phone read Connected ... */
+    int64_t reported_ms;    /* ... at (first seen by the loop) */
+    int refused;            /* refused handshakes */
+} ProvClock;
+
+#define PROV_GO        0   /* go on */
+#define PROV_DROP      1   /* disconnect the phone (no handshake in time); go on */
+#define PROV_SAVE      2   /* done: save the settings */
+#define PROV_TIMEOUT   3   /* done: the time is up, nothing saved */
+#define PROV_REFUSED   4   /* done: too many refused handshakes, nothing saved */
+
+/* What the session does at now_ms. */
+int prov_session_step(const ProvClock *c, int64_t now_ms);
 
 #endif

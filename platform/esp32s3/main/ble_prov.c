@@ -11,9 +11,13 @@
  * to keep holding after KEY_FIRST_MS). Not held: nothing else happens,
  * the radio is never touched.
  *
- * Session (at most SESSION_S seconds; a join under way may take
- * APPLY_GRACE_S more; pressing the key again, after letting it go, cancels
- * it; a phone that has not opened a session in AUTH_MAX_S is dropped):
+ * Session (provmsg.h's clock: at most PROV_SESSION_MS; a join under way
+ * may take PROV_APPLY_GRACE_MS more, and one that succeeded is saved even
+ * past the deadline; pressing the key again, after letting it go, cancels
+ * it; a phone that has not finished the security handshake, the PIN
+ * checked, PROV_AUTH_MAX_MS after it connected is dropped; one that has
+ * may stay to the end while the user types the network's name and
+ * password):
  *  - the Wi-Fi station up first (the RF on: esp_random is then a true
  *    RNG), then a one-time six-digit PIN from it; the SRP6a salt and
  *    verifier for user "wifiprov" and that PIN are computed on the board
@@ -81,21 +85,16 @@
 #endif
 #include "esp_attr.h"
 
-#define SESSION_S      120
+#define SESSION_S      (PROV_SESSION_MS / 1000)
 #define COUNTDOWN_S    15      /* the PIN line is repeated this often */
 #define USERNAME       "wifiprov"   /* the Espressif apps' security 2 user */
 #define SALT_LEN       16
 #define CONNECT_TRIES  3
-#define MAX_REFUSED    5       /* refused sessions (wrong PIN) before closing */
-#define REPORT_LINGER_MS 1500  /* after the phone saw Connected */
-#define UNREPORTED_MS  10000   /* connected, but the phone never asked */
 #define IN_MAX         1024    /* a write; SRP's public key is 384 bytes */
 #define HOLD_MS        1000    /* the setup key held this long at boot */
 #define KEY_FIRST_MS   60      /* then the screen says to keep holding */
 #define KEY_STEP_MS    20
 #define CANCEL_STEP_MS 100     /* the key read this often in a session */
-#define APPLY_GRACE_S  30      /* a join under way may run this long past SESSION_S */
-#define AUTH_MAX_S     20      /* a phone that has not opened a session by then is dropped */
 #define OUT_MAX        512     /* a status or config response */
 
 static volatile bool active;
@@ -245,7 +244,7 @@ typedef struct {
     bool have;          /* settings received */
     bool applying;      /* apply sent, not yet connected or failed */
     bool reported;      /* the phone read Connected */
-    int64_t connected_us;
+    int64_t connected_us;   /* when the station joined */
     uint8_t ssid[PROV_SSID_MAX], pass[PROV_PASS_MAX];
     uint8_t ssid_len, pass_len;
 } Session;
@@ -257,7 +256,7 @@ static volatile bool accepting;     /* advertising again after a disconnect */
 static volatile int refused;        /* sessions refused (a wrong PIN) */
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile int64_t conn_us;     /* when the phone connected */
-static volatile bool conn_authed;    /* it has finished the security handshake */
+static volatile bool conn_authed;    /* it has finished the security handshake (host task) */
 static uint8_t own_addr_type;
 static char dev_name[16];           /* PROV_gogo_XXXX */
 static uint8_t *resp[3];            /* the last response per characteristic (host task) */
@@ -295,7 +294,6 @@ static esp_err_t on_config(uint32_t session_id, const uint8_t *in, ssize_t inlen
                            void *priv) {
     (void)session_id;
     (void)priv;
-    conn_authed = true;   /* prov-config is reachable only through a session */
     ProvRequest *q = calloc(1, sizeof *q);
     uint8_t *o = malloc(OUT_MAX);
     if (!q || !o || inlen < 0) {
@@ -464,6 +462,12 @@ static int chr_access(uint16_t ch, uint16_t attr, struct ble_gatt_access_ctxt *c
             platform_esp_say("gogo: Wi-Fi setup: session refused (wrong PIN?)");
         }
         return BLE_ATT_ERR_INVALID_PDU;
+    }
+    /* the handshake's last response: the phone's proof checked, so it
+     * knows the PIN; from now on it is not dropped as idle */
+    if (i == 0 && ch == conn && prov_session_ready(out, (size_t)outlen)) {
+        conn_authed = true;
+        platform_esp_log("gogo: Wi-Fi setup: session open");
     }
     free(resp[i]);
     resp[i] = out;
@@ -660,13 +664,17 @@ static void session(void) {
     /* until done, cancelled, too many refusals or the time is up; the
      * key, held to enter, cancels once it has been let go and pressed
      * again */
-    int64_t start = esp_timer_get_time(), reported_us = 0;
+    int64_t start = esp_timer_get_time();
+    ProvClock clk;
+    memset(&clk, 0, sizeof clk);
+    clk.start_ms = start / 1000;
+    int64_t dropped_ms = 0;   /* the last drop of an idle phone, of this connection */
     int last_said = SESSION_S;
     bool ok = false, key = e == ESP_OK && key_open() == 0, released = false;
     const char *why = "timed out";
     while (e == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(CANCEL_STEP_MS));
-        int64_t now = esp_timer_get_time();
+        int64_t now = esp_timer_get_time(), now_ms = now / 1000;
         int left = SESSION_S - (int)((now - start) / 1000000);
         taskENTER_CRITICAL(&ss_mux);
         bool rep = ss.reported, connected = ss.sta == PROV_STA_CONNECTED, applying = ss.applying;
@@ -683,25 +691,30 @@ static void session(void) {
         /* a phone that connects and never finishes the handshake must not
          * hold the only connection for the whole window */
         uint16_t c = conn;
-        if (c != BLE_HS_CONN_HANDLE_NONE && !conn_authed && now - conn_us >= AUTH_MAX_S * 1000000ll) {
+        int64_t cus_phone = conn_us / 1000;
+        clk.phone = c != BLE_HS_CONN_HANDLE_NONE;
+        clk.phone_ms = dropped_ms > cus_phone ? dropped_ms : cus_phone;
+        clk.authed = conn_authed;
+        clk.applying = applying;
+        clk.connected = connected;
+        clk.connected_ms = cus / 1000;
+        if (rep && !clk.reported) clk.reported_ms = now_ms;
+        clk.reported = rep;
+        clk.refused = refused;
+        int step = prov_session_step(&clk, now_ms);
+        if (step == PROV_DROP) {
             platform_esp_log("gogo: Wi-Fi setup: dropping a phone that did not open a session");
             (void)ble_gap_terminate(c, BLE_ERR_REM_USER_CONN_TERM);
-            conn_us = now;   /* once */
-        }
-        if (rep && !reported_us) reported_us = now;
-        if (reported_us && now - reported_us >= REPORT_LINGER_MS * 1000ll) {
-            ok = true;
+            dropped_ms = now_ms;   /* once, then again a while later if it stays */
+        } else if (step == PROV_SAVE) {
+            ok = true;   /* joined (the phone saw it, went away before it asked, or the time ran out) */
             break;
-        }
-        if (connected && !rep && cus && now - cus >= UNREPORTED_MS * 1000ll) {
-            ok = true;   /* joined: the phone went away before it asked */
-            break;
-        }
-        if (refused >= MAX_REFUSED) {
+        } else if (step == PROV_REFUSED) {
             why = "closed after refused sessions";
             break;
+        } else if (step == PROV_TIMEOUT) {
+            break;
         }
-        if (left <= 0 && !(applying && left > -APPLY_GRACE_S)) break;   /* a join under way may finish */
         if (left > 0 && left <= last_said - COUNTDOWN_S) {
             last_said = left - left % COUNTDOWN_S;
             platform_esp_say("gogo: Wi-Fi setup PIN %s, %d s left", pin, left);
