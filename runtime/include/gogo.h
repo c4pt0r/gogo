@@ -179,7 +179,8 @@ typedef struct gogo_host {
 typedef struct gogo_config {
     uint32_t size;            /* sizeof(gogo_config) as the host was compiled (GOGO_CONFIG_INIT) */
     uint32_t flags;           /* GOGO_CONFIG_* bits; an unknown bit makes gogo_new fail */
-    uint64_t mem_limit;       /* bytes the whole VM may allocate, over every actor's own limit; 0 = none.
+    uint64_t mem_limit;       /* bytes the whole VM may allocate, over every actor's own limit; 0 = none
+                               * (and so in practice is 2^48 or more, UINT64_MAX included).
                                * Queued posts are outside it (host memory, at most
                                * GOGO_POST_MAX of them) until delivered. */
     uint32_t max_actors;      /* live actors at once; 0 = the build's default (16384), at most 65536 - max_ports
@@ -230,7 +231,8 @@ typedef struct gogo_config {
      * vm.actor_memory; default 1 MB, at least 1 KB, at most 1 GB);
      * bytes_handles and bytes_per_actor: off-heap Bytes handles VM-wide
      * (vm.handles; default 4096, at most 65535) and per actor
-     * (default 256, at most bytes_handles). mem_limit and max_actors above
+     * (default 256, at most bytes_handles; set alone, it beats the M of
+     * the host's vm.handles=N/M and keeps its N). mem_limit and max_actors above
      * are the vm.memory and vm.max_actors of the same order. */
     GOGO_EXPERIMENTAL uint32_t actor_memory;
     GOGO_EXPERIMENTAL uint32_t bytes_handles;

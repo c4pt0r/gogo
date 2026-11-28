@@ -857,8 +857,12 @@ TEST(embed_sized_structs) {
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c.max_actors = 0;
     c.mem_limit = UINT64_MAX;                  /* larger than size_t on 32-bit: no cap */
+    t.err_len = 0;
+    t.err[0] = 0;
     vm = new_vm(&thost, &t, &c);
     CHECK(vm != NULL);
+    if (vm) CHECK(vm->vm.va.limit >= ((size_t)1 << 47));      /* the most a parameter holds */
+    CHECK(strcmp(t.err, "") == 0);             /* silently: v0.2's "no cap" */
     gogo_free(vm);
     tctx_done(&t);
 }
@@ -868,6 +872,16 @@ TEST(embed_sized_structs) {
  * config from an older header, whatever follows it in memory, gets the
  * defaults. */
 typedef struct OldConfig { gogo_config c; } OldConfig;
+
+/* A host store with vm.handles set (the value in handles_key). */
+static const char *handles_key;
+static int32_t handles_get(void *c, const uint8_t *k, uint32_t kl, uint8_t *b, uint32_t cap) {
+    (void)c;
+    if (!handles_key || kl != 10 || memcmp(k, "vm.handles", 10)) return -1;
+    uint32_t n = (uint32_t)strlen(handles_key);
+    if (b) memcpy(b, handles_key, n < cap ? n : cap);
+    return (int32_t)n;
+}
 
 TEST(embed_config_params) {
     TCtx t; tctx_init(&t);
@@ -893,6 +907,24 @@ TEST(embed_config_params) {
         CHECK_EQ(vm->vm.actor_words, GOGO_DEFAULT_MAX_WORDS);
         gogo_free(vm);
     }
+    /* bytes_per_actor alone beats the M of the host's vm.handles, not its N. */
+    gogo_host hk = thost;
+    hk.config_get = handles_get;
+    static const char *const keys[] = { "8000/100", "8000", "/100", "x/100" };
+    static const uint16_t want_n[] = { 8000, 8000, GOGO_BYTES_HANDLES, GOGO_BYTES_HANDLES };
+    for (int k = 0; k < 4; k++) {
+        handles_key = keys[k];
+        vm = new_vm(&hk, &t, &c);
+        CHECK(vm != NULL);
+        if (vm) {
+            CHECK_EQ(vm->vm.bytes_cap, want_n[k]);
+            CHECK_EQ(vm->vm.bytes_per_actor, 4);
+            gogo_free(vm);
+        }
+    }
+    handles_key = NULL;
+    t.err_len = 0;
+    t.err[0] = 0;
     OldConfig o;
     memset(&o, 0x5A, sizeof o);                 /* garbage where the new fields are */
     o.c.size = (uint32_t)offsetof(gogo_config, actor_memory);
