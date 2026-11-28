@@ -1711,8 +1711,11 @@ and `runtime/prov/provmsg.h` hold the details.
   successful association, i.e. the WPA2 handshake, proves the password)
   and the phone reads Connected or ConnectionFailed with the reason, and
   may send other settings. Once the phone has read Connected, the
-  settings are written (password first, then SSID, as `gogo setup`, in
-  one NVS commit) and the board restarts. A join that succeeded is
+  settings are written (the old SSID removed, the password, then the
+  SSID, into the keys `gogo setup` writes; NVS writes each key on its
+  own, so a write cut short leaves no SSID, which the board reports at
+  boot, never a password paired with another network's name) and the
+  board restarts. A join that succeeded is
   saved whatever the clock says (the phone may not have polled yet when
   the window ends). The loop's decisions are `prov_session_step`
   (runtime/prov, tested on the host) over the session's events and

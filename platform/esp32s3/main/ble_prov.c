@@ -35,8 +35,10 @@
  *    polls the status and sees Connected, or ConnectionFailed with the
  *    reason (and may send other settings);
  *  - success (the phone saw Connected): the settings are written to gogo's
- *    config store, wifi.password then wifi.ssid in one commit, as `gogo
- *    setup` does (never to the driver's own NVS: ESP_WIFI_NVS_ENABLED=n),
+ *    config store, wifi.password then wifi.ssid (the old SSID removed
+ *    first, so a write cut short leaves the board unconfigured rather
+ *    than mismatched), the keys `gogo setup` writes (never to the
+ *    driver's own NVS: ESP_WIFI_NVS_ENABLED=n),
  *    and the board restarts; the next boot joins with them. Timeout,
  *    cancel, too many refused sessions (a wrong PIN): nothing is written,
  *    the board restarts.
@@ -581,9 +583,10 @@ static void restart(void) {
     esp_restart();
 }
 
-/* Writes the settings as `gogo setup` does (config_esp_set_wifi: the
- * password, or its removal for an open network, then the SSID, one
- * commit). */
+/* Writes the settings into the keys `gogo setup` writes
+ * (config_esp_set_wifi: the old SSID removed, the password or its removal
+ * for an open network, then the SSID; a write cut short leaves no SSID,
+ * never a mismatched pair). */
 static bool save(void) {
 #if CONFIG_GOGO_PROV_DRYRUN
     return true;
