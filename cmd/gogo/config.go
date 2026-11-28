@@ -443,13 +443,13 @@ func configTargetFor(port string, local bool, env configEnv) (configTarget, erro
 	if local || os.Getenv("GOGO_CONFIG") != "" {
 		return configTarget{path: path}, nil
 	}
-	ports, err := env.glob(portGlob)
+	ports, others, err := boardPorts(portOS, env.glob, sysRoot)
 	if err != nil {
-		return configTarget{}, fmt.Errorf("gogo config: %v", err)
+		return configTarget{}, fmt.Errorf("gogo config: %v; pass -port, or -local for this computer's store", err)
 	}
 	switch len(ports) {
 	case 0:
-		return configTarget{}, fmt.Errorf("gogo config: no board found (%s); connect one, pass -port, or -local for this computer's store", portGlob)
+		return configTarget{}, fmt.Errorf("gogo config: %s; connect one, pass -port, or -local for this computer's store", noBoardFound(portOS, others))
 	case 1:
 		fmt.Fprintf(env.errOut, "gogo config: board on %s (-local for this computer's store)\n", ports[0])
 		return configTarget{port: ports[0]}, nil

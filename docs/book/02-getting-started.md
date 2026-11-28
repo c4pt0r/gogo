@@ -533,8 +533,8 @@ gogo monitor -reset -timeout 5 -until "gogo: vm exited"
 - `gogo flash` writes the image to the board's program partition. It needs
   `esptool` on your `PATH` (the one you installed for `gogo setup`, or
   ESP-IDF's, which its `export.sh` puts there) and uses
-  the only `/dev/cu.usbmodem*` port it finds; pass `-port` if there are
-  several. It also takes a directory, and builds it first:
+  the only board port it finds (`/dev/cu.usbmodem*` on macOS,
+  `/dev/ttyACM*` on Linux); pass `-port` if there are several. It also takes a directory, and builds it first:
   `gogo flash docs/book/examples/02-hello` does both steps.
 - `gogo monitor` copies the board's console to your terminal. `-reset`
   restarts the board first, so you see the program from the beginning;

@@ -133,7 +133,7 @@ your computer it is a text file of `key=value` lines: `$GOGO_CONFIG`, or
 4. Otherwise it stops with an error and writes nothing:
 
 ```text
-$ gogo config set wifi.ssid home          # no board plugged in
+$ gogo config set wifi.ssid home          # no board plugged in (macOS)
 gogo config: no board found (/dev/cu.usbmodem*); connect one, pass -port, or -local for this computer's store
 $ gogo config set wifi.ssid home          # two boards plugged in
 gogo config: several boards found (/dev/cu.usbmodem1101, /dev/cu.usbmodem1201); pick one with -port, or -local for this computer's store

@@ -538,8 +538,11 @@ header and a CRC that the firmware checks at boot. Given a directory or a
 `gogo flash` in one step. Needs the board's gogo firmware to be installed
 already (chapter 2).
 
-- `-port P`: the serial port. Default: the only `/dev/cu.usbmodem*`; with
-  none or several, `gogo flash` stops and asks for `-port`.
+- `-port P`: the serial port. Default: the only board port, a
+  `/dev/cu.usbmodem*` on macOS, a `/dev/ttyACM*` on Linux (one whose USB
+  device sysfs shows is not Espressif's, vendor id 303a, is left out);
+  with none or several, `gogo flash` stops and asks for `-port`. Windows
+  has no default: pass `-port COM5`.
 - `-esptool path`: the esptool to run. Default: `esptool` or `esptool.py`
   from `PATH` (`. ~/esp/esp-idf/export.sh` puts it there).
 - `-no-usb-reset`: no automatic USB reset when esptool fails on a

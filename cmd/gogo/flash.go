@@ -19,6 +19,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 
 	"gogotools/compiler"
@@ -30,7 +32,6 @@ const (
 	partOffset  = "0x210000" // `gogo` partition offset (partitions.csv)
 	partSize    = 0x100000   // `gogo` partition size
 	partHdrSize = 16
-	portGlob    = "/dev/cu.usbmodem*"
 	flashUsage  = "usage: gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app" + imageExt + "|dir|file" + sourceExt + ">"
 )
 
@@ -67,17 +68,75 @@ func packImage(img []byte) []byte {
 	return out
 }
 
-// detectPort returns the single board serial port matching portGlob.
+// portOS is the OS whose serial ports boardPorts lists; the tests fix it
+// to darwin, so their fake globs see the same patterns on every host.
+var portOS = runtime.GOOS
+
+// sysRoot is the sysfs root boardPorts reads on Linux.
+var sysRoot = "/sys"
+
+// boardPortGlobs are the serial ports a board shows up as, per OS: the
+// ESP32-S3's USB-Serial/JTAG port is a CDC ACM device.
+func boardPortGlobs(goos string) []string {
+	switch goos {
+	case "darwin":
+		return []string{"/dev/cu.usbmodem*"}
+	case "linux":
+		return []string{"/dev/ttyACM*"}
+	}
+	return nil
+}
+
+// boardPorts lists the serial ports on goos that may be a board: the
+// matches of boardPortGlobs. On Linux a port whose USB device sysfs (under
+// sys) shows is not Espressif's (vendor 0x303a, the mapping usbreset uses)
+// is left out, and named in others; a port sysfs says nothing about is
+// kept. The ports are sorted. An OS without globs is an error.
+func boardPorts(goos string, glob func(string) ([]string, error), sys string) (ports, others []string, err error) {
+	globs := boardPortGlobs(goos)
+	if globs == nil {
+		return nil, nil, fmt.Errorf("cannot list serial ports on %s", goos)
+	}
+	for _, g := range globs {
+		m, err := glob(g)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, p := range m {
+			if goos == "linux" {
+				if d, err := sysfsUSBDevice(sys, filepath.Base(p)); err == nil && d.vendor != espressifVID {
+					others = append(others, p)
+					continue
+				}
+			}
+			ports = append(ports, p)
+		}
+	}
+	sort.Strings(ports)
+	return ports, others, nil
+}
+
+// noBoardFound says what was looked for: the globs, and the ports that
+// matched but are not Espressif devices.
+func noBoardFound(goos string, others []string) string {
+	s := fmt.Sprintf("no board found (%s)", strings.Join(boardPortGlobs(goos), ", "))
+	if len(others) > 0 {
+		s += fmt.Sprintf("; not Espressif devices: %s", strings.Join(others, ", "))
+	}
+	return s
+}
+
+// detectPort returns the single board serial port (boardPorts).
 func detectPort(glob func(string) ([]string, error)) (string, error) {
-	ports, err := glob(portGlob)
+	ports, others, err := boardPorts(portOS, glob, sysRoot)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("gogo: %v; pass -port (e.g. -port COM5)", err)
 	}
 	switch len(ports) {
 	case 1:
 		return ports[0], nil
 	case 0:
-		return "", fmt.Errorf("gogo: no board found (%s); connect it or pass -port", portGlob)
+		return "", fmt.Errorf("gogo: %s; connect it or pass -port", noBoardFound(portOS, others))
 	}
 	return "", fmt.Errorf("gogo: several boards found (%s); pick one with -port", strings.Join(ports, ", "))
 }

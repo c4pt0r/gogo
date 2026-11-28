@@ -400,7 +400,7 @@ func (c *configBench) run(stdin string, args ...string) (out, errOut string, err
 	var o, e bytes.Buffer
 	env := configEnv{out: &o, errOut: &e, in: strings.NewReader(stdin),
 		glob: func(pat string) ([]string, error) {
-			if pat != portGlob {
+			if pat != "/dev/cu.usbmodem*" {
 				c.t.Fatalf("glob %q", pat)
 			}
 			return c.ports, nil

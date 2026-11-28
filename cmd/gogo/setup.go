@@ -327,17 +327,6 @@ func (s *setup) checkEsptool() error {
 	return nil
 }
 
-// setupPortGlobs are the serial ports a board shows up as, per OS.
-func setupPortGlobs(goos string) []string {
-	switch goos {
-	case "darwin":
-		return []string{"/dev/cu.usbmodem*"}
-	case "linux":
-		return []string{"/dev/ttyACM*"}
-	}
-	return nil
-}
-
 // pickPort uses -port, the only serial port found, or asks which one.
 func (s *setup) pickPort() error {
 	if s.o.port != "" {
@@ -345,19 +334,17 @@ func (s *setup) pickPort() error {
 		fmt.Fprintf(s.env.out, "  port %s (-port)\n", s.port)
 		return nil
 	}
-	globs := setupPortGlobs(s.env.goos)
-	if globs == nil {
+	if boardPortGlobs(s.env.goos) == nil {
 		return setupFail("pass the board's port, e.g. -port COM5 (Device Manager, Ports)", "cannot list serial ports on %s", s.env.goos)
 	}
-	var ports []string
-	for _, g := range globs {
-		m, _ := s.env.glob(g)
-		ports = append(ports, m...)
+	ports, others, err := boardPorts(s.env.goos, s.env.glob, sysRoot)
+	if err != nil {
+		return setupFail("pass the board's port with -port", "cannot list serial ports: %v", err)
 	}
 	switch len(ports) {
 	case 0:
 		return setupFail("connect the board with a USB data cable (some cables only charge) and check it is switched on, or pass -port",
-			"no board found (%s)", strings.Join(globs, ", "))
+			"%s", noBoardFound(s.env.goos, others))
 	case 1:
 		s.port = ports[0]
 		fmt.Fprintf(s.env.out, "  port %s\n", s.port)
