@@ -167,9 +167,12 @@ func TestTCPRetransmit(t *testing.T) {
 	finish(t, v, "dial true\nconnected\nwritten\nnot sent\nclosed 9 45100\ndial2 true\nclosed 9 47600\n")
 }
 
-// A slow reader near its quota: segments are not acknowledged until it
-// has room, the peer resends, every byte arrives once and in order, and
-// the reader is never killed.
+// A slow reader near its quota: the window closes when it has no room
+// for another segment (in the ACK of the last one taken, or in answer to
+// a segment it cannot take, which is not acknowledged), and a window
+// update reopens it once the reader has drained. The peer honours the
+// window; every byte arrives once and in order, and the reader is never
+// killed.
 func TestTCPBackpressure(t *testing.T) {
 	v := startTCP(t, "tcp_backpressure")
 	c := newConn(t, v, 80, 0)
@@ -183,27 +186,26 @@ func TestTCPBackpressure(t *testing.T) {
 		}
 		return b
 	}
-	refused, sent := 0, 0
+	closed, sent := 0, 0
 	for off := 0; off < total; {
 		s := c.segs(v.Exchange(c.frame(sim.PSH|sim.ACK, payload(off))))
 		sent++
-		if len(s) == 0 {
-			refused++
-			if s := c.segs(v.Advance(500)); len(s) != 0 { // the peer's RTO
-				t.Fatalf("unexpected %s", segsStr(s))
-			}
-			continue
+		if len(s) != 1 || s[0].Flags != sim.ACK || (s[0].Ack != c.seq+seg && (s[0].Ack != c.seq || s[0].Window != 0)) {
+			t.Fatalf("want the ACK of %d, or of %d with window 0, got %s", c.seq+seg, c.seq, segsStr(s))
 		}
-		if len(s) != 1 || s[0].Flags != sim.ACK || s[0].Ack != c.seq+seg {
-			t.Fatalf("want the ACK of %d, got %s", c.seq+seg, segsStr(s))
+		if s[0].Ack == c.seq+seg {
+			c.seq += seg
+			off += seg
 		}
-		c.seq += seg
-		off += seg
+		if s[0].Window == 0 {
+			closed++
+			c.windowUpdate(10000)
+		}
 	}
-	if refused == 0 || sent > 200 {
-		t.Fatalf("%d segments sent, %d not acknowledged: want some back-pressure", sent, refused)
+	if closed == 0 || sent > 200 {
+		t.Fatalf("%d segments sent, the window closed %d times: want some back-pressure", sent, closed)
 	}
-	t.Logf("%d segments sent for %d, %d not acknowledged", sent, total/seg, refused)
+	t.Logf("%d segments sent for %d, the window closed %d times", sent, total/seg, closed)
 	frames, err := v.Exchange(c.frame(sim.FIN|sim.ACK, nil))
 	c.seq++
 	if err == io.EOF {
@@ -579,8 +581,8 @@ func TestTCPSlowReaderReset(t *testing.T) {
 		for _, size := range []int{1000, 300, 100, 30, 10, 3, 1} {
 			for i := 0; ; i++ {
 				s := c.segs(v.Exchange(c.frame(sim.PSH|sim.ACK, make([]byte, size))))
-				if len(s) == 0 {
-					break // refused: no room for this size
+				if len(s) == 1 && s[0].Ack == c.seq && s[0].Window == 0 {
+					break // refused: no room for this size (the window was closed already)
 				}
 				if i > 50 || len(s) != 1 || s[0].Ack != c.seq+uint32(size) {
 					t.Fatalf("want the ACK of %d, got %s", c.seq+uint32(size), segsStr(s))

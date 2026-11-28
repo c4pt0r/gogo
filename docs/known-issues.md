@@ -771,11 +771,15 @@ rebuilt:
     the peer, every 10 s, and reset with `Closed{Timeout}` after 3
     unanswered probes, so a vanished peer holds its slot for about
     2.5 minutes. An owner that leaves the peer's data unread (its mailbox
-    full) for 150 s loses the connection the same way; one that drains in
-    time gets one more idle period, so a stall followed by the peer's
-    death takes up to 5 minutes to reclaim. The timings are
-    build-time (`GOGO_NET_KEEPALIVE_IDLE_MS`, `_INTVL_MS`, `_PROBES`);
-    there is no configuration key.
+    full) closes the window and keeps the connection for as long as the
+    peer is alive, however long that is, holding its slot meanwhile;
+    while the window is closed the stack checks the owner for room every
+    50 ms, backing off to 800 ms, so it wakes about once a second until
+    the owner reads or closes the port. Data refused while the owner has
+    room (memory, a TLS buffer) is not progress: if that lasts 150 s the
+    connection is reset. The timings are build-time
+    (`GOGO_NET_KEEPALIVE_IDLE_MS`, `_INTVL_MS`, `_PROBES`); there is no
+    configuration key.
   - Incoming connections may not take the last free connection slot, so
     a device serving only incoming traffic has at most 3 at once.
   - `port.Close` after `Shutdown` finishes the close as an orphan; it

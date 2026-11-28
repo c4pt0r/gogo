@@ -1,0 +1,55 @@
+// The reading end of two gogo stacks linked to each other (10.0.0.2): a
+// reader with a 4 KB limit dials 10.0.0.1:80, reads 3000 bytes, stops
+// reading for 110 s while the peer sends, then reads to the end and
+// prints the bytes it got, the bad ones, its Closed and the time, and
+// closes its end too.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/net"
+	"gogo/port"
+)
+
+func main() {
+	n, _ := port.Open("netif", net.IfConfig{})
+	actor.Send(n, net.SetAddr{IP: 10<<24 | 2, Mask: -256, Gateway: 10<<24 | 1})
+	me := actor.Self()
+	r := actor.SpawnOpt(func() {
+		actor.Sleep(100)
+		c, err := port.Open("tcp", net.Dial{IP: 10<<24 | 1, Port: 80})
+		println("dial", err == nil)
+		next, bad, slept := 0, 0, false
+		for {
+			switch m := actor.Receive().(type) {
+			case net.Connected:
+				println("connected")
+			case port.Chunk:
+				for i := 0; i < m.Data.Len(); i++ {
+					if int(m.Data.At(i)) != next%251 {
+						bad++
+					}
+					next++
+				}
+				if next >= 3000 && !slept {
+					slept = true
+					actor.Sleep(110000)
+					println("awake", actor.Now())
+				}
+			case port.Closed:
+				println("got", next, "bad", bad, "closed", m.Reason, actor.Now())
+				actor.Send(c, net.Shutdown{})
+				port.Close(c)
+				actor.Send(me, 1)
+				return
+			}
+		}
+	}, actor.Options{MaxMemory: 4096})
+	actor.Monitor(r)
+	switch m := actor.Receive().(type) {
+	case actor.DownMsg:
+		println("reader died", m.Reason.Code)
+	default:
+		println("done")
+	}
+}

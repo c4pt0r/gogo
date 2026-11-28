@@ -823,7 +823,11 @@ text grid while it is open.
   The stack allocates no buffers of its own.
 - **TCP.** Windows of one segment each way; only in-order segments are
   accepted. A segment is ACKed only after its payload was delivered into
-  the owner's mailbox; a full mailbox means no ACK and the peer resends.
+  the owner's mailbox. The window offered is one segment, 0 while the
+  owner has no room for another: the ACK of a delivery that leaves none
+  says 0, and a segment refused for want of room is answered with window
+  0 (not acknowledged), so the peer holds its data and probes the closed
+  window (persist) instead of retransmitting into a full mailbox.
   A `Chunk` (Seq counted per connection, `Dropped` always 0) leaves room
   for control events (two `Done`, two `Closed`), so a slow reader cannot
   be choked by them; one that still does not fit is held in the port
@@ -844,18 +848,19 @@ text grid while it is open.
   run out (`GOGO_NET_KEEPALIVE_IDLE_MS`, `_INTVL_MS`, `_PROBES`; idle 0
   turns it off; with it on, an interval of 0 or 0 probes fails the
   build). The keepalive shares the connection's one timer: sending
-  data hands it to retransmission, the last ACK hands it back. Data (or a
-  FIN) that is refused, for any reason (the owner's quota, an upper
-  layer's full buffer, memory), is not progress: the first refusal starts
-  an idle period of its own, and while it is refused nothing from the
-  peer counts as an answer, so a mailbox that never drains loses its
-  connection 150 s after the first refusal. Meanwhile the owner is
-  checked for room every 50 ms (with the held events' retry); once it
-  has drained, the connection gets one fresh idle period (the peer's next
-  resend is taken, however far its backoff has gone), and another only
-  after a delivery. A refusal that room does not cure, or a peer that
-  dies during the stall, therefore ends the connection within 300 s of
-  the first refusal. The `Out`s live in the port's
+  data hands it to retransmission, the last ACK hands it back. A closed
+  window (the owner has no room) is ordinary flow control: the peer's
+  probes are answered (window 0), and its refused data and its answers
+  to the keepalive's probes restart the idle time, so a live peer
+  keeps the connection however long the owner does not read, as with
+  `--host-net`. Meanwhile the owner is checked for room (with the held
+  events' retry: after 50 ms, backing off to 800 ms, and at every segment
+  from the peer); once it has drained, a window update goes out at once.
+  Data (or a FIN) refused although the owner had room (memory, an upper
+  layer's full buffer) is not answered and is not progress: the first
+  such refusal starts an idle period of its own in which nothing from the
+  peer counts as an answer, so a refusal that room does not cure ends the
+  connection 150 s after it, unless a delivery comes first. The `Out`s live in the port's
   `StreamOut` (`runtime/stream`): one in flight and one queued, a third
   answered with `Done{-1}` and the connection carries on; one `Done` per
   `Out` once the peer acknowledged all of it; the `Out`s still in flight

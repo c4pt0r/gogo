@@ -17,6 +17,7 @@
 #include "bytes.h"
 #include "signals.h"
 #include "net_unix.h"
+#include <stdlib.h>
 #include <string.h>
 
 /* unix platform: forget memory earlier fixtures leaked (the MCU lane caps
@@ -827,7 +828,7 @@ TEST(tcp_event_retry) {
 }
 
 /* A refusal 30 ms after an event was held does not push the event's
- * retry back: the held events and the refused receive's watch share one
+ * retry back: the held events and the closed window's watch share one
  * deadline, and the earlier one stands. */
 TEST(tcp_held_retry_not_postponed) {
     setup();
@@ -1415,60 +1416,179 @@ static gogo_words_t ka_fill(Actor *a) {
     return room;
 }
 
-/* A refusal starts its own idle period: a connection quiet for almost
- * the whole idle time whose next segment is refused (the owner's mailbox
- * full) survives 150 s of refusals with a live peer, and the resend is
- * taken once the owner has room. */
-TEST(tcp_keepalive_stall_own_period) {
+/* A segment from the peer with a chosen window. */
+static void seg_w(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t fl, uint16_t wnd, const char *data) {
+    uint8_t b[1600];
+    rx_frame(b, tcp_frame(b, sport, dport, seq, ack, fl, wnd, data, false));
+}
+
+/* A full owner closes the window: the refusal is answered at once with
+ * window 0 (nothing acknowledged), a live peer keeps the connection for
+ * 10 minutes, and once the owner has room the window update goes out
+ * by itself (no segment from the peer needed) and the resend is taken. */
+TEST(tcp_full_owner_zero_window) {
     setup();
     Conn k = mk(TCP_ESTABLISHED);
-    advance(GOGO_NET_KEEPALIVE_IDLE_MS - 100u);
-    CHECK_EQ(tx.n, 0);
     gogo_words_t room = ka_fill(k.o);
-    uint64_t t0 = now_ms;
     seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
-    CHECK_EQ(tx.n, 0);                      /* refused: not ACKed */
-    CHECK(ka_run(&k, t0 + 149900u, "req"));
+    CHECK_EQ(tx.n, 1);
+    Out a = out_at(0);
+    CHECK_EQ(a.fl, 0x10);
+    CHECK_EQ(a.ack, k.peer);               /* not taken */
+    CHECK_EQ(a.wnd, 0);
+    tx.n = 0;
+    CHECK(ka_run(&k, now_ms + 600000u, "req"));
     CHECK(k.c->state == TCP_ESTABLISHED);
+    CHECK_EQ(event_of(k.o, NULL), 0);
     k.o->max_words = room;
+    uint64_t t0 = now_ms;
+    while (!tx.n && now_ms < t0 + 1000u) advance(10);
+    CHECK(now_ms - t0 <= 800u);            /* the watch, backed off at most to 800 ms */
+    CHECK_EQ(tx.n, 1);
+    a = out_at(0);
+    CHECK_EQ(a.ack, k.peer);
+    CHECK_EQ(a.wnd, TCP_MSS);
+    tx.n = 0;
     seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
-    CHECK(tx.n >= 1);
+    CHECK_EQ(tx.n, 1);
     CHECK_EQ(out_at(0).ack, k.peer + 3u);
+    CHECK_EQ(out_at(0).wnd, TCP_MSS);
     CHECK_EQ(event_of(k.o, NULL), TYPE_CHUNK);
     teardown();
 }
 
-/* Room that comes and goes between the keepalive's checks still counts:
- * an owner full only at the instants the timer fires, with room in
- * between, keeps a live connection whose peer resends only after 200 s
- * (a backed-off retransmission), and the resend is taken. */
-TEST(tcp_keepalive_stall_room_between) {
+/* A delivery that leaves no room for another segment closes the window
+ * in its own ACK; a peer probing the closed window (a zero-length segment
+ * one below rcv_nxt, as Linux does) gets window 0 while the owner is full
+ * and the open window as soon as it has room. */
+TEST(tcp_delivery_closes_window) {
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
+    k.peer += 3u;
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).wnd, TCP_MSS);      /* room left */
+    CHECK_EQ(event_of(k.o, NULL), TYPE_CHUNK);
+    tx.n = 0;
+    gogo_words_t room = ka_fill(k.o);
+    k.o->max_words = (gogo_words_t)(k.o->max_words + msg_footprint_words(8u + TCP_MSS / 4u) + TCP_EVENT_RESERVE - 1u);
+    seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "abc");
+    k.peer += 3u;
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).ack, k.peer);
+    CHECK_EQ(out_at(0).wnd, 0);            /* taken, and the window closes */
+    tx.n = 0;
+    seg_in(k.pport, k.vport, k.peer - 1u, k.nxt, 0x10, NULL);   /* a probe */
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).wnd, 0);
+    tx.n = 0;
+    k.o->max_words = room;
+    seg_in(k.pport, k.vport, k.peer - 1u, k.nxt, 0x10, NULL);
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).ack, k.peer);
+    CHECK_EQ(out_at(0).wnd, TCP_MSS);
+    tx.n = 0;
+    advance(1000);                         /* the window is open: no update owed */
+    CHECK_EQ(tx.n, 0);
+    teardown();
+}
+
+/* The audit's I1 case with a peer that resends on its own backoff only
+ * (Linux-like: 200 ms doubling to 120 s) and ignores window updates: the
+ * owner full 0..110 s, room 110..204.5 s, full 204.5..205 s, room after.
+ * The resend at 204.6 s is refused, but the connection lives, and the
+ * next resend (324.6 s) is taken. */
+TEST(tcp_stall_single_instant) {
     setup();
     Conn k = mk(TCP_ESTABLISHED);
     gogo_words_t room = ka_fill(k.o);
-    uint64_t t0 = now_ms;
+    uint64_t t0 = now_ms, next = 200, rto = 200;
+    bool rst = false, taken = false;
     seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
-    CHECK_EQ(tx.n, 0);                      /* refused */
-    while (now_ms < t0 + 200000u) {
-        bool fire = (now_ms + 100u - t0) % GOGO_NET_KEEPALIVE_INTVL_MS == 0;
-        if (fire) (void)ka_fill(k.o);
+    tx.n = 0;
+    while (now_ms < t0 + 400000u && !rst && !taken) {
+        advance(50);
+        uint64_t t = now_ms - t0;
+        bool full = t < 110000u || (t >= 204500u && t < 205000u);
+        if (full) (void)ka_fill(k.o);
         else k.o->max_words = room;
-        CHECK(ka_run(&k, now_ms + 100u, NULL));
+        bool sent = tx.n > 0, probe = false;
+        for (int i = 0; i < tx.n && i < MAX_TX; i++) {
+            Out o = out_at(i);
+            if (o.fl & 0x04) rst = true;
+            if (o.ack == k.peer + 3u) taken = true;
+            if (o.seq == k.nxt - 1u) probe = true;
+        }
+        tx.n = 0;
+        if (rst || taken) break;
+        if (sent && probe) seg_in(k.pport, k.vport, k.peer, k.nxt, 0x10, NULL);   /* a keepalive probe answered */
+        if (t >= next) {
+            rto = rto * 2u > 120000u ? 120000u : rto * 2u;
+            next += rto;
+            seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
+            for (int i = 0; i < tx.n && i < MAX_TX; i++) taken |= out_at(i).ack == k.peer + 3u;
+            tx.n = 0;
+        }
     }
+    CHECK(!rst);
+    CHECK(taken);
+    CHECK(now_ms - t0 >= 324600u && now_ms - t0 < 324700u);
     CHECK(k.c->state == TCP_ESTABLISHED);
-    k.o->max_words = room;
+    teardown();
+}
+
+/* The same stall with a peer that honours the window (RFC 1122 persist):
+ * after the refusal it holds its data and probes at its own backoff (to
+ * 120 s), and sends at once when a window update opens the window. The
+ * data is taken within 800 ms of the owner's room at 110 s, though the
+ * peer's probes are 120 s apart by then. */
+TEST(tcp_stall_window_update) {
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    gogo_words_t room = ka_fill(k.o);
+    uint64_t t0 = now_ms, next = 200, rto = 200;
+    bool rst = false, taken = false, open = true;
     seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");
-    CHECK(tx.n >= 1);
-    CHECK_EQ(out_at(0).ack, k.peer + 3u);
-    CHECK_EQ(event_of(k.o, NULL), TYPE_CHUNK);
+    while (now_ms < t0 + 400000u && !rst && !taken) {
+        uint64_t t = now_ms - t0;
+        if (t < 110000u) (void)ka_fill(k.o);
+        else k.o->max_words = room;
+        bool probe = false, opened = false;
+        for (int i = 0; i < tx.n && i < MAX_TX; i++) {
+            Out o = out_at(i);
+            if (o.fl & 0x04) rst = true;
+            if (o.ack == k.peer + 3u) taken = true;
+            if (o.seq == k.nxt - 1u) probe = true;
+            if (o.wnd && !open) opened = true;
+            open = o.wnd != 0;
+        }
+        tx.n = 0;
+        if (rst || taken) break;
+        if (probe) seg_in(k.pport, k.vport, k.peer, k.nxt, 0x10, NULL);
+        if (opened) {
+            rto = 200;
+            next = t + rto;
+            seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");   /* sends into the opened window */
+        } else if (t >= next) {
+            rto = rto * 2u > 120000u ? 120000u : rto * 2u;
+            next = t + rto;
+            if (open) seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "req");   /* retransmission */
+            else seg_in(k.pport, k.vport, k.peer - 1u, k.nxt, 0x10, NULL);   /* a zero-window probe */
+        }
+        if (!tx.n) advance(50);
+    }
+    CHECK(!rst);
+    CHECK(taken);
+    CHECK(now_ms - t0 >= 110000u && now_ms - t0 <= 110800u);
     teardown();
 }
 
 /* A refusal that room does not cure (here an upper layer's full receive
- * buffer while the owner has room) still bounds the connection: one fresh
- * idle period when the owner is seen with room, none after, so a live
- * peer resending and answering probes is reset 150 s after that, with one
- * Closed{Timeout} and the layer ended. */
+ * buffer while the owner has room) is not answered and still bounds the
+ * connection: it starts an idle period of its own in which nothing counts
+ * as an answer, so a live peer resending and answering probes is reset
+ * 150 s after the first refusal, with one Closed{Timeout} and the layer
+ * ended. */
 TEST(tcp_keepalive_stall_upper_full) {
     setup();
     Conn k = up_dial(0);
@@ -1478,7 +1598,7 @@ TEST(tcp_keepalive_stall_upper_full) {
     seg_in(k.pport, k.vport, k.peer, k.nxt, 0x18, "rec");
     CHECK_EQ(tx.n, 0);                      /* refused: not ACKed */
     CHECK(!ka_run(&k, t0 + 400000u, "rec"));
-    CHECK(now_ms > t0 + GOGO_NET_KEEPALIVE_IDLE_MS + GOGO_NET_KEEPALIVE_PROBES * GOGO_NET_KEEPALIVE_INTVL_MS);
+    CHECK(now_ms >= t0 + GOGO_NET_KEEPALIVE_IDLE_MS + GOGO_NET_KEEPALIVE_PROBES * GOGO_NET_KEEPALIVE_INTVL_MS);
     CHECK(now_ms <= t0 + GOGO_NET_KEEPALIVE_IDLE_MS + GOGO_NET_KEEPALIVE_PROBES * GOGO_NET_KEEPALIVE_INTVL_MS + 200u);
     CHECK(k.c->state == TCP_CLOSED);
     CHECK_EQ(up.ended, 1);
@@ -1650,12 +1770,6 @@ TEST(tcp_keepalive_accepted_paused) {
     teardown();
 }
 
-/* A segment from the peer with a chosen window. */
-static void seg_w(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t fl, uint16_t wnd, const char *data) {
-    uint8_t b[1600];
-    rx_frame(b, tcp_frame(b, sport, dport, seq, ack, fl, wnd, data, false));
-}
-
 /* ---- persist: a peer's closed window ---- */
 
 /* A full segment in flight that the peer answers, every time, with
@@ -1722,4 +1836,144 @@ TEST(tcp_window_reopen_resends) {
     CHECK_EQ(tx.n, 1);
     CHECK_EQ(out_at(0).n, 4u);
     teardown();
+}
+
+/* ---- a randomized live peer ---- */
+
+static uint32_t sim_rng, sim_taken, sim_sent;
+static uint32_t sim_rnd(void) {
+    sim_rng = sim_rng * 1664525u + 1013904223u;
+    return sim_rng >> 8;
+}
+
+/* One simulated hour against a live peer (10 ms steps): it sends 4 bytes
+ * now and then and resends them at 200 ms doubling to 120 s until taken;
+ * it answers every segment of ours that needs it and closes its own
+ * window now and then (up to 60 s, zw_per_100k per step). The owner
+ * stalls at random (up to max_stall_ms, its mailbox full) and writes
+ * now and then. With `persist`, the peer honours our window: while it is
+ * closed its timer sends a zero-window probe (one below our rcv_nxt)
+ * instead of the data, and a window that opens has the data sent at
+ * once. Returns the time of a reset or Closed, 0 if the connection
+ * lived. */
+static uint64_t sim_run(uint32_t seed, uint32_t max_stall_ms, uint32_t zw_per_100k, bool persist) {
+    sim_rng = seed;
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    gogo_words_t room = k.o->max_words;
+    uint32_t prcv = k.nxt;                  /* the peer's rcv_nxt */
+    bool out = false, stalled = false;
+    uint32_t rto = 200;
+    uint64_t next = 0, stall_end = 0, zw_end = 0, killed = 0, end = now_ms + 3600000u;
+    uint16_t pwnd = 8192, ours = TCP_MSS;
+    int outs = 0;
+    tx.n = 0;
+    while (now_ms < end && !killed) {
+        advance(10);
+        bool opened = false;
+        for (int rounds = 0; rounds < 4 && tx.n && !killed; rounds++) {
+            int n = tx.n < MAX_TX ? tx.n : MAX_TX;
+            Out os[MAX_TX];
+            for (int i = 0; i < n; i++) os[i] = out_at(i);
+            tx.n = 0;
+            for (int i = 0; i < n && !killed; i++) {
+                Out o = os[i];
+                if (o.fl & 0x04) {
+                    killed = now_ms;
+                    break;
+                }
+                if (out && o.ack == k.peer + 4u) {
+                    out = false;
+                    k.peer += 4u;
+                    sim_taken++;
+                }
+                if (o.wnd && !ours) opened = true;
+                ours = o.wnd;
+                bool answer = false;
+                if (o.n) {
+                    if (o.seq == prcv && pwnd) {
+                        prcv += o.n;
+                        sim_sent++;
+                    }
+                    answer = true;
+                } else if ((int32_t)(o.seq - prcv) < 0) {
+                    answer = true;          /* a probe */
+                }
+                if (answer) seg_w(k.pport, k.vport, k.peer + (out ? 4u : 0u), prcv, 0x10, pwnd, NULL);
+            }
+        }
+        if (killed) break;
+        if (!pwnd && now_ms >= zw_end) {
+            pwnd = 8192;
+            seg_w(k.pport, k.vport, k.peer + (out ? 4u : 0u), prcv, 0x10, pwnd, NULL);
+        } else if (pwnd && zw_per_100k && sim_rnd() % 100000u < zw_per_100k) {
+            pwnd = 0;
+            zw_end = now_ms + sim_rnd() % 60000u;
+        }
+        bool zero = persist && !ours;
+        if (!out && sim_rnd() % 300u == 0) {
+            out = true;
+            rto = 200;
+            next = now_ms + rto;
+            if (!zero) seg_w(k.pport, k.vport, k.peer, prcv, 0x18, pwnd, "data");
+        } else if (out && persist && opened) {
+            rto = 200;
+            next = now_ms + rto;
+            seg_w(k.pport, k.vport, k.peer, prcv, 0x18, pwnd, "data");
+        } else if (out && now_ms >= next) {
+            rto = rto * 2u > 120000u ? 120000u : rto * 2u;
+            next = now_ms + rto;
+            if (zero) seg_w(k.pport, k.vport, k.peer - 1u, prcv, 0x10, pwnd, NULL);
+            else seg_w(k.pport, k.vport, k.peer, prcv, 0x18, pwnd, "data");
+        }
+        if (stalled && now_ms >= stall_end) {
+            stalled = false;
+            k.o->max_words = room;
+        }
+        if (!stalled && sim_rnd() % 2000u == 0) {
+            stalled = true;
+            stall_end = now_ms + sim_rnd() % max_stall_ms;
+            (void)ka_fill(k.o);
+        }
+        if (!stalled) {
+            int32_t f;
+            uint32_t t;
+            while ((t = event_of(k.o, &f)) != 0) {
+                if (t == TYPE_DONE) outs--;
+                if (t == TYPE_CLOSED) killed = now_ms;
+            }
+            if (outs < 1 && sim_rnd() % 500u == 0) {
+                write_str(k.o, k.port, "hello");
+                outs++;
+            }
+        }
+    }
+    teardown();
+    return killed;
+}
+
+/* No live connection is lost to owner stalls of up to 100 s, nor to the
+ * peer closing its window, whether the peer honours our window or keeps
+ * resending into it. GOGO_SIM_RUNS sets the runs per setting (default 3,
+ * the audit used 300). */
+TEST(tcp_sim_live_peer) {
+    const char *e = getenv("GOGO_SIM_RUNS");
+    uint32_t runs = e ? (uint32_t)atoi(e) : 3u;
+    static const struct { uint32_t stall, zw; bool persist; } set[] = {
+        { 100000u, 0u, false }, { 100000u, 0u, true }, { 20000u, 10u, false }, { 100000u, 10u, true },
+    };
+    for (uint32_t i = 0; i < sizeof set / sizeof set[0]; i++) {
+        uint32_t kills = 0;
+        sim_taken = sim_sent = 0;
+        for (uint32_t r = 1; r <= runs; r++) {
+            uint64_t t = sim_run(r, set[i].stall, set[i].zw, set[i].persist);
+            if (t) printf("  sim: stall<=%u zw=%u persist=%d seed %u: lost at %llu ms\n", set[i].stall, set[i].zw,
+                          set[i].persist, r, (unsigned long long)t);
+            kills += t != 0;
+        }
+        if (e) printf("  sim: stall<=%u zw=%u persist=%d: %u of %u runs lost (%u segments taken, %u sent)\n", set[i].stall,
+                      set[i].zw, set[i].persist, kills, runs, sim_taken, sim_sent);
+        CHECK_EQ(kills, 0u);
+        CHECK(sim_taken > runs * 50u && sim_sent > runs * 50u);   /* both ways flowed all along */
+    }
 }

@@ -24,16 +24,29 @@
  * GOGO_NET_KEEPALIVE_INTVL_MS, counted in `retries`, and after
  * GOGO_NET_KEEPALIVE_PROBES unanswered ones resets the connection:
  * Closed{Timeout}, as when retransmissions run out. Sending data hands the
- * timer to retransmission; everything acknowledged hands it back. The
- * first refusal of the peer's data (for any reason: `stall`) starts an
- * idle period of its own, and while it is refused nothing the peer sends
- * counts as an answer, so an owner that never drains its mailbox loses the
- * connection 150 s (by default) after the first refusal. The owner is
- * watched for room every HELD_RETRY_MS meanwhile: once it has drained, the
- * connection gets one fresh idle period (the peer's next resend will be
- * taken, however far its backoff has gone); another is granted only after
- * a delivery, so a refusal that room does not cure (an upper layer's full
- * buffer, memory) ends the connection within twice that time.
+ * timer to retransmission; everything acknowledged hands it back.
+ *
+ * Receive flow control: the window offered is one segment (TCP_MSS), and
+ * 0 while the owner has no room for another (`stall`, STALL_SHUT): the
+ * ACK of a delivery that leaves no room says 0, and so does the answer
+ * to a segment refused for want of room (not acknowledged). The peer
+ * then holds its data and probes the closed window (persist); its probes
+ * are answered and a live peer keeps the connection however long the
+ * owner does not read (the keepalive still finds a vanished one). The
+ * owner is watched for room (HELD_RETRY_MS, backing off to 800 ms; and
+ * at every segment from the peer): once it has drained, a window update
+ * goes out at once. Data refused although the owner had room (memory, an
+ * upper layer's buffer: STALL_STUCK) is not answered (the peer resends);
+ * the first such refusal starts an idle period of its own in which
+ * nothing from the peer counts as an answer, so a refusal that room does
+ * not cure ends the connection 150 s (by default) later, unless a
+ * delivery comes first.
+ *
+ * Persist (RFC 1122 4.2.2.17): data in flight that the peer answers with
+ * a zero window (a 1-byte probe into a closed window, or a segment its
+ * window shrank under, 4.2.2.16) is resent at the capped backoff for as
+ * long as the peer answers, never timed out; a window that opens has it
+ * resent at once.
  *
  * The port speaks the stream protocol (runtime/stream/stream.h): received
  * bytes go to the owner as port.Chunk{From, Seq, TimeMs, Dropped 0, Data},
@@ -88,10 +101,12 @@
 #define TF_ORPHAN 32u       /* port closed after Shutdown: wr[] by message references */
 #define TF_INBOUND 64u      /* a passive open (a listener's) */
 
-/* TcpPcb.stall: the peer's data is being refused (no answer counts);
- * room was seen once since the last delivery (no more fresh periods). */
-#define STALL_ON 1u
-#define STALL_GRANTED 2u
+/* TcpPcb.stall: our window is closed (the owner has no room for a
+ * segment; watched until it has); data was refused although the owner
+ * had room (memory, an upper layer's buffer: nothing counts as an answer
+ * until a delivery). */
+#define STALL_SHUT 1u
+#define STALL_STUCK 2u
 
 #define RTO_MS 1000u        /* initial; doubles up to 8 s */
 #define RTO_MAX_SHIFT 3u
@@ -101,7 +116,8 @@
 #define DEFAULT_MSS 536u
 #define EPH_FIRST 49152u
 #define HELD_RETRY_MS 50u
-/* NetState.tcp_held: ports hold events; refused receives are watched. */
+#define WATCH_MAX_SHIFT 4u  /* a closed window's watch backs off to 800 ms */
+/* NetState.tcp_held: ports hold events; closed windows are watched. */
 #define HELD_EVENTS 1u
 #define HELD_WATCH 2u
 /* StreamOut.user: the held events, Connected and 1 + a Closed reason. */
@@ -179,9 +195,10 @@ static void idle(const NetState *ns, TcpPcb *c) {
 }
 
 /* The peer is alive: the idle period restarts (not while its data is
- * refused, nor with data in flight: the retransmission timer's). */
+ * refused with room to spare, nor with data in flight: the retransmission
+ * timer's). */
 static void heard(const NetState *ns, TcpPcb *c) {
-    if (keepalive(c) && !(c->stall & STALL_ON) && c->snd_una == c->snd_nxt) idle(ns, c);
+    if (keepalive(c) && !(c->stall & STALL_STUCK) && c->snd_una == c->snd_nxt) idle(ns, c);
 }
 
 /* ---- output ---- */
@@ -218,9 +235,10 @@ static void out(NetState *ns, uint32_t rip, uint32_t lport, uint32_t rport, uint
     ip_send(ns, ns->ip, rip, IP_TCP, hl + len, NULL);
 }
 
+/* Our window: one segment, 0 while paused or while the owner has no room. */
 static void seg_out(NetState *ns, const TcpPcb *c, uint32_t seq, uint8_t fl, const uint8_t *p, uint32_t len) {
     out(ns, c->rip, c->lport, c->rport, seq, (fl & TH_ACK) ? c->rcv_nxt : 0u, fl,
-        (c->flags & TF_PAUSED) ? 0u : TCP_MSS, p, len);
+        ((c->flags & TF_PAUSED) || (c->stall & STALL_SHUT)) ? 0u : TCP_MSS, p, len);
 }
 
 static void send_ack(NetState *ns, const TcpPcb *c) { seg_out(ns, c, c->snd_nxt, TH_ACK, NULL, 0); }
@@ -350,16 +368,21 @@ static void held_later(NetState *ns, uint8_t what, uint32_t ms) {
 
 static void retry_later(NetState *ns) { held_later(ns, HELD_EVENTS, HELD_RETRY_MS); }
 
-/* A refused receive's owner is checked for room at held_at (stall_watch). */
-static void watch_later(NetState *ns) { held_later(ns, HELD_WATCH, HELD_RETRY_MS); }
+/* A closed window's owner is checked for room at held_at (stall_watch):
+ * after HELD_RETRY_MS when it has just closed, then backing off. */
+static void watch_later(NetState *ns, bool fresh) {
+    if (fresh) ns->watch_shift = 0;
+    else if (ns->watch_shift < WATCH_MAX_SHIFT) ns->watch_shift++;
+    held_later(ns, HELD_WATCH, HELD_RETRY_MS << ns->watch_shift);
+}
 
-/* Whether held_at is wanted: held events, or a refused receive still
- * watched (a watch outlived by its stall is not, so it keeps no VM up). */
+/* Whether held_at is wanted: held events, or a closed window still
+ * watched (one whose connection has ended is not, so it keeps no VM up). */
 static bool held_wanted(const NetState *ns) {
     if (ns->tcp_held & HELD_EVENTS) return true;
     if (!(ns->tcp_held & HELD_WATCH)) return false;
     for (uint32_t i = 0; i < GOGO_NET_MAX_TCP; i++) {
-        if (ns->tcp[i].stall == STALL_ON && ns->tcp[i].port) return true;
+        if ((ns->tcp[i].stall & STALL_SHUT) && ns->tcp[i].port) return true;
     }
     return false;
 }
@@ -438,39 +461,54 @@ static bool deliver(Vm *vm, TcpPcb *c, const uint8_t *p, uint32_t n) {
     return tcp_chunk_send(vm, c, m);
 }
 
-/* Whether c's owner could take a full segment now (a refused receive
- * may go on). */
+/* Whether c's owner could take a full segment now (the owner of an
+ * upper layer's port: the layer passes the data on to it). No port (an
+ * orphan discards): always. */
 static bool owner_room(Vm *vm, const TcpPcb *c) {
     Actor *o = owner(vm, c);
-    return o && net_room(vm, o, msg_footprint_words(8u + TCP_MSS / 4u), EVENT_RESERVE);
+    return !c->port || (o && net_room(vm, o, msg_footprint_words(8u + TCP_MSS / 4u), EVENT_RESERVE));
 }
 
-/* The peer's data (or FIN) was refused, for whatever reason (the owner's
- * quota, an upper layer's buffer, memory). The first refusal starts the
- * owner's own idle period (a resend does not extend it) and watches the
- * owner for room every HELD_RETRY_MS (stall_watch), unless room was
- * already seen once since the last delivery. */
-static void refused(NetState *ns, TcpPcb *c) {
-    if (c->stall & STALL_ON) return;
-    bool fresh = !(c->stall & STALL_GRANTED);
-    c->stall |= STALL_ON;
-    if (!fresh) return;
-    if (keepalive(c) && c->snd_una == c->snd_nxt) idle(ns, c);
-    watch_later(ns);
+/* Closes our window if the owner has no room for another segment (the
+ * next ACK says 0, and the owner is watched); true if closed. */
+static bool shut_if_full(Vm *vm, TcpPcb *c) {
+    if (owner_room(vm, c)) return false;
+    if (!(c->stall & STALL_SHUT)) watch_later(vm->net, true);
+    c->stall |= STALL_SHUT;
+    return true;
 }
 
-/* A refused receive whose owner has room again (it drained) gets a fresh
- * idle period, once per delivery: the peer's next resend will be taken,
- * however far its backoff has gone. Until then it is checked again. */
-static void stall_watch(Vm *vm, TcpPcb *c) {
+/* The peer's data (or FIN) was refused. Without room in the owner: the
+ * window closes and the refusal is answered with it (window 0), so the
+ * peer holds its data and probes (persist) instead of retransmitting
+ * into a full mailbox; the peer is alive. With room (memory, an upper
+ * layer's buffer): not answered (the peer resends), and the first such
+ * refusal starts an idle period of its own in which nothing counts as an
+ * answer, so a refusal that room does not cure ends the connection. */
+static void refused(Vm *vm, TcpPcb *c) {
     NetState *ns = vm->net;
-    if (c->stall != STALL_ON || !c->port) return;
-    if (!owner_room(vm, c)) {
-        watch_later(ns);
+    if (shut_if_full(vm, c)) {
+        send_ack(ns, c);
+        heard(ns, c);
         return;
     }
-    c->stall = STALL_GRANTED;
+    if (!GOGO_NET_KEEPALIVE_IDLE_MS || (c->stall & STALL_STUCK)) return;
+    c->stall |= STALL_STUCK;
     if (keepalive(c) && c->snd_una == c->snd_nxt) idle(ns, c);
+}
+
+/* A closed window whose owner has room again (it drained) reopens: the
+ * window update goes out at once, so the peer's persist ends without
+ * waiting for its next probe. Until then it is checked again, backing
+ * off. */
+static void stall_watch(Vm *vm, TcpPcb *c) {
+    if (!(c->stall & STALL_SHUT) || !c->port) return;
+    if (!owner_room(vm, c)) {
+        watch_later(vm->net, false);
+        return;
+    }
+    c->stall &= (uint8_t)~STALL_SHUT;
+    send_ack(vm->net, c);                 /* window update */
 }
 
 /* ---- control blocks ---- */
@@ -946,6 +984,7 @@ static void synchronized(Vm *vm, TcpPcb *c, const Seg *s) {
         xmit(vm, c);                     /* the peer resent its SYN */
         return;
     }
+    if ((c->stall & STALL_SHUT) && owner_room(vm, c)) c->stall &= (uint8_t)~STALL_SHUT;   /* a probe sees room */
     if (off > TCP_MSS + 1u) {        /* before rcv_nxt, or beyond any window we offered (+ FIN) */
         if (!(s->fl & TH_RST)) send_ack(ns, c);
         ns->st.tcp_drop++;
@@ -1009,19 +1048,20 @@ static void synchronized(Vm *vm, TcpPcb *c, const Seg *s) {
         }
         if (s->n) {
             if (!deliver(vm, c, s->p, s->n)) {
-                ns->st.tcp_quota++;    /* not ACKed: the peer resends */
-                refused(ns, c);
+                ns->st.tcp_quota++;    /* not taken: the peer resends */
+                refused(vm, c);
                 output(vm, c);
                 return;
             }
             ns->st.tcp_rx++;
             c->rcv_nxt += s->n;
             c->stall = 0;
+            (void)shut_if_full(vm, c);   /* the ACK closes the window if no room is left */
             ack = true;
         }
         bool fin = (s->fl & TH_FIN) != 0;
         if (fin && !((c->flags & TF_UPPER) ? ns->upper->fin(vm, c) : try_event(vm, c, TYPE_CLOSED, GOGO_E_OK))) {
-            refused(ns, c);              /* not ACKed: the peer resends */
+            if (!ack) refused(vm, c);    /* not taken: the peer resends */
         } else if (fin) {
             c->stall = 0;
             c->rcv_nxt++;

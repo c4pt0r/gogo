@@ -52,13 +52,13 @@
 // TCP is deliberately small: one segment in flight each way (window 1460
 // bytes), in-order segments only, retransmission after 1 s doubling to 8
 // s, given up (port.Closed{Timeout}) after 6 retransmissions. A peer whose
-// window stays 0 gets 1-byte probes on the same timer, so a connection
-// it never reopens is aborted the same way, about 39 s after its first
-// probe (Closed{Timeout}). A received
-// segment is acknowledged only once its Chunk is in the owner's mailbox:
-// an owner near its memory limit is never killed, the peer resends instead
-// (a Chunk leaves room for the control events; one that still does not
-// fit waits until the owner has read some).
+// window stays 0 gets 1-byte probes on the same timer; one that answers
+// them keeps the connection however long its window stays closed. A
+// received segment is acknowledged only once its Chunk is in the owner's
+// mailbox: an owner near its memory limit is never killed, the stack
+// closes its window instead (the peer waits) and reopens it once the
+// owner has read some (a Chunk leaves room for the control events; one
+// that still does not fit waits until the owner has read some).
 //
 // Out: at most two in flight per connection (one being sent, one queued;
 // an Out whose Done is still owed counts). A third, an empty one, one
