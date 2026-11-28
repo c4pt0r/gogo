@@ -62,8 +62,9 @@ typedef struct BoardRun {
  * file systems), input_install, in that order, then ready and the run.
  * Returns VM_BOOT_OK after the run, with its result in *run_rc; else the
  * boot's error, with nothing attached and nothing run: VM_BOOT_NO_MEMORY,
- * VM_BOOT_REFUSED (the refusal line is written) or an image error
- * (IMG_ERR_*, negative). */
+ * VM_BOOT_REFUSED (the refusal line is written: a requirement the board
+ * lacks, or no event source slot left for the board ports) or an image
+ * error (IMG_ERR_*, negative). */
 int gogo_board_main(const VmBoard *b, const gogo_host *h, BoardRun *r, const uint32_t *words, uint32_t nwords,
                     int *run_rc);
 
