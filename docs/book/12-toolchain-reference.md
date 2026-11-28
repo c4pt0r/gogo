@@ -407,7 +407,7 @@ cannot fit is an error (exit 1).
 | `--max-ports N` | `vm.max_ports` | 1024 (16) | 2048 | ports open at once; actors + ports at most 65536 |
 | `--max-links N` | `node.max_links` | 512 (8) | 2048 | node links of distributed actors (chapter 20) |
 | `--bytes-handles N[/M]` | `vm.handles` | 4096/256 (64/16) | 65535 (1024) | off-heap `Bytes`, in the VM and (M) per actor |
-| | `code.mem` | 16M (64K) | 4G - 1 | loaded module code (chapter 14) |
+| | `code.mem` | 16M (64K) | 4G - 1 (4G - 2) | loaded module code (chapter 14) |
 
 `gogovm --info` prints them as the run would have them, one line of
 `name=value` fields, the format of `gogo device info`'s `limits` line:

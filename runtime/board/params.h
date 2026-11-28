@@ -33,7 +33,9 @@
  *                                     port's default, DIST_LINKS): at most
  *                                     PORT_MAX_CEILING
  *   code_mem         code.mem         bytes of loaded module code (the boot image
- *                                     aside); at most 4 GB - 1
+ *                                     aside); at most 4 GB - 1 (4 GB - 2 in
+ *                                     the board configuration, whose 32-bit
+ *                                     parse saturates at 4 GB - 1)
  *   bytes_handles    vm.handles       off-heap Bytes handles VM-wide, 1 ..
  *   bytes_per_actor                   GOGO_BYTES_HANDLES_MAX, and per actor, 1 ..
  *                                     bytes_handles: the key is "N" or "N/M" (M
