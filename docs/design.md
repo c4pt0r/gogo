@@ -1613,7 +1613,12 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   (`BLE_AGAIN`) is retried every 5 ms for as long as the connection
   lasts (no cap: a dead link always ends in Disconnected), and its Done
   comes when the stack took it; on Disconnected every Notify in flight
-  fails. Every `Done{-1}` follows a `NotifyFailed` event (char and a
+  fails. A Notify is checked when it is sent and again before each try,
+  against the connection as the events applied so far say; while a
+  state event (Connected, Disconnected, Subscribed, MTU) is queued but
+  not applied yet (the radio side counts them, the driver counts the
+  ones it applied), no Notify goes to the radio, so none reaches a later
+  phone or one that unsubscribed. Every `Done{-1}` follows a `NotifyFailed` event (char and a
   shared error code: BadArg, Closed, Refused, TooMany, IO), sent directly
   by the driver and dropped, unlike the Done, if the mailbox is full.
 - **Hardware layer** (`BleHal`: start, stop, set_value, notify, lock,
