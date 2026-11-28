@@ -607,7 +607,7 @@ func TestTCPSlowReaderReset(t *testing.T) {
 // Zero-window persist (RFC 1122 4.2.2.17): a peer that keeps its window
 // closed for 5 minutes but answers every 1-byte probe keeps the
 // connection (probes back off to 8 s and go on); when it opens the
-// window the transfer completes.
+// window the probe's byte is resent at once and the transfer completes.
 func TestTCPZeroWindowPersist(t *testing.T) {
 	v := startTCP(t, "tcp_keepalive_dial")
 	c := newConn(t, v, 80, 0)
@@ -634,9 +634,7 @@ func TestTCPZeroWindowPersist(t *testing.T) {
 		}
 	}
 	c.wnd = 8192
-	none(t)(v.Exchange(c.frame(sim.ACK, nil))) // the window opens
-	quiet(t, v, gap-1)
-	expectRetx(t, c.segs(v.Advance(1)), x)
+	expectRetx(t, c.segs(v.Exchange(c.frame(sim.ACK, nil))), x) // the window opens
 	c.ack++
 	c.expect(c.send(sim.ACK, nil), sim.PSH|sim.ACK, "ing")
 	none(t)(v.Exchange(c.frame(sim.ACK, nil))) // Done

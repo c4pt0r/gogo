@@ -833,7 +833,8 @@ text grid while it is open.
   retransmissions; a closed window gets 1-byte probes on the same timer,
   and data in flight answered with a zero window (a probe, or a segment
   the peer's window shrank under, 4.2.2.16) is not counted (persist, RFC
-  1122 4.2.2.17: every 8 s for as long as the peer answers); TIME_WAIT 2 s. Keepalive (RFC 1122 4.2.3.6): a
+  1122 4.2.2.17: every 8 s for as long as the peer answers); a window
+  that opens has it resent at once; TIME_WAIT 2 s. Keepalive (RFC 1122 4.2.3.6): a
   connection in ESTABLISHED, CLOSE_WAIT or FIN_WAIT_2 (never an orphan,
   which has its own limits) with nothing in flight that has heard nothing acceptable from the peer for
   120 s sends a probe (an ACK at `snd_nxt - 1`, which a live peer

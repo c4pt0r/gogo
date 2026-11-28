@@ -880,13 +880,19 @@ static bool ack_in(Vm *vm, TcpPcb *c, const Seg *s) {
         ns->st.tcp_drop++;
         return false;
     }
+    uint16_t was = c->wnd;
     c->wnd = s->wnd;
     if (!acked) {
         /* Data in flight answered with a zero window: a probe, or data
          * the window shrank under (RFC 1122 4.2.2.16, 4.2.2.17). The peer
          * is alive, so sending goes on at the capped backoff, never
-         * giving up. */
+         * giving up. A window that opens has it resent at once. */
         if (!s->wnd && c->seg && c->retries > RTO_MAX_SHIFT) c->retries = RTO_MAX_SHIFT;
+        if (!was && s->wnd && c->snd_una != c->snd_nxt) {
+            c->retries = 0;
+            xmit(vm, c);
+            timer_set(ns, c, rto(c));
+        }
         return true;
     }
     c->snd_una = s->ack;

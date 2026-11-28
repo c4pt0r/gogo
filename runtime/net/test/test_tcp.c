@@ -1691,3 +1691,35 @@ TEST(tcp_shrunk_window_kept) {
     CHECK_EQ(event_of(k.o, NULL), 0);
     teardown();
 }
+
+/* A closed window that opens (a window update, nothing acknowledged)
+ * has the segment in flight resent at once, not at the persist timer's
+ * next backed-off step. */
+TEST(tcp_window_reopen_resends) {
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    seg_w(k.pport, k.vport, k.peer, k.nxt, 0x10, 0, NULL);
+    write_str(k.o, k.port, "hello");
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).n, 1u);             /* the probe */
+    tx.n = 0;
+    uint64_t t0 = now_ms;
+    while (now_ms < t0 + 20500u) {
+        advance(100);
+        bool sent = tx.n > 0;
+        tx.n = 0;
+        if (sent) seg_w(k.pport, k.vport, k.peer, k.nxt, 0x10, 0, NULL);
+        tx.n = 0;
+    }
+    seg_w(k.pport, k.vport, k.peer, k.nxt, 0x10, 8192, NULL);   /* the window opens */
+    CHECK_EQ(tx.n, 1);
+    Out o = out_at(0);
+    CHECK_EQ(o.n, 1u);
+    CHECK_EQ(o.seq, k.nxt);
+    CHECK_EQ(o.data[0], 'h');
+    tx.n = 0;
+    seg_w(k.pport, k.vport, k.peer, k.nxt + 1u, 0x10, 8192, NULL);
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).n, 4u);
+    teardown();
+}
