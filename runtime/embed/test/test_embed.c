@@ -1594,6 +1594,82 @@ TEST(embed_hostport_open_emit) {
     tctx_done(&t);
 }
 
+/* A paired driver (a pipe's two ends): the close of either end closes its
+ * peer with gogo_port_close, and the peer's close tries the same back.
+ * Closes nest, and each port knows it is closing: the inner close of the
+ * first end is GOGO_ECLOSED (no second Closed, no NULL message), and so is
+ * an emit to an end whose close is running, before and after the nested
+ * close returns. */
+typedef struct Pair {
+    gogo_port ends[2];
+    int peer_rc[2];                /* gogo_port_close of the peer, from each end's close */
+    int emit_before[2], emit_after[2];   /* an emit to the closing end, around that close */
+    int closes;
+} Pair;
+
+static int pair_open(void *ctx, gogo_vm *vm, gogo_port port, int32_t arg, const uint8_t *data, size_t len) {
+    Pair *pr = ctx;
+    (void)vm; (void)data; (void)len;
+    if (arg < 0 || arg > 1 || pr->ends[arg]) return GOGO_EBUSY;
+    pr->ends[arg] = port;
+    return 0;
+}
+
+static void pair_close(void *ctx, gogo_vm *vm, gogo_port port) {
+    Pair *pr = ctx;
+    int me = pr->ends[0] == port ? 0 : 1;
+    pr->emit_before[me] = gogo_port_emit(vm, port, 1000, NULL, 0);
+    pr->peer_rc[me] = pr->ends[!me] ? gogo_port_close(vm, pr->ends[!me], GOGO_E_CLOSED) : 1;
+    pr->emit_after[me] = gogo_port_emit(vm, port, 1000, NULL, 0);
+    pr->ends[me] = 0;
+    pr->closes++;
+}
+
+static const gogo_port_driver pair_drv = { .size = sizeof(gogo_port_driver), .open = pair_open, .close = pair_close };
+
+TEST(embed_hostport_pair_close) {
+    TCtx t; tctx_init(&t);
+    Pair pr; memset(&pr, 0, sizeof pr);
+    gogo_vm *vm = new_vm(&thost, &t, NULL);
+    CHECK(vm != NULL);
+    CHECK_EQ(gogo_register_port(vm, "acme.pair", 9, &pair_drv, &pr), GOGO_OK);
+    Img im = image("pair");
+    CHECK(im.w != NULL);
+    CHECK_EQ(gogo_load(vm, im.w, im.len, GOGO_LOAD_COPY), GOGO_OK);
+    free(im.w);
+    CHECK_EQ(gogo_start(vm), GOGO_OK);
+    CHECK_EQ(settle(vm), GOGO_IDLE);
+    /* The program's port.Close of end 0. */
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    CHECK_EQ(ctl(vm, 2), GOGO_IDLE);
+    CHECK_EQ(pr.closes, 2);
+    CHECK_EQ(pr.peer_rc[0], GOGO_OK);
+    CHECK_EQ(pr.peer_rc[1], GOGO_ECLOSED);
+    for (int k = 0; k < 2; k++) {
+        CHECK_EQ(pr.emit_before[k], GOGO_ECLOSED);
+        CHECK_EQ(pr.emit_after[k], GOGO_ECLOSED);
+    }
+    /* The host's gogo_port_close of end 1, between steps. */
+    memset(&pr, 0, sizeof pr);
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    CHECK_EQ(gogo_port_close(vm, pr.ends[1], GOGO_E_IO), GOGO_OK);
+    CHECK_EQ(settle(vm), GOGO_IDLE);
+    CHECK_EQ(pr.closes, 2);
+    CHECK_EQ(pr.peer_rc[1], GOGO_OK);
+    CHECK_EQ(pr.peer_rc[0], GOGO_ECLOSED);
+    CHECK_EQ(pr.emit_after[1], GOGO_ECLOSED);
+    static const char want[] = "ready\nopen true true\nclosed a\nended false true 7\n"
+                               "open true true\nended false true 8\nended true false 7\n";
+    CHECK(strcmp(t.out, want) == 0);
+    if (strcmp(t.out, want)) printf("  out:\n%s", t.out);
+    /* Both open at gogo_free: each closes once. */
+    memset(&pr, 0, sizeof pr);
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    gogo_free(vm);
+    CHECK_EQ(pr.closes, 2);
+    tctx_done(&t);
+}
+
 /* Registration is before gogo_load (a registered port satisfies the
  * image's requirement of its name): after it, GOGO_ESTATE. */
 TEST(embed_hostport_register_after_load) {

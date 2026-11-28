@@ -122,16 +122,23 @@ static void hp_command(Vm *vm, const Actor *from, Port *p, term msg) {
     hp->pub.command(hp->ctx, embed_handle(hp->ep), port_val(vm, p), kind, d, len);
 }
 
+/* Whether host port p's close has begun: its Closed message is there
+ * from before its open callback until then (hp_close and gogo_port_close
+ * both take it first). A property of the port, not a slot, because
+ * closes nest: a driver's close may close another port, whose close may
+ * close the first. */
+static bool hp_closing(const EmbedPorts *g, const Port *p) {
+    uint32_t i = port_index(g->vm, p);
+    return i >= g->closed_n || !g->closed_msg[i];
+}
+
 static void hp_close(Vm *vm, Port *p) {
     const HostPort *hp = host_of(p);
     EmbedPorts *g = hp->ep;
     Msg **closed = &g->closed_msg[port_index(vm, p)];
     if (*closed) msg_free(vm, *closed);   /* not sent: an ordinary close */
-    *closed = NULL;
-    if (!hp->pub.close) return;
-    g->closing = p;
-    hp->pub.close(hp->ctx, embed_handle(g), port_val(vm, p));
-    g->closing = NULL;
+    *closed = NULL;                       /* closing from here on (hp_closing) */
+    if (hp->pub.close) hp->pub.close(hp->ctx, embed_handle(g), port_val(vm, p));
 }
 
 /* Events may still come while posts are open (gogo_poster_port_post). */
@@ -244,7 +251,7 @@ static Port *host_port(EmbedPorts *g, gogo_port port) {
 int embed_port_send(EmbedPorts *g, uint32_t port, int32_t kind, const uint8_t *data, uint32_t len) {
     Vm *vm = g->vm;
     Port *p = host_port(g, port);
-    Actor *o = p && p != g->closing ? port_owner(vm, p) : NULL;
+    Actor *o = p && !hp_closing(g, p) ? port_owner(vm, p) : NULL;
     if (!o) return GOGO_ECLOSED;
     Msg *m;
     if (len <= GOGO_BYTES_INLINE) {
@@ -291,7 +298,7 @@ int gogo_port_close(gogo_vm *h, gogo_port port, int32_t reason) {
     Vm *vm = g->vm;
     Port *p = host_port(g, port);
     if (p && p == g->opening) return GOGO_EBUSY;
-    if (!p || p == g->closing || !port_owner(vm, p)) return GOGO_ECLOSED;
+    if (!p || hp_closing(g, p) || !port_owner(vm, p)) return GOGO_ECLOSED;
     embed_inbox_drain(g);
     Actor *o = port_owner(vm, p);    /* the drain may have ended it (a mailbox overflow) */
     if (o) {

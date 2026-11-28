@@ -440,8 +440,10 @@ typedef struct gogo_port_driver {
      * is any other message. */
     void (*command)(void *ctx, gogo_vm *vm, gogo_port port, int32_t kind, const uint8_t *data, size_t len);
     /* The port has closed (any reason, gogo_port_close and gogo_free
-     * too); gogo_port_emit to it returns GOGO_ECLOSED already. NULL:
-     * nothing. */
+     * too); gogo_port_emit and gogo_port_close of it return GOGO_ECLOSED
+     * already. It may close other ports with gogo_port_close (a pipe's
+     * other end), whose close may in turn try this one: closes nest, and
+     * each port whose close has begun is GOGO_ECLOSED. NULL: nothing. */
     void (*close)(void *ctx, gogo_vm *vm, gogo_port port);
     /* Fields are appended here, never inserted. */
 } gogo_port_driver;

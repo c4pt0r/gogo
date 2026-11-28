@@ -590,7 +590,7 @@ example-embed: $(EXAMPLE_EMBED_BINS) gogo-cmd
 # Board ports (runtime/board/board_ports.c): registration order, refusals
 # and their boot lines, open codes and posts from a thread, on a gogovm with
 # the test drivers of runtime/board/test/ports (runtime/board/test/test.sh).
-BOARD_TEST_DRIVERS = $(addprefix runtime/board/test/ports/,named.c dup.c refuser.c ticker.c burst.c)   # in link order: dup.c after named.c
+BOARD_TEST_DRIVERS = $(addprefix runtime/board/test/ports/,named.c dup.c refuser.c ticker.c burst.c pair.c)   # in link order: dup.c after named.c
 $(BUILD)/board-ports/gogovm: $(GOGOVM_DEPS) $(BOARD_TEST_DRIVERS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)/board-ports
 	$(call gogovm_with,$(BOARD_TEST_DRIVERS))

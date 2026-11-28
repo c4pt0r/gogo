@@ -4,7 +4,8 @@
 #   - registration in name order; both of two ports of one name, a board driver's name
 #     and a name too long refused, each with a boot line (--provides, stderr);
 #   - a driver's refusal code reaching port.Open;
-#   - events posted from another thread (gogo_poster_port_post), all in order.
+#   - events posted from another thread (gogo_poster_port_post), all in order;
+#   - closes that nest (a pair whose ends close each other).
 # Usage: runtime/board/test/test.sh BUILD   (from the repository root)
 set -u
 B=${1:-build}
@@ -14,15 +15,15 @@ T=$B/board-ports/run
 rm -rf "$T"; mkdir -p "$T"
 fail=0
 
-printf 'test.beta\ntest.burst\ntest.refuser\ntest.ticker\ntest.zeta\n' > "$T/provides.want"
-"$VM" --provides | tail -5 > "$T/provides"
+printf 'test.beta\ntest.burst\ntest.pair\ntest.refuser\ntest.ticker\ntest.zeta\n' > "$T/provides.want"
+"$VM" --provides | tail -6 > "$T/provides"
 if cmp -s "$T/provides.want" "$T/provides"; then echo "ok   provides: board ports in name order, refused ones left out"
 else echo "FAIL provides"; diff "$T/provides.want" "$T/provides"; fail=1; fi
 
 "$B/gogo" build "$D/prog" -o "$T/prog.ggb" || { echo "FAIL build $D/prog"; exit 1; }
 GOGO_CONFIG=$T/no-config "$VM" "$T/prog.ggb" > "$T/out" 2> "$T/err"
 rc=$?
-if [ $rc = 0 ] && cmp -s "$D/prog/want.out" "$T/out"; then echo "ok   program (board ports, refusal codes, posts from a thread)"
+if [ $rc = 0 ] && cmp -s "$D/prog/want.out" "$T/out"; then echo "ok   program (board ports, refusal codes, posts from a thread, nested closes)"
 else echo "FAIL program: exit $rc"; diff "$D/prog/want.out" "$T/out"; cat "$T/err"; fail=1; fi
 
 # A port closed while its thread waits for room (GOGO_EFULL): the

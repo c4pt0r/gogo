@@ -1,0 +1,38 @@
+// Drives a paired host port "acme.pair" (Arg 0 and Arg 1 are its two
+// ends; the driver's close of one end closes the other) by posts to "ctl":
+//
+//	1: open both ends                     prints "open true true"
+//	2: close end 0                        prints "closed a"
+//	-1: return
+//
+// A port.Closed prints "ended", which end it came from, and its Reason.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/port"
+)
+
+func main() {
+	actor.Register("ctl", actor.Self())
+	println("ready")
+	var a, b actor.PID
+	for {
+		switch m := actor.Receive().(type) {
+		case port.Closed:
+			println("ended", m.From == a, m.From == b, m.Reason)
+		case port.Post:
+			if m.Kind == -1 {
+				return
+			} else if m.Kind == 1 {
+				p, e1 := port.Open("acme.pair", port.Host{Arg: 0})
+				q, e2 := port.Open("acme.pair", port.Host{Arg: 1})
+				a, b = p, q
+				println("open", e1 == nil, e2 == nil)
+			} else if m.Kind == 2 {
+				port.Close(a)
+				println("closed a")
+			}
+		}
+	}
+}

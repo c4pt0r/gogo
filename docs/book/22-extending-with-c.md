@@ -218,7 +218,11 @@ the scheduler, never at the same time as an actor: it must return
 quickly (section 22.7). Besides `gogo_port_emit` a driver may end its
 port from its side with `gogo_port_close(vm, port, reason)`: the owner
 gets `port.Closed{From, Reason}`, which is never dropped, and the port
-closes (section 18.7).
+closes (section 18.7). A `close` may close other ports this way, as the
+two ends of a pipe close each other: closes nest, and a port whose close
+has begun answers `gogo_port_emit` and `gogo_port_close` with
+`GOGO_ECLOSED`, so the second end's attempt to close the first is
+harmless.
 
 ## 22.4 Into a firmware or `gogovm`: `GOGO_BOARD_PORT`
 

@@ -69,10 +69,11 @@ struct EmbedPorts {
      * so gogo_close_posts and gogo_poster_close_posts do nothing. */
     bool board;
     bool stepping;               /* inside a step or hook (re-entry guard) */
-    /* The host port whose open or close callback is running (hostport.c):
-     * events emitted during its open wait in held (oldest first) until the
-     * open succeeds; during its close, emit is refused. */
-    Port *opening, *closing;
+    /* The host port whose open callback is running (hostport.c): events
+     * emitted during its open wait in held (oldest first) until the open
+     * succeeds. (A port whose close has begun is told by its closed_msg
+     * entry, below: closes nest.) */
+    Port *opening;
     /* Each open host port's Closed message, made at the open so
      * gogo_port_close never fails to send it (by port index), or NULL; the
      * array (closed_n entries: the port table's size when a host port last
