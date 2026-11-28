@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,8 +131,12 @@ func start(t *testing.T, img string, flags ...string) *vm {
 	if err := v.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go v.stdout.feed(bufio.NewScanner(out))
-	go func() { v.done <- v.cmd.Wait() }()
+	// Wait closes the pipe: it must come after the last read, or a line a
+	// program prints just before it exits can be lost (os/exec's rule).
+	go func() {
+		v.stdout.feed(bufio.NewScanner(out))
+		v.done <- v.cmd.Wait()
+	}()
 	t.Cleanup(func() {
 		v.cmd.Process.Kill()
 		<-v.done
@@ -500,11 +505,18 @@ func startAt(t *testing.T, img, sock string) *vm {
 	if err := v.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go v.stdout.feed(bufio.NewScanner(out))
-	go func() { v.done <- v.cmd.Wait() }()
+	// Wait closes the pipe: it must come after the last read, or a line a
+	// program prints just before it exits can be lost (os/exec's rule).
+	go func() {
+		v.stdout.feed(bufio.NewScanner(out))
+		v.done <- v.cmd.Wait()
+	}()
 	t.Cleanup(func() {
 		v.cmd.Process.Kill()
 		<-v.done
+		if t.Failed() && v.stderr.Len() > 0 {
+			t.Logf("gogovm stderr:\n%s", v.stderr.String())
+		}
 	})
 	return v
 }
@@ -606,9 +618,11 @@ func TestSocketDefaultPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		errs[i] = newLines()
-		go v.stdout.feed(bufio.NewScanner(out))
-		go errs[i].feed(bufio.NewScanner(se))
-		go func() { v.done <- v.cmd.Wait() }()
+		var fed sync.WaitGroup // Wait after the last read of both pipes
+		fed.Add(2)
+		go func() { v.stdout.feed(bufio.NewScanner(out)); fed.Done() }()
+		go func() { errs[i].feed(bufio.NewScanner(se)); fed.Done() }()
+		go func() { fed.Wait(); v.done <- v.cmd.Wait() }()
 		t.Cleanup(func() {
 			v.cmd.Process.Kill()
 			<-v.done
