@@ -176,6 +176,10 @@ type firmwarePlan struct {
 	parts   []partition  // the partition table being written
 	protect []partition  // ranges no write may touch
 	version string       // the app's version (appVersion); "" if unknown
+	// appOffset and appSHA: where the app goes, and the SHA256 of its ELF
+	// file from its descriptor (appSHA256); nil if unknown.
+	appOffset uint32
+	appSHA    []byte
 }
 
 // ESP-IDF app image layout (esp_app_format.h): a 24-byte image header,
@@ -189,7 +193,26 @@ const (
 	appDescMagic  = 0xABCD5432
 	appVersionAt  = appDescAt + 16
 	appVersionLen = 32
+	// app_elf_sha256 follows version, project_name, time, date, idf_ver.
+	appSHAAt  = appVersionAt + 32 + 32 + 16 + 16 + 32
+	appSHALen = 32
 )
+
+// appSHA256 reads app_elf_sha256 from the start of an app image, b: the
+// SHA256 of the ELF file the image was made from, which names one build
+// (a version does not: a firmware with other features or drivers, built
+// from a release tag, has the release's version). nil if b is not an app
+// image or the field is blank.
+func appSHA256(b []byte) []byte {
+	if len(b) < appSHAAt+appSHALen || b[0] != appImageMagic || binary.LittleEndian.Uint32(b[appDescAt:]) != appDescMagic {
+		return nil
+	}
+	sha := b[appSHAAt : appSHAAt+appSHALen]
+	if bytes.Count(sha, []byte{0}) == len(sha) || bytes.Count(sha, []byte{0xff}) == len(sha) {
+		return nil
+	}
+	return bytes.Clone(sha)
+}
 
 // appVersion reads the version from an app image's descriptor; "" if the
 // file is not an app image or the version fills the field (it may then
@@ -268,6 +291,14 @@ func planFirmware(fa *flasherArgs, path func(string) string, boardNVS []partitio
 	for _, w := range writes {
 		if fa.App.File != "" && w.name == fa.App.File {
 			plan.version = appVersion(w.path)
+			plan.appOffset = w.offset
+			if f, err := os.Open(w.path); err == nil {
+				b := make([]byte, appSHAAt+appSHALen)
+				if _, err := io.ReadFull(f, b); err == nil {
+					plan.appSHA = appSHA256(b)
+				}
+				f.Close()
+			}
 		}
 	}
 	return plan, nil

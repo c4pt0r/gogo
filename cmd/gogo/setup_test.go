@@ -283,6 +283,7 @@ if [ -n "$want" ] && [ "$want" != auto ] && [ "$want" != esp32s3 -o "$chip" != E
 	exit 2
 fi
 case " $* " in
+*" read-flash 0x10000 "*) cat "$FAKE_ESPTOOL_CHIP"; cp "$FAKE_ESPTOOL_APP" "$last" ;;
 *" read-flash "*) cat "$FAKE_ESPTOOL_CHIP"; cp "$FAKE_ESPTOOL_PT" "$last" ;;
 *" write-flash "*) cat "$FAKE_ESPTOOL_CHIP"; echo "Hard resetting with a watchdog..." ;;
 *) echo "unexpected: $*" >&2; exit 2 ;;
@@ -339,6 +340,11 @@ func newSetupBench(t *testing.T, chip string, stdin string) *setupBench {
 	ptFile := filepath.Join(dir, "board-pt.bin")
 	os.WriteFile(ptFile, ptBytes(gogoParts), 0o644)
 	t.Setenv("FAKE_ESPTOOL_PT", ptFile)
+	// The app on the board: the test firmware's (appImage), whatever its
+	// version; boardApp makes it another build.
+	appFile := filepath.Join(dir, "board-app.bin")
+	os.WriteFile(appFile, appImage("v0.2.0", 4096), 0o644)
+	t.Setenv("FAKE_ESPTOOL_APP", appFile)
 	t.Setenv("GOGO_RELEASE_URL", "")
 	f.env = &setupEnv{
 		stdin:  strings.NewReader(stdin),
@@ -1340,7 +1346,8 @@ func TestSetupSkipsTheSameFirmware(t *testing.T) {
 	out := f.out.String()
 	for _, want := range []string{
 		"[4/6] Flashing the firmware",
-		"  the board already runs gogo v0.2.0 (sticks3); not reflashing (-reflash to flash it anyway)\n",
+		"  the board already runs gogo v0.2.0 (sticks3, app e9e9e9e9); not reflashing (-reflash to flash it anyway)\n",
+		"read-flash 0x10000 4096 ",
 		"write-flash 0x210000 ",
 	} {
 		if !strings.Contains(out, want) {
@@ -1447,6 +1454,40 @@ func TestSetupFlashesUnlessTheSame(t *testing.T) {
 	}
 }
 
+// TestSetupFlashesAnotherBuild: the same version is not the same build
+// (a firmware built with other features or a driver from a release tag):
+// a board whose app SHA256 or partition table differs is flashed.
+func TestSetupFlashesAnotherBuild(t *testing.T) {
+	for _, c := range []struct{ name, want string }{
+		{"other app", "  board runs gogo v0.2.0 (sticks3), but another build of it (app 01020304, this firmware's e9e9e9e9); flashing it\n"},
+		{"other table", "  board runs gogo v0.2.0 (sticks3), but with another partition table; flashing it\n"},
+		{"unreadable app", "  board runs gogo v0.2.0 (sticks3), but its app could not be read (exit status 1: "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newSetupBench(t, chipStickS3, "")
+			f.info = "fw=v0.2.0 board=sticks3"
+			switch c.name {
+			case "other app":
+				b := appImage("v0.2.0", 4096)
+				copy(b[appSHAAt:], []byte{1, 2, 3, 4})
+				os.WriteFile(os.Getenv("FAKE_ESPTOOL_APP"), b, 0o644)
+			case "other table":
+				os.WriteFile(os.Getenv("FAKE_ESPTOOL_PT"), ptBytes([]partition{{"nvs", partTypeData, partSubNVS, 0x9000, 0x6000}}), 0o644)
+			case "unreadable app":
+				t.Setenv("FAKE_ESPTOOL_APP", filepath.Join(f.dir, "missing"))
+			}
+			f.writeRelease()
+			if err := f.run("-yes", "-skip-wifi", "-new-layout", "-release-url", f.release); err != nil {
+				t.Fatalf("%v\n%s", err, f.out)
+			}
+			if w := f.firmwareWrites(); len(w) != 1 || !strings.Contains(f.out.String(), c.want) {
+				t.Errorf("writes %q, output lacks %q:\n%s", w, c.want, f.out)
+			}
+			checkNoNVSWrite(t, f.writeFlashLines())
+		})
+	}
+}
+
 // TestSetupLocalDirtyBuildFlashes: a local build of uncommitted changes
 // is always flashed, whatever the board says.
 func TestSetupLocalDirtyBuildFlashes(t *testing.T) {
@@ -1483,7 +1524,7 @@ func TestSetupDryRunSaysWhetherItFlashes(t *testing.T) {
 		t.Fatalf("%v\n%s", err, f.out)
 	}
 	out := f.out.String()
-	if !strings.Contains(out, "the board already runs gogo v0.2.0 (cardputer); not reflashing") ||
+	if !strings.Contains(out, "the board already runs gogo v0.2.0 (cardputer, app e9e9e9e9); not reflashing") ||
 		strings.Contains(out, "write-flash --flash-mode") {
 		t.Errorf("dry run of the same firmware:\n%s", out)
 	}

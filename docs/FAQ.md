@@ -548,9 +548,13 @@ runs a first program. See [book chapter 2](book/02-getting-started.md).
 ### Does `gogo setup` reflash every time?
 No. Before flashing it asks the firmware on the board which version it
 runs (`gogo device info` shows the same), and when that is exactly the
-version it is about to flash, built for the same board, it says
-`the board already runs gogo <version> (<board>); not reflashing` and
-goes on to Wi-Fi and the first program. When it cannot tell (no answer,
+version it is about to flash, built for the same board, it also reads the
+app's descriptor from the board's flash (one read-only esptool command)
+and compares its SHA256 with the firmware's, since a firmware built with
+other features or a driver from a release tag has the release's version.
+Only when that build and the partition table are the same too does it say
+`the board already runs gogo <version> (<board>, app <sha>); not reflashing` and
+go on to Wi-Fi and the first program. When it cannot tell (no answer,
 a firmware older than the question, a development or `-dirty` build) it
 flashes, and says why in one line. `-reflash` always flashes. Either way
 the board's settings (NVS) are never written. See

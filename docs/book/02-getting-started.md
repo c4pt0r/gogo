@@ -123,8 +123,10 @@ to the board:
    Linux), so a second run downloads only `SHA256SUMS` again.
 4. **Flash.** First it asks the firmware already on the board which
    version it is (`gogo device info`, chapter 12). If that is exactly
-   the version about to be flashed, built for the same board, it says
-   `the board already runs gogo <version> (<board>); not reflashing` and
+   the version about to be flashed, built for the same board, and the
+   board's app is that very build (its SHA256, read from the board's
+   flash, the same as the firmware's) with the same partition table, it says
+   `the board already runs gogo <version> (<board>, app <sha>); not reflashing` and
    moves on; `-reflash` flashes anyway. Otherwise (another version, a
    new board, a firmware too old to answer, a development build) it says
    why in one line and writes the bootloader, the partition table and the

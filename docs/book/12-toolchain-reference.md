@@ -822,11 +822,18 @@ shows a run):
    and reads the version of the firmware about to be flashed from its
    app image (`gogo.bin`'s ESP-IDF app descriptor, which carries the same
    `git describe`). When both are the same release or clean commit and
-   the board matches, it skips the flash: `the board already runs gogo
-   <version> (<board>); not reflashing (-reflash to flash it anyway)`.
+   the board matches, it reads the app's descriptor from the board's
+   flash too (`read-flash` of 4 KB at the app's offset, read-only; `info`
+   has no build id) and compares its `app_elf_sha256` with the
+   firmware's: the same version may be another build (`-with`,
+   `-without`, `-component`). Only for the same build and partition table
+   does it skip the flash: `the board already runs gogo <version>
+   (<board>, app <first 4 bytes of the SHA256>); not reflashing (-reflash
+   to flash it anyway)`. The bootloader is not compared.
    Otherwise it says why in one line (`board firmware unknown (...)`:
    no answer, a firmware older than `info`, a `dev` or `-dirty` build on
-   the board; or `board runs gogo <x> (<board>), flashing ...`) and
+   the board; `board runs gogo <x> (<board>), flashing ...`; or `board
+   runs gogo <x> (<board>), but another build of it (...)`) and
    flashes the bootloader, partition table and app at the offsets in the
    firmware's `flasher_args.json`, then resets the board with a watchdog
    reset (the Cardputer ADV does not come back from esptool's default
