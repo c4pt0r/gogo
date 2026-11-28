@@ -63,13 +63,17 @@ if grep -qx 'gogo: board port "test.missing" expected but not registered: is its
    ! grep -q '"test.beta" expected' "$T/expect.err"; then echo "ok   an expected board port that is missing is said at boot"
 else echo "FAIL --expect-ports"; cat "$T/expect.err"; fail=1; fi
 
-cat > "$T/err.want" <<'END'
+# The versions in test.newer's line come from gogo.h (dup.c makes the
+# entry with GOGO_VERSION one minor up), so a version bump needs no edit.
+cur=$(awk '/^#define GOGO_VERSION_(MAJOR|MINOR|PATCH) / { v = v sep $3; sep = "." } END { print v }' runtime/include/gogo.h)
+newer=$(echo "$cur" | awk -F. '{ print $1 "." $2 + 1 "." $3 }')
+cat > "$T/err.want" <<END
 gogo: board port "gpio" not registered: a board port's name needs a vendor prefix and a '.' ("acme.sensor")
 gogo: board port "test.a_name_longer_than_31_bytes" not registered: the name is too long (31 bytes at most)
 gogo: board port "test.alpha" not registered: two board ports have this name (none of them is registered)
 gogo: board port "test.alpha" not registered: two board ports have this name (none of them is registered)
 gogo: board port "test.bad name" not registered: a bad name (letters, digits, '_', '-', '.') or entry (its size or driver)
-gogo: board port "test.newer" not registered: built against gogo.h 0.3.0, which this 0.2.0 does not run (rebuild it against this gogo.h)
+gogo: board port "test.newer" not registered: built against gogo.h $newer, which this $cur does not run (rebuild it against this gogo.h)
 END
 if cmp -s "$T/err.want" "$T/err"; then echo "ok   boot lines for the refused ports"
 else echo "FAIL boot lines"; diff "$T/err.want" "$T/err"; fail=1; fi
