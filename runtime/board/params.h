@@ -24,7 +24,9 @@
  *                                     GOGO_ARENA_BYTES, still bounds it, and is its
  *                                     ceiling)
  *   max_actors       vm.max_actors    live actors at once (the actor table):
- *                                     1 .. 65520
+ *                                     1 .. 61440 (DIST_SLOT_BASE: node links
+ *                                     need the remote PIDs above it); 1 ..
+ *                                     65520 in libgogo (GOGO_EMBED, no links)
  *   max_ports        vm.max_ports     ports open at once: 1 .. PORT_MAX_CEILING, and
  *                                     max_actors + max_ports at most PORT_SLOT_TOP
  *                                     (else cut to what the actors leave, said

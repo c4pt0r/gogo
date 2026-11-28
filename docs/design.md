@@ -1837,7 +1837,9 @@ Rules that go with it:
   hard ceiling: an actor's default memory (`vm.actor_memory`: 16 KB on a
   board, at most 256 KB; 1 MB on the host, at most 1 GB), all actors
   together (`vm.memory`: a board's 160 KB arena; none on the host), live
-  actors (`vm.max_actors`: 1024 / 16384, at most 65520), ports
+  actors (`vm.max_actors`: 1024 / 16384, at most 61440, below the remote
+  PIDs, so a node can always open; 65520 in libgogo, which has no node
+  port), ports
   (`vm.max_ports`: 16 / 1024, at most 2048), node links
   (`node.max_links`: 8 / 512), module code (`code.mem`: 64 KB / 16 MB) and
   off-heap `Bytes` handles (`vm.handles`: 64/16 / 4096/256, at most 1024 /
@@ -2948,8 +2950,10 @@ exit costs nothing, one GONE per node that still uses the PID), or when
 the full table needs a slot (the least recently used entry that no link
 or monitor names; doors too, made again on demand). A local PID that comes
 back is the local term again. `println` shows `<pid N@node>`. A VM that
-opens a node link keeps its actor table below 0xF000 (the open fails
-otherwise; the embed API's `max_actors` bound is unchanged).
+opens a node link keeps its actor table below 0xF000: `vm.max_actors`
+stops at 61440 on gogovm and boards (the open would fail otherwise; the
+embed API's `max_actors` bound, 65520, is unchanged: libgogo has no node
+port).
 
 **The core's part** (`VmDist`, `runtime/vm/actor.h`; NULL until the first
 node link opens, and in builds without `runtime/dist`): a PID that names

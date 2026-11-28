@@ -137,7 +137,7 @@ var cfgKeys = []cfgKey{
 	{name: "code.mem", typ: cfgSize, platform: true, giga: true, max: 0xFFFFFFFF, about: "the budget for loaded module code (default 64K on a board, 16M on the host)"},
 	{name: "vm.actor_memory", typ: cfgSize, platform: true, giga: true, min: 1 << 10, max: 1 << 30, about: "an actor's default memory limit (default 16K on a board, 1M on the host; at most 256K on a board, 1G on the host)"},
 	{name: "vm.memory", typ: cfgSize, platform: true, giga: true, max: 1 << 48, about: "memory for all actors together (default the arena, 160K, on a board; no limit on the host; 0: none)"},
-	{name: "vm.max_actors", typ: cfgInt, platform: true, min: 1, max: 65520, about: "most live actors (default 1024 on a board, 16384 on the host)"},
+	{name: "vm.max_actors", typ: cfgInt, platform: true, min: 1, max: 61440, about: "most live actors (default 1024 on a board, 16384 on the host; at most 61440, below the node links' remote PIDs)"},
 	{name: "vm.max_ports", typ: cfgInt, platform: true, min: 1, max: 2048, about: "most ports open at once (default 16 on a board, 1024 on the host; at most 2048)"},
 	{name: "node.max_links", typ: cfgInt, platform: true, min: 1, max: 2048, about: "most node links (default 8 on a board, 512 on the host; at most 2048)"},
 	{name: "vm.handles", typ: cfgPair, platform: true, min: 1, max: 65535, about: "off-heap Bytes handles, VM-wide[/per actor] (default 64/16 on a board, 4096/256 on the host)"},

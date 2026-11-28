@@ -161,6 +161,15 @@ func TestCallsBeyondTable(t *testing.T) {
 	b.waitLine("lost 12")
 }
 
+// vm.max_actors past 61440 would put the actor table over the remote PIDs
+// and turn node links off (every Connect failed with Busy): it stops at
+// 61440, said, and the node connects.
+func TestMaxActorsKeepsLinks(t *testing.T) {
+	_, port := startServer(t)
+	b := startVM(t, "caller", []string{"--max-actors", "65520"}, fmt.Sprintf("test.server=127.0.0.1:%d", port))
+	b.waitLine("connect true")
+}
+
 // An exported actor's exit sends nothing; a node that later sends to it
 // gets a GONE for that PID, and no other node hears of it.
 func TestGoneOnUse(t *testing.T) {

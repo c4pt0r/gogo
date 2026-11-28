@@ -5,6 +5,16 @@
 #include "port.h"
 #include <string.h>
 
+/* The actor table's top. A VM that may open node links (gogovm, a board)
+ * keeps it below the remote PIDs (DIST_SLOT_BASE, 61440): a larger table
+ * would turn node links off. libgogo (GOGO_EMBED), which has none, may
+ * take every PID slot the ports leave. */
+#ifdef GOGO_EMBED
+#define ACTORS_TOP (PORT_SLOT_TOP - GOGO_MAX_PORTS)
+#else
+#define ACTORS_TOP DIST_SLOT_BASE
+#endif
+
 enum { F_SIZE = 1, F_ZERO = 2, F_WIDE = 4, F_PAIR = 8 };
 
 /* A row per key, in PARAM_* order: the field, how its value reads, its
@@ -19,7 +29,7 @@ typedef struct Row {
 static const Row rows[PARAM_COUNT] = {
     ROW("vm.actor_memory", actor_memory, F_SIZE, 1024u, GOGO_ACTOR_MAX_WORDS * 4u),
     ROW("vm.memory", memory, F_SIZE | F_ZERO | F_WIDE, 0, GOGO_ARENA_BYTES),
-    ROW("vm.max_actors", max_actors, 0, 1u, PORT_SLOT_TOP - GOGO_MAX_PORTS),
+    ROW("vm.max_actors", max_actors, 0, 1u, ACTORS_TOP),
     ROW("vm.max_ports", max_ports, 0, 1u, PORT_MAX_CEILING),
     ROW("node.max_links", max_links, 0, 0, PORT_MAX_CEILING),
     ROW("code.mem", code_mem, F_SIZE | F_ZERO, 0, 0xFFFFFFFFu),
