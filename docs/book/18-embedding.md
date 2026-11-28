@@ -911,17 +911,23 @@ host that only runs precompiled images needs none of this.
 
 From v0.2 the API has a compatibility promise: within a major version
 (during 0.x, within a minor) functions keep their signatures and
-meaning, and the size-first structs only grow at the end. A part still
+meaning, and the size-first structs only grow at the end. From v0.3 the
+driver API is part of it: host ports here and board ports (chapter 22)
+lost their `GOGO_EXPERIMENTAL` mark, so a driver built against the 0.3
+header runs on every 0.3.x. A minor release may still reserve a new
+port name (section 18.7); a dotted name is never taken. A part still
 taking shape is marked `GOGO_EXPERIMENTAL` in the headers and may change
 in any minor release:
 
 | stable | experimental |
 |---|---|
-| `gogo_new`, `gogo_load`, `gogo_start`, `gogo_step`, `gogo_next_deadline`, `gogo_run`, `gogo_free` | host ports: `gogo_register_port`, `gogo_port_emit`, `gogo_port_close`, `gogo_poster_port_post`, `gogo_port_driver`; board ports: `gogo_board_port`, `GOGO_BOARD_PORT` (until v0.3, book 22.8) |
-| the host table, `gogo_host_posix`, `gogo_new_posix` | the flag `GOGO_CONFIG_CODE_LOAD`; the configuration's `grant`, `fs_root`, `fs_quota`, `max_ports`, `max_links`, `actor_memory`, `bytes_handles` and `bytes_per_actor` |
-| the configuration's `size`, `flags`, `mem_limit`, `max_actors` | `gogo_get_stats` and its fields |
-| the error codes, `gogo_strerror`, `gogo_version`, `gogo_image_format` | `gogo_image_info_get`, `gogo_image_requires` |
-| `gogo_post`, `gogo_close_posts` and the poster (`gogo_poster_new`, `_post`, `_close_posts`, `_free`) | `gogo_run_thread`, `gogo_join` |
+| `gogo_new`, `gogo_load`, `gogo_start`, `gogo_step`, `gogo_next_deadline`, `gogo_run`, `gogo_free` | the flag `GOGO_CONFIG_CODE_LOAD`; the configuration's `grant`, `fs_root`, `fs_quota`, `max_ports`, `max_links`, `actor_memory`, `bytes_handles` and `bytes_per_actor` |
+| the host table, `gogo_host_posix`, `gogo_new_posix` | `gogo_get_stats` and its fields |
+| the configuration's `size`, `flags`, `mem_limit`, `max_actors` | `gogo_image_info_get`, `gogo_image_requires` |
+| the error codes, `gogo_strerror`, `gogo_version`, `gogo_image_format` | `gogo_run_thread`, `gogo_join` |
+| `gogo_post`, `gogo_close_posts` and the poster (`gogo_poster_new`, `_post`, `_close_posts`, `_free`) | |
+| host ports: `gogo_register_port`, `gogo_port_emit`, `gogo_port_close`, `gogo_poster_port_post`, `gogo_port_driver` (from v0.3) | |
+| board ports: `gogo_board_port`, `GOGO_BOARD_PORT` (from v0.3, book 22.8) | |
 
 `GOGO_EXPERIMENTAL` expands to nothing. To see every place a program
 leans on the experimental part, define it before the include as a
@@ -935,10 +941,10 @@ deprecation:
 The compiler then warns at each use (`make test-libgogo` builds its
 host this way with `-Werror`, to keep it on the stable part).
 
-The Go binding (`gogotools/embed`) and `libgogoc.a` (`gogoc.h`) are new
-in this version and outside the promise: they may change in any minor
-release. Their experimental parts are the C API's (host ports,
-`Grant`, `FSRoot`, `FSQuota`, `CodeLoad`, `Stats`, image inspection).
+The Go binding (`gogotools/embed`) and `libgogoc.a` (`gogoc.h`) are
+outside the promise: they may change in any minor release. Their
+experimental parts are the C API's (`Grant`, `FSRoot`, `FSQuota`,
+`CodeLoad`, the VM parameters, `Stats`, image inspection).
 
 ## 18.15 Limits
 

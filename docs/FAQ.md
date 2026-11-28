@@ -434,7 +434,7 @@ interrupt handler). The same component builds into `gogovm` for tests
 the same table with `gogo_register_port`. No fork, no VM header, no
 image format change. [`examples/dice-driver`](../examples/dice-driver/)
 is a complete one, and [book chapter 22](book/22-extending-with-c.md)
-the guide; the API is marked experimental until v0.3.
+the guide; the API is stable from v0.3.
 
 ### Which platforms does gogo run on?
 Two different questions: where the **toolchain** runs, and where the **VM**

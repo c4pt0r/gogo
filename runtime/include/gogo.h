@@ -30,15 +30,22 @@
  * gogo_image_info) whose size is below its v0.2 size.
  *
  * Stability. Within a major version (during 0.x, a minor) functions keep
- * their signatures and meaning, and structs only grow at the end. What is
- * marked GOGO_EXPERIMENTAL is outside that promise and may change in any
- * minor release: host ports (with board ports, the driver API: it joins
- * the promise in v0.3, from when a driver built against one header runs
- * on later releases of the same major, during 0.x of the same minor:
- * the rule above), the fs_root, fs_quota and grant settings,
+ * their signatures and meaning, and structs only grow at the end (the
+ * ABI rules above). From 0.3.0 that includes the driver API: host ports
+ * (gogo_port_driver, gogo_register_port, gogo_port_emit, gogo_port_close,
+ * gogo_poster_port_post) and board ports (gogo_board_port,
+ * GOGO_BOARD_PORT). A driver built against this header runs on every
+ * later release of its major (during 0.x, of its minor: 0.3.x), and a
+ * board refuses, with a boot line, one built against another minor
+ * (gogo_board_port.api). A minor release may also reserve new port
+ * names, which an undotted host port may then find taken (see Names).
+ * What is marked
+ * GOGO_EXPERIMENTAL is outside the promise and may change in any minor
+ * release: the grant, fs_root and fs_quota settings, the max_ports,
+ * max_links, actor_memory, bytes_handles and bytes_per_actor parameters,
  * the GOGO_CONFIG_CODE_LOAD flag, gogo_get_stats, image inspection, and
- * gogo_posix.h's threads. GOGO_EXPERIMENTAL expands to nothing unless the host defines
- * it before including this header, for example as
+ * gogo_posix.h's threads. GOGO_EXPERIMENTAL expands to nothing unless the
+ * host defines it before including this header, for example as
  * __attribute__((deprecated("experimental"))), to have the compiler point
  * out every use.
  *
@@ -290,7 +297,7 @@ GOGO_API const char *gogo_strerror(int rc);
  * at least as new: gogo_version() >= GOGO_VERSION. tools/release.sh
  * refuses a release tag vX.Y.Z that differs from these. */
 #define GOGO_VERSION_MAJOR 0
-#define GOGO_VERSION_MINOR 2
+#define GOGO_VERSION_MINOR 3
 #define GOGO_VERSION_PATCH 0
 #define GOGO_VERSION ((GOGO_VERSION_MAJOR << 16) | (GOGO_VERSION_MINOR << 8) | GOGO_VERSION_PATCH)
 GOGO_API uint32_t gogo_version(void);
@@ -413,7 +420,7 @@ GOGO_API int gogo_run(gogo_vm *vm);
 
 /* ---- host ports: the embedder's own extension surface ----
  *
- * GOGO_EXPERIMENTAL: everything in this section.
+ * Stable from 0.3.0, as board ports below (see Stability).
  *
  * A host defines ports of its own, which Go code opens by name like any
  * port: port.Open("acme.ui", port.Host{Arg: 1, Data: cfg}) calls the driver's
@@ -497,7 +504,7 @@ typedef struct gogo_port_driver {
  * GOGO_ESTATE (an image is loaded),
  * GOGO_EBUSY. A port registered under a name the config's grant leaves
  * out is accepted but never visible to the program. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_register_port(gogo_vm *vm, const char *name, size_t name_len, const gogo_port_driver *drv,
+GOGO_API int gogo_register_port(gogo_vm *vm, const char *name, size_t name_len, const gogo_port_driver *drv,
                                 void *ctx);
 
 /* VM thread (a callback, or between steps): sends the port's owner
@@ -506,7 +513,7 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_register_port(gogo_vm *vm, const char *name,
  * owner's mailbox quota or Bytes limit: dropped, the owner is not
  * killed), GOGO_ENOMEM,
  * GOGO_E2BIG (over GOGO_POST_DATA_MAX), GOGO_EINVAL. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_port_emit(gogo_vm *vm, gogo_port port, int32_t kind, const void *data, size_t len);
+GOGO_API int gogo_port_emit(gogo_vm *vm, gogo_port port, int32_t kind, const void *data, size_t len);
 
 /* VM thread (a callback, or between steps): the port has ended on the
  * host's side. Every post already queued is delivered first, in order
@@ -520,11 +527,11 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_emit(gogo_vm *vm, gogo_port port, int32
  * sending"). 0; GOGO_ECLOSED (the port is closed or closing, or its owner
  * is exiting); GOGO_EBUSY (from the port's own open: refuse the open
  * instead); GOGO_EINVAL (a reason <= 0 or over 2^30 - 1, a bad port). */
-GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
+GOGO_API int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
 
 /* ---- board ports: the same drivers, compiled into a firmware or gogovm ----
  *
- * GOGO_EXPERIMENTAL, as host ports are.
+ * Stable from 0.3.0, as host ports are (see Stability).
  *
  * A board (the ESP32-S3 firmware, gogovm) does not boot through
  * gogo_new, but it runs the same host-port layer when a driver of its
@@ -649,7 +656,7 @@ GOGO_API int gogo_poster_post(gogo_poster *p, const char *name, size_t name_len,
  * its byte budget, see the board ports). A post the port can no longer take when it is
  * delivered (closed since, its owner exiting, over quota) is dropped and
  * counted in posts_dropped. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const void *data, size_t len);
+GOGO_API int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const void *data, size_t len);
 
 /* Any thread: gogo_close_posts. */
 GOGO_API void gogo_poster_close_posts(gogo_poster *p);

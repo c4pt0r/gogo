@@ -15,7 +15,7 @@ import (
 
 // PortDriver serves a host port: a port of the host's own that a program
 // opens by name, port.Open(name, port.Host{Arg, Data}) (gogo.h's host
-// ports, experimental). Its methods run inside the VM's calls (Step,
+// ports, stable from 0.3.0 as there). Its methods run inside the VM's calls (Step,
 // Close), on the goroutine that makes them; data is the driver's to keep.
 // They must not block: slow work goes to a goroutine of the driver's own,
 // which delivers its result with Poster.PortPost.
@@ -103,8 +103,9 @@ type portEntry struct {
 // RegisterPort registers d as the host port name (at most 31 bytes),
 // before Load: a registered port satisfies an image's requirement of its
 // name. A VM takes 4 host ports (ErrFull beyond); ErrExist if the name is
-// taken or is one of the runtime's own drivers ("tcp", "screen", ...).
-// Experimental.
+// taken or is one of the runtime's own drivers ("tcp", "screen", ...;
+// a dotted name with a prefix of the host's own, "acme.ui", is never
+// taken by one: gogo.h's Names).
 func (vm *VM) RegisterPort(name string, d PortDriver) error {
 	if vm.vm == nil {
 		return check("register port", C.GOGO_ECLOSED)

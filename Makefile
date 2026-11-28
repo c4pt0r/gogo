@@ -622,9 +622,14 @@ $(BUILD)/dice-driver/gogovm: $(GOGOVM_DEPS) $(DICE_DRIVER) examples/dice-driver/
 	@mkdir -p $(BUILD)/dice-driver
 	$(call gogovm_with,$(DICE_DRIVER))
 
+# The host and its driver use only the stable API, the driver API
+# included (stable from v0.3): GOGO_EXPERIMENTAL as a deprecation would
+# fail the build on any experimental use.
 $(BUILD)/dice-driver/dice-host: examples/dice-driver/host.c examples/dice-driver/dice/dice.c examples/dice-driver/dice/dice.h $(wildcard runtime/include/*.h) $(BUILD)/libgogo.a
 	@mkdir -p $(BUILD)/dice-driver
-	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -O2 -g $(EXTRA_CFLAGS) -Iruntime/include -Iexamples/dice-driver -o $@ examples/dice-driver/host.c examples/dice-driver/dice/dice.c $(BUILD)/libgogo.a -pthread
+	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -O2 -g $(EXTRA_CFLAGS) -Iruntime/include -Iexamples/dice-driver \
+		'-DGOGO_EXPERIMENTAL=__attribute__((deprecated("experimental")))' \
+		-o $@ examples/dice-driver/host.c examples/dice-driver/dice/dice.c $(BUILD)/libgogo.a -pthread
 
 example-driver: $(BUILD)/dice-driver/gogovm $(BUILD)/dice-driver/dice-host vm gogo-cmd
 	examples/dice-driver/test.sh $(BUILD)

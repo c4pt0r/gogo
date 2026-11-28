@@ -547,10 +547,16 @@ header works with an older gogo as far as the fields it knows. The
 driver part of the header (`gogo_port_driver`, `gogo_board_port`,
 `GOGO_BOARD_PORT`, `gogo_register_port`, `gogo_port_emit`,
 `gogo_port_close`, `gogo_poster_port_post`; a driver also uses
-`gogo_poster_new`, `gogo_poster_free` and `gogo_post`, which are already
-stable) is still marked
-`GOGO_EXPERIMENTAL` in v0.2: it may change in a minor release until
-v0.3, when it joins the promise. The image side needs no rule of its
+`gogo_poster_new`, `gogo_poster_free` and `gogo_post`, stable since
+v0.2) joined the promise in v0.3, when it lost its `GOGO_EXPERIMENTAL`
+mark: a driver built against the 0.3 header runs on every 0.3.x. What a
+minor release may still add is a reserved port name, never a dotted one
+(section 18.7), which is why a board port's name must have a dot. The
+contract the promise freezes includes the parts a driver may trip on:
+`open`'s result (0 accepts, a negated shared code is that error, any
+other nonzero value is `errors.Busy`), closes that nest (section 22.3),
+and a post's results (`GOGO_EFULL` to retry, `GOGO_E2BIG` never fits,
+section 22.7). The image side needs no rule of its
 own: a driver on `gogo.h` uses only `port.Host`, `port.Post` and the
 shared error codes, which every image format since they came has, so an
 image that opens it runs on any firmware of its format that has the
@@ -1209,8 +1215,11 @@ stand between a third party and a firmware driver: there is a stable
 header, a registration that needs no fork, `gogo firmware` builds the
 component in, and a refusal names its error. What remains, plainly:
 
-- **The API is still experimental.** The driver part of `gogo.h` keeps
-  the `GOGO_EXPERIMENTAL` mark until v0.3 (section 22.8).
+- **Additions wait for later minors.** A context per port, a flags word
+  in `gogo_port_driver` (a port that does not keep the VM alive), an
+  interrupt-safe post and a way for a board driver to read a config key
+  are all additive (appended fields, new functions), so they can come
+  without breaking a 0.3 driver.
 - **No byte streams.** A `gogo.h` driver has `port.Post` events and
   commands of up to 262,080 bytes each, but not the stream protocol of
   the runtime's byte ports (`port.Chunk`, `Out`, `Done` with flow
