@@ -118,12 +118,17 @@ type usbEnv struct {
 	getenv func(string) string
 }
 
-// defaultUSBEnv is the real one, on this OS.
+// defaultUSBEnv is the real one, on this OS; without reset and probe
+// where gogo cannot reset a USB device.
 func defaultUSBEnv() usbEnv {
-	return usbEnv{reset: usbResetPort, holders: portHolders, probe: usbProbe, getenv: os.Getenv,
+	env := usbEnv{holders: portHolders, getenv: os.Getenv,
 		wait: func(port string, before os.FileInfo) error {
 			return waitPort(port, before, os.Stat, portReady, time.Sleep)
 		}}
+	if usbResetSupported {
+		env.reset, env.probe = usbResetPort, usbProbe
+	}
+	return env
 }
 
 // addNoUSBResetFlag defines -no-usb-reset on fs.
@@ -213,9 +218,17 @@ func (r *usbRecovery) recover(port string) error {
 // port. If op fails because the board's USB link may be silent, it resets
 // the port's USB device once (recover) and runs op once more. A failure
 // is the first one plus a hint, unless the second run failed otherwise.
+//
+// An esptool failure gets no hint when no reset can happen (turned off,
+// or not on this OS): most have nothing to do with the USB link (bad
+// arguments, another chip, a missing file). A board that did not answer
+// keeps its hint.
 func (r *usbRecovery) retry(port string, op func() error) error {
 	err := op()
 	if err == nil || !silentLink(err) {
+		return err
+	}
+	if !errors.Is(err, errNoAnswer) && (r == nil || r.off || r.env.reset == nil || r.env.probe == nil) {
 		return err
 	}
 	if rerr := r.recover(port); rerr == errLinkHealthy {

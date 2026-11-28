@@ -26,6 +26,9 @@ import (
 	"unsafe"
 )
 
+// usbResetSupported: this OS has usbResetPort and usbProbe.
+const usbResetSupported = true
+
 //go:cgo_import_dynamic libc_dlopen dlopen "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_dlsym dlsym "/usr/lib/libSystem.B.dylib"
 

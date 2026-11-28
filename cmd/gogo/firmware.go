@@ -646,7 +646,12 @@ var detectBoard = func(esptool, port string, noReset bool) (string, error) {
 		return esptoolErr(err)
 	})
 	if err != nil {
-		return "", fmt.Errorf("gogo firmware: esptool cannot read the chip on %s (%v); pass -board", port, err)
+		// retry's hint, if any, follows on its own lines.
+		msg, hint, _ := strings.Cut(err.Error(), "\n")
+		if hint != "" {
+			hint = "\n" + hint
+		}
+		return "", fmt.Errorf("gogo firmware: esptool cannot read the chip on %s (%s); pass -board%s", port, msg, hint)
 	}
 	chip, err := parseChip(string(out))
 	if err != nil {

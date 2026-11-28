@@ -5,7 +5,10 @@ package main
 import "errors"
 
 // Windows and the rest: no USB reset (it would need SetupAPI); the hint
-// says to replug the board.
+// says to replug the board. defaultUSBEnv leaves reset and probe out, so
+// an esptool failure gets no hint about the USB link.
+
+const usbResetSupported = false
 
 func portReady(port string) bool { return true }
 

@@ -260,6 +260,20 @@ func TestUSBRetry(t *testing.T) {
 		t.Errorf("no reset available: %v, calls %d", err, *calls)
 	}
 
+	// An esptool failure where no reset can happen (not on this OS, or
+	// turned off) is reported alone: it is most likely not the USB link.
+	esptoolFail := esptoolExitError{errors.New("exit status 2")}
+	for _, off := range []bool{false, true} {
+		env := usbEnv{}
+		if off {
+			env = (&fakeUSB{silent: true}).env()
+		}
+		op, calls = failing(esptoolFail)
+		if err := newUSBRecovery(env, off, io.Discard).retry(port, op); err != error(esptoolFail) || *calls != 1 {
+			t.Errorf("esptool, no reset possible (off %v): %v, calls %d", off, err, *calls)
+		}
+	}
+
 	// The reset failing (no permission): the error and the reset's hint.
 	f = &fakeUSB{silent: true, failRst: errors.New("no permission to reset it: allow it with a udev rule")}
 	op, calls = failing(noAnswer)

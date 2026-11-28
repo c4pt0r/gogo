@@ -71,6 +71,9 @@ other users; if it cannot tell, it does not reset). `-no-usb-reset` (or `GOGO_NO
 the environment) turns this off; `gogo device usb-reset` resets by hand.
 On Linux the reset needs a udev rule (`gogo` prints it; known issues has
 it too); on Windows gogo cannot reset a USB device, so replug the board.
+Where no reset can happen (turned off, or Windows), an esptool failure
+is reported alone, and a board that did not answer gets a line on what
+to do about a silent link.
 
 ## gogo build
 

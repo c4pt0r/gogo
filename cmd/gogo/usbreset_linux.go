@@ -16,6 +16,9 @@ import (
 	"unsafe"
 )
 
+// usbResetSupported: this OS has usbResetPort and usbProbe.
+const usbResetSupported = true
+
 // portReady reports whether this user may open port (udev sets the
 // group of a new tty a moment after it appears).
 func portReady(port string) bool { return syscall.Access(port, 0x6) == nil } // R_OK|W_OK
