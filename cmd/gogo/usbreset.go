@@ -114,6 +114,9 @@ type usbEnv struct {
 	// string descriptor 0 times out or cannot be read. Any other failure
 	// of the request, or of reaching the device, is an error.
 	probe func(port string) (silent bool, err error)
+	// describe finds the USB device behind port and refuses one that is
+	// not Espressif's; cheap, and touches neither port nor device.
+	describe func(port string) (usbDevice, error)
 	// getenv reads $GOGO_NO_USB_RESET.
 	getenv func(string) string
 }
@@ -126,7 +129,7 @@ func defaultUSBEnv() usbEnv {
 			return waitPort(port, before, os.Stat, portReady, time.Sleep)
 		}}
 	if usbResetSupported {
-		env.reset, env.probe = usbResetPort, usbProbe
+		env.reset, env.probe, env.describe = usbResetPort, usbProbe, usbDescribe
 	}
 	return env
 }
@@ -261,9 +264,13 @@ func checkPortFree(port string, holders func(string) ([]int, error)) error {
 		return fmt.Errorf("cannot tell whether another program uses %s (%v)", port, err)
 	}
 	if len(pids) > 0 {
+		const most = 8 // pids listed; /dev/null has hundreds
 		var s []string
-		for _, p := range pids {
+		for _, p := range pids[:min(len(pids), most)] {
 			s = append(s, strconv.Itoa(p))
+		}
+		if len(pids) > most {
+			s = append(s, fmt.Sprintf("and %d more", len(pids)-most))
 		}
 		return fmt.Errorf("another program (pid %s) has %s open; close it first", strings.Join(s, ", "), port)
 	}
@@ -301,6 +308,13 @@ func waitPort(port string, before os.FileInfo, stat func(string) (os.FileInfo, e
 func deviceUSBReset(port string, env usbEnv, out io.Writer) error {
 	if env.reset == nil {
 		return fmt.Errorf("gogo device: usb-reset is not available on this OS: %s", replugHint)
+	}
+	// What the port is comes first: who holds a port gogo would not
+	// reset anyway (not a USB device, not Espressif's) does not matter.
+	if env.describe != nil {
+		if _, err := env.describe(port); err != nil {
+			return fmt.Errorf("gogo device: not resetting: %v", err)
+		}
 	}
 	if err := checkPortFree(port, env.holders); err != nil {
 		return fmt.Errorf("gogo device: not resetting: %v", err)

@@ -343,6 +343,17 @@ func openDeviceInterface(dev uintptr) (usbIface, error) {
 	return usbIface(iface), nil
 }
 
+// usbDescribe finds the USB device behind port and checks it is an
+// Espressif one.
+func usbDescribe(port string) (usbDevice, error) {
+	dev, d, err := findUSBDevice(port)
+	if err != nil {
+		return usbDevice{}, err
+	}
+	ccall(iokit.IOObjectRelease, dev)
+	return d, checkEspressif(port, d)
+}
+
 // usbResetPort re-enumerates the Espressif USB device behind port.
 func usbResetPort(port string) (string, error) {
 	dev, d, err := findUSBDevice(port)

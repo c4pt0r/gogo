@@ -56,6 +56,13 @@ func linuxUSBDevice(port string) (usbDevice, string, error) {
 	return d, fmt.Sprintf("/dev/bus/usb/%03d/%03d", d.bus, d.addr), nil
 }
 
+// usbDescribe finds the USB device behind port and checks it is an
+// Espressif one.
+func usbDescribe(port string) (usbDevice, error) {
+	d, _, err := linuxUSBDevice(port)
+	return d, err
+}
+
 func openUSBNode(node string, d usbDevice) (int, error) {
 	fd, err := syscall.Open(node, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
