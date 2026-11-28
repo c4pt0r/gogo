@@ -856,12 +856,12 @@ func TestConfigImportBoardFit(t *testing.T) {
 	}
 }
 
-// A size with zeroOK takes 0 (the default) below its min: ports.post_bytes
+// A size with zeroOK takes 0 (the default) below its min: ports.postbytes
 // is 1K to 64M or 0, as the runtime raises a smaller value to 1K.
 func TestConfigSizeZeroOK(t *testing.T) {
-	c, ok := findCfgKey("ports.post_bytes")
+	c, ok := findCfgKey("ports.postbytes")
 	if !ok || c.min != 1<<10 || !c.zeroOK || c.max != 64<<20 {
-		t.Fatalf("ports.post_bytes: %+v", c)
+		t.Fatalf("ports.postbytes: %+v", c)
 	}
 	saved := cfgKeys
 	defer func() { cfgKeys = saved }()
@@ -872,6 +872,16 @@ func TestConfigSizeZeroOK(t *testing.T) {
 			t.Errorf("%s: %v", v, err)
 		} else if err != nil && !strings.Contains(err.Error(), "1K to 64M") {
 			t.Errorf("%s: %v", v, err)
+		}
+	}
+}
+
+// Every key gogo reads must fit the ESP32's NVS key limit, or a board can
+// never store it (ports.post_bytes, 16 bytes, could not be set at all).
+func TestConfigKeysFitNVS(t *testing.T) {
+	for _, k := range cfgKeys {
+		if !newKeyOK(k.name) {
+			t.Errorf("key %q is not 1-%d bytes of [a-z0-9._]", k.name, configMaxKey)
 		}
 	}
 }

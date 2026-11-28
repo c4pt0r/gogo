@@ -38,23 +38,23 @@ if kill -0 $pid 2>/dev/null; then
 elif wait $pid && grep -qx "open true" "$T/abandon.out"; then echo "ok   a ticker closed with a backlog ends"
 else echo "FAIL abandon: exit status or output"; cat "$T/abandon.out"; fail=1; fi
 
-# The board's post byte budget (ports.post_bytes, here 2K): a post with
+# The board's post byte budget (ports.postbytes, here 2K): a post with
 # no room left is GOGO_EFULL (-4), one larger than the whole budget
 # GOGO_E2BIG (-24), and a thread that waits for room loses nothing.
 "$B/gogo" build "$D/burst" -o "$T/burst.ggb" || { echo "FAIL build $D/burst"; exit 1; }
-printf 'ports.post_bytes=2K\n' > "$T/budget-config"
+printf 'ports.postbytes=2K\n' > "$T/budget-config"
 printf '1000 bytes: 0 -4\n4000 bytes: -24 -24\nticker events: 2000\n' > "$T/burst.want"
 GOGO_CONFIG=$T/budget-config "$VM" "$T/burst.ggb" > "$T/burst.out" 2> "$T/burst.err"
-if cmp -s "$T/burst.want" "$T/burst.out"; then echo "ok   the post byte budget (ports.post_bytes)"
+if cmp -s "$T/burst.want" "$T/burst.out"; then echo "ok   the post byte budget (ports.postbytes)"
 else echo "FAIL post budget"; diff "$T/burst.want" "$T/burst.out"; cat "$T/burst.err"; fail=1; fi
 
 # A budget under 1K is said and raised to 1K: a 1000-byte post and its
 # node do not fit it.
-printf 'ports.post_bytes=100\n' > "$T/floor-config"
+printf 'ports.postbytes=100\n' > "$T/floor-config"
 printf '1000 bytes: -24 -24\n4000 bytes: -24 -24\nticker events: 2000\n' > "$T/floor.want"
 GOGO_CONFIG=$T/floor-config "$VM" "$T/burst.ggb" > "$T/floor.out" 2> "$T/floor.err"
-if cmp -s "$T/floor.want" "$T/floor.out" && grep -qx 'gogo: ports.post_bytes is under 1K; using 1K' "$T/floor.err"
-then echo "ok   ports.post_bytes has a floor of 1K"
+if cmp -s "$T/floor.want" "$T/floor.out" && grep -qx 'gogo: ports.postbytes is under 1K; using 1K' "$T/floor.err"
+then echo "ok   ports.postbytes has a floor of 1K"
 else echo "FAIL post budget floor"; diff "$T/floor.want" "$T/floor.out"; cat "$T/floor.err"; fail=1; fi
 
 # A board port the build should have but does not register is said at boot.

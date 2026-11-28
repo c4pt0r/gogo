@@ -564,7 +564,7 @@ GOGO_API int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
  * to every driver of the board, and close when the program ends. A poster made from it
  * may be used from any other thread or task, never from an interrupt
  * handler: a post allocates. A board queues at most the bytes of the
- * config key ports.post_bytes of posts (16 KB on the ESP32-S3, 1 MB in
+ * config key ports.postbytes of posts (16 KB on the ESP32-S3, 1 MB in
  * gogovm, at least 1 KB; a post's own few dozen bytes counted): a post
  * that finds no room returns GOGO_EFULL until the VM has taken some (wait
  * and try again), and one larger than the whole budget returns

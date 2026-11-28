@@ -30,19 +30,19 @@ extern const gogo_board_port *const __stop_gogo_board_port[];
 #define bp_stop __stop_gogo_board_port
 #endif
 
-/* The bytes of posts a board's inbox queues at most (ports.post_bytes):
+/* The bytes of posts a board's inbox queues at most (ports.postbytes):
  * the platform's default (16 KB: the ESP's internal heap is shared with
  * Wi-Fi and TLS; gogovm's build gives more). */
 #ifndef GOGO_BOARD_POST_BYTES
 #define GOGO_BOARD_POST_BYTES 16384u
 #endif
-#define POST_BYTES_KEY "ports.post_bytes"
+#define POST_BYTES_KEY "ports.postbytes"
 #define POST_BYTES_MAX (64u << 20)
 /* The least: a post's node alone is a few dozen bytes, so a budget much
  * smaller would refuse (GOGO_E2BIG) every post of every driver. */
 #define POST_BYTES_MIN 1024u
 
-/* ports.post_bytes from h's store: a size (K, M), 0 or unset the
+/* ports.postbytes from h's store: a size (K, M), 0 or unset the
  * default; a bad or too large value is said and the default kept; one
  * under 1K is said and raised to 1K. */
 static size_t post_bytes(const gogo_host *h) {

@@ -1,6 +1,6 @@
 /* "test.burst": its open (Arg n) posts n bytes to its own port through a
  * poster, twice, and sends the owner each post's result as an event's
- * Kind: 0; GOGO_EFULL when the board's byte budget (ports.post_bytes) has
+ * Kind: 0; GOGO_EFULL when the board's byte budget (ports.postbytes) has
  * no room left for it (try again later); GOGO_E2BIG when it is larger
  * than the whole budget (it never fits). */
 #include <string.h>

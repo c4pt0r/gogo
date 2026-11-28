@@ -2824,7 +2824,7 @@ can serve two devices, and the table can be a board's `static const`).
   entry nothing changes: no shell, no source, no driver list. The board's
   posts allocate from a host table any task may use (`BoardRun.ports_host`:
   the ESP's internal heap, not the VM arena), within a byte budget
-  (`ports.post_bytes`: 16 KB on the ESP, whose internal heap Wi-Fi and
+  (`ports.postbytes`: 16 KB on the ESP, whose internal heap Wi-Fi and
   TLS share, 1 MB in `gogovm`, at least 1 KB; a post with no room left is
   `GOGO_EFULL`, one larger than the whole budget `GOGO_E2BIG`; libgogo's
   inbox has none, its host's memory is its own), and wake through the board's

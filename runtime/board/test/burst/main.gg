@@ -1,5 +1,5 @@
 // Two posts of 1000 bytes, then two of 4000, against a 2K byte budget
-// (ports.post_bytes in the test's config): the first is queued (0), the
+// (ports.postbytes in the test's config): the first is queued (0), the
 // second finds no room (GOGO_EFULL, -4: it would fit once the VM has
 // taken the first), both larger ones never fit (GOGO_E2BIG, -24), and
 // the ticker's 2000 small posts all arrive even so (its thread waits for

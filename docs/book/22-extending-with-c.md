@@ -508,7 +508,7 @@ The rules:
   there: the posts are every driver's of the board, and close when the
   program ends; in an embedding host they still close the host's posts.
 - **A post can fail.** `GOGO_EFULL` with 256 posts queued, or with the
-  board's budget of queued bytes used up (the key `ports.post_bytes`:
+  board's budget of queued bytes used up (the key `ports.postbytes`:
   16 KB on a board, whose internal RAM Wi-Fi and TLS need too, 1 MB in
   `gogovm`, at least 1 KB; a post's data plus a few dozen bytes count):
   wait and try again, as the VM frees room when it takes the posts.
