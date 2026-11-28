@@ -45,8 +45,9 @@ p, err := ble.Open(ble.Config{
   4 services and 16 characteristics in all; more is `errors.TooMany`.
 - A **UUID** is `ble.UUID16(n)` for the 16-bit ones the Bluetooth SIG
   assigns (0x180F is the Battery Service, 0x2A19 its Battery Level, which
-  phone apps recognise), or the 36-character form for your own, written
-  as a conversion: `ble.UUID("6e40...")`. Make up a 128-bit UUID for an
+  phone apps recognise; an `n` outside 0 to 0xFFFF gives an empty UUID,
+  which `Open` refuses with `errors.BadArg`), or the 36-character form
+  for your own, written as a conversion: `ble.UUID("6e40...")`. Make up a 128-bit UUID for an
   app of your own (any UUID generator); the ones above are the "Nordic
   UART" service that many generic phone apps know.
 - Characteristics are **numbered in declaration order**, across all

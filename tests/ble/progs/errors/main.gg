@@ -40,6 +40,8 @@ func main() {
 	try("empty service", ble.Config{Name: "g", Services: []ble.Service{svc(0)}})
 	try("bad UUID", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID("180"), Chars: svc(1).Chars}}})
 	try("bad 128-bit UUID", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID("6e400001-b5a3-f393-e0a9-e50e24dcca9g"), Chars: svc(1).Chars}}})
+	try("UUID16 out of range", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID16(0x12345), Chars: svc(1).Chars}}})
+	try("negative UUID16", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID16(-1), Chars: svc(1).Chars}}})
 	try("no flags", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID16(1), Chars: []ble.Characteristic{{UUID: ble.UUID16(2)}}}}})
 	try("16 in all", ble.Config{Name: "abcdefghijklmnopqrstuvwxyz", Services: []ble.Service{svc(8), svc(8)}})
 	try("base UUID", ble.Config{Name: "g", Services: []ble.Service{{UUID: ble.UUID("0000180F-0000-1000-8000-00805F9B34FB"), Chars: svc(1).Chars}}})
