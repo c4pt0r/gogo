@@ -141,6 +141,11 @@ TEST(params_ceilings) {
     p = resolve("vm.handles=0000000000000000000070000/00003\n", NULL);
     CHECK_EQ(p.bytes_handles, GOGO_BYTES_HANDLES_MAX);
     CHECK(strstr(said, "gogo: vm.handles 0000000000000000000070000/00003 is over this VM's ") != NULL);
+    /* N 0 with an M: the default N, as "/M" (it was dropped silently). */
+    p = resolve("vm.handles=0/5\n", NULL);
+    CHECK_EQ(p.bytes_handles, d.bytes_handles);
+    CHECK_EQ(p.bytes_per_actor, 5);
+    CHECK_EQ(said_n, 0);
     /* M alone (gogo_config.bytes_per_actor without bytes_handles): N kept. */
     flags[PARAM_HANDLES] = "/4";
     p = resolve("vm.handles=40\n", NULL);    /* the overlay beats the whole key */

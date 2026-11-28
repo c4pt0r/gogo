@@ -120,9 +120,9 @@ void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
         uint32_t len = n < (int32_t)sizeof b ? (uint32_t)n : 0u;
         b[len] = 0;
         i = params_parse(b, len, fl & F_SIZE, &v);
-        if ((fl & F_PAIR) && i < len && b[i] == '/') {   /* N/M; "/M" (gogo_config: M alone) keeps N */
+        if ((fl & F_PAIR) && i < len && b[i] == '/') {   /* N/M; "/M" (gogo_config: M alone) and "0/M" keep N */
             j = params_parse(b + i + 1u, len - i - 1u, false, &m);
-            if (!i) v = *f;
+            if (!v) v = *f;
             i += 1u + j;
             if (!j || !m) j = 0;
         } else if (!i) {
