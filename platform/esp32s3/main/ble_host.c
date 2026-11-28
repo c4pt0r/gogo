@@ -20,6 +20,7 @@ __attribute__((weak)) bool ble_prov_active(void) { return false; }
 
 static volatile bool up;            /* the first sync of this start has happened */
 static void (*volatile resync)(void);
+static void (*volatile stopped)(void);
 
 /* The first sync wakes ble_host_acquire; a later one follows a host reset
  * (a controller fault): GAP state such as advertising is gone, and the
@@ -36,6 +37,8 @@ static void on_sync(void) {
 }
 
 void ble_host_on_resync(void (*cb)(void)) { resync = cb; }
+
+void ble_host_on_stopped(void (*cb)(void)) { stopped = cb; }
 
 static void on_reset(int reason) { platform_esp_log("gogo: ble: host reset (%d)", reason); }
 
@@ -92,6 +95,9 @@ void ble_host_release(void) {
          * BT_NIMBLE_HS_STOP_TIMEOUT_MS (2 s) */
         int rc = nimble_port_stop();
         if (rc != 0) platform_esp_log("gogo: ble: the host did not stop cleanly (%d)", rc);
+        void (*cb)(void) = stopped;
+        stopped = NULL;
+        if (cb) cb();
         nimble_port_deinit();
     }
     xSemaphoreGive(mu);

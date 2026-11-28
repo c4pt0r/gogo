@@ -1117,6 +1117,19 @@ rebuilt:
   `Done` comes when it has one; there is no cap. A link that dies ends in
   `Disconnected` (within the phone's supervision timeout, up to 32 s),
   which fails it with `NotifyFailed{Closed}` and `Done{Seq: -1}`.
+- **A long write at the default MTU can fail.** At the 23-byte MTU a
+  512-byte write goes as about 29 prepared writes of 18 bytes, and
+  NimBLE keeps each in a block of the 24-block buffer pool that
+  notifications use too, so it runs out (the write fails with
+  "insufficient resources", notifications wait meanwhile). Phones and
+  desktop stacks exchange a larger MTU first, so they do not meet it; a
+  bare ATT client might. From reading NimBLE's source, not yet seen on a
+  board.
+- **A program cannot drop the phone.** With one connection and no
+  pairing, a central that connects and stays keeps other phones out, and
+  only closing the port (a 2 s stop and a restart of the stack) ends it.
+  A `ble.Disconnect` command can be added later without breaking
+  programs.
 - **Phones cache the services.** iOS (and some Android versions) remember
   a device's GATT table by its address: after a program changes its
   services, toggle Bluetooth on the phone or forget the device.
@@ -1292,9 +1305,11 @@ LE".
 - **Not yet run on hardware:** pressing the setup key on either board
   (tested with the test-only `GOGO_PROV_TEST_ENTER` build, which enters
   without it; the key reads "not held" correctly on the Cardputer), a
-  real phone with the Espressif app, a session that saves to the real
-  store and then joins (only the dry run, which writes nothing, was run
-  end to end with `esp_prov.py`), and the StickS3.
+  real phone with the Espressif app, and a session that saves to the
+  real store and then joins. The dry run (which writes nothing) was run
+  end to end with `esp_prov.py` on both boards; on the StickS3 also as a
+  person would, with 25 s before the PIN and 40 s between the session
+  and the network settings (the config came 67 s after the connect).
 
 ## ESP32-S3 boards
 

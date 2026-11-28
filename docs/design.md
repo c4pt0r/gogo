@@ -1613,19 +1613,33 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   (`BLE_AGAIN`) is retried every 5 ms for as long as the connection
   lasts (no cap: a dead link always ends in Disconnected), and its Done
   comes when the stack took it; on Disconnected every Notify in flight
-  fails. Every `Done{-1}` follows a `NotifyFailed` event (char and a
+  fails. A Notify is checked when it is sent and again before each try,
+  against the connection as the events applied so far say; while a
+  state event (Connected, Disconnected, Subscribed, MTU) is queued but
+  not applied yet (the radio side counts them, the driver counts the
+  ones it applied), no Notify goes to the radio, so none reaches a later
+  phone or one that unsubscribed. Every `Done{-1}` follows a `NotifyFailed` event (char and a
   shared error code: BadArg, Closed, Refused, TooMany, IO), sent directly
   by the driver and dropped, unlike the Done, if the mailbox is full.
 - **Hardware layer** (`BleHal`: start, stop, set_value, notify, lock,
   unlock). ESP32-S3 (`ble_esp.c`): NimBLE, the GATT tables built from the
   Config in static arrays, legacy advertising (flags and name, the first
   service's UUID in the scan response), advertising restarted when the
-  phone leaves and after a host reset (`ble_host_on_resync`); the host's
+  phone leaves (every second until it works, if it fails) and after a
+  host reset (`ble_host_on_resync`); 251-byte link-layer packets asked
+  for at the connect, then a 15 ms interval once that procedure is done,
+  or a second after the connect if it never reports (a central without
+  data length extension); the two timers are NimBLE callouts, so they
+  run on the host task, deleted after the host task stops
+  (`ble_host_on_stopped`); the host's
   lifetime is `ble_host.c`'s
   (`ble_host_acquire`/`release`, reference-counted, shared with the
   firmware's Wi-Fi provisioning, which `ble_prov_active()` reports so the
   port refuses to open with `errors.Busy` meanwhile). Unix
-  (`ble_unix.c`): a Unix-domain socket at `$GOGO_BLE` and a line protocol
+  (`ble_unix.c`): a Unix-domain socket at `$GOGO_BLE` (default one per
+  process, `$TMPDIR/gogo-ble-<pid>.sock`; open refuses a file that is not
+  a socket and a live VM's socket, and close removes only the socket it
+  made) and a line protocol
   a test client plays the phone over (`tests/ble`).
 - **Switch and sizes.** Kconfig `GOGO_BLE` (on by default on both boards,
   depends on NimBLE, which `sdkconfig.ble` turns on; `gogo firmware` adds
@@ -1678,8 +1692,12 @@ and `runtime/prov/provmsg.h` hold the details.
   program may have been pressing it, and never after a session's own
   restart (an `RTC_NOINIT` flag, so a stuck key does not loop). Pressing
   the key again, after it was let go, cancels the session; a phone that
-  has not opened a session within 20 s is dropped, so a bystander cannot
-  hold the one connection for the window. The five-refusal bound is per
+  has not finished the security handshake within 60 s of connecting is
+  dropped, so a bystander cannot hold the one connection for the window
+  (the handshake is done when the board sends security 2's SessionResp1,
+  which it does only after checking the phone's proof:
+  `prov_session_ready`; a phone that has done it may stay to the end,
+  while a person types the network's name and password). The five-refusal bound is per
   session, and a session needs a deliberate boot with the key held. The
   PIN and the SRP salt are drawn after the Wi-Fi station is up (the RF
   on: `esp_random` is then a true RNG). An unconfigured board does not
@@ -1693,8 +1711,15 @@ and `runtime/prov/provmsg.h` hold the details.
   successful association, i.e. the WPA2 handshake, proves the password)
   and the phone reads Connected or ConnectionFailed with the reason, and
   may send other settings. Once the phone has read Connected, the
-  settings are written (password first, then SSID, as `gogo setup`, in
-  one NVS commit) and the board restarts. On timeout (not while a join is
+  settings are written (the old SSID removed, the password, then the
+  SSID, into the keys `gogo setup` writes; NVS writes each key on its
+  own, so a write cut short leaves no SSID, which the board reports at
+  boot, never a password paired with another network's name) and the
+  board restarts. A join that succeeded is
+  saved whatever the clock says (the phone may not have polled yet when
+  the window ends). The loop's decisions are `prov_session_step`
+  (runtime/prov, tested on the host) over the session's events and
+  times. On timeout (not while a join is
   under way, for up to 30 s more), on cancel or after too many refusals
   nothing is written and it restarts too: every session ends in a restart, so a
   normal boot sets up the radio and the memory the program gets.

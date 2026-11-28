@@ -216,3 +216,55 @@ void prov_pin(char out[7], uint32_t (*rnd)(void)) {
     }
     out[6] = 0;
 }
+
+/* ---- the session ---- */
+
+/* SessionData { sec_ver = 2; Sec2Payload sec2 = 12 { msg = 1;
+ * S2SessionResp1 sr1 = 23 { status = 1; device_proof = 2; nonce = 3 } } } */
+bool prov_session_ready(const uint8_t *resp, size_t n) {
+    Rd r = { resp, resp + n }, sec2 = { NULL, NULL }, sr1 = { NULL, NULL };
+    int have = 0;
+    while (r.p < r.end) {
+        uint32_t num, wt;
+        uint64_t v;
+        Rd s;
+        if (rd_field(&r, &num, &wt, &v, &s) != 0) return false;
+        if (num == 12 && wt == 2) {
+            sec2 = s;
+            have = 1;
+        }
+    }
+    if (!have) return false;
+    have = 0;
+    while (sec2.p < sec2.end) {
+        uint32_t num, wt;
+        uint64_t v;
+        Rd s;
+        if (rd_field(&sec2, &num, &wt, &v, &s) != 0) return false;
+        if (num == 23 && wt == 2) {
+            sr1 = s;
+            have = 1;
+        }
+    }
+    if (!have) return false;
+    uint64_t status = 0;
+    while (sr1.p < sr1.end) {
+        uint32_t num, wt;
+        uint64_t v = 0;
+        Rd s;
+        if (rd_field(&sr1, &num, &wt, &v, &s) != 0) return false;
+        if (num == 1 && wt == 0) status = v;
+    }
+    return status == 0;   /* Status.Success */
+}
+
+int prov_session_step(const ProvClock *c, int64_t now) {
+    if (c->reported && now - c->reported_ms >= PROV_LINGER_MS) return PROV_SAVE;
+    if (c->connected && !c->reported && now - c->connected_ms >= PROV_UNREPORTED_MS) return PROV_SAVE;
+    if (c->refused >= PROV_MAX_REFUSED) return PROV_REFUSED;
+    int64_t t = now - c->start_ms;
+    if (t >= PROV_SESSION_MS && !(c->applying && t < PROV_SESSION_MS + PROV_APPLY_GRACE_MS))
+        return c->connected ? PROV_SAVE : PROV_TIMEOUT;   /* a join that succeeded is kept */
+    if (c->phone && !c->authed && now - c->phone_ms >= PROV_AUTH_MAX_MS) return PROV_DROP;
+    return PROV_GO;
+}

@@ -60,15 +60,24 @@ func main() {
 	ble.SetValue(p, counter, bytes.FromString("0"))
 	println("open")
 	mtu, n, subCounter := ble.DefaultMTU, 0, false
+	out := 0             // notifies in flight outside flood and big
 	var held []port.Post // events that arrived while waiting for a Done
 	for {
 		var post port.Post
 		if len(held) > 0 {
 			post, held = held[0], held[1:]
-		} else if m, ok := actor.Receive().(port.Post); ok {
-			post = m
 		} else {
-			continue // a Done of a notify sent outside flood
+			switch m := actor.Receive().(type) {
+			case port.Post:
+				post = m
+			case port.Done:
+				if m.From == p && out > 0 {
+					out-- // an echo's or the counter's
+				}
+				continue
+			default:
+				continue
+			}
 		}
 		ev, _ := ble.Event(post)
 		switch e := ev.(type) {
@@ -93,6 +102,7 @@ func main() {
 			ble.SetValue(p, counter, v)
 			if subCounter {
 				ble.SendNotify(p, counter, v)
+				out++
 			}
 			if cmd == "bye" {
 				println("bye")
@@ -111,16 +121,16 @@ func main() {
 				}
 				k, err := strconv.Atoi(arg)
 				if err == nil {
-					if subCounter {
-						// the counter's notify is in flight: flood
-						// counts two in flight of its own
-						_, held = waitDone(p, held)
-					}
+					// the notifies still in flight (an earlier echo, the
+					// counter's) first: flood counts its own Dones, two
+					// in flight
+					held = waitAll(p, &out, held)
 					held = flood(p, k, size, held)
 				}
 				continue
 			}
 			if cmd == "big" {
+				held = waitAll(p, &out, held)
 				ble.SendNotify(p, reply, bytes.FromSlice(make([]byte, ble.MaxNotify(mtu)+1)))
 				var seq int
 				seq, held = waitDone(p, held)
@@ -129,6 +139,7 @@ func main() {
 			}
 			println("echo", cmd)
 			ble.SendNotify(p, reply, e.Data)
+			out++
 		}
 	}
 }
@@ -147,6 +158,14 @@ func waitDone(p actor.PID, held []port.Post) (int, []port.Post) {
 			held = keep(held, m)
 		}
 	}
+}
+
+// waitAll waits for the Dones of the *out notifies in flight.
+func waitAll(p actor.PID, out *int, held []port.Post) []port.Post {
+	for ; *out > 0; *out-- {
+		_, held = waitDone(p, held)
+	}
+	return held
 }
 
 // keep appends m to held unless it is a NotifyFailed.

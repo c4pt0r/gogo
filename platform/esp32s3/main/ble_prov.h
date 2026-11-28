@@ -3,7 +3,8 @@
  * Espressif's provisioning protocol (the "ESP BLE Provisioning" app),
  * security 2 with a one-time PIN shown on the screen. Entered only by
  * holding the board's setup key at boot (StickS3: button A; Cardputer: W);
- * closes on success or after 120 s and then restarts the board.
+ * closes on success or after 120 s (a join under way at the end may take
+ * up to 30 s more) and then restarts the board.
  *
  * bool ble_prov_active(void): true while provisioning is on air (from the
  * moment it has acquired the NimBLE host, ble_host.h, until it has

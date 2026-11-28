@@ -83,8 +83,12 @@ const (
 // base ("0000180f-0000-1000-8000-00805f9b34fb") is the 16-bit one.
 type UUID string
 
-// UUID16 returns the 16-bit UUID v (0 to 0xFFFF), as 4 hex digits.
+// UUID16 returns the 16-bit UUID v (0 to 0xFFFF), as 4 hex digits; for
+// a v outside that range, "", which Open refuses with errors.BadArg.
 func UUID16(v int) UUID {
+	if v < 0 || v > 0xFFFF {
+		return ""
+	}
 	const hex = "0123456789abcdef"
 	b := []byte{hex[v>>12&15], hex[v>>8&15], hex[v>>4&15], hex[v&15]}
 	return UUID(string(b))
@@ -174,7 +178,10 @@ const (
 // errors.NoMemory when the board has too little internal RAM to start the
 // Bluetooth stack (about 80 KB on the ESP32-S3),
 // errors.Busy if the radio is taken (a ble port is open, Wi-Fi
-// provisioning runs), or as port.Open does.
+// provisioning runs; on gogovm, another VM listens on $GOGO_BLE), or as
+// port.Open does. On gogovm also errors.BadPath (the socket's path is
+// over 103 bytes, or $GOGO_BLE names a file that is not a socket) and
+// errors.IO (its directory does not exist).
 func Open(cfg Config) (actor.PID, error) {
 	b := bytes.NewBuffer(64)
 	if err := encode(b, cfg); err != nil {

@@ -7,6 +7,8 @@ seventeen in all: too many: a fixed table is full
 empty service: bad argument
 bad UUID: bad argument
 bad 128-bit UUID: bad argument
+UUID16 out of range: bad argument
+negative UUID16: bad argument
 no flags: bad argument
 16 in all: ok
 base UUID: ok

@@ -45,8 +45,9 @@ p, err := ble.Open(ble.Config{
   4 services and 16 characteristics in all; more is `errors.TooMany`.
 - A **UUID** is `ble.UUID16(n)` for the 16-bit ones the Bluetooth SIG
   assigns (0x180F is the Battery Service, 0x2A19 its Battery Level, which
-  phone apps recognise), or the 36-character form for your own, written
-  as a conversion: `ble.UUID("6e40...")`. Make up a 128-bit UUID for an
+  phone apps recognise; an `n` outside 0 to 0xFFFF gives an empty UUID,
+  which `Open` refuses with `errors.BadArg`), or the 36-character form
+  for your own, written as a conversion: `ble.UUID("6e40...")`. Make up a 128-bit UUID for an
   app of your own (any UUID generator); the ones above are the "Nordic
   UART" service that many generic phone apps know.
 - Characteristics are **numbered in declaration order**, across all
@@ -106,8 +107,11 @@ type NotifyFailed struct {
   reason code: 0x13 (19) the phone ended the connection, 0x08 the link
   timed out (the phone walked out of range), 0x16 the board ended it.
 - **`Written`**: the phone wrote `Data` to characteristic `Char`, up to
-  512 bytes. A write with a response is acknowledged to the phone when the
-  driver has queued it, before the program reads it.
+  512 bytes (after an MTU exchange, which phones and computers make: at
+  the 23-byte default a long write takes about 30 prepared pieces, more
+  than the board's Bluetooth buffers hold). A write with a response is
+  acknowledged to the phone when the driver has queued it, before the
+  program reads it.
 - **`Subscribed`**: the phone turned notifications of `Char` on or off.
   Every connection starts with all of them off.
 - **`NotifyFailed`**: a `SendNotify` of `Char` was not delivered, and
@@ -245,7 +249,8 @@ measures what a board reaches with a computer as the central.
 How fast notifications go depends mostly on the phone (the central): it
 picks the connection interval, and how many packets it takes in each
 connection event. The board asks for 251-byte link-layer packets and a
-15 ms interval when a central connects; a central may refuse. Measured on
+15 ms interval when a central connects (the interval also from a
+central without the longer packets); a central may refuse. Measured on
 a StickS3, 200 notifications each:
 
 | Central | 20 bytes each | 253 bytes each |
@@ -359,9 +364,10 @@ device) before connecting again, or the app may show the old ones.
 
 `gogovm` has the `ble` port too, so programs that use it run and are
 tested without a radio. The radio is a Unix-domain socket that exists
-while the port is open, at `$GOGO_BLE` (default `$TMPDIR/gogo-ble.sock`);
-a client that connects to it plays the phone with a small line protocol,
-documented at the top of
+while the port is open, at `$GOGO_BLE`, or by default
+`$TMPDIR/gogo-ble-<pid>.sock`, one per gogovm, whose path gogovm prints
+on stderr when the port opens. A client that connects to it plays the
+phone with a small line protocol, documented at the top of
 [`platform/unix/ble_unix.c`](../../platform/unix/ble_unix.c):
 
 ```
@@ -378,6 +384,13 @@ connected: 11:22:33:44:55:66 mtu 23
 read 0
 value 0 57
 ```
+
+`ble.Open` on gogovm fails with `errors.BadPath` if the path is longer
+than a socket's path may be (103 bytes; a long `$TMPDIR` can do it: set
+`$GOGO_BLE`) or `$GOGO_BLE` names a file that is not a socket (the file
+is left alone), `errors.Busy` if another gogovm listens there, and
+`errors.IO` if the directory does not exist. A socket left behind by a
+gogovm that was killed is replaced.
 
 Each example in this chapter has a `phone` script next to it, which
 `tests/ble` plays over the socket (it runs in `make test`); the tests there

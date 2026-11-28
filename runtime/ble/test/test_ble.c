@@ -6,7 +6,9 @@
  * Notify's flow control: one Done each, the stack's "no buffer" retried
  * for as long as the connection lasts, refusals (not subscribed, over the
  * MTU, a third in flight) and the Notifies in flight failing when the
- * phone goes away, each failure with a NotifyFailed and its reason. */
+ * phone goes away, each failure with a NotifyFailed and its reason; a
+ * Notify never handed to the radio on a state the queue has overtaken
+ * (another phone, an unsubscribe). */
 #include "test.h"
 #include "test_host.h"
 #include "ble.h"
@@ -593,6 +595,79 @@ TEST(ble_disconnect_fails_in_flight) {
     want_post(BLE_EV_CONNECTED | 23 << 8, "c", 1);
     command(owner, BLE_CMD_NOTIFY | 0 << 8, "a", 1);
     want_failed(0, GOGO_E_REFUSED);
+    teardown();
+}
+
+/* Phone A (MTU 185, subscribed) leaves and phone B (MTU 23, nothing
+ * subscribed) connects before the VM looks at the queue: a Notify sent
+ * then is not handed to the radio on A's state; once the events are
+ * applied it fails with Closed (A's connection ended). */
+TEST(ble_notify_waits_for_queued_state) {
+    setup();
+    connect_sub();
+    CHECK(radio(BLE_EV_DISCONNECTED, 0x13, NULL, 0));
+    CHECK(radio(BLE_EV_CONNECTED, 23, "cc:dd", 5));
+    uint8_t big[100];
+    memset(big, 'A', sizeof big);
+    command(owner, BLE_CMD_NOTIFY | 0 << 8, big, sizeof big);
+    CHECK_EQ(notify_calls, 0);
+    want_none();
+    drain();
+    want_failed(0, GOGO_E_CLOSED);
+    want_post(BLE_EV_DISCONNECTED | 0x13 << 8, NULL, 0);
+    want_post(BLE_EV_CONNECTED | 23 << 8, "cc:dd", 5);
+    want_none();
+    CHECK_EQ(notify_calls, 0);
+    teardown();
+}
+
+/* A Notify waiting for a buffer when the phone unsubscribes is not sent
+ * once the buffer comes: it fails with Refused. */
+TEST(ble_notify_unsubscribed_while_waiting) {
+    setup();
+    connect_sub();
+    always_again = true;
+    command(owner, BLE_CMD_NOTIFY | 0 << 8, "x", 1);
+    CHECK_EQ(notify_calls, 1);
+    CHECK(radio(BLE_EV_SUBSCRIBED, 0 | 0u << 8, NULL, 0));     /* off */
+    always_again = false;
+    now_ms += BLE_RETRY_MS;
+    drain();
+    CHECK_EQ(notify_calls, 1);
+    want_post(BLE_EV_SUBSCRIBED, NULL, 0);
+    want_failed(0, GOGO_E_REFUSED);
+    want_none();
+    teardown();
+}
+
+/* The owner's mailbox is full, so the events wait; meanwhile the phone
+ * leaves and another connects. A Notify waiting for a buffer is not sent
+ * to the new phone: it fails when the Disconnected is applied. */
+TEST(ble_notify_held_events_new_phone) {
+    setup();
+    connect_sub();
+    notify_rc[0] = BLE_AGAIN; notify_n = 1;
+    command(owner, BLE_CMD_NOTIFY | 0 << 8, "a", 1);
+    CHECK(radio(BLE_EV_WRITTEN, 1, "w", 1));
+    CHECK(radio(BLE_EV_DISCONNECTED, 0x13, NULL, 0));
+    CHECK(radio(BLE_EV_CONNECTED, 185, "cc:dd", 5));
+    CHECK(radio(BLE_EV_SUBSCRIBED, 0 | 1u << 8, NULL, 0));
+    gogo_words_t max = owner->max_words;
+    owner->max_words = (gogo_words_t)(owner->mem_words + owner->mbox_words);   /* no room now */
+    now_ms += BLE_RETRY_MS;
+    drain();
+    CHECK_EQ(notify_calls, 1);                                  /* held: not pushed */
+    want_none();
+    owner->max_words = max;
+    now_ms += BLE_RETRY_MS;
+    drain();
+    CHECK_EQ(notify_calls, 1);
+    want_post(BLE_EV_WRITTEN | 1 << 8, "w", 1);
+    want_failed(0, GOGO_E_CLOSED);
+    want_post(BLE_EV_DISCONNECTED | 0x13 << 8, NULL, 0);
+    want_post(BLE_EV_CONNECTED | 185 << 8, "cc:dd", 5);
+    want_post(BLE_EV_SUBSCRIBED | (0 | 1 << 8) << 8, NULL, 0);
+    want_none();
     teardown();
 }
 

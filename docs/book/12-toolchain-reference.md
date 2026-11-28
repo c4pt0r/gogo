@@ -639,9 +639,9 @@ driver nobody uses. It reads the requirement names each file carries
   leaves Bluetooth out of the firmware altogether. `bleprov` (Wi-Fi setup
   from a phone over Bluetooth, section 2.1) is on by default with `ble`
   whenever `net` is on; no program requires it, and it needs both `ble`
-  and `net` (on the Cardputer, keep `kbd` too: the setup key is read
-  through the keyboard). `-without bleprov` keeps the `ble` port and
-  drops the setup mode.
+  and `net` (not `kbd`: the Cardputer's setup key is read without the
+  keyboard driver). `-without bleprov` keeps the `ble` port and drops
+  the setup mode.
 - `-with a,b` adds features. `-without a,b` removes them; a feature that a
   file requires cannot be removed (error). `exfat` goes off with `sd`,
   `tls`, `node` and `bleprov` with `net`, and `bleprov` with `ble`.
