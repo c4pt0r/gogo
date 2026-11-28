@@ -840,7 +840,8 @@ text grid while it is open.
   owner (or the upper layer, which then posts its own terminal `Closed`
   or lets TCP post one) gets `Closed{Timeout}`, as when retransmissions
   run out (`GOGO_NET_KEEPALIVE_IDLE_MS`, `_INTVL_MS`, `_PROBES`; idle 0
-  turns it off). The keepalive shares the connection's one timer: sending
+  turns it off; with it on, an interval of 0 or 0 probes fails the
+  build). The keepalive shares the connection's one timer: sending
   data hands it to retransmission, the last ACK hands it back. Data (or a
   FIN) that is refused, for any reason (the owner's quota, an upper
   layer's full buffer, memory), is not progress: the first refusal starts
