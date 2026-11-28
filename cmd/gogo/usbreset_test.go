@@ -300,6 +300,24 @@ func TestUSBRetry(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "pid 4242") || *calls != 1 || len(f.resets) != 0 {
 		t.Errorf("port held: %v, calls %d, resets %d", err, *calls, len(f.resets))
 	}
+
+	// A refused or failed reset is not a reset: a later recover of the
+	// same command (setup's steps share one) does not claim one, and does
+	// not probe again.
+	for _, held := range []bool{true, false} {
+		f = &fakeUSB{silent: true}
+		if held {
+			f.holders = []int{4242}
+		} else {
+			f.failRst = errors.New("no permission to reset it")
+		}
+		r := newUSBRecovery(f.env(), false, io.Discard)
+		first := r.recover(port)
+		second := r.recover(port)
+		if first == nil || second == nil || second.Error() != first.Error() || strings.Contains(second.Error(), "after a USB bus reset") || f.probes != 1 {
+			t.Errorf("held %v: first %v, second %v, probes %d", held, first, second, f.probes)
+		}
+	}
 }
 
 // A push to a board whose link is silent at first: one reset, then the push.

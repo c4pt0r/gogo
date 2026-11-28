@@ -134,7 +134,11 @@ type usbRecovery struct {
 	env    usbEnv
 	off    bool
 	errOut io.Writer
-	used   bool
+	// used: the device was reset. refused: why a reset the probe called
+	// for did not happen (the port was held, the reset failed); a later
+	// recover answers that again without probing.
+	used    bool
+	refused error
 }
 
 func newUSBRecovery(env usbEnv, noReset bool, errOut io.Writer) *usbRecovery {
@@ -175,6 +179,8 @@ func (r *usbRecovery) recover(port string) error {
 		return fmt.Errorf("if the board's USB link went silent, `gogo device usb-reset` or replugging it brings it back (the automatic reset is off: -no-usb-reset or $%s)", usbResetEnvVar)
 	case r.used:
 		return fmt.Errorf("still no answer after a USB bus reset: %s", replugHint)
+	case r.refused != nil:
+		return r.refused
 	}
 	if r.env.probe == nil {
 		return fmt.Errorf("if the board's USB link went silent, %s", replugHint)
@@ -186,14 +192,16 @@ func (r *usbRecovery) recover(port string) error {
 	if !silent {
 		return errLinkHealthy
 	}
-	r.used = true
 	if err := checkPortFree(port, r.env.holders); err != nil {
-		return fmt.Errorf("the board's USB link is silent, but not resetting it: %v", err)
+		r.refused = fmt.Errorf("the board's USB link is silent, but not resetting it: %v", err)
+		return r.refused
 	}
 	before, _ := os.Stat(port)
 	if _, err := r.env.reset(port); err != nil {
+		r.refused = err
 		return err
 	}
+	r.used = true
 	fmt.Fprintln(r.errOut, usbResetLine)
 	if r.env.wait != nil {
 		return r.env.wait(port, before)
