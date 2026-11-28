@@ -882,9 +882,11 @@ static bool ack_in(Vm *vm, TcpPcb *c, const Seg *s) {
     }
     c->wnd = s->wnd;
     if (!acked) {
-        /* An answered zero-window probe (RFC 1122 4.2.2.17): the peer is
-         * alive, so probing goes on at the capped backoff, never giving up. */
-        if (!s->wnd && c->seg == 1u && c->retries > RTO_MAX_SHIFT) c->retries = RTO_MAX_SHIFT;
+        /* Data in flight answered with a zero window: a probe, or data
+         * the window shrank under (RFC 1122 4.2.2.16, 4.2.2.17). The peer
+         * is alive, so sending goes on at the capped backoff, never
+         * giving up. */
+        if (!s->wnd && c->seg && c->retries > RTO_MAX_SHIFT) c->retries = RTO_MAX_SHIFT;
         return true;
     }
     c->snd_una = s->ack;

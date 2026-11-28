@@ -1649,3 +1649,45 @@ TEST(tcp_keepalive_accepted_paused) {
     CHECK_EQ(event_of(k.o, NULL), 0);
     teardown();
 }
+
+/* A segment from the peer with a chosen window. */
+static void seg_w(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t fl, uint16_t wnd, const char *data) {
+    uint8_t b[1600];
+    rx_frame(b, tcp_frame(b, sport, dport, seq, ack, fl, wnd, data, false));
+}
+
+/* ---- persist: a peer's closed window ---- */
+
+/* A full segment in flight that the peer answers, every time, with
+ * ACK(nothing) and window 0 (a receiver out of memory shrinking its
+ * window, RFC 1122 4.2.2.16): the peer is alive, so the segment is resent
+ * at the capped backoff for 5 minutes, never reset. */
+TEST(tcp_shrunk_window_kept) {
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    write_str(k.o, k.port, "hello");
+    CHECK_EQ(tx.n, 1);
+    CHECK_EQ(out_at(0).n, 5u);
+    tx.n = 0;
+    seg_w(k.pport, k.vport, k.peer, k.nxt, 0x10, 0, NULL);
+    uint64_t t0 = now_ms;
+    int retx = 0;
+    while (now_ms < t0 + 300000u) {
+        advance(100);
+        bool sent = tx.n > 0;
+        for (int i = 0; i < tx.n && i < MAX_TX; i++) {
+            Out o = out_at(i);
+            CHECK(!(o.fl & 0x04));
+            if (o.n) {
+                CHECK_EQ(o.n, 5u);
+                retx++;
+            }
+        }
+        tx.n = 0;
+        if (sent) seg_w(k.pport, k.vport, k.peer, k.nxt, 0x10, 0, NULL);
+    }
+    CHECK(k.c->state == TCP_ESTABLISHED);
+    CHECK(retx >= 300000 / 8000 - 1);
+    CHECK_EQ(event_of(k.o, NULL), 0);
+    teardown();
+}
