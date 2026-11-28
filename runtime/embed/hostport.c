@@ -79,15 +79,17 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
     int32_t arg;
     const uint8_t *d;
     uint32_t len;
+    /* Refusals of the layer's own are shared codes, as port.Open
+     * documents them (a positive code: open_in passes it on). */
     if (hdr_words(o[0]) != 4u || !int_val(vm, owner, o[2], &arg) || !bytes_view(vm, owner, o[3], &d, &len))
-        return -1;
+        return GOGO_E_BADARG;
     /* The port's Closed is made now, so gogo_port_close can always send
      * it (a stream port's terminal Closed is never lost either). */
     uint32_t i = port_index(vm, p);
     if (i >= g->closed_n) {          /* grown with the port table, not at its cap */
         uint32_t n = vm->port_n;
         Msg **a = va_alloc(vm, n * sizeof *a);
-        if (!a) return -1;
+        if (!a) return GOGO_E_NOMEMORY;
         memset(a, 0, n * sizeof *a);
         if (g->closed_n) {
             memcpy(a, g->closed_msg, g->closed_n * sizeof *a);
@@ -97,7 +99,7 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
         g->closed_n = (uint16_t)n;
     }
     Msg **closed = &g->closed_msg[i];
-    if (!(*closed = embed_closed_msg(vm, p->id))) return -1;
+    if (!(*closed = embed_closed_msg(vm, p->id))) return GOGO_E_NOMEMORY;
     int r = 0;
     if (hp->pub.open) {
         g->opening = p;
