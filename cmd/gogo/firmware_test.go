@@ -590,6 +590,23 @@ func TestFirmwareComponent(t *testing.T) {
 			t.Errorf("gogo-driver.json %s accepted", bad)
 		}
 	}
+	for bad, want := range map[string]string{
+		`{"format": 1, "ports": ["a.b"], "ports": ["c.d"]}`: `key "ports" given twice`,
+		`{"format": 1, "format": 1, "ports": ["a.b"]}`:      `key "format" given twice`,
+		`{"format": 1, "ports": ["a.b", "a.b"]}`:            `lists port "a.b" twice`,
+		`{"format": 1, "ports": ["a.b"]} {}`:                `data after the JSON object`,
+		`["a.b"]`:                                           `not a JSON object`,
+	} {
+		write("gogo-driver.json", bad)
+		if _, _, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", comp, img); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("gogo-driver.json %s: %v, want %q", bad, err, want)
+		}
+	}
+	// A UTF-8 byte order mark (some editors write one) is skipped.
+	write("gogo-driver.json", "\ufeff"+`{"format": 1, "ports": ["acme.dice"]}`)
+	if _, _, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", comp, img); err != nil {
+		t.Errorf("with a BOM: %v", err)
+	}
 	write("gogo-driver.json", `{"format": 1, "ports": ["acme.dice"]}`)
 	out, cfg, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", comp, img)
 	if err != nil {

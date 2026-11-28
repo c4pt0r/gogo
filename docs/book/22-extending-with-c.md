@@ -293,7 +293,8 @@ names the component provides:
 
 `format` is 1, the format of this gogo; a key the tool does not know
 is an error, not ignored, so a later format can add keys a build must
-understand. At most 8 ports, each named as above.
+understand, and so is a key given twice. At most 8 ports, each named as
+above and listed once.
 
 Then one command builds a firmware with it, for the images that need
 it:

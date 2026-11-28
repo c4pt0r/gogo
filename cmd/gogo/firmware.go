@@ -5,6 +5,7 @@ package main
 // prints (or runs, with -build) the idf.py command that builds it.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -139,10 +140,10 @@ func fwReadComponent(dir string) (fwComponent, error) {
 	if err != nil {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: no gogo-driver.json (it names the ports the component provides: {\"ports\": [\"name\"]})", dir)
 	}
-	// Exactly the keys of this format, spelled exactly: a key this tool
-	// does not know may be one a newer format needs understood.
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(b, &raw); err != nil {
+	// Exactly the keys of this format, spelled exactly, each once: a key
+	// this tool does not know may be one a newer format needs understood.
+	raw, err := jsonObject(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+	if err != nil {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: gogo-driver.json: %v", dir, err)
 	}
 	var j struct {
@@ -172,12 +173,49 @@ func fwReadComponent(dir string) (fwComponent, error) {
 	if len(j.Ports) > fwBoardPortsMax {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: %d ports; a firmware takes %d board ports", dir, len(j.Ports), fwBoardPortsMax)
 	}
-	for _, p := range j.Ports {
+	for i, p := range j.Ports {
 		if err := fwBoardPortName(p); err != nil {
 			return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: %v", dir, err)
 		}
+		if slices.Contains(j.Ports[:i], p) {
+			return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: gogo-driver.json lists port %q twice", dir, p)
+		}
 	}
 	return fwComponent{dir: abs, ports: j.Ports}, nil
+}
+
+// jsonObject decodes b, one JSON object, into its members, refusing a
+// key given twice (encoding/json keeps the last one silently).
+func jsonObject(b []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil {
+		return nil, err
+	} else if t != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	m := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k := t.(string) // a member's name: the decoder checks the syntax
+		if _, dup := m[k]; dup {
+			return nil, fmt.Errorf("key %q given twice", k)
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		m[k] = v
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the JSON object")
+	}
+	return m, nil
 }
 
 // fwBoardPortsMax is the most board ports a firmware registers
