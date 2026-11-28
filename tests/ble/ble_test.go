@@ -460,6 +460,154 @@ func TestOpenErrors(t *testing.T) {
 	}
 }
 
+// startAt runs img with its ble socket at sock (start makes a fresh one).
+func startAt(t *testing.T, img, sock string) *vm {
+	t.Helper()
+	v := &vm{t: t, sock: sock, stdout: newLines(), done: make(chan error, 1)}
+	v.cmd = exec.Command(vmPath(t), img)
+	v.cmd.Env = append(os.Environ(), "GOGO_BLE="+sock, "GOGO_CONFIG="+filepath.Join(filepath.Dir(sock), "no-config"))
+	v.cmd.Stderr = &v.stderr
+	out, err := v.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go v.stdout.feed(bufio.NewScanner(out))
+	go func() { v.done <- v.cmd.Wait() }()
+	t.Cleanup(func() {
+		v.cmd.Process.Kill()
+		<-v.done
+	})
+	return v
+}
+
+// $GOGO_BLE that is a file is refused (errors.BadPath) and left alone; a
+// second VM on a live VM's socket gets errors.Busy and does not take it
+// over; a socket left by a killed VM is replaced; the file goes when the
+// port closes.
+func TestSocketPath(t *testing.T) {
+	img := build(t, "progs/hold")
+	dir, err := os.MkdirTemp("", "gogoble")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	notes := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(notes, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v := startAt(t, img, notes)
+	if s := v.stdout.wait(t); s != "open: bad path" {
+		t.Fatalf("a file as the socket: got %q", s)
+	}
+	if b, err := os.ReadFile(notes); err != nil || string(b) != "keep" {
+		t.Fatalf("the file: %q, %v", b, err)
+	}
+
+	sock := filepath.Join(dir, "b.sock")
+	first := startAt(t, img, sock)
+	if s := first.stdout.wait(t); s != "open" {
+		t.Fatalf("first: got %q", s)
+	}
+	second := startAt(t, img, sock)
+	if s := second.stdout.wait(t); s != "open: busy" {
+		t.Fatalf("second: got %q", s)
+	}
+	if _, err := second.exit(); err != nil {
+		t.Fatalf("second: exit %v", err)
+	}
+	p := first.dial() // still the first's
+	if g := p.gatt(); len(g) == 0 || g[0] != "adv hold" {
+		t.Fatalf("first after the second: %q", g)
+	}
+	p.send("connect aa:bb 23")
+	if out, err := first.exit(); err != nil || out[len(out)-1] != "exiting" {
+		t.Fatalf("first: exit %v, %q", err, out)
+	}
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket after close: %v", err)
+	}
+
+	// a dead socket (a VM killed with the port open) is replaced
+	dead := startAt(t, img, sock)
+	if s := dead.stdout.wait(t); s != "open" {
+		t.Fatalf("dead: got %q", s)
+	}
+	dead.cmd.Process.Kill()
+	dead.done <- <-dead.done // for its cleanup
+	if fi, err := os.Lstat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("killed VM's socket: %v", err)
+	}
+	again := startAt(t, img, sock)
+	if s := again.stdout.wait(t); s != "open" {
+		t.Fatalf("after a killed VM: got %q", s)
+	}
+}
+
+// The default path is one per process, named on stderr: two VMs listen
+// at once.
+func TestSocketDefaultPath(t *testing.T) {
+	img := build(t, "progs/hold")
+	dir, err := os.MkdirTemp("", "gogoble")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	var vms [2]*vm
+	var errs [2]*lines
+	for i := range vms {
+		v := &vm{t: t, stdout: newLines(), done: make(chan error, 1)}
+		v.cmd = exec.Command(vmPath(t), img)
+		env := []string{"TMPDIR=" + dir + "/", "GOGO_CONFIG=" + filepath.Join(dir, "no-config")}
+		for _, e := range os.Environ() {
+			if !strings.HasPrefix(e, "GOGO_BLE=") && !strings.HasPrefix(e, "TMPDIR=") {
+				env = append(env, e)
+			}
+		}
+		v.cmd.Env = env
+		out, err := v.cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		se, err := v.cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		errs[i] = newLines()
+		go v.stdout.feed(bufio.NewScanner(out))
+		go errs[i].feed(bufio.NewScanner(se))
+		go func() { v.done <- v.cmd.Wait() }()
+		t.Cleanup(func() {
+			v.cmd.Process.Kill()
+			<-v.done
+		})
+		vms[i] = v
+	}
+	for i, v := range vms {
+		if s := v.stdout.wait(t); s != "open" {
+			t.Fatalf("vm %d: got %q", i, s)
+		}
+		v.sock = fmt.Sprintf("%s/gogo-ble-%d.sock", dir, v.cmd.Process.Pid)
+		if s := errs[i].wait(t); s != "gogovm: ble: the phone's socket is "+v.sock {
+			t.Fatalf("vm %d stderr %q", i, s)
+		}
+	}
+	for _, v := range vms { // both listen
+		p := v.dial()
+		p.gatt()
+		p.send("connect aa:bb 23")
+		if out, err := v.exit(); err != nil || out[len(out)-1] != "exiting" {
+			t.Fatalf("exit %v, %q", err, out)
+		}
+	}
+}
+
 // A phone that sends requests and never reads the answers: closing the
 // port does not wait for it; the program ends and gogovm exits.
 func TestCloseWhilePhoneDoesNotRead(t *testing.T) {

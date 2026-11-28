@@ -1636,7 +1636,10 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   (`ble_host_acquire`/`release`, reference-counted, shared with the
   firmware's Wi-Fi provisioning, which `ble_prov_active()` reports so the
   port refuses to open with `errors.Busy` meanwhile). Unix
-  (`ble_unix.c`): a Unix-domain socket at `$GOGO_BLE` and a line protocol
+  (`ble_unix.c`): a Unix-domain socket at `$GOGO_BLE` (default one per
+  process, `$TMPDIR/gogo-ble-<pid>.sock`; open refuses a file that is not
+  a socket and a live VM's socket, and close removes only the socket it
+  made) and a line protocol
   a test client plays the phone over (`tests/ble`).
 - **Switch and sizes.** Kconfig `GOGO_BLE` (on by default on both boards,
   depends on NimBLE, which `sdkconfig.ble` turns on; `gogo firmware` adds

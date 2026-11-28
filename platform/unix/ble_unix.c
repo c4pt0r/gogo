@@ -21,7 +21,14 @@
  * data as lower-case hex (- for none), CODE an ATT error: 2 read not
  * permitted, 3 write not permitted, 6 not supported (no Notify), 13 too
  * long, 17 insufficient resources (the event queue is full). Port close
- * closes the phone's socket and the listener (and removes the file).
+ * closes the phone's socket and the listener, and removes the file if it
+ * is still the one the port made.
+ *
+ * The path: $GOGO_BLE, else $TMPDIR/gogo-ble-PID.sock (or under /tmp),
+ * one per process, which gogovm names on stderr. Open refuses a path
+ * that exists and is not a socket (errors.BadPath: never removed), and
+ * one where another VM listens (errors.Busy); a socket nobody listens on
+ * (a VM that was killed) is replaced.
  * tests/ble is the phone of the tests.
  *
  * The socket's thread is the radio side: it queues events with ble_post
@@ -43,6 +50,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -60,6 +68,8 @@ static struct {
     bool running;
     pthread_t th;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    dev_t dev;                       /* the socket file bind made */
+    ino_t ino;
 } u = { .lfd = -1, .cfd = -1, .stop = { -1, -1 } };
 
 #define WRITE_WAIT_MS 2000   /* a phone that does not read: hung up after this */
@@ -336,13 +346,32 @@ static void drop_values(void) {
     }
 }
 
+/* Makes way for a socket at a: 0 if nothing is there, or a dead
+ * socket was removed; else why not. */
+static int clear_path(const struct sockaddr_un *a) {
+    struct stat st;
+    if (lstat(a->sun_path, &st) != 0) return errno == ENOENT ? 0 : GOGO_E_IO;
+    if (!S_ISSOCK(st.st_mode)) return GOGO_E_BADPATH;   /* someone's file: left alone */
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe < 0) return GOGO_E_IO;
+    int r = connect(probe, (const struct sockaddr *)a, sizeof *a);
+    int err = errno;
+    close(probe);
+    if (r == 0) return GOGO_E_BUSY;                    /* a live VM's */
+    if (err != ECONNREFUSED) return GOGO_E_IO;
+    return unlink(a->sun_path) == 0 || errno == ENOENT ? 0 : GOGO_E_IO;
+}
+
 static int hal_start(void *ctx, const BleConfig *cfg) {
     (void)ctx;
     const char *path = getenv("GOGO_BLE");
-    char def[sizeof u.path];
-    if (!path || !*path) {
+    char def[sizeof u.path + 32u];
+    bool named = path && *path;
+    if (!named) {
         const char *tmp = getenv("TMPDIR");
-        snprintf(def, sizeof def, "%s/gogo-ble.sock", tmp && *tmp ? tmp : "/tmp");
+        size_t tl = tmp ? strlen(tmp) : 0;
+        while (tl > 1u && tmp[tl - 1u] == '/') tl--;
+        snprintf(def, sizeof def, "%.*s/gogo-ble-%ld.sock", tl ? (int)tl : 4, tl ? tmp : "/tmp", (long)getpid());
         path = def;
     }
     struct sockaddr_un a;
@@ -350,13 +379,23 @@ static int hal_start(void *ctx, const BleConfig *cfg) {
     memset(&a, 0, sizeof a);
     a.sun_family = AF_UNIX;
     memcpy(a.sun_path, path, strlen(path) + 1u);
+    int r = clear_path(&a);
+    if (r) return r;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return GOGO_E_IO;
-    unlink(path);
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 2) != 0 || pipe(u.stop) != 0) {
+    struct stat st;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        r = errno == EADDRINUSE ? GOGO_E_BUSY : GOGO_E_IO;   /* another VM was quicker */
         close(fd);
+        return r;
+    }
+    if (lstat(path, &st) != 0 || listen(fd, 2) != 0 || pipe(u.stop) != 0) {
+        close(fd);
+        unlink(path);
         return GOGO_E_IO;
     }
+    u.dev = st.st_dev;
+    u.ino = st.st_ino;
     pthread_mutex_lock(&mu);
     u.cfg = *cfg;
     drop_values();
@@ -374,7 +413,14 @@ static int hal_start(void *ctx, const BleConfig *cfg) {
         return GOGO_E_IO;
     }
     u.running = true;
+    if (!named) fprintf(stderr, "gogovm: ble: the phone's socket is %s\n", u.path);
     return 0;
+}
+
+/* Removes the socket file, if it is still the one start made. */
+static void remove_own(void) {
+    struct stat st;
+    if (lstat(u.path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_dev == u.dev && st.st_ino == u.ino) unlink(u.path);
 }
 
 static void hal_stop(void *ctx) {
@@ -394,7 +440,7 @@ static void hal_stop(void *ctx) {
     close(u.stop[0]);
     close(u.stop[1]);
     u.lfd = u.stop[0] = u.stop[1] = -1;
-    unlink(u.path);
+    remove_own();
 }
 
 static int hal_set_value(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
