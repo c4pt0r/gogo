@@ -26,7 +26,9 @@
  *
  * The socket's thread is the radio side: it queues events with ble_post
  * under `mu` and wakes the VM, and answers reads from the values itself,
- * as NimBLE's task does on the board. */
+ * as NimBLE's task does on the board. The phone's socket is non-blocking:
+ * a phone that stops reading its answers for WRITE_WAIT_MS is hung up on
+ * (reason 0x08), and port close does not wait for it. */
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 #include "ble_unix.h"
@@ -34,6 +36,7 @@
 #include "gogo_errors.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -59,16 +62,27 @@ static struct {
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } u = { .lfd = -1, .cfd = -1, .stop = { -1, -1 } };
 
+#define WRITE_WAIT_MS 2000   /* a phone that does not read: hung up after this */
+
 static void hal_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&mu); }
 static void hal_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&mu); }
 
 /* ---- the phone's socket ---- */
 
-/* Writes all of s (n bytes) to fd, under wmu; false if the phone is gone. */
+/* Writes all of s (n bytes) to fd (non-blocking), under wmu; false if
+ * the phone is gone, has not read for WRITE_WAIT_MS, or the port is
+ * closing (the stop pipe). */
 static bool write_all(int fd, const char *s, size_t n) {
     while (n) {
         ssize_t w = write(fd, s, n);
         if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p[2] = { { fd, POLLOUT, 0 }, { u.stop[0], POLLIN, 0 } };
+            int r = poll(p, 2, WRITE_WAIT_MS);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0 || p[1].revents || !(p[0].revents & POLLOUT)) break;
+            continue;
+        }
         if (w <= 0) break;
         s += w;
         n -= (size_t)w;
@@ -130,22 +144,23 @@ static void uuid_text(const BleUuid *x, char *o) {
     o[k] = 0;
 }
 
-static void say_gatt(int fd) {
+/* False if the phone did not take it. */
+static bool say_gatt(int fd) {
     char line[96];
     int n = snprintf(line, sizeof line, "adv %s\n", u.cfg.name);
-    send_line(fd, line, (size_t)n);
-    for (uint32_t s = 0; s < u.cfg.nsvc; s++) {
+    bool ok = send_line(fd, line, (size_t)n);
+    for (uint32_t s = 0; ok && s < u.cfg.nsvc; s++) {
         char t[40];
         uuid_text(&u.cfg.svc[s], t);
         n = snprintf(line, sizeof line, "svc %s\n", t);
-        send_line(fd, line, (size_t)n);
-        for (uint32_t k = u.cfg.first[s]; k < u.cfg.first[s + 1u]; k++) {
+        ok = send_line(fd, line, (size_t)n);
+        for (uint32_t k = u.cfg.first[s]; ok && k < u.cfg.first[s + 1u]; k++) {
             uuid_text(&u.cfg.chr[k], t);
             n = snprintf(line, sizeof line, "chr %u %s %u\n", (unsigned)k, t, (unsigned)u.cfg.flags[k]);
-            send_line(fd, line, (size_t)n);
+            ok = send_line(fd, line, (size_t)n);
         }
     }
-    send_line(fd, "end\n", 4);
+    return ok && send_line(fd, "end\n", 4);
 }
 
 /* Queues an event and wakes the VM; false if it did not fit. */
@@ -157,13 +172,14 @@ static bool post(uint32_t ev, uint32_t arg, const uint8_t *d, uint32_t len) {
     return ok;
 }
 
-static void reply(int fd, const char *what, unsigned k, int code) {
+static bool reply(int fd, const char *what, unsigned k, int code) {
     char line[48];
     int n = code ? snprintf(line, sizeof line, "error %u %d\n", k, code) : snprintf(line, sizeof line, "%s %u\n", what, k);
-    send_line(fd, line, (size_t)n);
+    return send_line(fd, line, (size_t)n);
 }
 
-/* One line from the phone; false: drop the connection (reason in *why). */
+/* One line from the phone; false: drop the connection (reason in *why;
+ * 0x08 when an answer could not be written: the phone does not read). */
 static bool handle(int fd, char *line, uint32_t *why) {
     static uint8_t buf[BLE_VALUE_MAX];
     char *argv[4] = { NULL, NULL, NULL, NULL };
@@ -194,19 +210,16 @@ static bool handle(int fd, char *line, uint32_t *why) {
     if (argc < 2) return true;
     unsigned k = (unsigned)strtoul(argv[1], NULL, 10);
     uint8_t f = k < u.cfg.nchr ? u.cfg.flags[k] : 0;
+    *why = 0x08;
     if (!strcmp(argv[0], "read")) {
-        if (!(f & BLE_F_READ)) {
-            reply(fd, "", k, 2);
-            return true;
-        }
+        if (!(f & BLE_F_READ)) return reply(fd, "", k, 2);
         static char out[32 + 2u * BLE_VALUE_MAX];
         pthread_mutex_lock(&mu);
         size_t n = (size_t)snprintf(out, 32, "value %u ", k);
         n += put_hex(out + n, u.val[k], u.vlen[k]);
         pthread_mutex_unlock(&mu);
         out[n++] = '\n';
-        send_line(fd, out, n);
-        return true;
+        return send_line(fd, out, n);
     }
     if ((!strcmp(argv[0], "write") || !strcmp(argv[0], "writenr")) && argc == 3) {
         bool resp = argv[0][5] == 0;
@@ -217,26 +230,24 @@ static bool handle(int fd, char *line, uint32_t *why) {
          * that order, as on air. */
         pthread_mutex_lock(&wmu);
         if (!code && !post(BLE_EV_WRITTEN, k, buf, (uint32_t)n)) code = 17;
+        bool ok = true;
         if (resp) {
             char line[48];
             int m = code ? snprintf(line, sizeof line, "error %u %d\n", k, code) : snprintf(line, sizeof line, "ok %u\n", k);
-            (void)write_all(fd, line, (size_t)m);
+            ok = write_all(fd, line, (size_t)m);
         }
         pthread_mutex_unlock(&wmu);
-        return true;
+        return ok;
     }
     if (!strcmp(argv[0], "sub") && argc == 3) {
-        if (!(f & BLE_F_NOTIFY)) {
-            reply(fd, "", k, 6);
-            return true;
-        }
-        char ok[24];
-        int m = snprintf(ok, sizeof ok, "ok %u\n", k);
+        if (!(f & BLE_F_NOTIFY)) return reply(fd, "", k, 6);
+        char line[24];
+        int m = snprintf(line, sizeof line, "ok %u\n", k);
         pthread_mutex_lock(&wmu);
         post(BLE_EV_SUBSCRIBED, k | (argv[2][0] == '1' ? 1u << 8 : 0u), NULL, 0);
-        (void)write_all(fd, ok, (size_t)m);
+        bool ok = write_all(fd, line, (size_t)m);
         pthread_mutex_unlock(&wmu);
-        return true;
+        return ok;
     }
     return true;
 }
@@ -273,6 +284,10 @@ static void *thread_main(void *arg) {
         if (p[0].revents) break;
         if (p[1].revents & POLLIN) {
             int fd = accept(u.lfd, NULL, NULL);
+            if (fd >= 0 && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != 0) {
+                close(fd);
+                fd = -1;
+            }
             if (fd >= 0) {
                 pthread_mutex_lock(&mu);
                 bool taken = u.cfd >= 0;
@@ -283,14 +298,14 @@ static void *thread_main(void *arg) {
                     close(fd);
                 } else {
                     fill = 0;
-                    say_gatt(fd);
+                    if (!say_gatt(fd)) hang_up(0x08);
                 }
             }
         }
         if (p[2].fd >= 0 && p[2].revents) {
             ssize_t r = read(p[2].fd, line + fill, sizeof line - 1u - fill);
             if (r <= 0) {
-                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                 hang_up(0x13);
                 continue;
             }
@@ -424,6 +439,7 @@ static int hal_notify(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
         do w = send(fd, out, n, MSG_DONTWAIT); while (w < 0 && errno == EINTR);
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) r = BLE_AGAIN;
         else if (w > 0 && write_all(fd, out + w, n - (size_t)w)) r = 0;
+        else (void)shutdown(fd, SHUT_RDWR);   /* half a line out: the thread sees the end and hangs up */
     }
     pthread_mutex_unlock(&wmu);
     return r;

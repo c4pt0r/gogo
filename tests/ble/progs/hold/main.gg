@@ -1,0 +1,34 @@
+// Opens the port with a 512-byte readable value and says "open" (or the
+// error); a second after a phone connects it says "exiting" and returns,
+// closing the port with the phone still there: the tests of the socket's
+// path and of closing while a phone does not read.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/ble"
+	"gogo/bytes"
+	"gogo/port"
+)
+
+func main() {
+	p, err := ble.Open(ble.Config{Name: "hold", Services: []ble.Service{{UUID: ble.UUID16(0x180F),
+		Chars: []ble.Characteristic{{UUID: ble.UUID16(0x2A19), Flags: ble.Read | ble.Notify}}}}})
+	if err != nil {
+		println("open:", err.Error())
+		return
+	}
+	ble.SetValue(p, 0, bytes.FromSlice(make([]byte, 512)))
+	println("open")
+	for {
+		if m, ok := actor.Receive().(port.Post); ok {
+			if ev, ok := ble.Event(m); ok {
+				if _, c := ev.(ble.Connected); c {
+					actor.Sleep(1000)
+					println("exiting")
+					return
+				}
+			}
+		}
+	}
+}

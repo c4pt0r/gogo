@@ -460,6 +460,38 @@ func TestOpenErrors(t *testing.T) {
 	}
 }
 
+// A phone that sends requests and never reads the answers: closing the
+// port does not wait for it; the program ends and gogovm exits.
+func TestCloseWhilePhoneDoesNotRead(t *testing.T) {
+	v := start(t, build(t, "progs/hold"))
+	if s := v.stdout.wait(t); s != "open" {
+		t.Fatalf("got %q", s)
+	}
+	c, err := net.Dial("unix", v.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "connect aa:bb 23\n")
+	stop := make(chan struct{})
+	go func() {
+		req := []byte(strings.Repeat("read 0\n", 100))
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			c.Write(req)
+		}
+	}()
+	defer close(stop)
+	if out, err := v.exit(); err != nil || out[len(out)-1] != "exiting" {
+		t.Fatalf("exit %v, %q", err, out)
+	}
+}
+
 // The book's examples with a phone script.
 func TestBookExamples(t *testing.T) {
 	dirs, err := filepath.Glob("../../docs/book/examples/*/phone")
