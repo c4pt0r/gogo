@@ -341,16 +341,17 @@ static bool held(const Port *p) {
 
 bool tcp_flush(Vm *vm, Port *p) { return flush(vm, p); }
 
-static void retry_later(NetState *ns) {
-    ns->tcp_held |= HELD_EVENTS;
-    ns->held_at = now32(ns) + HELD_RETRY_MS;
+/* held_at serves the held events and the watch: the earlier wins. */
+static void held_later(NetState *ns, uint8_t what, uint32_t ms) {
+    uint32_t t = now32(ns) + ms;
+    if (!ns->tcp_held || (int32_t)(t - ns->held_at) < 0) ns->held_at = t;
+    ns->tcp_held |= what;
 }
 
+static void retry_later(NetState *ns) { held_later(ns, HELD_EVENTS, HELD_RETRY_MS); }
+
 /* A refused receive's owner is checked for room at held_at (stall_watch). */
-static void watch_later(NetState *ns) {
-    ns->tcp_held |= HELD_WATCH;
-    ns->held_at = now32(ns) + HELD_RETRY_MS;
-}
+static void watch_later(NetState *ns) { held_later(ns, HELD_WATCH, HELD_RETRY_MS); }
 
 /* Whether held_at is wanted: held events, or a refused receive still
  * watched (a watch outlived by its stall is not, so it keeps no VM up). */
@@ -398,8 +399,7 @@ static void event(Vm *vm, TcpPcb *c, uint32_t type, int32_t reason) {
 
 void tcp_hold_closed(NetState *ns, Port *p, int32_t reason) {
     tcp_stream(p)->user = (uint8_t)((uint32_t)(reason + 1) << HELD_CL_SHIFT);   /* and no connection */
-    ns->tcp_held |= HELD_EVENTS;
-    ns->held_at = now32(ns);
+    held_later(ns, HELD_EVENTS, 0);
 }
 
 /* The peer's FIN's Closed{Normal}: acknowledged only once queued, so not

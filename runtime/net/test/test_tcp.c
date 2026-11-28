@@ -826,6 +826,24 @@ TEST(tcp_event_retry) {
     teardown();
 }
 
+/* A refusal 30 ms after an event was held does not push the event's
+ * retry back: the held events and the refused receive's watch share one
+ * deadline, and the earlier one stands. */
+TEST(tcp_held_retry_not_postponed) {
+    setup();
+    Conn k = mk(TCP_ESTABLISHED);
+    write_held(k.o, k.port);
+    k.o->max_words = (gogo_words_t)(k.o->mem_words + actor_charged_words(k.o));   /* no room at all */
+    seg_in(k.pport, k.vport, k.peer, k.nxt + 3u, 0x10, NULL);   /* Done held, retried in 50 ms */
+    CHECK_EQ(event_of(k.o, NULL), 0);
+    advance(30);
+    seg_in(k.pport, k.vport, k.peer, k.nxt + 3u, 0x18, "x");    /* refused: watched */
+    k.o->max_words = 4096;
+    advance(20);
+    CHECK_EQ(event_of(k.o, NULL), TYPE_DONE);
+    teardown();
+}
+
 /* An empty Out is refused at once (Done{-1}); the Out before it goes on. */
 TEST(tcp_empty_out_refused) {
     setup();
