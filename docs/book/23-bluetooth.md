@@ -107,8 +107,11 @@ type NotifyFailed struct {
   reason code: 0x13 (19) the phone ended the connection, 0x08 the link
   timed out (the phone walked out of range), 0x16 the board ended it.
 - **`Written`**: the phone wrote `Data` to characteristic `Char`, up to
-  512 bytes. A write with a response is acknowledged to the phone when the
-  driver has queued it, before the program reads it.
+  512 bytes (after an MTU exchange, which phones and computers make: at
+  the 23-byte default a long write takes about 30 prepared pieces, more
+  than the board's Bluetooth buffers hold). A write with a response is
+  acknowledged to the phone when the driver has queued it, before the
+  program reads it.
 - **`Subscribed`**: the phone turned notifications of `Char` on or off.
   Every connection starts with all of them off.
 - **`NotifyFailed`**: a `SendNotify` of `Char` was not delivered, and

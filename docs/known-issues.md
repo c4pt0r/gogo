@@ -1117,6 +1117,14 @@ rebuilt:
   `Done` comes when it has one; there is no cap. A link that dies ends in
   `Disconnected` (within the phone's supervision timeout, up to 32 s),
   which fails it with `NotifyFailed{Closed}` and `Done{Seq: -1}`.
+- **A long write at the default MTU can fail.** At the 23-byte MTU a
+  512-byte write goes as about 29 prepared writes of 18 bytes, and
+  NimBLE keeps each in a block of the 24-block buffer pool that
+  notifications use too, so it runs out (the write fails with
+  "insufficient resources", notifications wait meanwhile). Phones and
+  desktop stacks exchange a larger MTU first, so they do not meet it; a
+  bare ATT client might. From reading NimBLE's source, not yet seen on a
+  board.
 - **Phones cache the services.** iOS (and some Android versions) remember
   a device's GATT table by its address: after a program changes its
   services, toggle Bluetooth on the phone or forget the device.

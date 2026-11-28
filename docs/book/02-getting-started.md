@@ -205,8 +205,9 @@ older than the first with Bluetooth lacks it; build and flash the
 firmware from the gogo source tree as in section 2.6. Like `gogo setup`,
 this leaves the board's settings and program alone. `gogo firmware`
 (chapter 12) keeps `bleprov` in a trimmed firmware whenever it has `ble`
-and `net`; on the Cardputer keep `kbd` too (the setup key is read
-through the keyboard), and `-without bleprov` leaves the setup mode out.
+and `net` (the setup key is read without the keyboard driver, so the
+Cardputer's works without `kbd`), and `-without bleprov` leaves the
+setup mode out.
 
 Then:
 
@@ -240,7 +241,9 @@ Then:
    "password"): type the PIN from the screen. If the app asks for a
    username, it is `wifiprov`, the app's default.
 4. **Type the network name and password.** The board does not scan for
-   networks, so the app asks for the name instead of listing them.
+   networks, so the app asks for the name instead of listing them. The
+   password is the network's passphrase, up to 63 characters (as for
+   `gogo setup`); a 64-digit hexadecimal key is not accepted.
 5. **The board joins that network** to check the password, and the app
    shows the result.
 

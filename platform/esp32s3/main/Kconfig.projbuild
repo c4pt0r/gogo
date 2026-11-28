@@ -154,7 +154,8 @@ menu "gogo"
         default y
         help
             Build ble_prov.c: holding the setup key at boot (StickS3:
-            button A; Cardputer: W) starts a 120 s session in which a phone
+            button A; Cardputer: W) starts a 120 s session (up to 30 s
+            more for a join under way at the end) in which a phone
             gives the board its Wi-Fi network with Espressif's
             provisioning protocol ("ESP BLE Provisioning" app, security 2
             with a one-time PIN shown on the screen). The settings go to
