@@ -308,6 +308,7 @@ type setupBench struct {
 	// rejectPassword makes the board refuse wifi.password.
 	rejectPassword bool
 	opens          int
+	consoles       []*fakeConsole // every console opened
 	// fwVersion is the version in the app descriptor of the firmware
 	// files written (writeRelease, localBench).
 	fwVersion string
@@ -388,6 +389,7 @@ func (f *setupBench) openConsole() *fakeConsole {
 	c := &fakeConsole{b: f, pr: pr, pw: pw}
 	f.mu.Lock()
 	f.opens++
+	f.consoles = append(f.consoles, c)
 	f.mu.Unlock()
 	go func() {
 		for _, l := range f.boot {
@@ -1353,6 +1355,7 @@ func TestSetupSkipsTheSameFirmware(t *testing.T) {
 // TestSetupInfoRetry: a board that never answers info gets a fifth try
 // after a USB reset, but only when its USB device fails the probe; one
 // whose device answers (no gogo firmware) is flashed without a reset.
+// The four tries share one console, which is closed during the reset.
 func TestSetupInfoRetry(t *testing.T) {
 	for _, silent := range []bool{true, false} {
 		f := newSetupBench(t, chipStickS3, "")
@@ -1360,9 +1363,16 @@ func TestSetupInfoRetry(t *testing.T) {
 		usb := &fakeUSB{silent: silent}
 		env := usb.env()
 		reset := env.reset
+		var openAtReset, opensBefore int
 		env.reset = func(port string) (string, error) {
 			f.mu.Lock()
 			f.infoSilent = false // the link is back
+			opensBefore = f.opens
+			for _, c := range f.consoles {
+				if atomic.LoadInt32(&c.closed) == 0 {
+					openAtReset++
+				}
+			}
 			f.mu.Unlock()
 			return reset(port)
 		}
@@ -1372,7 +1382,13 @@ func TestSetupInfoRetry(t *testing.T) {
 			t.Fatalf("silent %v: %v\n%s", silent, err, f.out)
 		}
 		out := f.out.String()
+		if openAtReset != 0 {
+			t.Errorf("silent %v: %d consoles open during the USB reset", silent, openAtReset)
+		}
 		if silent {
+			if opensBefore != 1 {
+				t.Errorf("silent link: %d opens for the 4 info tries before the reset, want 1", opensBefore)
+			}
 			if len(usb.resets) != 1 || f.infos != 5 || !strings.Contains(out, usbResetLine) || len(f.firmwareWrites()) != 0 ||
 				!strings.Contains(out, "the board already runs gogo v0.2.0") {
 				t.Errorf("silent link: resets %d, infos %d, writes %q:\n%s", len(usb.resets), f.infos, f.firmwareWrites(), out)

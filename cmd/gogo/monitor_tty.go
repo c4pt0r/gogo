@@ -22,6 +22,31 @@ import (
 // the idle state (DTR=0, RTS=0) in a single ioctl, so no intermediate
 // reset/strap combination is ever presented.
 func openSerial(port string) (*os.File, error) {
+	f, err := openTTY(port)
+	if err != nil {
+		return nil, err
+	}
+	if err := setModem(f, 0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// openTTY opens port raw, as openSerial does, without touching the modem
+// lines (a pty, in the tests, has none).
+//
+// The descriptor stays non-blocking, so os.NewFile puts it in Go's poller
+// (kqueue, epoll) and Close really closes: it wakes a Read blocked in
+// another goroutine (each console and capture has one) and returns only
+// once the descriptor is closed. A blocking descriptor is not in the
+// poller: its Close would wait for that Read to return, which nothing
+// makes happen, so the descriptor would stay open and its reader would
+// keep taking the board's replies from the next open of the port in the
+// same process, and gogo would still hold the port when it checks that
+// nobody does before a USB reset. A port the poller refuses is an error
+// rather than that.
+func openTTY(port string) (*os.File, error) {
 	fd, err := syscall.Open(port, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("gogo: %s: %v", port, err)
@@ -30,14 +55,11 @@ func openSerial(port string) (*os.File, error) {
 		syscall.Close(fd)
 		return nil, fmt.Errorf("gogo: %s: termios: %v", port, err)
 	}
-	if err := syscall.SetNonblock(fd, false); err != nil {
-		syscall.Close(fd)
-		return nil, fmt.Errorf("gogo: %s: %v", port, err)
-	}
 	f := os.NewFile(uintptr(fd), port)
-	if err := setModem(f, 0); err != nil {
+	// Deadlines work only on a descriptor in the poller.
+	if err := f.SetReadDeadline(time.Time{}); err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("gogo: %s: cannot wait for input on this port (%v)", port, err)
 	}
 	return f, nil
 }
@@ -51,7 +73,14 @@ func ioctl(fd int, req uintptr, arg unsafe.Pointer) error {
 
 // setModem sets DTR and RTS together (bits: syscall.TIOCM_DTR|TIOCM_RTS).
 func setModem(f *os.File, bits int32) error {
-	if err := ioctl(int(f.Fd()), syscall.TIOCMSET, unsafe.Pointer(&bits)); err != nil {
+	rc, err := f.SyscallConn()
+	if err == nil {
+		cerr := rc.Control(func(fd uintptr) { err = ioctl(int(fd), syscall.TIOCMSET, unsafe.Pointer(&bits)) })
+		if cerr != nil {
+			err = cerr
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("gogo: %s: modem control: %v", f.Name(), err)
 	}
 	return nil

@@ -85,12 +85,18 @@ func parseMonitorArgs(args []string) (monitorOpts, error) {
 func capture(r io.Reader, w io.Writer, dur time.Duration, until string) error {
 	chunks := make(chan []byte)
 	done := make(chan error, 1)
+	stop := make(chan struct{}) // the reader ends at its next chunk once capture returned
+	defer close(stop)
 	go func() {
 		for {
 			buf := make([]byte, 4096)
 			n, err := r.Read(buf)
 			if n > 0 {
-				chunks <- buf[:n]
+				select {
+				case chunks <- buf[:n]:
+				case <-stop:
+					return
+				}
 			}
 			if err != nil {
 				if err == io.EOF {

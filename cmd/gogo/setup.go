@@ -611,24 +611,41 @@ func (s *setup) boardFirmware() (map[string]string, string) {
 	if !serialSupported(s.env.goos) {
 		return nil, "gogo cannot read the serial console on " + s.env.goos
 	}
-	// Four tries while the board restarts; then, if it never answered and
-	// its USB device fails the probe too (a silent USB link, not a board
-	// without gogo firmware: recover resets only then), one more after a
-	// USB reset.
+	// Four tries while the board restarts, on one console: a reply that
+	// comes late is still read by the next try. The port is opened again
+	// only when it went away (the board re-enumerated). Then, if it never
+	// answered and its USB device fails the probe too (a silent USB link,
+	// not a board without gogo firmware: recover resets only then), one
+	// more after a USB reset, with the port closed during the reset.
+	var c *console
+	defer func() {
+		if c != nil {
+			c.Close()
+		}
+	}()
 	for try := 0; try < 5; try++ {
 		if try == 4 {
+			if c != nil {
+				c.Close()
+				c = nil
+			}
 			if s.usb.recover(s.port) != nil {
 				break
 			}
 		} else if try > 0 {
 			time.Sleep(s.env.retryDelay)
 		}
-		c, err := s.openBoard()
-		if err != nil {
-			return nil, fmt.Sprintf("cannot open %s: %v", s.port, err)
+		if c != nil && c.ended() {
+			c.Close()
+			c = nil
+		}
+		if c == nil {
+			var err error
+			if c, err = s.openBoard(); err != nil {
+				return nil, fmt.Sprintf("cannot open %s: %v", s.port, err)
+			}
 		}
 		_, text, err := c.request("info", nil, s.env.infoTimeout)
-		c.Close()
 		var be errBoard
 		if errors.As(err, &be) {
 			if be.reason == "bad key" || strings.HasPrefix(be.reason, "usage:") {
