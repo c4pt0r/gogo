@@ -55,7 +55,8 @@
  *                        61440: node links' remote PIDs are above)
  *   --max-ports N        ports open at once (vm.max_ports; 1024, 1..2048:
  *                        their PIDs take the top slots of the 65536)
- *   --max-links N        node links (node.max_links; 512, 1..2048)
+ *   --max-links N        node links (node.max_links; 512, 1..2048, at most
+ *                        the ports)
  *   --bytes-handles N[/M] off-heap Bytes handles, VM-wide and per actor
  *                        (vm.handles; 4096/256)
  * SIZE is bytes with an optional K, M or G suffix; a board's defaults are
@@ -363,7 +364,7 @@ static int usage(FILE *f, int rc) {
           "  --memory SIZE        all actors together (default no limit; key vm.memory)\n"
           "  --max-actors N       live actors at once, 1..61440 (default 16384; key vm.max_actors)\n"
           "  --max-ports N        ports open at once, 1..2048 (default 1024; key vm.max_ports)\n"
-          "  --max-links N        node links of distributed actors, 1..2048 (default 512; key node.max_links)\n"
+          "  --max-links N        node links of distributed actors, 1..2048 and at most the ports (default 512; key node.max_links)\n"
           "  --bytes-handles N[/M] off-heap Bytes handles, VM-wide and per actor (default 4096/256; key vm.handles)\n"
           "  (SIZE: bytes, or with a K, M or G suffix; a flag beats the config key, which beats the default)\n"
           "  --host-net           tcp and tcp_listen on the host's sockets ($GOGO_NET=host)\n"

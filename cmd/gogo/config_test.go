@@ -781,6 +781,7 @@ func TestBoardFit(t *testing.T) {
 		{"vm.max_actors", "20481", false}, {"vm.memory", "1K", false}, {"vm.memory", "32K", true},
 		{"vm.memory", "0", true}, {"vm.actor_memory", "256K", true}, {"vm.actor_memory", "1M", false},
 		{"vm.handles", "1024/64", true}, {"vm.handles", "4096", false},
+		{"node.max_links", "16", true}, {"node.max_links", "17", false},
 	} {
 		if err := boardFit(info, c.k, c.v); (err == nil) != c.ok {
 			t.Errorf("%s=%s: %v", c.k, c.v, err)

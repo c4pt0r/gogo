@@ -170,6 +170,15 @@ func TestMaxActorsKeepsLinks(t *testing.T) {
 	b.waitLine("connect true")
 }
 
+// node.max_links past what a board can hold (2048 on gogovm_mcu: link
+// tables of about 200 KB in a 160 KB arena) failed every Connect with
+// Busy; it is cut to what fits (said) and the node connects.
+func TestMaxLinksFitsBoard(t *testing.T) {
+	_, port := startServer(t)
+	b := startVM(t, "caller", []string{"--max-links", "2048"}, fmt.Sprintf("test.server=127.0.0.1:%d", port))
+	b.waitLine("connect true")
+}
+
 // An exported actor's exit sends nothing; a node that later sends to it
 // gets a GONE for that PID, and no other node hears of it.
 func TestGoneOnUse(t *testing.T) {

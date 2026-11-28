@@ -257,7 +257,7 @@ The board talks to `gogo config` over the USB serial console, so close
 | `vm.memory` | size | VM, at boot | memory for all actors together: on a board the 160 KB arena, which is also its most; no limit on the host (`gogovm --memory`); 0 is no limit |
 | `vm.max_actors` | int | VM, at boot | most live actors: 1024 on a board, 16384 on the host (`gogovm --max-actors`), at most 61440 (the PIDs above are node links' remote ones) |
 | `vm.max_ports` | int | VM, at boot | most ports open at once: 16 on a board, 1024 on the host (`gogovm --max-ports`), at most 2048; the table grows as ports open |
-| `node.max_links` | int | `node` port, at boot | most node links: 8 on a board, 512 on the host (`gogovm --max-links`), at most 2048 |
+| `node.max_links` | int | `node` port, at boot | most node links: 8 on a board, 512 on the host (`gogovm --max-links`), at most 2048 and `vm.max_ports` (a link takes a port); on a board also what fits a quarter of its memory. A larger value is cut, with a line on the console |
 | `vm.handles` | `N` or `N/M` | VM, at boot | off-heap `Bytes` handles in the whole VM, and (`M`) for one actor: 64/16 on a board (at most 1024), 4096/256 on the host (at most 65535; `gogovm --bytes-handles`); without `M`, the default's, at most `N` |
 
 A size is a number of bytes with an optional `K` or `M` suffix (`65536`,

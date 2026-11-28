@@ -1839,9 +1839,9 @@ Rules that go with it:
   together (`vm.memory`: a board's 160 KB arena; none on the host), live
   actors (`vm.max_actors`: 1024 / 16384, at most 61440, below the remote
   PIDs, so a node can always open; 65520 in libgogo, which has no node
-  port), ports
-  (`vm.max_ports`: 16 / 1024, at most 2048), node links
-  (`node.max_links`: 8 / 512), module code (`code.mem`: 64 KB / 16 MB) and
+  port), ports (`vm.max_ports`: 16 / 1024, at most 2048), node links
+  (`node.max_links`: 8 / 512, at most the ports, and on a board what fits
+  a quarter of the arena: `DIST_TABLE_BYTES`, cut with a line), module code (`code.mem`: 64 KB / 16 MB) and
   off-heap `Bytes` handles (`vm.handles`: 64/16 / 4096/256, at most 1024 /
   65535). One helper outside the VM core (`runtime/board/params.c`,
   linked by gogovm, the board firmware and libgogo) resolves them before

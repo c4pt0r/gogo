@@ -4,7 +4,7 @@
 #include "params.h"
 #include "actor.h"
 #include "port.h"
-#include "term.h"
+#include "dist.h"
 #include <string.h>
 
 /* A host whose config store is `keys` ("k=v\n" lines) and whose stream 2
@@ -112,7 +112,8 @@ TEST(params_ceilings) {
     /* Actors stop below the remote PIDs (61440), so node links work. */
     CHECK_EQ(p.max_actors, DIST_SLOT_BASE);
     CHECK(strstr(said, "gogo: vm.max_actors 70000 is over this VM's 61440; using 61440\n") != NULL);
-    CHECK_EQ(p.max_links, PORT_MAX_CEILING);
+    CHECK_EQ(p.max_links, GOGO_MAX_PORTS);   /* a link takes a port */
+    CHECK(strstr(said, "gogo: node.max_links 2048 is over this VM's 16; using 16\n") != NULL);
     CHECK_EQ(p.bytes_handles, GOGO_BYTES_HANDLES_MAX);
     CHECK_EQ(p.bytes_per_actor, 3);
     CHECK_EQ(p.max_ports, GOGO_MAX_PORTS);
@@ -130,6 +131,29 @@ TEST(params_ceilings) {
     CHECK_EQ(p.max_actors, 61440);
     CHECK_EQ(p.max_ports, 2048);
     CHECK_EQ(said_n, 0);
+    /* node.max_links: at most the ports, and on a board what fits a
+     * quarter of the arena (or of vm.memory); the default cut silently. */
+    p = resolve("vm.max_ports=4\nnode.max_links=8\n", NULL);
+    CHECK_EQ(p.max_links, 4);
+    CHECK(strstr(said, "gogo: node.max_links 8 is over this VM's 4; using 4\n") != NULL);
+    p = resolve("vm.max_ports=4\n", NULL);
+    CHECK_EQ(p.max_links, GOGO_MAX_LINKS > 4u ? 4u : d.max_links);
+    CHECK_EQ(said_n, 0);
+#if GOGO_ARENA_BYTES
+    {
+        uint32_t fit = (GOGO_ARENA_BYTES / 4u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK;
+        p = resolve("vm.max_ports=2048\nnode.max_links=2048\n", NULL);
+        CHECK_EQ(p.max_links, fit);
+        CHECK(DIST_TABLE_FIXED + p.max_links * DIST_TABLE_PER_LINK <= GOGO_ARENA_BYTES / 4u);
+        CHECK(strstr(said, "gogo: node.max_links 2048 is over this VM's ") != NULL);
+        p = resolve("vm.max_ports=2048\nnode.max_links=2048\nvm.memory=64K\n", NULL);
+        CHECK_EQ(p.max_links, (16384u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK);
+    }
+#else
+    p = resolve("vm.max_ports=2048\nnode.max_links=2048\n", NULL);
+    CHECK_EQ(p.max_links, 2048);
+    CHECK_EQ(said_n, 0);
+#endif
     /* The longest values as typed (31 bytes), echoed whole: as a key and
      * as a flag (run under ASan by the sanitizer builds). */
     p = resolve("vm.max_actors=0000000000000000000000000070000\n", NULL);

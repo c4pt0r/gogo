@@ -110,6 +110,12 @@ typedef struct DistState {
     uint8_t *scratch;        /* a carried link's frame is built here (DIST_FRAME_MAX) */
 } DistState;
 
+/* state_new's tables within DIST_TABLE_BYTES' terms (dist.h). */
+typedef char dist_table_fixed_fits[sizeof(DistState) + 48u * sizeof(Proxy) + 48u * sizeof(term) + 16u * sizeof(Watch) +
+                                   8u * sizeof(Pending) <= DIST_TABLE_FIXED ? 1 : -1];
+typedef char dist_table_link_fits[sizeof(Link *) + 2u * sizeof(Proxy) + 2u * sizeof(term) + 2u * sizeof(Watch) +
+                                  sizeof(Pending) <= DIST_TABLE_PER_LINK ? 1 : -1];
+
 static const uint8_t nfields[(TYPE_RESERVED_COUNT + 1u) / 2u] = TYPE_NFIELDS;
 
 static uint32_t reserved_nf(uint32_t t) { return (nfields[t / 2u] >> ((t & 1u) * 4u)) & 15u; }
@@ -1593,12 +1599,14 @@ static int n_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg)
          * new one); one link per peer; one relay. */
         if (k && k->port && (k->peer == peer || (relay && k->relay) || ds->self != self)) return -1;
     }
-    if (!ds && !(ds = state_new(vm))) return -1;
+    if (!ds && !(ds = state_new(vm))) return GOGO_E_NOMEMORY;   /* not Busy: retrying will not help */
+    bool short_of = false;
     for (uint32_t i = 0; i < ds->nlinks && !l; i++) {
         if (!ds->links[i]) ds->links[i] = table(vm, 1, sizeof *l);   /* zeroed: port NULL */
-        if (ds->links[i] && !ds->links[i]->port) l = ds->links[i];
+        if (!ds->links[i]) short_of = true;
+        else if (!ds->links[i]->port) l = ds->links[i];
     }
-    if (!l) return -1;
+    if (!l) return short_of ? GOGO_E_NOMEMORY : -1;   /* -1: every link in use (Busy) */
     memset(l, 0, sizeof *l);
     l->port = p;
     l->peer = (uint16_t)peer;

@@ -139,7 +139,7 @@ var cfgKeys = []cfgKey{
 	{name: "vm.memory", typ: cfgSize, platform: true, giga: true, max: 1 << 48, about: "memory for all actors together (default the arena, 160K, on a board; no limit on the host; 0: none)"},
 	{name: "vm.max_actors", typ: cfgInt, platform: true, min: 1, max: 61440, about: "most live actors (default 1024 on a board, 16384 on the host; at most 61440, below the node links' remote PIDs)"},
 	{name: "vm.max_ports", typ: cfgInt, platform: true, min: 1, max: 2048, about: "most ports open at once (default 16 on a board, 1024 on the host; at most 2048)"},
-	{name: "node.max_links", typ: cfgInt, platform: true, min: 1, max: 2048, about: "most node links (default 8 on a board, 512 on the host; at most 2048)"},
+	{name: "node.max_links", typ: cfgInt, platform: true, min: 1, max: 2048, about: "most node links (default 8 on a board, 512 on the host; at most 2048 and vm.max_ports, and on a board what fits a quarter of its memory)"},
 	{name: "vm.handles", typ: cfgPair, platform: true, min: 1, max: 65535, about: "off-heap Bytes handles, VM-wide[/per actor] (default 64/16 on a board, 4096/256 on the host)"},
 	{name: "node.token", typ: cfgString, maxLen: 200, about: "the shared secret of distributed actors (gogo/node; never printed)"},
 	{name: "node.name", typ: cfgString, maxLen: 32, about: "this node's name (gogo/node)"},
@@ -601,7 +601,7 @@ func configOnBoard(target configTarget, op string, args []string, env configEnv)
 }
 
 // boardFitKeys are the keys a board's limits bound beyond their ranges.
-var boardFitKeys = map[string]bool{"vm.actor_memory": true, "vm.memory": true, "vm.max_actors": true, "vm.handles": true}
+var boardFitKeys = map[string]bool{"vm.actor_memory": true, "vm.memory": true, "vm.max_actors": true, "vm.handles": true, "node.max_links": true}
 
 // checkBoardFit asks the board for its limits (its info line; a firmware
 // before them is not checked) and refuses a value it could not boot with.
@@ -648,6 +648,11 @@ func boardFit(info map[string]string, key, value string) error {
 	case "vm.max_actors":
 		if n, _ := strconv.ParseUint(value, 10, 32); n*4 > mem/2 {
 			return bad(fmt.Sprintf("its actor table (%d bytes) would take more than half of the VM's %s; at most %d", n*4, sizeText(mem), mem/8))
+		}
+	case "node.max_links":
+		n, _ := strconv.ParseUint(value, 10, 32)
+		if ports, err := strconv.ParseUint(info["max_ports"], 10, 32); err == nil && n > ports {
+			return bad(fmt.Sprintf("a link takes a port, and the board has %d (vm.max_ports)", ports))
 		}
 	case "vm.memory":
 		if n, _ := sizeVal(value, true); n != 0 && (n < boardMemoryMin || n < actors*8) {

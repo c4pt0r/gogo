@@ -33,7 +33,11 @@
  *                                     when the ports were given)
  *   max_links        node.max_links   node links of distributed actors (0: the node
  *                                     port's default, DIST_LINKS): at most
- *                                     PORT_MAX_CEILING
+ *                                     PORT_MAX_CEILING and max_ports (a link
+ *                                     takes a port), and with an arena (a
+ *                                     board) what leaves it three quarters
+ *                                     free (dist.h DIST_TABLE_*): cut, said
+ *                                     when given
  *   code_mem         code.mem         bytes of loaded module code (the boot image
  *                                     aside); at most 4 GB - 1 (4 GB - 2 in
  *                                     the board configuration, whose 32-bit

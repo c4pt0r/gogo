@@ -260,8 +260,8 @@ type Accepted struct {
 // Frames from the peer go to the port as port.Out commands (from the
 // port's owner only); frames for the peer come out as port.Chunk events.
 // The port is charged nothing; it fails to open with a bad id or key, when
-// 8 links are open, or when the VM's actor table reaches into the remote
-// PID range (more than 61440 actors).
+// node.max_links links are open (errors.Busy), or with NoMemory when the
+// link tables do not fit.
 //
 //gogo:reserved 47
 type NodeLink struct {

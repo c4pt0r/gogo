@@ -61,6 +61,12 @@ struct Vm;
  * known at once (at most the remote PID slots below the ports'), 48 + 2n
  * local PIDs given out, 16 + 2n remote links and monitors, 8 + n Calls in
  * flight: with 8 links 64, 64, 32 and 16. */
+/* Their bytes, at most, for a cap of n links: DIST_TABLE_FIXED +
+ * n * DIST_TABLE_PER_LINK on either word size (dist.c checks it; each
+ * link in use then takes a Link of its own). params.c cuts node.max_links
+ * so that they fit a board's arena. */
+#define DIST_TABLE_FIXED    2048u
+#define DIST_TABLE_PER_LINK 104u
 #define DIST_DEPTH     16u     /* nesting of a term on the wire */
 #define DIST_WORDS_PER_BYTE 2u /* most heap words a received term may take per frame byte */
 

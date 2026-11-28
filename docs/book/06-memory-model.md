@@ -74,7 +74,7 @@ together. The limits are the VM's parameters, with a default per platform:
 | memory for all actors | 160 KB (the arena; its ceiling) | no limit | `vm.memory` | `--memory` |
 | live actors | 1024 | 16384, at most 61440 (65520 in libgogo) | `vm.max_actors` | `--max-actors` |
 | open ports | 16 | 1024, at most 2048 | `vm.max_ports` | `--max-ports` |
-| node links | 8 | 512, at most 2048 | `node.max_links` | `--max-links` |
+| node links | 8 | 512, at most 2048 and the open ports | `node.max_links` | `--max-links` |
 | loaded module code | 64 KB | 16 MB | `code.mem` | |
 | off-heap `Bytes`, VM-wide / per actor | 64 / 16, at most 1024 | 4096 / 256, at most 65535 | `vm.handles` | `--bytes-handles` |
 
