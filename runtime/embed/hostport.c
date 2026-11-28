@@ -27,11 +27,14 @@ static const HostPort *host_of(const Port *p) { return (const HostPort *)(const 
 /* *dst = the first size bytes of src (a struct of the host's), the rest
  * zero: a larger struct's extra fields are ignored, and a struct of a
  * later size than the first one's would get the defaults for the fields
- * it lacks. False below min, the struct's first (v0.2) size: a size that
- * ends inside a field is never accepted. */
+ * it lacks. False below min, the struct's first (v0.2) size, and for a
+ * size that is not a multiple of 4: every field is 4 bytes or a multiple
+ * of 4 at a multiple of 4, so no sizeof ends inside a 4-byte word (half
+ * of a 64-bit field can only come from a broken host, and reads as that
+ * field's low or high word). */
 bool embed_copy_sized(void *dst, size_t cap, const void *src, uint32_t size, size_t min) {
     memset(dst, 0, cap);
-    if (size < min) return false;
+    if (size < min || size % 4u) return false;
     memcpy(dst, src, size < cap ? size : cap);
     return true;
 }

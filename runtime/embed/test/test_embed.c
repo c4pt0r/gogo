@@ -840,6 +840,13 @@ TEST(embed_sized_structs) {
     c.reserved2 = 1;                           /* the word that keeps the struct free of tail padding */
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c = (gogo_config)GOGO_CONFIG_INIT;
+    c.size = (uint32_t)offsetof(gogo_config, actor_memory) + 2u;   /* past v0.2, inside a field */
+    CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
+    c.size = (uint32_t)offsetof(gogo_config, actor_memory);        /* a 0.2 struct and two fields */
+    vm = new_vm(&thost, &t, &c);
+    CHECK(vm != NULL);
+    gogo_free(vm);
+    c = (gogo_config)GOGO_CONFIG_INIT;
     c.size = 0;                                /* not from GOGO_CONFIG_INIT */
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c = (gogo_config)GOGO_CONFIG_INIT;

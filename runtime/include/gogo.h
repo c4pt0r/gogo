@@ -25,8 +25,8 @@
  * reserved word fills it where the fields would leave some): a field
  * appended later lands where an older host's struct ended, never in
  * bytes an older host sent uninitialized. A size below the struct's v0.2 size
- * (the first sized release), and a reserved word that is not 0, make
- * the call fail with GOGO_EINVAL; so does an output struct (gogo_stats,
+ * (the first sized release) or not a multiple of 4, and a reserved word
+ * that is not 0, make the call fail with GOGO_EINVAL; so does an output struct (gogo_stats,
  * gogo_image_info) whose size is below its v0.2 size.
  *
  * Stability. Within a major version (during 0.x, a minor) functions keep
