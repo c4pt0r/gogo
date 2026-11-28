@@ -660,7 +660,10 @@ driver nobody uses. It reads the requirement names each file carries
   `EXTRA_COMPONENT_DIRS`; without `-component` both are off again. A
   component's name is its directory's, so two components may not share
   one, and none may be called `main`, `driver` or like one of gogo's or
-  ESP-IDF's components; a path may not contain `;`. The
+  ESP-IDF's components (a list built into the tool, plus the components
+  of an ESP-IDF at `$IDF_PATH` or `~/esp/esp-idf`, so the check holds
+  without ESP-IDF exported); the name takes letters, digits, `_` and `-`
+  (`acme_dice`), and a path may not contain `;`, a space or `$`. The
   json's names go into `CONFIG_GOGO_BOARD_PORT_NAMES`, and the firmware
   says at boot each one it did not register; with `-build` the tool also
   checks the linker map and fails for a component that put no

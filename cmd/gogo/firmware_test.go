@@ -664,6 +664,12 @@ func TestFirmwareComponentPaths(t *testing.T) {
 			t.Errorf("a component named %s: %v", name, err)
 		}
 	}
+	for _, path := range []string{"odd/acme dice", "odd/we$ird", "sp ace/acme_y", "dol$lar/acme_z"} {
+		p := mk(path, "acme.a")
+		if _, _, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", p, img); err == nil {
+			t.Errorf("-component %q accepted", path)
+		}
+	}
 	semi := mk("semi;colon/acme_x", "acme.a")
 	if _, _, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", semi, img); err == nil || !strings.Contains(err.Error(), "';'") {
 		t.Errorf("a path with ';': %v", err)
@@ -674,6 +680,30 @@ func TestFirmwareComponentPaths(t *testing.T) {
 	}
 	if _, _, err := fwRun(t, "-board", "sticks3", "-o", d, "-component", a, img); err != nil {
 		t.Errorf("one component: %v", err)
+	}
+}
+
+// Outside the repository, with no ESP-IDF to look at, the names of
+// ESP-IDF's and gogo's components are still refused.
+func TestFirmwareComponentNameNoIDF(t *testing.T) {
+	d := t.TempDir()
+	t.Setenv("IDF_PATH", "")
+	t.Setenv("HOME", d)
+	t.Chdir(d)
+	for _, name := range []string{"freertos", "esp_wifi", "nvs_flash", "lwip", "newlib", "gogo_api", "fatfs", "joltwallet__littlefs", "main", "driver"} {
+		if err := fwComponentName(name); err == nil || !strings.Contains(err.Error(), "is gogo's or ESP-IDF's") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"acme dice", "we$ird", "-acme", "acme.dice", ""} {
+		if err := fwComponentName(name); err == nil || !strings.Contains(err.Error(), "bad component name") {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"acme_dice", "acme-led", "_x", "dice2"} {
+		if err := fwComponentName(name); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
