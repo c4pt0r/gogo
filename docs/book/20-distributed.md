@@ -310,7 +310,7 @@ delays a few by several hundred ms).
 | Limit | Value |
 |---|---|
 | frame (one message, encoded) | 4096 bytes |
-| node links per VM, *L* | 8 on a board, 512 on a host VM; set with the config key `node.max_links` or `gogovm --max-links` (at most 2048; about 1380 boards serve well, below) |
+| node links per VM, *L* | 8 on a board, 512 on a host VM; set with the config key `node.max_links` or `gogovm --max-links` (at most 2048 and the open ports, `vm.max_ports`; on a board also what fits a quarter of its memory; about 1380 boards serve well, below) |
 | the node agent's memory limit | 256 KB on a board; on a host VM the most of that, `vm.actor_memory` (1 MB) and 64 KB + 320 bytes × *L* |
 | ports per VM | 16 on a board, 1024 on a host VM; `vm.max_ports` or `gogovm --max-ports` (at most 2048) |
 | ports per link | 1 on a host VM (the node port takes the TCP connection over), 2 on a board (TCP and node port) |

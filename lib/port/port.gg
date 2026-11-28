@@ -35,8 +35,8 @@ import (
 // bits of the millisecond clock; each port documents its precision);
 // Dropped is how many chunks were dropped since the last one delivered (a
 // chunk over the owner's mailbox quota is dropped and counted; the owner
-// is not killed). A port that loses nothing (tcp, tls: the peer resends
-// instead) always says 0.
+// is not killed). A port that loses nothing (tcp, tls: the peer is held
+// back instead) always says 0.
 //
 //gogo:reserved 31
 type Chunk struct {

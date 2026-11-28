@@ -403,9 +403,9 @@ cannot fit is an error (exit 1).
 |---|---|---|---|---|
 | `--actor-memory SIZE` | `vm.actor_memory` | 1M (16K) | 1G (256K) | an actor's memory (heap, stack, mailbox) unless `SpawnOpt` sets it; at least 1K |
 | `--memory SIZE` | `vm.memory` | no limit (160K) | none (160K) | all actors together |
-| `--max-actors N` | `vm.max_actors` | 16384 (1024) | 65520 | live actors at once |
+| `--max-actors N` | `vm.max_actors` | 16384 (1024) | 61440 | live actors at once (the PIDs above are node links' remote ones) |
 | `--max-ports N` | `vm.max_ports` | 1024 (16) | 2048 | ports open at once; actors + ports at most 65536 |
-| `--max-links N` | `node.max_links` | 512 (8) | 2048 | node links of distributed actors (chapter 20) |
+| `--max-links N` | `node.max_links` | 512 (8) | 2048 | node links of distributed actors (chapter 20); at most the ports, and on a board what fits a quarter of its memory |
 | `--bytes-handles N[/M]` | `vm.handles` | 4096/256 (64/16) | 65535 (1024) | off-heap `Bytes`, in the VM and (M) per actor |
 | | `code.mem` | 16M (64K) | 4G - 1 | loaded module code (chapter 14) |
 

@@ -18,4 +18,10 @@
 #ifndef GOGO_NET_KEEPALIVE_PROBES
 #define GOGO_NET_KEEPALIVE_PROBES 3u
 #endif
+/* With keepalive on, the probes are spaced and at least one is sent: an
+ * interval of 0 would send them all at once and reset a live connection,
+ * 0 probes reset it at the first idle expiry (and the host's TCP_KEEPCNT
+ * refuses 0). C99: a negative array size fails the build otherwise. */
+typedef char gogo_net_keepalive_sane[!GOGO_NET_KEEPALIVE_IDLE_MS ||
+                                     (GOGO_NET_KEEPALIVE_INTVL_MS > 0u && GOGO_NET_KEEPALIVE_PROBES >= 1u) ? 1 : -1];
 #endif

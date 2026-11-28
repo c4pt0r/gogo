@@ -3,7 +3,20 @@
 #include "actor.h"
 #include "alloc.h"
 #include "port.h"
+#ifndef GOGO_EMBED
+#include "dist.h"
+#endif
 #include <string.h>
+
+/* The actor table's top. A VM that may open node links (gogovm, a board)
+ * keeps it below the remote PIDs (DIST_SLOT_BASE, 61440): a larger table
+ * would turn node links off. libgogo (GOGO_EMBED), which has none, may
+ * take every PID slot the ports leave. */
+#ifdef GOGO_EMBED
+#define ACTORS_TOP (PORT_SLOT_TOP - GOGO_MAX_PORTS)
+#else
+#define ACTORS_TOP DIST_SLOT_BASE
+#endif
 
 enum { F_SIZE = 1, F_ZERO = 2, F_WIDE = 4, F_PAIR = 8 };
 
@@ -19,7 +32,7 @@ typedef struct Row {
 static const Row rows[PARAM_COUNT] = {
     ROW("vm.actor_memory", actor_memory, F_SIZE, 1024u, GOGO_ACTOR_MAX_WORDS * 4u),
     ROW("vm.memory", memory, F_SIZE | F_ZERO | F_WIDE, 0, GOGO_ARENA_BYTES),
-    ROW("vm.max_actors", max_actors, 0, 1u, PORT_SLOT_TOP - GOGO_MAX_PORTS),
+    ROW("vm.max_actors", max_actors, 0, 1u, ACTORS_TOP),
     ROW("vm.max_ports", max_ports, 0, 1u, PORT_MAX_CEILING),
     ROW("node.max_links", max_links, 0, 0, PORT_MAX_CEILING),
     ROW("code.mem", code_mem, F_SIZE | F_ZERO, 0, 0xFFFFFFFFu),
@@ -106,7 +119,7 @@ uint32_t params_parse(const char *s, uint32_t n, bool size, params_num *out) {
 
 void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
     uint32_t def_per = p->bytes_per_actor, per = 0;
-    bool ports_given = false;
+    bool ports_given = false, links_given = false;
     char b[32];
     for (uint32_t r = 0; r < PARAM_COUNT; r++) {
         const Row *row = &rows[r];
@@ -120,9 +133,9 @@ void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
         uint32_t len = n < (int32_t)sizeof b ? (uint32_t)n : 0u;
         b[len] = 0;
         i = params_parse(b, len, fl & F_SIZE, &v);
-        if ((fl & F_PAIR) && i < len && b[i] == '/') {   /* N/M; "/M" (gogo_config: M alone) keeps N */
+        if ((fl & F_PAIR) && i < len && b[i] == '/') {   /* N/M; "/M" (gogo_config: M alone) and "0/M" keep N */
             j = params_parse(b + i + 1u, len - i - 1u, false, &m);
-            if (!i) v = *f;
+            if (!v) v = *f;
             i += 1u + j;
             if (!j || !m) j = 0;
         } else if (!i) {
@@ -138,6 +151,7 @@ void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
         if (fl & F_WIDE) p->memory = v;
         else *f = (uint32_t)v;
         if (r == PARAM_MAX_PORTS) ports_given = true;
+        if (r == PARAM_MAX_LINKS) links_given = true;
         if (m) per = (uint32_t)m;
     }
     /* Ports and actors share the 65536 PID slots: ports given past what
@@ -150,6 +164,26 @@ void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
             say(h, ctx, "vm.max_ports cut to ", t, ": actors + ports at most 65536");
         }
     }
+#ifndef GOGO_EMBED
+    /* A link takes a port, and its tables (allocated at the first link,
+     * DIST_TABLE_BYTES) must leave a board's arena three quarters free:
+     * links past either are cut, said when given (the default silently). */
+    uint32_t links = p->max_links ? p->max_links : GOGO_MAX_LINKS, top = p->max_ports;
+    if (GOGO_ARENA_BYTES) {
+        uint64_t mem = p->memory && p->memory < GOGO_ARENA_BYTES ? p->memory : GOGO_ARENA_BYTES;
+        uint64_t fit = mem / 4u > DIST_TABLE_FIXED ? (mem / 4u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK : 0u;
+        if (fit < top) top = fit ? (uint32_t)fit : 1u;
+    }
+    if (links > top) {
+        if (links_given) {
+            *put_num(b, links, false) = 0;
+            (void)clamp(h, ctx, "node.max_links", b, links, 0, top, false);
+        }
+        p->max_links = top;
+    }
+#else
+    (void)links_given;
+#endif
     if (per) {
         *put_num(b, per, false) = 0;
         p->bytes_per_actor = (uint32_t)clamp(h, ctx, "vm.handles per actor", b, per, 1u, p->bytes_handles, false);

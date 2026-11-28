@@ -130,6 +130,25 @@ func segsStr(s []sim.TCP) string {
 	return out
 }
 
+// windowUpdate waits up to limit ms (10 ms steps) for the VM to reopen
+// its closed window: an ACK of everything with a window. Anything else
+// fails. Returns the ms waited.
+func (c *tcpConn) windowUpdate(limit uint32) uint32 {
+	c.t.Helper()
+	for el := uint32(10); el <= limit; el += 10 {
+		s := c.segs(c.v.Advance(10))
+		if len(s) == 0 {
+			continue
+		}
+		if len(s) != 1 || s[0].Flags != sim.ACK || s[0].Ack != c.seq || s[0].Window == 0 || len(s[0].Payload) != 0 {
+			c.t.Fatalf("want a window update (ACK %d, window > 0), got %s", c.seq, segsStr(s))
+		}
+		return el
+	}
+	c.t.Fatalf("no window update in %d ms", limit)
+	return 0
+}
+
 // startTCP starts progs/<name> (it sets 10.0.0.2/24, gateway 10.0.0.1)
 // and answers its ARP request for the gateway.
 func startTCP(t *testing.T, name string) *sim.VM {

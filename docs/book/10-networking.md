@@ -575,14 +575,16 @@ answers, and repeats it every 10 s. If 3 probes in a row go unanswered
 reset) the connection is reset and its owner gets `Closed{Timeout}`, so
 a dead peer frees its slot about 2.5 minutes after it went silent; you
 do not need your own timer for that, only for an application-level
-timeout. Data the stack cannot deliver because your mailbox is full does
-not count as traffic: an owner that stops reading for 2.5 minutes loses
-the connection the same way (one that reads again in time keeps it). A
+timeout. An owner that stops reading does not lose the connection: when
+its mailbox has no room for another segment the stack closes the TCP
+window, the peer stops sending and only probes, and when the owner reads
+again the stack reopens the window at once and the data flows on, however
+long the pause was. A dead peer is still found by the keepalive meanwhile. A
 connection whose peer has already finished (you got `Closed{Normal}`)
 can still end this way, with a second `Closed`, if you keep it open
 after the peer vanished. With `--host-net` the operating system's TCP
-keepalive probes idle connections at the same timings, but a full
-mailbox there only stops the sender: the connection is kept.
+keepalive probes idle connections at the same timings, and a full
+mailbox there likewise only stops the sender.
 
 All connections end with `Closed{NoRoute}` when the interface loses its
 address, or when the `"netif"` owner (the DHCP actor) exits.

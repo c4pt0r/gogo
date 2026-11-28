@@ -4,6 +4,7 @@
 #include "params.h"
 #include "actor.h"
 #include "port.h"
+#include "dist.h"
 #include <string.h>
 
 /* A host whose config store is `keys` ("k=v\n" lines) and whose stream 2
@@ -108,39 +109,67 @@ TEST(params_ceilings) {
     p = resolve("vm.actor_memory=4G\nvm.max_actors=70000\nnode.max_links=5000\nvm.handles=70000/3\n", NULL);
     CHECK_EQ(p.actor_memory, GOGO_ACTOR_MAX_WORDS * 4u);
     CHECK(strstr(said, "gogo: vm.actor_memory 4G is over this VM's ") != NULL);
-    CHECK_EQ(p.max_actors, PORT_SLOT_TOP - GOGO_MAX_PORTS);
-    CHECK(strstr(said, "gogo: vm.max_actors 70000 is over this VM's 65520; using 65520\n") != NULL);
-    CHECK_EQ(p.max_links, PORT_MAX_CEILING);
+    /* Actors stop below the remote PIDs (61440), so node links work. */
+    CHECK_EQ(p.max_actors, DIST_SLOT_BASE);
+    CHECK(strstr(said, "gogo: vm.max_actors 70000 is over this VM's 61440; using 61440\n") != NULL);
+    CHECK_EQ(p.max_links, GOGO_MAX_PORTS);   /* a link takes a port */
+    CHECK(strstr(said, "gogo: node.max_links 2048 is over this VM's 16; using 16\n") != NULL);
     CHECK_EQ(p.bytes_handles, GOGO_BYTES_HANDLES_MAX);
     CHECK_EQ(p.bytes_per_actor, 3);
-    /* The actors take the PID slots the ports would: what is left. */
-    CHECK_EQ(p.max_ports, PORT_SLOT_TOP - p.max_actors);
+    CHECK_EQ(p.max_ports, GOGO_MAX_PORTS);
     p = resolve("vm.actor_memory=100\nvm.handles=8/9\n", NULL);
     CHECK_EQ(p.actor_memory, 1024);
     CHECK(strstr(said, "gogo: vm.actor_memory 100 is under 1K; using 1K\n") != NULL);
     CHECK_EQ(p.bytes_per_actor, 8);
-    /* Ports past 2048 are cut to it; past what the actors leave, cut
-     * further and said, the default silently. */
+    /* Ports past 2048 are cut to it. 61440 actors leave room for 2048
+     * ports (the cut to what the actors leave is libgogo's, which goes to
+     * 65520 actors: embed/params_test.go). */
     p = resolve("vm.max_ports=4000\n", NULL);
     CHECK_EQ(p.max_ports, PORT_MAX_CEILING);
     CHECK(strstr(said, "gogo: vm.max_ports 4000 is over this VM's 2048; using 2048\n") != NULL);
-    p = resolve("vm.max_actors=65000\nvm.max_ports=2048\n", NULL);
-    CHECK_EQ(p.max_ports, 536);
-    CHECK(strstr(said, "gogo: vm.max_ports cut to 536: actors + ports at most 65536\n") != NULL);
-    p = resolve("vm.max_actors=65520\n", NULL);
-    CHECK_EQ(p.max_ports, 16);
+    p = resolve("vm.max_actors=61440\nvm.max_ports=2048\nnode.max_links=8\n", NULL);
+    CHECK_EQ(p.max_actors, 61440);
+    CHECK_EQ(p.max_ports, 2048);
     CHECK_EQ(said_n, 0);
+    /* node.max_links: at most the ports, and on a board what fits a
+     * quarter of the arena (or of vm.memory); the default cut silently. */
+    p = resolve("vm.max_ports=4\nnode.max_links=8\n", NULL);
+    CHECK_EQ(p.max_links, 4);
+    CHECK(strstr(said, "gogo: node.max_links 8 is over this VM's 4; using 4\n") != NULL);
+    p = resolve("vm.max_ports=4\n", NULL);
+    CHECK_EQ(p.max_links, GOGO_MAX_LINKS > 4u ? 4u : d.max_links);
+    CHECK_EQ(said_n, 0);
+#if GOGO_ARENA_BYTES
+    {
+        uint32_t fit = (GOGO_ARENA_BYTES / 4u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK;
+        p = resolve("vm.max_ports=2048\nnode.max_links=2048\n", NULL);
+        CHECK_EQ(p.max_links, fit);
+        CHECK(DIST_TABLE_FIXED + p.max_links * DIST_TABLE_PER_LINK <= GOGO_ARENA_BYTES / 4u);
+        CHECK(strstr(said, "gogo: node.max_links 2048 is over this VM's ") != NULL);
+        p = resolve("vm.max_ports=2048\nnode.max_links=2048\nvm.memory=64K\n", NULL);
+        CHECK_EQ(p.max_links, (16384u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK);
+    }
+#else
+    p = resolve("vm.max_ports=2048\nnode.max_links=2048\n", NULL);
+    CHECK_EQ(p.max_links, 2048);
+    CHECK_EQ(said_n, 0);
+#endif
     /* The longest values as typed (31 bytes), echoed whole: as a key and
      * as a flag (run under ASan by the sanitizer builds). */
     p = resolve("vm.max_actors=0000000000000000000000000070000\n", NULL);
-    CHECK_EQ(p.max_actors, PORT_SLOT_TOP - GOGO_MAX_PORTS);
-    CHECK(strstr(said, "gogo: vm.max_actors 0000000000000000000000000070000 is over this VM's 65520; using 65520\n") != NULL);
+    CHECK_EQ(p.max_actors, DIST_SLOT_BASE);
+    CHECK(strstr(said, "gogo: vm.max_actors 0000000000000000000000000070000 is over this VM's 61440; using 61440\n") != NULL);
     flags[PARAM_MAX_ACTORS] = "0000000000000000000000000070000";
     p = resolve(NULL, NULL);
-    CHECK_EQ(p.max_actors, PORT_SLOT_TOP - GOGO_MAX_PORTS);
+    CHECK_EQ(p.max_actors, DIST_SLOT_BASE);
     p = resolve("vm.handles=0000000000000000000070000/00003\n", NULL);
     CHECK_EQ(p.bytes_handles, GOGO_BYTES_HANDLES_MAX);
     CHECK(strstr(said, "gogo: vm.handles 0000000000000000000070000/00003 is over this VM's ") != NULL);
+    /* N 0 with an M: the default N, as "/M" (it was dropped silently). */
+    p = resolve("vm.handles=0/5\n", NULL);
+    CHECK_EQ(p.bytes_handles, d.bytes_handles);
+    CHECK_EQ(p.bytes_per_actor, 5);
+    CHECK_EQ(said_n, 0);
     /* M alone (gogo_config.bytes_per_actor without bytes_handles): N kept. */
     flags[PARAM_HANDLES] = "/4";
     p = resolve("vm.handles=40\n", NULL);    /* the overlay beats the whole key */

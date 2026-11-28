@@ -184,7 +184,7 @@ func TestConfigSchema(t *testing.T) {
 		{"blink.ms", "250"}, {"my_app.x9", ""}, {"net.ip", "192.168.1.20"}, {"net.mask", "255.255.255.0"},
 		{"fs.flash.size", "64K"}, {"fs.flash.size", "1m"}, {"fs.flash.size", "4294967295"}, {"code.mem", "128K"},
 		{"code.mem", "2g"}, {"vm.actor_memory", "24K"}, {"vm.actor_memory", "1G"}, {"vm.memory", "2G"}, {"vm.memory", "0"},
-		{"vm.max_actors", "65520"}, {"vm.max_ports", "2048"}, {"node.max_links", "1"}, {"vm.handles", "4096"},
+		{"vm.max_actors", "61440"}, {"vm.max_ports", "2048"}, {"node.max_links", "1"}, {"vm.handles", "4096"},
 		{"vm.handles", "100/10"},
 		{"fs.flash.format", "yes"}, {"wifi.ssid", strings.Repeat("s", 32)}, {"wifi.password", "pass word"},
 		{"retries", "lots"}, // not a gogo key: any value
@@ -212,8 +212,8 @@ func TestConfigSchema(t *testing.T) {
 		{"vm.actor_memory", "512", "1K to 1G"},
 		{"vm.actor_memory", "2G", "1K to 1G"},
 		{"vm.actor_memory", "1T", "K, M or G"},
-		{"vm.max_actors", "0", "1 to 65520"},
-		{"vm.max_actors", "70000", "1 to 65520"},
+		{"vm.max_actors", "0", "1 to 61440"},
+		{"vm.max_actors", "61441", "1 to 61440"},
 		{"vm.max_ports", "4096", "1 to 2048"},
 		{"node.max_links", "x", "a decimal integer"},
 		{"vm.handles", "70000", "N or N/M"},
@@ -781,6 +781,7 @@ func TestBoardFit(t *testing.T) {
 		{"vm.max_actors", "20481", false}, {"vm.memory", "1K", false}, {"vm.memory", "32K", true},
 		{"vm.memory", "0", true}, {"vm.actor_memory", "256K", true}, {"vm.actor_memory", "1M", false},
 		{"vm.handles", "1024/64", true}, {"vm.handles", "4096", false},
+		{"node.max_links", "16", true}, {"node.max_links", "17", false},
 	} {
 		if err := boardFit(info, c.k, c.v); (err == nil) != c.ok {
 			t.Errorf("%s=%s: %v", c.k, c.v, err)

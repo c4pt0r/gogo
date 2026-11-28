@@ -198,94 +198,131 @@ func TestTCPKeepaliveDialDeadPeer(t *testing.T) {
 	finish(t, v, "dial true\nconnected 100\nclosed 9 "+itoa(last+kaIdle+kaProbes*kaIntvl)+"\n")
 }
 
-// flood sends 1000-byte segments until one is refused (the reader's
-// quota): it is left unacknowledged, c.seq still before it. Returns the
-// refused segment and the bytes acknowledged.
+// flood sends 1000-byte segments until the VM closes its window: in the
+// ACK of one it took (pending nil) or in answer to one it refused, which
+// is left unacknowledged, c.seq still before it (pending its payload).
+// Returns the pending payload and the bytes acknowledged.
 func flood(t *testing.T, v *sim.VM, c *tcpConn) ([]byte, int) {
 	t.Helper()
 	for got := 0; got < 100000; got += 1000 {
-		f := c.frame(sim.PSH|sim.ACK, make([]byte, 1000))
-		s := c.segs(v.Exchange(f))
-		if len(s) == 0 {
-			return f, got
+		p := make([]byte, 1000)
+		s := c.segs(v.Exchange(c.frame(sim.PSH|sim.ACK, p)))
+		if len(s) == 1 && s[0].Flags == sim.ACK && s[0].Ack == c.seq && s[0].Window == 0 {
+			return p, got
 		}
 		if len(s) != 1 || s[0].Flags != sim.ACK || s[0].Ack != c.seq+1000 {
 			t.Fatalf("want the ACK of %d, got %s", c.seq+1000, segsStr(s))
 		}
 		c.seq += 1000
+		if s[0].Window == 0 {
+			return nil, got + 1000
+		}
 	}
-	t.Fatal("never refused")
+	t.Fatal("window never closed")
 	return nil, 0
 }
 
-// The issue's variant: a peer resending into a full mailbox. Refused
-// data is not progress, so a reader that never drains loses the
-// connection to the keepalive (Closed{Timeout}) even though the peer
-// answers the probes; one that drains before the probes run out keeps
-// it, though the peer's next resend comes much later.
+// persist plays a live peer that honours c's closed window until the
+// VM's clock reaches until (100 ms steps): a zero-window probe (an ACK
+// one below c.seq, as Linux sends) every 60 s, answered with window 0,
+// and an answer to each keepalive probe. Returns the time of the window
+// update that ends it (0 if none came).
+func persist(t *testing.T, v *sim.VM, c *tcpConn, until uint64) uint64 {
+	t.Helper()
+	for last := v.Now(); v.Now() < until; {
+		for _, x := range c.segs(v.Advance(100)) {
+			switch {
+			case x.Flags == sim.ACK && x.Window != 0 && x.Ack == c.seq && len(x.Payload) == 0:
+				return v.Now()
+			case x.Flags == sim.ACK && x.Seq == c.ack-1 && x.Ack == c.seq && x.Window == 0 && len(x.Payload) == 0:
+				none(t)(v.Exchange(c.frame(sim.ACK, nil))) // a keepalive probe, answered
+			default:
+				t.Fatalf("at %d: %s", v.Now(), segStr(x))
+			}
+		}
+		if v.Now()-last >= 60000 {
+			last = v.Now()
+			f := sim.TCPFrame(c.peer, vmHost, sim.TCP{SrcPort: c.pport, DstPort: c.vport, Seq: c.seq - 1, Ack: c.ack,
+				Flags: sim.ACK, Window: c.wnd})
+			s := c.segs(v.Exchange(f))
+			if len(s) != 1 || s[0].Flags != sim.ACK || s[0].Ack != c.seq || s[0].Window != 0 {
+				t.Fatalf("want the zero-window probe answered with window 0, got %s", segsStr(s))
+			}
+		}
+	}
+	return 0
+}
+
+// Readers that stop reading while the peer sends (the mailbox full). The
+// stack closes its window instead of dropping the peer's segments: a peer
+// that honours the window keeps the connection however long the reader
+// sleeps (here 400 s), and the window update when the reader drains
+// restarts the transfer at once. A peer that vanishes while the window
+// is closed is found by the keepalive: probes, then a reset.
 func TestTCPKeepaliveStalledReader(t *testing.T) {
 	v := startTCP(t, "tcp_keepalive_stall")
 	c := newConn(t, v, 80, 0)
 	c.accept(c.segs(v.Advance(100)))
 	c.expect(c.send(sim.SYN|sim.ACK, nil), sim.ACK, "")
-	refused, got1 := flood(t, v, c)
-	for el := uint32(0); ; {
-		frames, err := v.Advance(5000)
-		el += 5000
-		s := c.segs(frames, err)
-		if el == kaIdle+kaProbes*kaIntvl {
-			c.expect(s, sim.RST|sim.ACK, "")
-			break
-		}
-		if el >= kaIdle && (el-kaIdle)%kaIntvl == 0 {
-			c.probe(s)
-			none(t)(v.Exchange(c.frame(sim.ACK, nil))) // answered, but nothing is taken
-		} else if len(s) != 0 {
-			t.Fatalf("at %d ms: %s", el, segsStr(s))
-		}
-		none(t)(v.Exchange(refused)) // the resend: refused again
+	pending, got1 := flood(t, v, c)
+	at := persist(t, v, c, 401000)
+	if at <= 400100 || at > 400100+800 {
+		t.Fatalf("window update at %d, want within 800 ms of the reader's waking at 400100", at)
 	}
-	// The first reader wakes at 400 s, prints, and the second dials.
+	if pending != nil {
+		c.expect(c.send(sim.PSH|sim.ACK, pending), sim.ACK, "")
+		got1 += 1000
+	}
+	frames, err := v.Exchange(c.frame(sim.FIN|sim.ACK, nil))
+	c.seq++
+	s := c.segs(frames, err)
+	if len(s) < 2 {
+		t.Fatalf("want ACK + RST, got %s", segsStr(s))
+	}
+	c.expect(s[:1], sim.ACK, "")
+	c.expect(s[1:2], sim.RST|sim.ACK, "") // the reader closes without Shutdown
+	closed1 := v.Now()
+	// The second reader dials (its SYN may come with the RST); its peer
+	// vanishes once the window closes.
 	c2 := newConn(t, v, 81, 0)
-	for i := 0; ; i++ {
-		if s := c2.segs(v.Advance(5000)); len(s) != 0 {
-			c2.accept(s)
-			break
-		}
+	for i := 0; len(s) < 3; i++ {
+		s = append(s, c2.segs(v.Advance(100))...)
 		if i > 100 {
 			t.Fatal("no second dial")
 		}
 	}
+	c2.accept(s[2:])
 	c2.expect(c2.send(sim.SYN|sim.ACK, nil), sim.ACK, "")
 	conn2 := v.Now()
-	refused, got2 := flood(t, v, c2)
-	quiet(t, v, 5000)
-	none(t)(v.Exchange(refused))
-	quiet(t, v, kaIdle-5000-1)
+	_, got2 := flood(t, v, c2)
+	shut := v.Now()
+	// The idle time counts from the last segment: the first probe at
+	// 120 s. The reader wakes at 125 s and drains: the window update goes
+	// out (unanswered) between the probes, which go on to the reset.
+	quiet(t, v, uint32(shut+kaIdle-v.Now()-1))
+	frames, err = v.Advance(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.probe(c2.segs(frames, nil))
+	quiet(t, v, uint32(conn2+125000-v.Now()))
+	c2.windowUpdate(800)
+	quiet(t, v, uint32(shut+kaIdle+kaIntvl-v.Now()-1))
 	c2.probe(c2.segs(v.Advance(1)))
-	none(t)(v.Exchange(c2.frame(sim.ACK, nil)))
-	// The reader wakes at 125 s and drains; at the next probe's time the
-	// stack sees it has room and starts a new idle period instead.
-	quiet(t, v, 200000-kaIdle) // the peer's backed-off resend, at 200 s
-	s := c2.send(sim.PSH|sim.ACK, refused[len(refused)-1000:])
-	c2.expect(s, sim.ACK, "")
-	got2 += 1000
-	frames, err := v.Exchange(c2.frame(sim.FIN|sim.ACK, nil))
-	c2.seq++
+	for i := 2; i < kaProbes; i++ {
+		quiet(t, v, kaIntvl-1)
+		c2.probe(c2.segs(v.Advance(1)))
+	}
+	quiet(t, v, kaIntvl-1)
+	frames, err = v.Advance(1)
 	if err == io.EOF {
 		err = nil
 	}
-	s = c2.segs(frames, err)
-	if len(s) != 2 {
-		t.Fatalf("want ACK + RST, got %s", segsStr(s))
-	}
-	c2.expect(s[:1], sim.ACK, "")
-	c2.expect(s[1:], sim.RST|sim.ACK, "")
+	c2.expect(c2.segs(frames, err), sim.RST|sim.ACK, "")
 	end := v.Now()
 	if _, err := v.Sync(); err != io.EOF {
 		t.Fatalf("sync: %v, want EOF", err)
 	}
-	// (The reset came 150 s after the flood; the reader sees it when it wakes.)
-	finish(t, v, "dial 80 true\nconnected 100\nawake 400100\ngot "+itoa(uint64(got1))+" closed 9 400100\ndial 81 true\nconnected "+itoa(conn2)+"\nawake "+itoa(conn2+125000)+
-		"\ngot "+itoa(uint64(got2))+" closed 0 "+itoa(end)+"\ndone\n")
+	finish(t, v, "dial 80 true\nconnected 100\nawake 400100\ngot "+itoa(uint64(got1))+" closed 0 "+itoa(closed1)+
+		"\ndial 81 true\nconnected "+itoa(conn2)+"\nawake "+itoa(conn2+125000)+"\ngot "+itoa(uint64(got2))+" closed 9 "+itoa(end)+"\ndone\n")
 }

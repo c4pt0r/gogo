@@ -171,7 +171,7 @@ from its options:
 | `size` | the struct's size, set by `GOGO_CONFIG_INIT` (section 18.4 explains why) |
 | `flags` | `GOGO_CONFIG_CODE_LOAD` lets `code.Load` load modules (section 18.10) |
 | `mem_limit` | bytes the whole VM may allocate, on top of each actor's own limit; 0 = no cap (the parameter `vm.memory`) |
-| `max_actors` | live actors at once; 0 = the build's default (16384), at most 65520 (`vm.max_actors`) |
+| `max_actors` | live actors at once; 0 = the build's default (16384), at most 65520 (`vm.max_actors`; gogovm and boards stop at 61440, below the remote PIDs of node links, which an embedded VM does not have) |
 | `grant` | the requirement names the VM may serve, a `NULL`-terminated list; `NULL` = all it has (section 18.9) |
 | `fs_root` | a host directory served as `/flash`, or `NULL` for no storage (section 18.8) |
 | `fs_quota` | bytes the files under `fs_root` may hold; 0 = no quota |

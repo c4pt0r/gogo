@@ -24,16 +24,24 @@
  *                                     GOGO_ARENA_BYTES, still bounds it, and is its
  *                                     ceiling)
  *   max_actors       vm.max_actors    live actors at once (the actor table):
- *                                     1 .. 65520
+ *                                     1 .. 61440 (DIST_SLOT_BASE: node links
+ *                                     need the remote PIDs above it); 1 ..
+ *                                     65520 in libgogo (GOGO_EMBED, no links)
  *   max_ports        vm.max_ports     ports open at once: 1 .. PORT_MAX_CEILING, and
  *                                     max_actors + max_ports at most PORT_SLOT_TOP
  *                                     (else cut to what the actors leave, said
  *                                     when the ports were given)
  *   max_links        node.max_links   node links of distributed actors (0: the node
  *                                     port's default, DIST_LINKS): at most
- *                                     PORT_MAX_CEILING
+ *                                     PORT_MAX_CEILING and max_ports (a link
+ *                                     takes a port), and with an arena (a
+ *                                     board) what leaves it three quarters
+ *                                     free (dist.h DIST_TABLE_*): cut, said
+ *                                     when given
  *   code_mem         code.mem         bytes of loaded module code (the boot image
- *                                     aside); at most 4 GB - 1
+ *                                     aside); at most 4 GB - 1 (4 GB - 2 in
+ *                                     the board configuration, whose 32-bit
+ *                                     parse saturates at 4 GB - 1)
  *   bytes_handles    vm.handles       off-heap Bytes handles VM-wide, 1 ..
  *   bytes_per_actor                   GOGO_BYTES_HANDLES_MAX, and per actor, 1 ..
  *                                     bytes_handles: the key is "N" or "N/M" (M

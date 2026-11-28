@@ -78,7 +78,7 @@ typedef struct TcpPcb {
     uint8_t retries;        /* retransmissions of what is in flight; with nothing
                              * in flight, keepalive probes sent */
     uint8_t listener;       /* SYN_RCVD: index of its listener */
-    uint8_t stall;          /* the peer's data (or FIN) refused: STALL_* (tcp.c) */
+    uint8_t stall;          /* our window closed, or the peer's data refused with room: STALL_* (tcp.c) */
 } TcpPcb;
 
 /* An upper layer over one TCP connection (runtime/net/tls/tls.c): a pcb with TF_UPPER
@@ -92,7 +92,8 @@ typedef struct TcpPcb {
  * drain): they must not free or end the connection themselves (only drain
  * may call tcp_abort).
  *   rx:        in-order bytes; true = taken (ACKed), false = refused (not
- *              ACKed: the peer resends);
+ *              ACKed: answered with window 0 if the port's owner has no
+ *              room, else the peer resends);
  *   fin:       the peer's FIN after all rx; true = taken, false = refused;
  *   connected: the TCP handshake completed (TF_UNTIL stays set: TimeoutMs
  *              bounds the layer's handshake too, until tcp_until_clear);
@@ -170,10 +171,10 @@ struct NetState {
     uint32_t isn;           /* ISN counter */
     uint16_t tcp_eph;       /* next ephemeral TCP port */
     uint8_t accepting;      /* 1 + index of the connection being accepted, or 0 */
-    uint8_t tcp_held;       /* some tcp port holds events, or a refused receive is
+    uint8_t tcp_held;       /* some tcp port holds events, or a closed window is
                              * watched (tcp.c HELD_*): retry at held_at */
     uint8_t sub_owed;       /* bit i: subs[i] is owed the current Up/Down (allocation failed) */
-    uint8_t pad_sub;
+    uint8_t watch_shift;    /* the closed-window watch's backoff (tcp.c) */
     uint32_t held_at;
     uint32_t sub_retry_at;  /* when sub_owed is retried */
     const TcpUpper *upper;  /* the upper layer (TF_UPPER pcbs), or NULL */

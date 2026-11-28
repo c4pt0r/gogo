@@ -823,7 +823,11 @@ text grid while it is open.
   The stack allocates no buffers of its own.
 - **TCP.** Windows of one segment each way; only in-order segments are
   accepted. A segment is ACKed only after its payload was delivered into
-  the owner's mailbox; a full mailbox means no ACK and the peer resends.
+  the owner's mailbox. The window offered is one segment, 0 while the
+  owner has no room for another: the ACK of a delivery that leaves none
+  says 0, and a segment refused for want of room is answered with window
+  0 (not acknowledged), so the peer holds its data and probes the closed
+  window (persist) instead of retransmitting into a full mailbox.
   A `Chunk` (Seq counted per connection, `Dropped` always 0) leaves room
   for control events (two `Done`, two `Closed`), so a slow reader cannot
   be choked by them; one that still does not fit is held in the port
@@ -831,8 +835,10 @@ text grid while it is open.
   in the `StreamOut`) and retried every 50 ms, in order, and no data goes
   out while `Connected` is held. RTO 1 s, doubling to 8 s, 6
   retransmissions; a closed window gets 1-byte probes on the same timer,
-  and an answered one is not counted (persist, RFC 1122 4.2.2.17: every
-  8 s for as long as the peer answers); TIME_WAIT 2 s. Keepalive (RFC 1122 4.2.3.6): a
+  and data in flight answered with a zero window (a probe, or a segment
+  the peer's window shrank under, 4.2.2.16) is not counted (persist, RFC
+  1122 4.2.2.17: every 8 s for as long as the peer answers); a window
+  that opens has it resent at once; TIME_WAIT 2 s. Keepalive (RFC 1122 4.2.3.6): a
   connection in ESTABLISHED, CLOSE_WAIT or FIN_WAIT_2 (never an orphan,
   which has its own limits) with nothing in flight that has heard nothing acceptable from the peer for
   120 s sends a probe (an ACK at `snd_nxt - 1`, which a live peer
@@ -840,19 +846,21 @@ text grid while it is open.
   owner (or the upper layer, which then posts its own terminal `Closed`
   or lets TCP post one) gets `Closed{Timeout}`, as when retransmissions
   run out (`GOGO_NET_KEEPALIVE_IDLE_MS`, `_INTVL_MS`, `_PROBES`; idle 0
-  turns it off). The keepalive shares the connection's one timer: sending
-  data hands it to retransmission, the last ACK hands it back. Data (or a
-  FIN) that is refused, for any reason (the owner's quota, an upper
-  layer's full buffer, memory), is not progress: the first refusal starts
-  an idle period of its own, and while it is refused nothing from the
-  peer counts as an answer, so a mailbox that never drains loses its
-  connection 150 s after the first refusal. Meanwhile the owner is
-  checked for room every 50 ms (with the held events' retry); once it
-  has drained, the connection gets one fresh idle period (the peer's next
-  resend is taken, however far its backoff has gone), and another only
-  after a delivery. A refusal that room does not cure, or a peer that
-  dies during the stall, therefore ends the connection within 300 s of
-  the first refusal. The `Out`s live in the port's
+  turns it off; with it on, an interval of 0 or 0 probes fails the
+  build). The keepalive shares the connection's one timer: sending
+  data hands it to retransmission, the last ACK hands it back. A closed
+  window (the owner has no room) is ordinary flow control: the peer's
+  probes are answered (window 0), and its refused data and its answers
+  to the keepalive's probes restart the idle time, so a live peer
+  keeps the connection however long the owner does not read, as with
+  `--host-net`. Meanwhile the owner is checked for room (with the held
+  events' retry: after 50 ms, backing off to 800 ms, and at every segment
+  from the peer); once it has drained, a window update goes out at once.
+  Data (or a FIN) refused although the owner had room (memory, an upper
+  layer's full buffer) is not answered and is not progress: the first
+  such refusal starts an idle period of its own in which nothing from the
+  peer counts as an answer, so a refusal that room does not cure ends the
+  connection 150 s after it, unless a delivery comes first. The `Out`s live in the port's
   `StreamOut` (`runtime/stream`): one in flight and one queued, a third
   answered with `Done{-1}` and the connection carries on; one `Done` per
   `Out` once the peer acknowledged all of it; the `Out`s still in flight
@@ -868,7 +876,7 @@ text grid while it is open.
 - **Memory** (measured on the ESP32-S3): the stack's fixed state is
   3640 B (budget 4096 B, checked at compile time); a TCB is 56 B, a UDP
   control block 12 B, a `Port` 44 B (32-bit); the net code is about
-  12.3 KB (`make netsize`). The Wi-Fi driver takes about 30 KB of heap and
+  12.5 KB (`make netsize`). The Wi-Fi driver takes about 30 KB of heap and
   31.5 KB of static RAM; lwIP and esp_netif are not linked.
 - **`gogo/dhcp`**: `dhcp.Start(dhcp.Config{TimeoutMs}) error` starts the DHCP
   client actor, which owns `netif` (renewal at T1, rebinding at T2, the
@@ -1829,9 +1837,11 @@ Rules that go with it:
   hard ceiling: an actor's default memory (`vm.actor_memory`: 16 KB on a
   board, at most 256 KB; 1 MB on the host, at most 1 GB), all actors
   together (`vm.memory`: a board's 160 KB arena; none on the host), live
-  actors (`vm.max_actors`: 1024 / 16384, at most 65520), ports
-  (`vm.max_ports`: 16 / 1024, at most 2048), node links
-  (`node.max_links`: 8 / 512), module code (`code.mem`: 64 KB / 16 MB) and
+  actors (`vm.max_actors`: 1024 / 16384, at most 61440, below the remote
+  PIDs, so a node can always open; 65520 in libgogo, which has no node
+  port), ports (`vm.max_ports`: 16 / 1024, at most 2048), node links
+  (`node.max_links`: 8 / 512, at most the ports, and on a board what fits
+  a quarter of the arena: `DIST_TABLE_BYTES`, cut with a line), module code (`code.mem`: 64 KB / 16 MB) and
   off-heap `Bytes` handles (`vm.handles`: 64/16 / 4096/256, at most 1024 /
   65535). One helper outside the VM core (`runtime/board/params.c`,
   linked by gogovm, the board firmware and libgogo) resolves them before
@@ -2951,8 +2961,10 @@ exit costs nothing, one GONE per node that still uses the PID), or when
 the full table needs a slot (the least recently used entry that no link
 or monitor names; doors too, made again on demand). A local PID that comes
 back is the local term again. `println` shows `<pid N@node>`. A VM that
-opens a node link keeps its actor table below 0xF000 (the open fails
-otherwise; the embed API's `max_actors` bound is unchanged).
+opens a node link keeps its actor table below 0xF000: `vm.max_actors`
+stops at 61440 on gogovm and boards (the open would fail otherwise; the
+embed API's `max_actors` bound, 65520, is unchanged: libgogo has no node
+port).
 
 **The core's part** (`VmDist`, `runtime/vm/actor.h`; NULL until the first
 node link opens, and in builds without `runtime/dist`): a PID that names

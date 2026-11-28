@@ -417,7 +417,7 @@ taken.
 | memory for all actors | 160 KB (`vm.memory`, at most that) | the computer's (`vm.memory`, `gogovm --memory`) |
 | default memory limit per actor | 16 KB (`vm.actor_memory`) | 1 MB (`vm.actor_memory`, `gogovm --actor-memory`) |
 | largest memory limit per actor | 256 KB | 1 GB |
-| actors at once | 1024 (`vm.max_actors`) | 16384 (`vm.max_actors`, `gogovm --max-actors`; at most 65520) |
+| actors at once | 1024 (`vm.max_actors`) | 16384 (`vm.max_actors`, `gogovm --max-actors`; at most 61440, 65520 in libgogo) |
 | idle actor | about 150 bytes | about 150 bytes (152 on a 64-bit computer) |
 | reductions per time slice | 1000 | 1000 |
 | open ports | 16 (`vm.max_ports`, up to 2048) | 1024 (`vm.max_ports` or `gogovm --max-ports`, up to 2048) |

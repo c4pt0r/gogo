@@ -1,0 +1,61 @@
+// The sending end of two gogo stacks linked to each other (10.0.0.1):
+// listens on 80, resumes the connection it accepts and sends 20000 bytes
+// (byte i is i % 251) in 1000-byte Outs, at most two in flight, then
+// shuts down and prints how many were acknowledged and its Closed.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/net"
+	"gogo/port"
+)
+
+const total = 20000
+
+func out(c actor.PID, from int) {
+	b := bytes.NewBuffer(1000)
+	for i := 0; i < 1000; i++ {
+		b.WriteByte(byte((from + i) % 251))
+	}
+	actor.Send(c, port.Out{Data: b.Freeze()})
+}
+
+func main() {
+	n, _ := port.Open("netif", net.IfConfig{})
+	actor.Send(n, net.SetAddr{IP: 10<<24 | 1, Mask: -256, Gateway: 10<<24 | 2})
+	l, err := port.Open("tcp_listen", net.Listen{Port: 80})
+	println("listen", err == nil)
+	var c actor.PID
+	switch m := actor.Receive().(type) {
+	case net.Accepted:
+		c = m.Conn
+	}
+	port.Close(l)
+	actor.Send(c, net.Resume{})
+	queued, acked := 0, 0
+	for queued < 2000 {
+		out(c, queued)
+		queued += 1000
+	}
+	for {
+		switch m := actor.Receive().(type) {
+		case port.Done:
+			if m.Seq < 0 {
+				println("not sent")
+				continue
+			}
+			acked += 1000
+			if queued < total {
+				out(c, queued)
+				queued += 1000
+			} else if acked == total {
+				actor.Send(c, net.Shutdown{})
+			}
+		case port.Closed:
+			println("sent", acked, "closed", m.Reason, actor.Now())
+			port.Close(c)
+			return
+		}
+	}
+}
