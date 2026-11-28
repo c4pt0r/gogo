@@ -441,6 +441,7 @@ static int chr_access(uint16_t ch, uint16_t attr, struct ble_gatt_access_ctxt *c
         return os_mbuf_append(ctxt->om, resp[i], resp_len[i]) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+    if (i == 0 && refused >= PROV_MAX_REFUSED) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;   /* no more guesses */
     uint16_t n = OS_MBUF_PKTLEN(ctxt->om), got = 0;
     if (n == 0) return 0;
     if (n > IN_MAX) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -458,8 +459,13 @@ static int chr_access(uint16_t ch, uint16_t attr, struct ble_gatt_access_ctxt *c
     if (e != ESP_OK || outlen < 0 || outlen > 0xFFFF) {
         free(out);
         if (i == 0) {
-            refused++;
+            /* counted here, where the guess is taken, and the session
+             * started over: the next guess needs a new key exchange */
+            int r = ++refused;
+            (void)protocomm_close_session(pc, ch);
+            (void)protocomm_open_session(pc, ch);
             platform_esp_say("gogo: Wi-Fi setup: session refused (wrong PIN?)");
+            if (r >= PROV_MAX_REFUSED) (void)ble_gap_terminate(ch, BLE_ERR_REM_USER_CONN_TERM);
         }
         return BLE_ATT_ERR_INVALID_PDU;
     }
