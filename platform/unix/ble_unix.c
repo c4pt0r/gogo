@@ -8,6 +8,9 @@
  *                                end
  *   phone -> gogovm:  connect PEER MTU   the connection (Connected); first
  *                     mtu N              the ATT MTU changed (MTUChanged)
+ *                                        (an MTU is clamped to 23..517, as
+ *                                        a board's stack allows; a line
+ *                                        with no number is ignored)
  *                     read K             answered: value K HEX | error K CODE
  *                     write K HEX        answered: ok K | error K CODE (Written)
  *                     writenr K HEX      no answer (Written)
@@ -72,7 +75,8 @@ static struct {
     ino_t ino;
 } u = { .lfd = -1, .cfd = -1, .stop = { -1, -1 } };
 
-#define WRITE_WAIT_MS 2000   /* a phone that does not read: hung up after this */
+#define WRITE_WAIT_MS 2000
+#define BLE_MTU_SIM_MAX 517  /* the largest ATT MTU (a 512-byte value and its header) */   /* a phone that does not read: hung up after this */
 
 static void hal_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&mu); }
 static void hal_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&mu); }
@@ -188,6 +192,17 @@ static bool reply(int fd, const char *what, unsigned k, int code) {
     return send_line(fd, line, (size_t)n);
 }
 
+/* An MTU from the phone, clamped to what a board's stack allows; false
+ * if s is not a number. */
+static bool get_mtu(const char *s, uint32_t *mtu) {
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (end == s || *end || errno == ERANGE) return false;
+    *mtu = v < BLE_MTU_MIN ? BLE_MTU_MIN : v > BLE_MTU_SIM_MAX ? BLE_MTU_SIM_MAX : (uint32_t)v;
+    return true;
+}
+
 /* One line from the phone; false: drop the connection (reason in *why;
  * 0x08 when an answer could not be written: the phone does not read). */
 static bool handle(int fd, char *line, uint32_t *why) {
@@ -200,8 +215,9 @@ static bool handle(int fd, char *line, uint32_t *why) {
     pthread_mutex_lock(&mu);
     bool conn = u.connected;
     pthread_mutex_unlock(&mu);
+    uint32_t mtu;
     if (!strcmp(argv[0], "connect") && argc == 3 && !conn) {
-        unsigned mtu = (unsigned)strtoul(argv[2], NULL, 10);
+        if (!get_mtu(argv[2], &mtu)) return true;
         pthread_mutex_lock(&mu);
         u.connected = true;
         pthread_mutex_unlock(&mu);
@@ -214,7 +230,7 @@ static bool handle(int fd, char *line, uint32_t *why) {
         return false;
     }
     if (!strcmp(argv[0], "mtu") && argc == 2) {
-        post(BLE_EV_MTU, (uint32_t)strtoul(argv[1], NULL, 10), NULL, 0);
+        if (get_mtu(argv[1], &mtu)) post(BLE_EV_MTU, mtu, NULL, 0);
         return true;
     }
     if (argc < 2) return true;

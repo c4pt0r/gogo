@@ -324,6 +324,32 @@ func TestEcho(t *testing.T) {
 	}
 }
 
+// The test phone's MTU reaches the program as a board's stack would give
+// it: clamped to 23..517; a line without a number is ignored.
+func TestMTURange(t *testing.T) {
+	v := start(t, build(t, echo))
+	if s := v.stdout.wait(t); s != "open" {
+		t.Fatalf("got %q", s)
+	}
+	p := v.dial()
+	p.gatt()
+	p.send("connect aa:bb x") // ignored: not connected
+	p.send("connect aa:bb 0")
+	if s := v.stdout.wait(t); s != "connected 23" {
+		t.Fatalf("got %q", s)
+	}
+	for _, m := range []string{"16777216", "-1", "185", "mtu", "99999999999999999999999"} {
+		p.send("mtu " + m)
+	}
+	for _, want := range []string{"mtu 517", "mtu 23", "mtu 185"} {
+		if s := v.stdout.wait(t); s != want {
+			t.Fatalf("got %q, want %q", s, want)
+		}
+	}
+	p.send("read 0") // after the ignored lines, in order
+	p.expect("value 0 " + hexs("0"))
+}
+
 // One phone at a time: a second is told busy; after the first leaves
 // (the link drops), the port advertises again and a new phone connects.
 func TestOnePhoneAtATime(t *testing.T) {
