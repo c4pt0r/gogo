@@ -403,7 +403,14 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
             }
         }
         taskEXIT_CRITICAL(&ss_mux);
-        if (again && join() != ESP_OK) again = false;
+        if (again && join() != ESP_OK) {   /* as a failed first attempt: the phone may send others */
+            taskENTER_CRITICAL(&ss_mux);
+            ss.applying = false;
+            ss.sta = PROV_STA_FAILED;
+            ss.fail = PROV_FAIL_NOT_FOUND;
+            taskEXIT_CRITICAL(&ss_mux);
+            platform_esp_say("gogo: Wi-Fi setup: could not try again; send it again");
+        }
         if (failed)
             platform_esp_say("gogo: Wi-Fi setup: %s (reason %u); send it again",
                              d->reason == WIFI_REASON_NO_AP_FOUND ? "network not found" : "could not join",
