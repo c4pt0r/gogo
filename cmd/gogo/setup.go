@@ -480,7 +480,9 @@ func (s *setup) identify() error {
 	} else {
 		// Blank flash (all 0xFF) is a new board; anything else is a layout
 		// setup cannot read, so where its settings are is unknown.
-		s.foreignTable = len(b) > 0 && len(bytes.Trim(b, "\xff")) > 0
+		// (Not bytes.Trim(b, "\xff"): its cutset is UTF-8, so it would
+		// also strip every byte that is not valid UTF-8.)
+		s.foreignTable = len(b) > 0 && bytes.Count(b, []byte{0xff}) != len(b)
 		fmt.Fprintf(s.env.out, "  the board has no readable partition table (%v); NVS at %#x..%#x stays protected\n", err, defaultNVS[0].offset, defaultNVS[0].end())
 	}
 	s.nvs = protectedRanges(s.boardNVS)

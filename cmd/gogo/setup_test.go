@@ -827,10 +827,17 @@ func TestSetupBlankBoard(t *testing.T) {
 }
 
 func TestSetupForeignPartitionData(t *testing.T) {
-	// The sector at 0x8000 holds something that is not a partition table.
+	// The sector at 0x8000 holds something that is not a partition table
+	// (text, or bytes that are not UTF-8, as encrypted flash reads).
+	for _, head := range []string{"not a partition table", "\x80\xe9\xa0"} {
+		testSetupForeignPartitionData(t, head)
+	}
+}
+
+func testSetupForeignPartitionData(t *testing.T, head string) {
 	f := newSetupBench(t, chipStickS3, "")
 	junk := bytes.Repeat([]byte{0xFF}, partTableBytes)
-	copy(junk, "not a partition table")
+	copy(junk, head)
 	os.WriteFile(os.Getenv("FAKE_ESPTOOL_PT"), junk, 0o644)
 	f.writeRelease()
 	err := f.run("-yes", "-skip-wifi", "-release-url", f.release)
