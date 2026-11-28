@@ -509,10 +509,13 @@ The rules:
 - **A post can fail.** `GOGO_EFULL` with 256 posts queued, or with the
   board's budget of queued bytes used up (the key `ports.post_bytes`:
   16 KB on a board, whose internal RAM Wi-Fi and TLS need too, 1 MB in
-  `gogovm`; a post's data plus a few dozen bytes count): try again
-  later. `GOGO_ECLOSED` once the VM has finished. A post larger than the
-  budget never fits: send big data in pieces. Free the poster
-  (`gogo_poster_free`) when the thread is done with it.
+  `gogovm`, at least 1 KB; a post's data plus a few dozen bytes count):
+  wait and try again, as the VM frees room when it takes the posts.
+  `GOGO_E2BIG` for a post larger than the whole budget, which never
+  fits, so do not retry it: send big data in pieces. `GOGO_ECLOSED` once
+  the VM has finished. So a thread retries on `GOGO_EFULL` alone, as
+  `ticker.c` does. Free the poster (`gogo_poster_free`) when the thread
+  is done with it.
 - **Never block in `close` on a thread that may be posting.** `close`
   runs on the VM's thread, the only one that drains posts: a driver
   thread waiting for room (`GOGO_EFULL`) waits for that very thread, so

@@ -38,9 +38,13 @@ extern const gogo_board_port *const __stop_gogo_board_port[];
 #endif
 #define POST_BYTES_KEY "ports.post_bytes"
 #define POST_BYTES_MAX (64u << 20)
+/* The least: a post's node alone is a few dozen bytes, so a budget much
+ * smaller would refuse (GOGO_E2BIG) every post of every driver. */
+#define POST_BYTES_MIN 1024u
 
 /* ports.post_bytes from h's store: a size (K, M), 0 or unset the
- * default; a bad or too large value is said and the default kept. */
+ * default; a bad or too large value is said and the default kept; one
+ * under 1K is said and raised to 1K. */
 static size_t post_bytes(const gogo_host *h) {
     char v[24];
     int32_t n = h->config_get ? h->config_get(NULL, (const uint8_t *)POST_BYTES_KEY, sizeof POST_BYTES_KEY - 1u,
@@ -51,6 +55,11 @@ static size_t post_bytes(const gogo_host *h) {
         static const char m[] = "gogo: bad " POST_BYTES_KEY " (a size up to 64M); using the default\n";
         if (h->write) h->write(NULL, 2, m, sizeof m - 1u);
         return GOGO_BOARD_POST_BYTES;
+    }
+    if (x && x < POST_BYTES_MIN) {
+        static const char m[] = "gogo: " POST_BYTES_KEY " is under 1K; using 1K\n";
+        if (h->write) h->write(NULL, 2, m, sizeof m - 1u);
+        return POST_BYTES_MIN;
     }
     return x ? (size_t)x : GOGO_BOARD_POST_BYTES;
 }

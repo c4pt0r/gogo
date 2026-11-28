@@ -1222,7 +1222,7 @@ rebuilt:
 - **Board posts have a byte budget.** A board queues at most
   `ports.post_bytes` of posts (16 KB on the ESP32-S3, 1 MB in `gogovm`):
   a fast driver task meets `GOGO_EFULL` and must wait for room, and a
-  single post larger than the budget never fits.
+  single post larger than the budget never fits (`GOGO_E2BIG`).
 - **An open board port keeps the VM alive.** A `gogo.h` driver cannot
   say that a port only answers commands, so a program that leaves one
   open never ends while its owner lives (the runtime's own drivers can).

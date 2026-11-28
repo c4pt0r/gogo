@@ -531,8 +531,10 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int3
  * may be used from any other thread or task, never from an interrupt
  * handler: a post allocates. A board queues at most the bytes of the
  * config key ports.post_bytes of posts (16 KB on the ESP32-S3, 1 MB in
- * gogovm, a post's own few dozen bytes counted): a post past it returns
- * GOGO_EFULL until the VM has taken some. The board's host-port layer is a build
+ * gogovm, at least 1 KB; a post's own few dozen bytes counted): a post
+ * that finds no room returns GOGO_EFULL until the VM has taken some (wait
+ * and try again), and one larger than the whole budget returns
+ * GOGO_E2BIG, as it never fits (send it in pieces). The board's host-port layer is a build
  * option (CONFIG_GOGO_BOARD_PORTS on the ESP32-S3, which `gogo firmware
  * -component` sets; always in gogovm): a GOGO_BOARD_PORT linked into a
  * build without it fails to link, naming gogo_board_ports_enabled.
@@ -613,7 +615,8 @@ GOGO_API int gogo_poster_post(gogo_poster *p, const char *name, size_t name_len,
 
 /* Any thread: gogo_port_emit through the inbox: queued, wakes the host,
  * delivered at the VM's next step. Returns as gogo_post does (GOGO_ECLOSED
- * once posts are closed). A post the port can no longer take when it is
+ * once posts are closed; on a board GOGO_EFULL and GOGO_E2BIG also for
+ * its byte budget, see the board ports). A post the port can no longer take when it is
  * delivered (closed since, its owner exiting, over quota) is dropped and
  * counted in posts_dropped. */
 GOGO_API GOGO_EXPERIMENTAL int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const void *data, size_t len);
