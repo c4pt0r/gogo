@@ -169,8 +169,9 @@ void vm_params_resolve(const gogo_host *h, void *ctx, VmParams *p) {
      * DIST_TABLE_BYTES) must leave a board's arena three quarters free:
      * links past either are cut, said when given (the default silently). */
     uint32_t links = p->max_links ? p->max_links : GOGO_MAX_LINKS, top = p->max_ports;
-    if (GOGO_ARENA_BYTES) {
-        uint64_t mem = p->memory && p->memory < GOGO_ARENA_BYTES ? p->memory : GOGO_ARENA_BYTES;
+    uint64_t arena = GOGO_ARENA_BYTES;   /* a variable: GCC's -Wtype-limits on `x < 0` where it is 0 */
+    if (arena) {
+        uint64_t mem = p->memory && p->memory < arena ? p->memory : arena;
         uint64_t fit = mem / 4u > DIST_TABLE_FIXED ? (mem / 4u - DIST_TABLE_FIXED) / DIST_TABLE_PER_LINK : 0u;
         if (fit < top) top = fit ? (uint32_t)fit : 1u;
     }
