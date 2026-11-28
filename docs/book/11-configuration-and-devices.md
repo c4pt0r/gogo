@@ -217,7 +217,10 @@ gogo config: nothing imported:
 `-n` (or `-dry-run`) checks the file and prints what would be set,
 writing nothing; `import -` reads the file from standard input. A
 secret in the file is shown as `set wifi.password (set)`, never with its
-value. A board takes the keys one by one: if it refuses one (its storage
+value. On a board, the keys its limits bound (`vm.memory`,
+`vm.max_actors`, `vm.actor_memory`, `vm.handles`) are first checked
+against them, as `set` does, also with `-n`; one that does not fit stops
+the import before anything is written. A board takes the keys one by one: if it refuses one (its storage
 full, say), the import stops there and the error lists the keys written
 and those not written. The local store is written in one go.
 

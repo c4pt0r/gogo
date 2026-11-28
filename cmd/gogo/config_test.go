@@ -820,3 +820,36 @@ func TestConfigSetBoardFitReply(t *testing.T) {
 		t.Errorf("60000 actors: %v", err)
 	}
 }
+
+// import to a board checks the keys its limits bound, as set does, before
+// writing any key, against the values the import leaves (here vm.memory
+// grows so that the actors fit); -n checks too, and writes nothing.
+func TestConfigImportBoardFit(t *testing.T) {
+	run := func(file string, args ...string) (*simBoard, string, error) {
+		b := &simBoard{params: "actor_memory=16K memory=160K max_actors=1024 max_ports=16"}
+		var out, errOut bytes.Buffer
+		err := configExec(append([]string{"-port", "/dev/cu.usbmodem1", "import", "-"}, args...),
+			configEnv{out: &out, errOut: &errOut, in: strings.NewReader(file), glob: globOf("/dev/cu.usbmodem1"),
+				open: func(string) (io.ReadWriteCloser, error) { return b.conn(), nil }})
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b, fmt.Sprint(b.frames), err
+	}
+	for _, dry := range []bool{false, true} {
+		var args []string
+		if dry {
+			args = []string{"-n"}
+		}
+		_, frames, err := run("a=1\nvm.max_actors=60000\n", args...)
+		if err == nil || !strings.Contains(err.Error(), "stdin:2: vm.max_actors 60000 does not fit this board") || frames != "[info]" {
+			t.Errorf("dry %v, 60000 actors: %v, frames %s", dry, err, frames)
+		}
+		want := "[info set vm.memory 1M set vm.max_actors 60000]"
+		if dry {
+			want = "[info]"
+		}
+		if _, frames, err := run("vm.memory=1M\nvm.max_actors=60000\n", args...); err != nil || frames != want {
+			t.Errorf("dry %v, with more memory: %v, frames %s", dry, err, frames)
+		}
+	}
+}

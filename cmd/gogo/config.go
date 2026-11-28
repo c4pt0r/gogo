@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -834,6 +835,12 @@ func configImport(file, port string, local, dry bool, usb *usbRecovery, env conf
 		}
 	}
 	if dry {
+		if target.port != "" {
+			// The board's fit check runs in a dry run too.
+			if err := usb.retry(target.port, func() error { return importOnBoard(target.port, name, sets, nil, nil, env) }); err != nil {
+				return err
+			}
+		}
 		for _, s := range sets {
 			fmt.Fprintf(env.out, "would set %s\n", line(s))
 		}
@@ -866,7 +873,14 @@ func configImport(file, port string, local, dry bool, usb *usbRecovery, env conf
 // a failure stops it and says which keys were written. Setting a key again
 // is harmless, so a retry starts from the first one; *printed counts the
 // "set" lines already printed, so a retry does not print them twice.
+// First, as `config set` does, the keys the board's limits bound are
+// checked against them (importFit), and nothing is written if one does
+// not fit. With line nil it only checks (a dry run).
 func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) string, printed *int, env configEnv) error {
+	fit := slices.ContainsFunc(sets, func(s cfgSetting) bool { return boardFitKeys[s.key] })
+	if !fit && line == nil {
+		return nil
+	}
 	f, err := env.open(port)
 	if err != nil {
 		return err
@@ -874,6 +888,20 @@ func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) s
 	defer f.Close()
 	c := newBoardConn(f)
 	defer c.close()
+	if fit {
+		_, text, err := c.request("info", nil, boardTimeout)
+		if errors.Is(err, errNoAnswer) {
+			return fmt.Errorf("gogo config: %w", err)
+		}
+		if err == nil { // a firmware without info is not checked
+			if err := importFit(parseBoardInfo(text), name, sets); err != nil {
+				return err
+			}
+		}
+	}
+	if line == nil {
+		return nil
+	}
 	for i, s := range sets {
 		if _, _, err := c.request("set", []string{s.key, s.value}, boardTimeout); err != nil {
 			keys := func(ss []cfgSetting) string {
@@ -892,6 +920,32 @@ func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) s
 		if i >= *printed {
 			fmt.Fprintf(env.out, "set %s\n", line(s))
 			*printed = i + 1
+		}
+	}
+	return nil
+}
+
+// importFit checks the keys of sets that the board's limits bound against
+// the board whose info fields are info, as the import leaves it: its
+// vm.memory and vm.max_actors are checked with each other's new value.
+func importFit(info map[string]string, name string, sets []cfgSetting) error {
+	final := maps.Clone(info)
+	for _, s := range sets {
+		switch s.key {
+		case "vm.memory":
+			if n, _ := sizeVal(s.value, true); n != 0 {
+				final["memory"] = s.value
+			}
+		case "vm.max_actors":
+			final["max_actors"] = s.value
+		}
+	}
+	for _, s := range sets {
+		if !boardFitKeys[s.key] {
+			continue
+		}
+		if err := boardFit(final, s.key, s.value); err != nil {
+			return fmt.Errorf("gogo config: %s:%d: %s; nothing written", name, s.line, strings.TrimPrefix(err.Error(), "gogo config: "))
 		}
 	}
 	return nil

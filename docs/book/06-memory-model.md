@@ -103,7 +103,9 @@ this VM's 262140; using 262140` on a board, where an actor holds at most
 config set` refuses one that is not a number or past the most of any
 platform before writing, and on a board also one past that board's own
 ceilings or that could not boot (an actor table larger than half of
-`vm.memory`, a `vm.memory` under 32 KB). If the keys still leave a VM
+`vm.memory`, a `vm.memory` under 32 KB); `gogo config import` to a
+board checks the same before writing any key (the file's `vm.memory`
+and `vm.max_actors` together). If the keys still leave a VM
 that does not fit, it says `gogo: out of memory with vm.max_actors as
 set; starting with the defaults` and starts with the defaults, so a
 board stays reachable for `gogo config rm`. A board's ceilings come from its
