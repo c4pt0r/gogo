@@ -17,8 +17,8 @@ static const gogo_board_port *const no_port GOGO_BOARD_PORT_ATTR = NULL;
 #if defined(__APPLE__)
 extern const gogo_board_port *const bp_start[] __asm__("section$start$__DATA$gogo_bport");
 extern const gogo_board_port *const bp_stop[] __asm__("section$end$__DATA$gogo_bport");
-#elif defined(ESP_PLATFORM)
-/* linker.lf: SURROUND(gogo_board_ports) */
+#elif defined(ESP_PLATFORM) || defined(__XTENSA__)
+/* linker.lf: SURROUND(gogo_board_ports) (gogo.h's section on Xtensa) */
 extern const gogo_board_port *const _gogo_board_ports_start[];
 extern const gogo_board_port *const _gogo_board_ports_end[];
 #define bp_start _gogo_board_ports_start

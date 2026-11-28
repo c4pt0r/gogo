@@ -586,9 +586,12 @@ typedef struct gogo_board_port {
 /* Defined by a board's host-port layer only (see above). */
 extern const char gogo_board_ports_enabled;
 
+/* The firmware's section (its linker fragment keeps that one name) for
+ * any Xtensa build, so a vendor archive compiled with the bare toolchain,
+ * without ESP-IDF's ESP_PLATFORM, still lands where the firmware looks. */
 #if defined(__APPLE__)
 #define GOGO_BOARD_PORT_SECTION "__DATA,gogo_bport"
-#elif defined(ESP_PLATFORM)
+#elif defined(ESP_PLATFORM) || defined(__XTENSA__)
 #define GOGO_BOARD_PORT_SECTION ".gogo_board_port"
 #else
 #define GOGO_BOARD_PORT_SECTION "gogo_board_port"
