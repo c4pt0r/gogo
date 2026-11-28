@@ -43,5 +43,11 @@ void ble_host_release(void);
  * on the host task after the resync and restores it. NULL removes it; the
  * last release removes it too. */
 void ble_host_on_resync(void (*cb)(void));
+/* Registers the holder's callback for the last release: cb runs on the
+ * releasing task after the host task has stopped and before the host is
+ * deinitialized, so a holder can delete its NimBLE timers
+ * (ble_npl_callout_deinit) with nothing left to run their events. NULL
+ * removes it; the last release removes it too. */
+void ble_host_on_stopped(void (*cb)(void));
 
 #endif

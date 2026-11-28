@@ -245,7 +245,8 @@ measures what a board reaches with a computer as the central.
 How fast notifications go depends mostly on the phone (the central): it
 picks the connection interval, and how many packets it takes in each
 connection event. The board asks for 251-byte link-layer packets and a
-15 ms interval when a central connects; a central may refuse. Measured on
+15 ms interval when a central connects (the interval also from a
+central without the longer packets); a central may refuse. Measured on
 a StickS3, 200 notifications each:
 
 | Central | 20 bytes each | 253 bytes each |

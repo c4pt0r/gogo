@@ -32,6 +32,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "os/os_mbuf.h"
+#include "nimble/nimble_port.h"
 
 
 /* hal_start's floor (internal RAM, bytes): a start takes about 65 KB
@@ -61,6 +62,16 @@ static uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static bool running;
 static uint8_t own_addr;
 static uint8_t wbuf[BLE_VALUE_MAX];   /* a write, flattened (host task only) */
+/* Timers on the host's event queue, so their handlers run on the host
+ * task: created after the host is up and before advertising, armed and
+ * stopped by the host task only, deleted once the host task has stopped
+ * (ble_host_on_stopped). */
+static struct ble_npl_callout fast_co;   /* ask for the fast interval, if nothing else did */
+static struct ble_npl_callout adv_co;    /* advertise again after a failure */
+static bool timers;                      /* created */
+static bool fast_asked;                  /* on this connection (host task only) */
+#define FAST_AFTER_MS 1000               /* after the connect, if no data length change came */
+#define ADV_RETRY_MS  1000
 
 /* The driver's first lock (in port.Open, on the VM task, before any
  * start) creates mu: only the VM task calls this before the host task
@@ -160,7 +171,19 @@ static void ask_fast(uint16_t c) {
     static const struct ble_gap_upd_params up = {
         .itvl_min = 12, .itvl_max = 12, .latency = 0, .supervision_timeout = 400,   /* 1.25 ms and 10 ms units */
     };
+    if (fast_asked) return;   /* once per connection */
+    fast_asked = true;
     (void)ble_gap_update_params(c, &up);
+}
+
+/* No data length change FAST_AFTER_MS after the connect (a central
+ * without the procedure, BLE 4.0/4.1, reports none): ask anyway. */
+static void fast_due(struct ble_npl_event *ev) {
+    (void)ev;
+    xSemaphoreTake(mu, portMAX_DELAY);
+    uint16_t c = conn;
+    xSemaphoreGive(mu);
+    if (c != BLE_HS_CONN_HANDLE_NONE) ask_fast(c);
 }
 
 static int gap_event(struct ble_gap_event *e, void *arg);
@@ -193,12 +216,31 @@ static int advertise(void) {
     return ble_gap_adv_start(own_addr, NULL, BLE_HS_FOREVER, &p, gap_event, NULL);
 }
 
-/* Advertises again, if the port is still open (host task). */
+/* Advertises again, if the port is still open and nobody is connected
+ * (host task); after a failure, tries again every ADV_RETRY_MS for as
+ * long as that lasts, so the board does not stay invisible. */
 static void readvertise(void) {
     xSemaphoreTake(mu, portMAX_DELAY);
-    bool on = running;
+    bool on = running && conn == BLE_HS_CONN_HANDLE_NONE;
     xSemaphoreGive(mu);
-    if (on && advertise() != 0) platform_esp_log("gogo: ble: advertising did not restart");
+    if (!on) return;
+    int rc = advertise();
+    if (rc == 0 || rc == BLE_HS_EALREADY) return;
+    platform_esp_log("gogo: ble: advertising did not restart (%d); trying again", rc);
+    if (timers) (void)ble_npl_callout_reset(&adv_co, ble_npl_time_ms_to_ticks32(ADV_RETRY_MS));
+}
+
+static void adv_due(struct ble_npl_event *ev) {
+    (void)ev;
+    readvertise();
+}
+
+/* The host task has stopped (ble_host_on_stopped): nothing arms them now. */
+static void delete_timers(void) {
+    if (!timers) return;
+    ble_npl_callout_deinit(&fast_co);
+    ble_npl_callout_deinit(&adv_co);
+    timers = false;
 }
 
 static int chr_of(uint16_t attr) {
@@ -225,11 +267,15 @@ static int gap_event(struct ble_gap_event *e, void *arg) {
             xSemaphoreTake(mu, portMAX_DELAY);
             conn = e->connect.conn_handle;
             xSemaphoreGive(mu);
+            if (timers) ble_npl_callout_stop(&adv_co);
             /* Throughput: ask for 251-byte link-layer packets; the
              * shorter connection interval is asked for once that
-             * procedure is done (both at once collide), or now if the
-             * controller cannot ask. */
+             * procedure is done (both at once collide), now if the
+             * controller cannot ask, or after FAST_AFTER_MS if the
+             * procedure never reports (a central without it). */
+            fast_asked = false;
             if (ble_gap_set_data_len(e->connect.conn_handle, 251, 2120) != 0) ask_fast(e->connect.conn_handle);
+            else if (timers) (void)ble_npl_callout_reset(&fast_co, ble_npl_time_ms_to_ticks32(FAST_AFTER_MS));
             post(BLE_EV_CONNECTED, ble_att_mtu(e->connect.conn_handle), (const uint8_t *)peer, (uint32_t)strlen(peer));
         }
         break;
@@ -238,6 +284,7 @@ static int gap_event(struct ble_gap_event *e, void *arg) {
         xSemaphoreTake(mu, portMAX_DELAY);
         conn = BLE_HS_CONN_HANDLE_NONE;
         xSemaphoreGive(mu);
+        if (timers) ble_npl_callout_stop(&fast_co);
         /* NimBLE's HCI reasons are BLE_HS_ERR_HCI_BASE + the code */
         post(BLE_EV_DISCONNECTED, (uint32_t)(r >= BLE_HS_ERR_HCI_BASE ? r - BLE_HS_ERR_HCI_BASE : r) & 0xFFFFu, NULL, 0);
         readvertise();
@@ -252,8 +299,9 @@ static int gap_event(struct ble_gap_event *e, void *arg) {
             post(BLE_EV_SUBSCRIBED, (uint32_t)k | (e->subscribe.cur_notify ? 1u << 8 : 0u), NULL, 0);
         break;
     }
-    case BLE_GAP_EVENT_DATA_LEN_CHG:
-        if (e->data_len_chg.max_tx_octets > 27) ask_fast(e->data_len_chg.conn_handle);
+    case BLE_GAP_EVENT_DATA_LEN_CHG:   /* the procedure is done, whatever length it settled on */
+        if (timers) ble_npl_callout_stop(&fast_co);
+        ask_fast(e->data_len_chg.conn_handle);
         break;
     case BLE_GAP_EVENT_MTU:
         post(BLE_EV_MTU, e->mtu.value, NULL, 0);
@@ -293,6 +341,13 @@ static int hal_start(void *ctx, const BleConfig *c) {
         return GOGO_E_IO;
     }
     cfg = *c;
+    /* before advertising: no host callback uses them yet */
+    timers = ble_npl_callout_init(&fast_co, nimble_port_get_dflt_eventq(), fast_due, NULL) == 0;
+    if (timers && ble_npl_callout_init(&adv_co, nimble_port_get_dflt_eventq(), adv_due, NULL) != 0) {
+        ble_npl_callout_deinit(&fast_co);
+        timers = false;
+    }
+    ble_host_on_stopped(delete_timers);
     int rc = build_gatt();
     if (rc == 0) rc = ble_hs_id_infer_auto(0, &own_addr);
     xSemaphoreTake(mu, portMAX_DELAY);
