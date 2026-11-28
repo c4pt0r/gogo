@@ -317,17 +317,17 @@ Run it without arguments to see what it can do:
 ```text
 $ build/gogo
 usage: gogo build [-path dirs] [-o out.ggb] <dir|file.gg>
-       gogo run [--key c=pin]... [--fs-root DIR] [-path dirs] <dir|file.gg|file.ggb>
+       gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
        gogo env [-path dirs]
        gogo dis <file.ggb>
        gogo info [-path dirs] <file.ggb|dir|file.gg>
-       gogo flash [-port P] [-esptool path] [-path dirs] <app.ggb|dir|file.gg>
-       gogo push [-port P] [-timeout seconds] <file.ggb> [/flash/path]
-       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset]
-       gogo firmware (-board sticks3|cardputer | -port P [-esptool path]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
-       gogo config [-port P | -local] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
-       gogo device [-port P] [-yes] info | scan | stats | format-flash
-       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run]
+       gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
+       gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
+       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
+       gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
+       gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
+       gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset
+       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]
        gogo version
 ```
 
