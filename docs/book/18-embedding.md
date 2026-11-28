@@ -595,6 +595,25 @@ owner exits, `port.Handoff` gives one away, a stale PID is ignored. While
 posts are open an open host port keeps the VM alive, since it can still
 get events; `gogo_close_posts` ends that too.
 
+**Names.** gogo's own port drivers have names without a `.`, and they
+are reserved on every board and host, whether or not it has the driver:
+`gogo_register_port` refuses them with `GOGO_EEXIST`, as it does a
+driver of the board's. In this version the reserved names are:
+
+<!-- reserved-port-names: kept equal to runtime/vm/port_names.h by tests/portnames_test.go -->
+`gpio`, `netif`, `udp`, `tcp`, `tcp_listen`, `tls`, `kbd`, `power`,
+`imu`, `ir_tx`, `ir_rx`, `mic`, `speaker`, `screen`, `node`, `ble`,
+`file` (gogo/fs's open files) and `float` (a requirement, not a driver).
+
+A new driver may add a name to this list in any minor release (`ble`
+came in v0.3). A dotted name with a prefix of your own (`acme.ui`) is
+never reserved, so a host port that must keep working on later releases
+takes one; a board port must (chapter 22). An undotted name such as this
+section's `echo` keeps working until a release reserves it: from then
+`gogo_register_port` returns `GOGO_EEXIST` for it, so the host finds out
+when it starts, never by its program opening gogo's driver instead of
+its own.
+
 ## 18.8 Storage: `/flash` on a host directory
 
 `fs_root` names an existing host directory, which the program sees as
@@ -681,9 +700,9 @@ refused, `port.Open` of it fails, and `/flash` is not mounted unless
 must stay valid while the VM exists.
 
 ```
-static const char *const grant[] = { "ui", "/flash", NULL };
+static const char *const grant[] = { "acme.ui", "/flash", NULL };
 gogo_config cfg = GOGO_CONFIG_INIT;
-cfg.grant = grant;     /* a host port "sensor" registered later stays hidden */
+cfg.grant = grant;     /* a host port "acme.sensor" registered later stays hidden */
 ```
 
 An image whose format is another major, or a newer minor than this

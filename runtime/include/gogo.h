@@ -187,7 +187,7 @@ typedef struct gogo_config {
     uint32_t reserved;        /* 0 */
     /* The requirement names the VM may serve (NULL-terminated; strings
      * and array must stay valid while the VM exists), or NULL: all it has.
-     * A name is a port driver ("ui", a host port) or a mount prefix
+     * A name is a port driver ("acme.ui", a host port) or a mount prefix
      * ("/flash"). Whatever is not listed is absent for this VM: an image
      * requiring it is refused (GOGO_EREQUIRES), port.Open of it fails, and
      * /flash is not mounted. */
@@ -356,7 +356,7 @@ typedef struct gogo_name {
 } gogo_name;
 
 /* The image's requirements, validating it once: each a port driver's
- * name ("ui", a host port's, "tcp") or a mount prefix ("/flash", "/sd"),
+ * name ("acme.ui", a host port's, "tcp") or a mount prefix ("/flash", "/sd"),
  * as gogo_load checks them. *n is how many the image has; the first
  * min(*n, cap) go to out[] (out may be NULL when cap is 0, to count).
  * The names point into the image (valid while it is). A host may read
@@ -410,7 +410,7 @@ GOGO_API int gogo_run(gogo_vm *vm);
  * GOGO_EXPERIMENTAL: everything in this section.
  *
  * A host defines ports of its own, which Go code opens by name like any
- * port: port.Open("ui", port.Host{Arg: 1, Data: cfg}) calls the driver's
+ * port: port.Open("acme.ui", port.Host{Arg: 1, Data: cfg}) calls the driver's
  * open; actor.Send(p, port.Post{Kind: k, Data: d}) calls its command; the
  * port's events reach its owner as port.Post{From, Kind, Data}, From the
  * port's PID (gogo_port_emit, gogo_poster_port_post). Ports keep their usual rules: the owner's exit,
@@ -466,6 +466,18 @@ typedef struct gogo_port_driver {
  * version; GOGO_EFULL beyond). */
 #define GOGO_PORT_NAME_MAX 31u
 
+/* Names. The runtime's own driver names (and requirement names that are
+ * not drivers) never have a '.', and are reserved on every board and
+ * host: gpio, netif, udp, tcp, tcp_listen, tls, kbd, power, imu, ir_tx,
+ * ir_rx, mic, speaker, screen, node, ble, file, float in this version
+ * (runtime/vm/port_names.h is the one list; book 18.7 prints it). New
+ * ones may be added in any minor release. A host port that must keep
+ * working on later releases takes a dotted name with a prefix of its
+ * own ("acme.ui"), which no release will ever reserve; a board port must
+ * (GOGO_BOARD_PORT). An undotted host port name keeps working until a
+ * release reserves it; from then gogo_register_port returns GOGO_EEXIST
+ * for it, at startup, never a silent change of driver. */
+
 /* Registers a host port driver as name (name_len bytes, no NUL among
  * them; both are copied),
  * its callbacks getting ctx. Before gogo_load (a registered port
@@ -520,8 +532,8 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int3
  *
  * A board port's name has a vendor prefix: at least one '.' ("acme.dice";
  * the rest as gogo_register_port takes). The runtime's own names never
- * have one, so no later gogo driver can shadow it. A host port may have
- * one too, and should; it need not.
+ * have one, so no later gogo driver can shadow it. A host port should
+ * have one too (see Names, above); it need not.
  *
  * At boot, after the VM is made and before the image loads, the board
  * registers every such port as gogo_register_port would (so an image
