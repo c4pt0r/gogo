@@ -129,3 +129,62 @@ func TestPortNames(t *testing.T) {
 		}
 	}
 }
+
+// TestReservedNamesDocumented keeps the lists of reserved port names that
+// gogo.h and book 18.7 print equal to runtime/vm/port_names.h, the one
+// list: a host relies on them to know which undotted names it may not
+// take (and which a later release may add to).
+func TestReservedNamesDocumented(t *testing.T) {
+	hdr, err := os.ReadFile("../runtime/vm/port_names.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, m := range regexp.MustCompile(`(?m)^#define PORT_\w+\s+"([^"]*)"`).FindAllSubmatch(hdr, -1) {
+		want = append(want, string(m[1]))
+	}
+	slices.Sort(want)
+	if len(want) == 0 {
+		t.Fatal("no names in runtime/vm/port_names.h")
+	}
+	same := func(where string, got []string) {
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s lists the reserved port names %v; runtime/vm/port_names.h has %v", where, got, want)
+		}
+	}
+
+	book, err := os.ReadFile("../docs/book/18-embedding.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mark = "<!-- reserved-port-names:"
+	i := strings.Index(string(book), mark)
+	if i < 0 {
+		t.Fatalf("docs/book/18-embedding.md: no %q marker before the list", mark)
+	}
+	para := string(book[i:])
+	para = para[strings.Index(para, "\n")+1:]
+	if j := strings.Index(para, "\n\n"); j >= 0 {
+		para = para[:j]
+	}
+	var got []string
+	for _, m := range regexp.MustCompile("`([a-z0-9_]+)`").FindAllStringSubmatch(para, -1) {
+		got = append(got, m[1])
+	}
+	same("docs/book/18-embedding.md (18.7)", got)
+
+	h, err := os.ReadFile("../runtime/include/gogo.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?s)reserved on every board and\s+\* host: (.*?) in this version`).FindSubmatch(h)
+	if m == nil {
+		t.Fatal("runtime/include/gogo.h: no list of reserved names (\"reserved on every board and host: ... in this version\")")
+	}
+	got = nil
+	for _, n := range strings.Split(regexp.MustCompile(`\s*\*\s*`).ReplaceAllString(string(m[1]), " "), ",") {
+		got = append(got, strings.TrimSpace(n))
+	}
+	same("runtime/include/gogo.h (Names)", got)
+}

@@ -837,6 +837,16 @@ TEST(embed_sized_structs) {
     c.reserved = 1;
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c = (gogo_config)GOGO_CONFIG_INIT;
+    c.reserved2 = 1;                           /* the word that keeps the struct free of tail padding */
+    CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
+    c = (gogo_config)GOGO_CONFIG_INIT;
+    c.size = (uint32_t)offsetof(gogo_config, actor_memory) + 2u;   /* past v0.2, inside a field */
+    CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
+    c.size = (uint32_t)offsetof(gogo_config, actor_memory);        /* a 0.2 struct and two fields */
+    vm = new_vm(&thost, &t, &c);
+    CHECK(vm != NULL);
+    gogo_free(vm);
+    c = (gogo_config)GOGO_CONFIG_INIT;
     c.size = 0;                                /* not from GOGO_CONFIG_INIT */
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c = (gogo_config)GOGO_CONFIG_INIT;
@@ -847,8 +857,12 @@ TEST(embed_sized_structs) {
     CHECK_EQ(gogo_new(&thost, &t, &c, &vm), GOGO_EINVAL);
     c.max_actors = 0;
     c.mem_limit = UINT64_MAX;                  /* larger than size_t on 32-bit: no cap */
+    t.err_len = 0;
+    t.err[0] = 0;
     vm = new_vm(&thost, &t, &c);
     CHECK(vm != NULL);
+    if (vm) CHECK(vm->vm.va.limit >= ((size_t)1 << 47));      /* the most a parameter holds */
+    CHECK(strcmp(t.err, "") == 0);             /* silently: v0.2's "no cap" */
     gogo_free(vm);
     tctx_done(&t);
 }
@@ -858,6 +872,16 @@ TEST(embed_sized_structs) {
  * config from an older header, whatever follows it in memory, gets the
  * defaults. */
 typedef struct OldConfig { gogo_config c; } OldConfig;
+
+/* A host store with vm.handles set (the value in handles_key). */
+static const char *handles_key;
+static int32_t handles_get(void *c, const uint8_t *k, uint32_t kl, uint8_t *b, uint32_t cap) {
+    (void)c;
+    if (!handles_key || kl != 10 || memcmp(k, "vm.handles", 10)) return -1;
+    uint32_t n = (uint32_t)strlen(handles_key);
+    if (b) memcpy(b, handles_key, n < cap ? n : cap);
+    return (int32_t)n;
+}
 
 TEST(embed_config_params) {
     TCtx t; tctx_init(&t);
@@ -883,6 +907,24 @@ TEST(embed_config_params) {
         CHECK_EQ(vm->vm.actor_words, GOGO_DEFAULT_MAX_WORDS);
         gogo_free(vm);
     }
+    /* bytes_per_actor alone beats the M of the host's vm.handles, not its N. */
+    gogo_host hk = thost;
+    hk.config_get = handles_get;
+    static const char *const keys[] = { "8000/100", "8000", "/100", "x/100" };
+    static const uint16_t want_n[] = { 8000, 8000, GOGO_BYTES_HANDLES, GOGO_BYTES_HANDLES };
+    for (int k = 0; k < 4; k++) {
+        handles_key = keys[k];
+        vm = new_vm(&hk, &t, &c);
+        CHECK(vm != NULL);
+        if (vm) {
+            CHECK_EQ(vm->vm.bytes_cap, want_n[k]);
+            CHECK_EQ(vm->vm.bytes_per_actor, 4);
+            gogo_free(vm);
+        }
+    }
+    handles_key = NULL;
+    t.err_len = 0;
+    t.err[0] = 0;
     OldConfig o;
     memset(&o, 0x5A, sizeof o);                 /* garbage where the new fields are */
     o.c.size = (uint32_t)offsetof(gogo_config, actor_memory);
@@ -1591,6 +1633,82 @@ TEST(embed_hostport_open_emit) {
     CHECK_EQ(h.closes, 0);          /* a refused open has no close */
     gogo_free(vm);
     CHECK_EQ(h.closes, 1);
+    tctx_done(&t);
+}
+
+/* A paired driver (a pipe's two ends): the close of either end closes its
+ * peer with gogo_port_close, and the peer's close tries the same back.
+ * Closes nest, and each port knows it is closing: the inner close of the
+ * first end is GOGO_ECLOSED (no second Closed, no NULL message), and so is
+ * an emit to an end whose close is running, before and after the nested
+ * close returns. */
+typedef struct Pair {
+    gogo_port ends[2];
+    int peer_rc[2];                /* gogo_port_close of the peer, from each end's close */
+    int emit_before[2], emit_after[2];   /* an emit to the closing end, around that close */
+    int closes;
+} Pair;
+
+static int pair_open(void *ctx, gogo_vm *vm, gogo_port port, int32_t arg, const uint8_t *data, size_t len) {
+    Pair *pr = ctx;
+    (void)vm; (void)data; (void)len;
+    if (arg < 0 || arg > 1 || pr->ends[arg]) return GOGO_EBUSY;
+    pr->ends[arg] = port;
+    return 0;
+}
+
+static void pair_close(void *ctx, gogo_vm *vm, gogo_port port) {
+    Pair *pr = ctx;
+    int me = pr->ends[0] == port ? 0 : 1;
+    pr->emit_before[me] = gogo_port_emit(vm, port, 1000, NULL, 0);
+    pr->peer_rc[me] = pr->ends[!me] ? gogo_port_close(vm, pr->ends[!me], GOGO_E_CLOSED) : 1;
+    pr->emit_after[me] = gogo_port_emit(vm, port, 1000, NULL, 0);
+    pr->ends[me] = 0;
+    pr->closes++;
+}
+
+static const gogo_port_driver pair_drv = { .size = sizeof(gogo_port_driver), .open = pair_open, .close = pair_close };
+
+TEST(embed_hostport_pair_close) {
+    TCtx t; tctx_init(&t);
+    Pair pr; memset(&pr, 0, sizeof pr);
+    gogo_vm *vm = new_vm(&thost, &t, NULL);
+    CHECK(vm != NULL);
+    CHECK_EQ(gogo_register_port(vm, "acme.pair", 9, &pair_drv, &pr), GOGO_OK);
+    Img im = image("pair");
+    CHECK(im.w != NULL);
+    CHECK_EQ(gogo_load(vm, im.w, im.len, GOGO_LOAD_COPY), GOGO_OK);
+    free(im.w);
+    CHECK_EQ(gogo_start(vm), GOGO_OK);
+    CHECK_EQ(settle(vm), GOGO_IDLE);
+    /* The program's port.Close of end 0. */
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    CHECK_EQ(ctl(vm, 2), GOGO_IDLE);
+    CHECK_EQ(pr.closes, 2);
+    CHECK_EQ(pr.peer_rc[0], GOGO_OK);
+    CHECK_EQ(pr.peer_rc[1], GOGO_ECLOSED);
+    for (int k = 0; k < 2; k++) {
+        CHECK_EQ(pr.emit_before[k], GOGO_ECLOSED);
+        CHECK_EQ(pr.emit_after[k], GOGO_ECLOSED);
+    }
+    /* The host's gogo_port_close of end 1, between steps. */
+    memset(&pr, 0, sizeof pr);
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    CHECK_EQ(gogo_port_close(vm, pr.ends[1], GOGO_E_IO), GOGO_OK);
+    CHECK_EQ(settle(vm), GOGO_IDLE);
+    CHECK_EQ(pr.closes, 2);
+    CHECK_EQ(pr.peer_rc[1], GOGO_OK);
+    CHECK_EQ(pr.peer_rc[0], GOGO_ECLOSED);
+    CHECK_EQ(pr.emit_after[1], GOGO_ECLOSED);
+    static const char want[] = "ready\nopen true true\nclosed a\nended false true 7\n"
+                               "open true true\nended false true 8\nended true false 7\n";
+    CHECK(strcmp(t.out, want) == 0);
+    if (strcmp(t.out, want)) printf("  out:\n%s", t.out);
+    /* Both open at gogo_free: each closes once. */
+    memset(&pr, 0, sizeof pr);
+    CHECK_EQ(ctl(vm, 1), GOGO_IDLE);
+    gogo_free(vm);
+    CHECK_EQ(pr.closes, 2);
     tctx_done(&t);
 }
 

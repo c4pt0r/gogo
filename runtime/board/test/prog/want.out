@@ -7,3 +7,5 @@ refuser -36: busy
 refuser 3: busy
 ticker open true
 ticker 2000 events, out of order or wrong: 0
+pair open true true
+pair: the other end closed true 7

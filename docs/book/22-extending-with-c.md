@@ -218,7 +218,11 @@ the scheduler, never at the same time as an actor: it must return
 quickly (section 22.7). Besides `gogo_port_emit` a driver may end its
 port from its side with `gogo_port_close(vm, port, reason)`: the owner
 gets `port.Closed{From, Reason}`, which is never dropped, and the port
-closes (section 18.7).
+closes (section 18.7). A `close` may close other ports this way, as the
+two ends of a pipe close each other: closes nest, and a port whose close
+has begun answers `gogo_port_emit` and `gogo_port_close` with
+`GOGO_ECLOSED`, so the second end's attempt to close the first is
+harmless.
 
 ## 22.4 Into a firmware or `gogovm`: `GOGO_BOARD_PORT`
 
@@ -505,10 +509,13 @@ The rules:
 - **A post can fail.** `GOGO_EFULL` with 256 posts queued, or with the
   board's budget of queued bytes used up (the key `ports.post_bytes`:
   16 KB on a board, whose internal RAM Wi-Fi and TLS need too, 1 MB in
-  `gogovm`; a post's data plus a few dozen bytes count): try again
-  later. `GOGO_ECLOSED` once the VM has finished. A post larger than the
-  budget never fits: send big data in pieces. Free the poster
-  (`gogo_poster_free`) when the thread is done with it.
+  `gogovm`, at least 1 KB; a post's data plus a few dozen bytes count):
+  wait and try again, as the VM frees room when it takes the posts.
+  `GOGO_E2BIG` for a post larger than the whole budget, which never
+  fits, so do not retry it: send big data in pieces. `GOGO_ECLOSED` once
+  the VM has finished. So a thread retries on `GOGO_EFULL` alone, as
+  `ticker.c` does. Free the poster (`gogo_poster_free`) when the thread
+  is done with it.
 - **Never block in `close` on a thread that may be posting.** `close`
   runs on the VM's thread, the only one that drains posts: a driver
   thread waiting for room (`GOGO_EFULL`) waits for that very thread, so
@@ -540,10 +547,16 @@ header works with an older gogo as far as the fields it knows. The
 driver part of the header (`gogo_port_driver`, `gogo_board_port`,
 `GOGO_BOARD_PORT`, `gogo_register_port`, `gogo_port_emit`,
 `gogo_port_close`, `gogo_poster_port_post`; a driver also uses
-`gogo_poster_new`, `gogo_poster_free` and `gogo_post`, which are already
-stable) is still marked
-`GOGO_EXPERIMENTAL` in v0.2: it may change in a minor release until
-v0.3, when it joins the promise. The image side needs no rule of its
+`gogo_poster_new`, `gogo_poster_free` and `gogo_post`, stable since
+v0.2) joined the promise in v0.3, when it lost its `GOGO_EXPERIMENTAL`
+mark: a driver built against the 0.3 header runs on every 0.3.x. What a
+minor release may still add is a reserved port name, never a dotted one
+(section 18.7), which is why a board port's name must have a dot. The
+contract the promise freezes includes the parts a driver may trip on:
+`open`'s result (0 accepts, a negated shared code is that error, any
+other nonzero value is `errors.Busy`), closes that nest (section 22.3),
+and a post's results (`GOGO_EFULL` to retry, `GOGO_E2BIG` never fits,
+section 22.7). The image side needs no rule of its
 own: a driver on `gogo.h` uses only `port.Host`, `port.Post` and the
 shared error codes, which every image format since they came has, so an
 image that opens it runs on any firmware of its format that has the
@@ -1202,8 +1215,11 @@ stand between a third party and a firmware driver: there is a stable
 header, a registration that needs no fork, `gogo firmware` builds the
 component in, and a refusal names its error. What remains, plainly:
 
-- **The API is still experimental.** The driver part of `gogo.h` keeps
-  the `GOGO_EXPERIMENTAL` mark until v0.3 (section 22.8).
+- **Additions wait for later minors.** A context per port, a flags word
+  in `gogo_port_driver` (a port that does not keep the VM alive), an
+  interrupt-safe post and a way for a board driver to read a config key
+  are all additive (appended fields, new functions), so they can come
+  without breaking a 0.3 driver.
 - **No byte streams.** A `gogo.h` driver has `port.Post` events and
   commands of up to 262,080 bytes each, but not the stream protocol of
   the runtime's byte ports (`port.Chunk`, `Out`, `Done` with flow

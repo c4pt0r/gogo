@@ -13,11 +13,12 @@ typedef char post_fits_block[4u + 2u + 2u + (GOGO_POST_DATA_MAX + 3u) / 4u <= 0x
 
 int inbox_push(Inbox *in, const gogo_host *h, void *hctx, const char *name, size_t name_len,
                uint32_t port, int32_t kind, const void *data, size_t len) {
+    size_t bytes = sizeof(InboxNode) + name_len + len;
+    if (in->cap_bytes && bytes > in->cap_bytes) return GOGO_E2BIG;   /* never fits, not even an empty inbox */
     if (__atomic_fetch_add(&in->depth, 1, __ATOMIC_RELAXED) >= GOGO_POST_MAX) {
         __atomic_fetch_sub(&in->depth, 1, __ATOMIC_RELAXED);
         return GOGO_EFULL;
     }
-    size_t bytes = sizeof(InboxNode) + name_len + len;
     if (in->cap_bytes && __atomic_add_fetch(&in->bytes, bytes, __ATOMIC_RELAXED) > in->cap_bytes) {
         __atomic_fetch_sub(&in->bytes, bytes, __ATOMIC_RELAXED);
         __atomic_fetch_sub(&in->depth, 1, __ATOMIC_RELAXED);

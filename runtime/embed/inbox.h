@@ -29,7 +29,8 @@ typedef struct Inbox {
     int depth;                   /* atomic: posts accepted and not yet taken */
     /* The bytes of those posts' nodes (atomic), and their most (0: no
      * byte budget, libgogo's: GOGO_POST_MAX alone bounds it); a push past
-     * it is GOGO_EFULL. A board's (board_ports.c: ports.post_bytes). */
+     * it is GOGO_EFULL, and one larger than the whole budget GOGO_E2BIG
+     * (it would never fit). A board's (board_ports.c: ports.post_bytes). */
     size_t bytes, cap_bytes;
     uint64_t delivered, dropped; /* VM thread */
 } Inbox;

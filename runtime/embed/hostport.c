@@ -27,11 +27,14 @@ static const HostPort *host_of(const Port *p) { return (const HostPort *)(const 
 /* *dst = the first size bytes of src (a struct of the host's), the rest
  * zero: a larger struct's extra fields are ignored, and a struct of a
  * later size than the first one's would get the defaults for the fields
- * it lacks. False below min, the struct's first (v0.2) size: a size that
- * ends inside a field is never accepted. */
+ * it lacks. False below min, the struct's first (v0.2) size, and for a
+ * size that is not a multiple of 4: every field is 4 bytes or a multiple
+ * of 4 at a multiple of 4, so no sizeof ends inside a 4-byte word (half
+ * of a 64-bit field can only come from a broken host, and reads as that
+ * field's low or high word). */
 bool embed_copy_sized(void *dst, size_t cap, const void *src, uint32_t size, size_t min) {
     memset(dst, 0, cap);
-    if (size < min) return false;
+    if (size < min || size % 4u) return false;
     memcpy(dst, src, size < cap ? size : cap);
     return true;
 }
@@ -76,15 +79,17 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
     int32_t arg;
     const uint8_t *d;
     uint32_t len;
+    /* Refusals of the layer's own are shared codes, as port.Open
+     * documents them (a positive code: open_in passes it on). */
     if (hdr_words(o[0]) != 4u || !int_val(vm, owner, o[2], &arg) || !bytes_view(vm, owner, o[3], &d, &len))
-        return -1;
+        return GOGO_E_BADARG;
     /* The port's Closed is made now, so gogo_port_close can always send
      * it (a stream port's terminal Closed is never lost either). */
     uint32_t i = port_index(vm, p);
     if (i >= g->closed_n) {          /* grown with the port table, not at its cap */
         uint32_t n = vm->port_n;
         Msg **a = va_alloc(vm, n * sizeof *a);
-        if (!a) return -1;
+        if (!a) return GOGO_E_NOMEMORY;
         memset(a, 0, n * sizeof *a);
         if (g->closed_n) {
             memcpy(a, g->closed_msg, g->closed_n * sizeof *a);
@@ -94,7 +99,7 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
         g->closed_n = (uint16_t)n;
     }
     Msg **closed = &g->closed_msg[i];
-    if (!(*closed = embed_closed_msg(vm, p->id))) return -1;
+    if (!(*closed = embed_closed_msg(vm, p->id))) return GOGO_E_NOMEMORY;
     int r = 0;
     if (hp->pub.open) {
         g->opening = p;
@@ -122,16 +127,23 @@ static void hp_command(Vm *vm, const Actor *from, Port *p, term msg) {
     hp->pub.command(hp->ctx, embed_handle(hp->ep), port_val(vm, p), kind, d, len);
 }
 
+/* Whether host port p's close has begun: its Closed message is there
+ * from before its open callback until then (hp_close and gogo_port_close
+ * both take it first). A property of the port, not a slot, because
+ * closes nest: a driver's close may close another port, whose close may
+ * close the first. */
+static bool hp_closing(const EmbedPorts *g, const Port *p) {
+    uint32_t i = port_index(g->vm, p);
+    return i >= g->closed_n || !g->closed_msg[i];
+}
+
 static void hp_close(Vm *vm, Port *p) {
     const HostPort *hp = host_of(p);
     EmbedPorts *g = hp->ep;
     Msg **closed = &g->closed_msg[port_index(vm, p)];
     if (*closed) msg_free(vm, *closed);   /* not sent: an ordinary close */
-    *closed = NULL;
-    if (!hp->pub.close) return;
-    g->closing = p;
-    hp->pub.close(hp->ctx, embed_handle(g), port_val(vm, p));
-    g->closing = NULL;
+    *closed = NULL;                       /* closing from here on (hp_closing) */
+    if (hp->pub.close) hp->pub.close(hp->ctx, embed_handle(g), port_val(vm, p));
 }
 
 /* Events may still come while posts are open (gogo_poster_port_post). */
@@ -244,7 +256,7 @@ static Port *host_port(EmbedPorts *g, gogo_port port) {
 int embed_port_send(EmbedPorts *g, uint32_t port, int32_t kind, const uint8_t *data, uint32_t len) {
     Vm *vm = g->vm;
     Port *p = host_port(g, port);
-    Actor *o = p && p != g->closing ? port_owner(vm, p) : NULL;
+    Actor *o = p && !hp_closing(g, p) ? port_owner(vm, p) : NULL;
     if (!o) return GOGO_ECLOSED;
     Msg *m;
     if (len <= GOGO_BYTES_INLINE) {
@@ -291,7 +303,7 @@ int gogo_port_close(gogo_vm *h, gogo_port port, int32_t reason) {
     Vm *vm = g->vm;
     Port *p = host_port(g, port);
     if (p && p == g->opening) return GOGO_EBUSY;
-    if (!p || p == g->closing || !port_owner(vm, p)) return GOGO_ECLOSED;
+    if (!p || hp_closing(g, p) || !port_owner(vm, p)) return GOGO_ECLOSED;
     embed_inbox_drain(g);
     Actor *o = port_owner(vm, p);    /* the drain may have ended it (a mailbox overflow) */
     if (o) {

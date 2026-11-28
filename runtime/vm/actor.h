@@ -27,7 +27,8 @@ struct BytesEntry;                    /* defined in bytes.c */
 /* The word counts are gogo_words_t (config.h): 16 bits in the board
  * configuration, 32 on the host. Field order keeps the board's struct
  * free of padding: 48 bytes on 32-bit (checked in check32.c), 72 on
- * 64-bit; the host's is 64 bytes on 32-bit, 88 on 64-bit. */
+ * 64-bit; the host's is 60 bytes on 32-bit (also checked there), 88 on
+ * 64-bit. */
 typedef struct Actor {
     struct Actor *next;       /* run queue link */
     uint32_t *mem;            /* memory block */

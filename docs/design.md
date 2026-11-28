@@ -2788,7 +2788,9 @@ can serve two devices, and the table can be a board's `static const`).
   (`tests/portnames_test.go`), so a later built-in driver cannot shadow a
   third party's; the charset (letters, digits, `_`, `-`, `.`, at most 31
   bytes) is checked at boot, in `gogo_register_port` (hosts may omit the
-  dot, for the names they already use) and by `gogo firmware`. A
+  dot, for the names they already use, at the risk that a later minor
+  reserves one: `GOGO_EEXIST` at startup, book 18.7) and by `gogo
+  firmware`. A
   entry records the `GOGO_VERSION` it was compiled against
   (`gogo_board_port.api`, the field after `size`), and the board refuses
   one of another major (during 0.x, minor) with a boot line;
@@ -2812,7 +2814,8 @@ can serve two devices, and the table can be a board's `static const`).
   posts allocate from a host table any task may use (`BoardRun.ports_host`:
   the ESP's internal heap, not the VM arena), within a byte budget
   (`ports.post_bytes`: 16 KB on the ESP, whose internal heap Wi-Fi and
-  TLS share, 1 MB in `gogovm`; past it a post is `GOGO_EFULL`; libgogo's
+  TLS share, 1 MB in `gogovm`, at least 1 KB; a post with no room left is
+  `GOGO_EFULL`, one larger than the whole budget `GOGO_E2BIG`; libgogo's
   inbox has none, its host's memory is its own), and wake through the board's
   latched wake; an ISR does not post (a post allocates). A board's inbox
   keeps the VM alive only while a post is queued (libgogo's also while a
@@ -2887,14 +2890,22 @@ no runtime copies):
   fields it knows, an older struct's missing fields take their defaults,
   and a newer one's extra fields are ignored, so a field may be appended
   only if its 0 keeps the old behaviour; a size below the v0.2 struct's
-  and a nonzero reserved word are refused (`GOGO_EINVAL`), so no size
-  ends inside a field and the reserved words stay free to use; in the structs the library fills
+  or not a multiple of 4, and a nonzero reserved word, are refused
+  (`GOGO_EINVAL`), so no size ends inside a 4-byte word and the reserved
+  words stay free to use; no struct ends in padding (`gogo_config` ends
+  in a reserved word; `runtime/embed/version.c` asserts it for every
+  sized struct, on 64 and 32 bits), so an appended field never lands in
+  bytes an older host left uninitialized; in the structs the library fills
   (`gogo_stats`, `gogo_image_info`) it writes back in `size` how much it
   filled, and every field within that is written, 0 on an error; anything marked experimental is
   outside these guarantees (`GOGO_EXPERIMENTAL` on the declaration, a
   macro that is empty unless the host makes it a deprecation; the book's
-  18.14 has the table: host ports, `grant`, `fs_root`, `fs_quota`, the
-  code-load flag (the `flags` field itself is stable), stats, image inspection, `gogo_run_thread`);
+  18.14 has the table: `grant`, `fs_root`, `fs_quota`, the VM
+  parameters appended after v0.2, the code-load flag (the `flags` field
+  itself is stable), stats, image inspection, `gogo_run_thread`; the
+  driver API, host and board ports, lost the mark in v0.3, and the one
+  change a minor may bring a driver is a new reserved, undotted, port
+  name);
   `gogo.h` is C99 without threads and `gogo_posix.h` adds the POSIX host
   and `gogo_run_thread` (a split of the headers only: the prelinked
   `libgogo.a` still needs pthreads, `getentropy`, `clock_gettime` and the

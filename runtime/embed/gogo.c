@@ -229,12 +229,33 @@ static uint32_t embed_max_ports(const gogo_config *c) {
     return PORT_SLOT_TOP - actors < EMBED_MAX_PORTS ? PORT_SLOT_TOP - actors : EMBED_MAX_PORTS;
 }
 
+/* The N of the host's vm.handles key ("N" or "N/M"), copied to p, or
+ * nothing (unset, no N, or too long to be one): the config's M alone
+ * keeps it, as "N/M" (else "/M", the default N). */
+static char *host_handles_n(gogo_vm *g, char *p) {
+    static const char key[] = "vm.handles";
+    char b[16];
+    int32_t n = g->uh.config_get ? g->uh.config_get(g->uctx, (const uint8_t *)key, sizeof key - 1u, (uint8_t *)b, sizeof b)
+                                 : -1;
+    if (n <= 0 || n > (int32_t)sizeof b) return p;
+    int k = 0;
+    while (k < n && k < 10 && b[k] >= '0' && b[k] <= '9') k++;
+    if (k < n && b[k] != '/') return p;   /* a bad key: "/M" (the line about it is the VM's own to say) */
+    memcpy(p, b, (size_t)k);
+    return p + k;
+}
+
 /* The parameters (params.h): the config's fields, then the host's keys
  * (its config_get), then the library's defaults. Once, in gogo_new: a bad
  * key is said once. */
 static void params_resolve(gogo_vm *g) {
     const gogo_config *c = &g->cfg;
-    const uint64_t v[PARAM_COUNT] = { c->actor_memory, c->mem_limit, c->max_actors, c->max_ports, c->max_links, 0,
+    /* A mem_limit past what a parameter holds (PARAMS_NUM_TOP: 2^48 on a
+     * host) is no cap in practice: the most it holds, silently (a v0.2
+     * host may pass UINT64_MAX for "no cap"; va_set_limit clamps to
+     * SIZE_MAX). */
+    uint64_t mem = c->mem_limit >= PARAMS_NUM_TOP ? (uint64_t)PARAMS_NUM_TOP - 1u : c->mem_limit;
+    const uint64_t v[PARAM_COUNT] = { c->actor_memory, mem, c->max_actors, c->max_ports, c->max_links, 0,
                                       c->bytes_handles };
     for (int i = 0; i < PARAM_COUNT; i++) {
         char d[24], *p = g->ptext[i];
@@ -242,6 +263,7 @@ static void params_resolve(gogo_vm *g) {
         for (uint64_t x = v[i]; x; x /= 10u) d[n++] = (char)('0' + x % 10u);
         while (n) *p++ = d[--n];
         if (i == PARAM_HANDLES && c->bytes_per_actor) {   /* M, with N given or kept: "N/M" or "/M" */
+            if (!c->bytes_handles) p = host_handles_n(g, p);   /* the host's N, as "each beats its key" */
             *p++ = '/';
             for (uint32_t x = c->bytes_per_actor; x; x /= 10u) d[n++] = (char)('0' + x % 10u);
             while (n) *p++ = d[--n];
@@ -286,7 +308,7 @@ int gogo_new(const gogo_host *h, void *host_ctx, const gogo_config *cfg, gogo_vm
         return GOGO_EINVAL;
     if (!cfg) {
         memset(&c, 0, sizeof c);
-    } else if (!embed_copy_sized(&c, sizeof c, cfg, cfg->size, CONFIG_SIZE_V1) || c.reserved ||
+    } else if (!embed_copy_sized(&c, sizeof c, cfg, cfg->size, CONFIG_SIZE_V1) || c.reserved || c.reserved2 ||
                (c.flags & ~GOGO_CONFIG_CODE_LOAD) ||
                c.max_actors > 0xFFF0u || c.max_ports > PORT_MAX_CEILING || c.max_links > PORT_MAX_CEILING ||
                (c.max_actors ? c.max_actors : GOGO_TABLE_CAP) + embed_max_ports(&c) > PORT_SLOT_TOP ||

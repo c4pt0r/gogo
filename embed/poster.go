@@ -45,7 +45,6 @@ func (p *Poster) Post(name string, m Message) error {
 // PortPost is Port.Emit from any goroutine: queued, delivered at the
 // VM's next step. A post the port can no longer take then (closed since,
 // its owner exiting, over quota) is dropped and counted (Stats).
-// Experimental.
 func (p *Poster) PortPost(port Port, m Message) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

@@ -129,8 +129,18 @@ func TestErrors(t *testing.T) {
 }
 
 func TestVersions(t *testing.T) {
-	if LibraryVersion()>>8 != 2 {
-		t.Errorf("library version %#x", LibraryVersion())
+	// The library's major and minor are gogo.h's (New refuses another).
+	h, err := os.ReadFile("../runtime/include/gogo.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var major, minor uint32
+	for _, l := range strings.Split(string(h), "\n") {
+		fmt.Sscanf(l, "#define GOGO_VERSION_MAJOR %d", &major)
+		fmt.Sscanf(l, "#define GOGO_VERSION_MINOR %d", &minor)
+	}
+	if v := LibraryVersion(); v>>8 != major<<8|minor || minor == 0 && major == 0 {
+		t.Errorf("library version %#x, gogo.h %d.%d", v, major, minor)
 	}
 	if ImageFormat()>>16 == 0 {
 		t.Errorf("image format %#x", ImageFormat())

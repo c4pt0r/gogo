@@ -28,6 +28,10 @@ static void *tick(void *arg) {
     Ticker *t = arg;
     static const struct timespec ms = { 0, 1000000 };
     for (int32_t k = 1; k <= t->n && !stopped(t); k++) {
+        /* GOGO_EFULL: no room now, wait for the VM to take some. Any other
+         * result ends the wait: 0, GOGO_ECLOSED (the VM has finished),
+         * GOGO_E2BIG (larger than the board's whole budget: it never
+         * fits, so it is not retried). */
         while (gogo_poster_port_post(t->poster, t->port, k, "tick", 4) == GOGO_EFULL && !stopped(t))
             nanosleep(&ms, NULL);   /* a pause, not a spin: the VM drains meanwhile */
     }

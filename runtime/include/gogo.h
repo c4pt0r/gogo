@@ -21,21 +21,31 @@
  * appends are ignored by an older library, and fields that an older
  * header lacks take their defaults (0, NULL). Fields are only ever
  * appended, and a field that may be ignored is one whose 0 means what
- * the library did before it existed. A size below the struct's v0.2 size
- * (the first sized release), and a reserved word that is not 0, make
- * the call fail with GOGO_EINVAL; so does an output struct (gogo_stats,
+ * the library did before it existed. No struct ends in padding (a
+ * reserved word fills it where the fields would leave some): a field
+ * appended later lands where an older host's struct ended, never in
+ * bytes an older host sent uninitialized. A size below the struct's v0.2 size
+ * (the first sized release) or not a multiple of 4, and a reserved word
+ * that is not 0, make the call fail with GOGO_EINVAL; so does an output struct (gogo_stats,
  * gogo_image_info) whose size is below its v0.2 size.
  *
  * Stability. Within a major version (during 0.x, a minor) functions keep
- * their signatures and meaning, and structs only grow at the end. What is
- * marked GOGO_EXPERIMENTAL is outside that promise and may change in any
- * minor release: host ports (with board ports, the driver API: it joins
- * the promise in v0.3, from when a driver built against one header runs
- * on later releases of the same major, during 0.x of the same minor:
- * the rule above), the fs_root, fs_quota and grant settings,
+ * their signatures and meaning, and structs only grow at the end (the
+ * ABI rules above). From 0.3.0 that includes the driver API: host ports
+ * (gogo_port_driver, gogo_register_port, gogo_port_emit, gogo_port_close,
+ * gogo_poster_port_post) and board ports (gogo_board_port,
+ * GOGO_BOARD_PORT). A driver built against this header runs on every
+ * later release of its major (during 0.x, of its minor: 0.3.x), and a
+ * board refuses, with a boot line, one built against another minor
+ * (gogo_board_port.api). A minor release may also reserve new port
+ * names, which an undotted host port may then find taken (see Names).
+ * What is marked
+ * GOGO_EXPERIMENTAL is outside the promise and may change in any minor
+ * release: the grant, fs_root and fs_quota settings, the max_ports,
+ * max_links, actor_memory, bytes_handles and bytes_per_actor parameters,
  * the GOGO_CONFIG_CODE_LOAD flag, gogo_get_stats, image inspection, and
- * gogo_posix.h's threads. GOGO_EXPERIMENTAL expands to nothing unless the host defines
- * it before including this header, for example as
+ * gogo_posix.h's threads. GOGO_EXPERIMENTAL expands to nothing unless the
+ * host defines it before including this header, for example as
  * __attribute__((deprecated("experimental"))), to have the compiler point
  * out every use.
  *
@@ -49,9 +59,16 @@
  * time, also while or after the owner frees the VM: the type says which
  * calls are which. Hooks run on the owning thread unless noted.
  *
- * Re-entrancy. Hooks run inside gogo_step. A hook must not call gogo_step,
- * gogo_run, gogo_load or gogo_start (they return GOGO_EBUSY) nor gogo_free
- * (undefined); gogo_post is fine.
+ * Re-entrancy. Hooks run inside the calls that take a gogo_vm, gogo_step
+ * above all. gogo_new runs some too, on its caller's thread, before it
+ * returns: alloc and free; config_get, asked for the VM's parameters (the
+ * keys of book 18.3: vm.actor_memory, vm.memory, vm.max_actors,
+ * vm.max_ports, node.max_links, code.mem, vm.handles; those the config
+ * sets are not asked); and write (stream 2), for a line about a parameter
+ * clamped or bad. So the ctx must be ready for them when gogo_new is
+ * called. A hook must not call gogo_step, gogo_run, gogo_load or
+ * gogo_start (they return GOGO_EBUSY) nor gogo_free (undefined);
+ * gogo_post is fine.
  *
  * Names. Every name the API takes is a pointer and a length (it need not
  * be NUL-terminated), except the config's paths and grant list. A name
@@ -143,7 +160,8 @@ typedef struct gogo_host {
     uint32_t (*random)(void *ctx);
     /* sys.Config: copies the value of the kl-byte key k into buf (at most
      * cap bytes; buf may be NULL when cap is 0) and returns the value's full
-     * length, or -1 if unset. NULL: nothing is set. */
+     * length, or -1 if unset. NULL: nothing is set. Also asked by gogo_new,
+     * before it returns, for the VM's parameters (see Re-entrancy). */
     int32_t  (*config_get)(void *ctx, const uint8_t *k, uint32_t kl, uint8_t *buf, uint32_t cap);
     /* Special memory for hot-loaded module code (e.g. PSRAM): n bytes,
      * 4-byte aligned, only read as words; NULL = none (the VM keeps the
@@ -168,7 +186,8 @@ typedef struct gogo_host {
 typedef struct gogo_config {
     uint32_t size;            /* sizeof(gogo_config) as the host was compiled (GOGO_CONFIG_INIT) */
     uint32_t flags;           /* GOGO_CONFIG_* bits; an unknown bit makes gogo_new fail */
-    uint64_t mem_limit;       /* bytes the whole VM may allocate, over every actor's own limit; 0 = none.
+    uint64_t mem_limit;       /* bytes the whole VM may allocate, over every actor's own limit; 0 = none
+                               * (and so in practice is 2^48 or more, UINT64_MAX included).
                                * Queued posts are outside it (host memory, at most
                                * GOGO_POST_MAX of them) until delivered. */
     uint32_t max_actors;      /* live actors at once; 0 = the build's default (16384), at most 65536 - max_ports
@@ -176,7 +195,7 @@ typedef struct gogo_config {
     uint32_t reserved;        /* 0 */
     /* The requirement names the VM may serve (NULL-terminated; strings
      * and array must stay valid while the VM exists), or NULL: all it has.
-     * A name is a port driver ("ui", a host port) or a mount prefix
+     * A name is a port driver ("acme.ui", a host port) or a mount prefix
      * ("/flash"). Whatever is not listed is absent for this VM: an image
      * requiring it is refused (GOGO_EREQUIRES), port.Open of it fails, and
      * /flash is not mounted. */
@@ -219,11 +238,17 @@ typedef struct gogo_config {
      * vm.actor_memory; default 1 MB, at least 1 KB, at most 1 GB);
      * bytes_handles and bytes_per_actor: off-heap Bytes handles VM-wide
      * (vm.handles; default 4096, at most 65535) and per actor
-     * (default 256, at most bytes_handles). mem_limit and max_actors above
-     * are the vm.memory and vm.max_actors of the same order. */
+     * (default 256, at most bytes_handles; set alone, it beats the M of
+     * the host's vm.handles=N/M and keeps its N). mem_limit and max_actors above
+     * are the vm.memory and vm.max_actors of the same order. So whoever
+     * can edit the host's config store can raise every parameter the
+     * config leaves 0: a host whose store is not its own (its users' or
+     * tenants' settings) sets these fields or filters the keys of book
+     * 18.3 out of config_get. */
     GOGO_EXPERIMENTAL uint32_t actor_memory;
     GOGO_EXPERIMENTAL uint32_t bytes_handles;
     GOGO_EXPERIMENTAL uint32_t bytes_per_actor;
+    uint32_t reserved2;       /* 0: the struct ends on its alignment, so the next field appended is never padding */
     /* Fields are appended here, never inserted. */
 } gogo_config;
 
@@ -272,7 +297,7 @@ GOGO_API const char *gogo_strerror(int rc);
  * at least as new: gogo_version() >= GOGO_VERSION. tools/release.sh
  * refuses a release tag vX.Y.Z that differs from these. */
 #define GOGO_VERSION_MAJOR 0
-#define GOGO_VERSION_MINOR 2
+#define GOGO_VERSION_MINOR 3
 #define GOGO_VERSION_PATCH 0
 #define GOGO_VERSION ((GOGO_VERSION_MAJOR << 16) | (GOGO_VERSION_MINOR << 8) | GOGO_VERSION_PATCH)
 GOGO_API uint32_t gogo_version(void);
@@ -344,7 +369,7 @@ typedef struct gogo_name {
 } gogo_name;
 
 /* The image's requirements, validating it once: each a port driver's
- * name ("ui", a host port's, "tcp") or a mount prefix ("/flash", "/sd"),
+ * name ("acme.ui", a host port's, "tcp") or a mount prefix ("/flash", "/sd"),
  * as gogo_load checks them. *n is how many the image has; the first
  * min(*n, cap) go to out[] (out may be NULL when cap is 0, to count).
  * The names point into the image (valid while it is). A host may read
@@ -395,10 +420,10 @@ GOGO_API int gogo_run(gogo_vm *vm);
 
 /* ---- host ports: the embedder's own extension surface ----
  *
- * GOGO_EXPERIMENTAL: everything in this section.
+ * Stable from 0.3.0, as board ports below (see Stability).
  *
  * A host defines ports of its own, which Go code opens by name like any
- * port: port.Open("ui", port.Host{Arg: 1, Data: cfg}) calls the driver's
+ * port: port.Open("acme.ui", port.Host{Arg: 1, Data: cfg}) calls the driver's
  * open; actor.Send(p, port.Post{Kind: k, Data: d}) calls its command; the
  * port's events reach its owner as port.Post{From, Kind, Data}, From the
  * port's PID (gogo_port_emit, gogo_poster_port_post). Ports keep their usual rules: the owner's exit,
@@ -440,8 +465,10 @@ typedef struct gogo_port_driver {
      * is any other message. */
     void (*command)(void *ctx, gogo_vm *vm, gogo_port port, int32_t kind, const uint8_t *data, size_t len);
     /* The port has closed (any reason, gogo_port_close and gogo_free
-     * too); gogo_port_emit to it returns GOGO_ECLOSED already. NULL:
-     * nothing. */
+     * too); gogo_port_emit and gogo_port_close of it return GOGO_ECLOSED
+     * already. It may close other ports with gogo_port_close (a pipe's
+     * other end), whose close may in turn try this one: closes nest, and
+     * each port whose close has begun is GOGO_ECLOSED. NULL: nothing. */
     void (*close)(void *ctx, gogo_vm *vm, gogo_port port);
     /* Fields are appended here, never inserted. */
 } gogo_port_driver;
@@ -449,8 +476,20 @@ typedef struct gogo_port_driver {
 #define GOGO_PORT_DRIVER_INIT { .size = sizeof(gogo_port_driver) }
 
 /* The longest host port name. A VM takes a few host ports (4 in this
- * version; GOGO_EFULL beyond). */
+ * version of libgogo, 8 on a board; GOGO_EFULL beyond). */
 #define GOGO_PORT_NAME_MAX 31u
+
+/* Names. The runtime's own driver names (and requirement names that are
+ * not drivers) never have a '.', and are reserved on every board and
+ * host: gpio, netif, udp, tcp, tcp_listen, tls, kbd, power, imu, ir_tx,
+ * ir_rx, mic, speaker, screen, node, ble, file, float in this version
+ * (runtime/vm/port_names.h is the one list; book 18.7 prints it). New
+ * ones may be added in any minor release. A host port that must keep
+ * working on later releases takes a dotted name with a prefix of its
+ * own ("acme.ui"), which no release will ever reserve; a board port must
+ * (GOGO_BOARD_PORT). An undotted host port name keeps working until a
+ * release reserves it; from then gogo_register_port returns GOGO_EEXIST
+ * for it, at startup, never a silent change of driver. */
 
 /* Registers a host port driver as name (name_len bytes, no NUL among
  * them; both are copied),
@@ -465,7 +504,7 @@ typedef struct gogo_port_driver {
  * GOGO_ESTATE (an image is loaded),
  * GOGO_EBUSY. A port registered under a name the config's grant leaves
  * out is accepted but never visible to the program. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_register_port(gogo_vm *vm, const char *name, size_t name_len, const gogo_port_driver *drv,
+GOGO_API int gogo_register_port(gogo_vm *vm, const char *name, size_t name_len, const gogo_port_driver *drv,
                                 void *ctx);
 
 /* VM thread (a callback, or between steps): sends the port's owner
@@ -474,7 +513,7 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_register_port(gogo_vm *vm, const char *name,
  * owner's mailbox quota or Bytes limit: dropped, the owner is not
  * killed), GOGO_ENOMEM,
  * GOGO_E2BIG (over GOGO_POST_DATA_MAX), GOGO_EINVAL. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_port_emit(gogo_vm *vm, gogo_port port, int32_t kind, const void *data, size_t len);
+GOGO_API int gogo_port_emit(gogo_vm *vm, gogo_port port, int32_t kind, const void *data, size_t len);
 
 /* VM thread (a callback, or between steps): the port has ended on the
  * host's side. Every post already queued is delivered first, in order
@@ -488,11 +527,11 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_emit(gogo_vm *vm, gogo_port port, int32
  * sending"). 0; GOGO_ECLOSED (the port is closed or closing, or its owner
  * is exiting); GOGO_EBUSY (from the port's own open: refuse the open
  * instead); GOGO_EINVAL (a reason <= 0 or over 2^30 - 1, a bad port). */
-GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
+GOGO_API int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
 
 /* ---- board ports: the same drivers, compiled into a firmware or gogovm ----
  *
- * GOGO_EXPERIMENTAL, as host ports are.
+ * Stable from 0.3.0, as host ports are (see Stability).
  *
  * A board (the ESP32-S3 firmware, gogovm) does not boot through
  * gogo_new, but it runs the same host-port layer when a driver of its
@@ -506,13 +545,14 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int3
  *
  * A board port's name has a vendor prefix: at least one '.' ("acme.dice";
  * the rest as gogo_register_port takes). The runtime's own names never
- * have one, so no later gogo driver can shadow it. A host port may have
- * one too, and should; it need not.
+ * have one, so no later gogo driver can shadow it. A host port should
+ * have one too (see Names, above); it need not.
  *
  * At boot, after the VM is made and before the image loads, the board
  * registers every such port as gogo_register_port would (so an image
  * requirement of "acme.dice" is satisfied), in name order. A port refused
- * (no vendor prefix, a bad or too long name, too many ports, a bad
+ * (no vendor prefix, a bad or too long name, more than the board takes:
+ * 8 in this version, a bad
  * entry) is named on stream 2 at boot and
  * left out; so are all the entries of a name two or more of them have. The driver then works exactly
  * as a host port: its callbacks run on the VM's thread (the VM task) and
@@ -525,8 +565,10 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int3
  * may be used from any other thread or task, never from an interrupt
  * handler: a post allocates. A board queues at most the bytes of the
  * config key ports.post_bytes of posts (16 KB on the ESP32-S3, 1 MB in
- * gogovm, a post's own few dozen bytes counted): a post past it returns
- * GOGO_EFULL until the VM has taken some. The board's host-port layer is a build
+ * gogovm, at least 1 KB; a post's own few dozen bytes counted): a post
+ * that finds no room returns GOGO_EFULL until the VM has taken some (wait
+ * and try again), and one larger than the whole budget returns
+ * GOGO_E2BIG, as it never fits (send it in pieces). The board's host-port layer is a build
  * option (CONFIG_GOGO_BOARD_PORTS on the ESP32-S3, which `gogo firmware
  * -component` sets; always in gogovm): a GOGO_BOARD_PORT linked into a
  * build without it fails to link, naming gogo_board_ports_enabled.
@@ -556,9 +598,12 @@ typedef struct gogo_board_port {
 /* Defined by a board's host-port layer only (see above). */
 extern const char gogo_board_ports_enabled;
 
+/* The firmware's section (its linker fragment keeps that one name) for
+ * any Xtensa build, so a vendor archive compiled with the bare toolchain,
+ * without ESP-IDF's ESP_PLATFORM, still lands where the firmware looks. */
 #if defined(__APPLE__)
 #define GOGO_BOARD_PORT_SECTION "__DATA,gogo_bport"
-#elif defined(ESP_PLATFORM)
+#elif defined(ESP_PLATFORM) || defined(__XTENSA__)
 #define GOGO_BOARD_PORT_SECTION ".gogo_board_port"
 #else
 #define GOGO_BOARD_PORT_SECTION "gogo_board_port"
@@ -607,10 +652,11 @@ GOGO_API int gogo_poster_post(gogo_poster *p, const char *name, size_t name_len,
 
 /* Any thread: gogo_port_emit through the inbox: queued, wakes the host,
  * delivered at the VM's next step. Returns as gogo_post does (GOGO_ECLOSED
- * once posts are closed). A post the port can no longer take when it is
+ * once posts are closed; on a board GOGO_EFULL and GOGO_E2BIG also for
+ * its byte budget, see the board ports). A post the port can no longer take when it is
  * delivered (closed since, its owner exiting, over quota) is dropped and
  * counted in posts_dropped. */
-GOGO_API GOGO_EXPERIMENTAL int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const void *data, size_t len);
+GOGO_API int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const void *data, size_t len);
 
 /* Any thread: gogo_close_posts. */
 GOGO_API void gogo_poster_close_posts(gogo_poster *p);

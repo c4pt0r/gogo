@@ -590,7 +590,7 @@ example-embed: $(EXAMPLE_EMBED_BINS) gogo-cmd
 # Board ports (runtime/board/board_ports.c): registration order, refusals
 # and their boot lines, open codes and posts from a thread, on a gogovm with
 # the test drivers of runtime/board/test/ports (runtime/board/test/test.sh).
-BOARD_TEST_DRIVERS = $(addprefix runtime/board/test/ports/,named.c dup.c refuser.c ticker.c burst.c)   # in link order: dup.c after named.c
+BOARD_TEST_DRIVERS = $(addprefix runtime/board/test/ports/,named.c dup.c refuser.c ticker.c burst.c pair.c)   # in link order: dup.c after named.c
 $(BUILD)/board-ports/gogovm: $(GOGOVM_DEPS) $(BOARD_TEST_DRIVERS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)/board-ports
 	$(call gogovm_with,$(BOARD_TEST_DRIVERS))
@@ -622,9 +622,14 @@ $(BUILD)/dice-driver/gogovm: $(GOGOVM_DEPS) $(DICE_DRIVER) examples/dice-driver/
 	@mkdir -p $(BUILD)/dice-driver
 	$(call gogovm_with,$(DICE_DRIVER))
 
+# The host and its driver use only the stable API, the driver API
+# included (stable from v0.3): GOGO_EXPERIMENTAL as a deprecation would
+# fail the build on any experimental use.
 $(BUILD)/dice-driver/dice-host: examples/dice-driver/host.c examples/dice-driver/dice/dice.c examples/dice-driver/dice/dice.h $(wildcard runtime/include/*.h) $(BUILD)/libgogo.a
 	@mkdir -p $(BUILD)/dice-driver
-	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -O2 -g $(EXTRA_CFLAGS) -Iruntime/include -Iexamples/dice-driver -o $@ examples/dice-driver/host.c examples/dice-driver/dice/dice.c $(BUILD)/libgogo.a -pthread
+	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -O2 -g $(EXTRA_CFLAGS) -Iruntime/include -Iexamples/dice-driver \
+		'-DGOGO_EXPERIMENTAL=__attribute__((deprecated("experimental")))' \
+		-o $@ examples/dice-driver/host.c examples/dice-driver/dice/dice.c $(BUILD)/libgogo.a -pthread
 
 example-driver: $(BUILD)/dice-driver/gogovm $(BUILD)/dice-driver/dice-host vm gogo-cmd
 	examples/dice-driver/test.sh $(BUILD)
@@ -755,6 +760,8 @@ $(BUILD)/test_c: $(TEST_SRCS) $(VM_SRCS) $(wildcard runtime/vm/*.h) $(wildcard r
 
 # Compile-check the core headers for a 32-bit target (no linking).
 check32:
+	clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub runtime/embed/version.c   # gogo.h's structs on 32 bits
+	clang --target=i386-none-elf -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub runtime/embed/version.c
 	for f in runtime/vm/check32.c $(VM_CORE_SRCS); do \
 		clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub $$f || exit 1; \
 		clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror $(MCU_FLAGS) -Iruntime/vm -Iruntime/vm/test/stub $$f || exit 1; \

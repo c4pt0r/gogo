@@ -240,3 +240,32 @@ func TestParamsOutOfRange(t *testing.T) {
 		vm.Close()
 	}
 }
+
+// A panic in a hook that gogo_new runs (Host.Config for the parameters,
+// Stderr for a clamp line) comes out of New, not out of a later call.
+func TestNewHookPanic(t *testing.T) {
+	try := func(name string, cfg *Config) {
+		t.Helper()
+		defer func() {
+			if p := recover(); p != "boom" {
+				t.Errorf("%s: New's panic %v, want boom", name, p)
+			}
+		}()
+		vm, err := New(cfg)
+		t.Errorf("%s: New returned (%v, %v) without a panic", name, vm, err)
+		if err == nil {
+			vm.Close()
+		}
+	}
+	try("Config", &Config{Host: Host{Config: func(key string) ([]byte, bool) {
+		if key == "vm.memory" {
+			panic("boom")
+		}
+		return nil, false
+	}}})
+	try("Stderr", &Config{ActorMemory: 1, Host: Host{Stderr: panicWriter{}}})
+}
+
+type panicWriter struct{}
+
+func (panicWriter) Write([]byte) (int, error) { panic("boom") }

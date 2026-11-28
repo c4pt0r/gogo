@@ -32,6 +32,14 @@ experimental) need these checks:
   `gogo_register_port` refuses a host port called `ble` (`GOGO_EEXIST`),
   as it refuses `gpio` or `tcp`: rename it with a vendor prefix
   (`acme.ble`).
+- **The version is 0.3.0.** `GOGO_VERSION` is 0.3.0: a host compiled
+  against this `gogo.h` needs a 0.3 library (the Go binding's `New`
+  checks), and a board refuses a board port built against a 0.2 header
+  with a boot line (rebuild it). The driver API is stable from here.
+- **gogo_config is 4 bytes longer** (a reserved word, 0, ends it instead
+  of padding: 72 bytes with 8-byte pointers, 64 with 4-byte ones), and a
+  struct size that is not a multiple of 4 is refused (`GOGO_EINVAL`).
+  A host that starts from `GOGO_CONFIG_INIT` needs nothing.
 
 ## Breaking changes since v0.1.0
 
@@ -1206,11 +1214,11 @@ rebuilt:
 
 ## Third-party drivers (board ports)
 
-- **The driver API is experimental until v0.3.** The host-port part of
-  `gogo.h` (`gogo_port_driver`, `gogo_board_port`, `GOGO_BOARD_PORT`,
-  `gogo_register_port`, `gogo_port_emit`, `gogo_port_close`,
-  `gogo_poster_port_post`) keeps `GOGO_EXPERIMENTAL` and may change in a
-  minor release; book 22.8 has the rules it will then follow.
+- **New reserved port names in a minor release.** The driver API is
+  stable from v0.3 (book 22.8), but a minor release may still add a
+  runtime driver whose name an undotted host port has; that host's
+  `gogo_register_port` then returns `GOGO_EEXIST` at startup. A dotted
+  name (`acme.ui`) is never taken (book 18.7).
 - **Changed refusal codes and name rules for host ports**: see
   "Breaking changes since v0.2.0" above. A board port's name must also
   have a `.` (`acme.dice`): gogo's own driver names never do, so the two
@@ -1222,7 +1230,7 @@ rebuilt:
 - **Board posts have a byte budget.** A board queues at most
   `ports.post_bytes` of posts (16 KB on the ESP32-S3, 1 MB in `gogovm`):
   a fast driver task meets `GOGO_EFULL` and must wait for room, and a
-  single post larger than the budget never fits.
+  single post larger than the budget never fits (`GOGO_E2BIG`).
 - **An open board port keeps the VM alive.** A `gogo.h` driver cannot
   say that a port only answers commands, so a program that leaves one
   open never ends while its owner lives (the runtime's own drivers can).

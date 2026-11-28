@@ -36,13 +36,23 @@ int gogo_board_main(const VmBoard *b, const gogo_host *h, BoardRun *r, const uin
         if (vm_init(r->vm, h, NULL, b, (uint16_t)p->max_actors) == 0) {
             int ok = vm_params_apply(r->vm, p) == 0;
 #if GOGO_BOARD_PORTS
-            ok = ok && (!ports || board_ports_attach(ports, r->vm, h) == 0);
+            /* No event source slot left for the inbox: the build's
+             * GOGO_MAX_SOURCES is too small, which no key changes. */
+            bool no_source = ok && ports && board_ports_attach(ports, r->vm, h) != 0;
+            ok = ok && !no_source;
 #endif
             if (ok) {
                 if (r->booting) r->booting(r->vm, r->ctx);
                 rc = vm_boot(r->vm, words, nwords);   /* a refusal gives the table back */
             } else {
                 va_free(r->vm, r->vm->table, (size_t)r->vm->table_cap * sizeof(uintptr_t));
+#if GOGO_BOARD_PORTS
+                if (no_source) {
+                    static const char m[] = "gogo: no event source left for the board ports (GOGO_MAX_SOURCES)\n";
+                    h->write(NULL, 2, m, sizeof m - 1u);
+                    rc = VM_BOOT_REFUSED;     /* said; not out of memory, and no second boot */
+                }
+#endif
             }
         }
         /* Out of memory with parameters the keys changed: say which, and
