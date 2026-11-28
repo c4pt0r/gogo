@@ -21,7 +21,10 @@
  * appends are ignored by an older library, and fields that an older
  * header lacks take their defaults (0, NULL). Fields are only ever
  * appended, and a field that may be ignored is one whose 0 means what
- * the library did before it existed. A size below the struct's v0.2 size
+ * the library did before it existed. No struct ends in padding (a
+ * reserved word fills it where the fields would leave some): a field
+ * appended later lands where an older host's struct ended, never in
+ * bytes an older host sent uninitialized. A size below the struct's v0.2 size
  * (the first sized release), and a reserved word that is not 0, make
  * the call fail with GOGO_EINVAL; so does an output struct (gogo_stats,
  * gogo_image_info) whose size is below its v0.2 size.
@@ -224,6 +227,7 @@ typedef struct gogo_config {
     GOGO_EXPERIMENTAL uint32_t actor_memory;
     GOGO_EXPERIMENTAL uint32_t bytes_handles;
     GOGO_EXPERIMENTAL uint32_t bytes_per_actor;
+    uint32_t reserved2;       /* 0: the struct ends on its alignment, so the next field appended is never padding */
     /* Fields are appended here, never inserted. */
 } gogo_config;
 

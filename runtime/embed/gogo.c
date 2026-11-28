@@ -286,7 +286,7 @@ int gogo_new(const gogo_host *h, void *host_ctx, const gogo_config *cfg, gogo_vm
         return GOGO_EINVAL;
     if (!cfg) {
         memset(&c, 0, sizeof c);
-    } else if (!embed_copy_sized(&c, sizeof c, cfg, cfg->size, CONFIG_SIZE_V1) || c.reserved ||
+    } else if (!embed_copy_sized(&c, sizeof c, cfg, cfg->size, CONFIG_SIZE_V1) || c.reserved || c.reserved2 ||
                (c.flags & ~GOGO_CONFIG_CODE_LOAD) ||
                c.max_actors > 0xFFF0u || c.max_ports > PORT_MAX_CEILING || c.max_links > PORT_MAX_CEILING ||
                (c.max_actors ? c.max_actors : GOGO_TABLE_CAP) + embed_max_ports(&c) > PORT_SLOT_TOP ||

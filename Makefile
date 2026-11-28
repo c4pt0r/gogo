@@ -755,6 +755,8 @@ $(BUILD)/test_c: $(TEST_SRCS) $(VM_SRCS) $(wildcard runtime/vm/*.h) $(wildcard r
 
 # Compile-check the core headers for a 32-bit target (no linking).
 check32:
+	clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub runtime/embed/version.c   # gogo.h's structs on 32 bits
+	clang --target=i386-none-elf -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub runtime/embed/version.c
 	for f in runtime/vm/check32.c $(VM_CORE_SRCS); do \
 		clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror -Iruntime/vm -Iruntime/vm/test/stub $$f || exit 1; \
 		clang --target=armv6m-none-eabi -ffreestanding -std=c99 -fsyntax-only -Wall -Wextra -Werror $(MCU_FLAGS) -Iruntime/vm -Iruntime/vm/test/stub $$f || exit 1; \
