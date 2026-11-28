@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64 || arm || 386 || riscv64)
+
 package main
 
 // The USB reset on Linux: the USBDEVFS_RESET ioctl on the device's usbfs
@@ -25,7 +27,8 @@ func portReady(port string) bool { return syscall.Access(port, 0x6) == nil } // 
 
 // The ioctl numbers use the asm-generic encoding (direction in bits 30-31,
 // size in 16-29), right for amd64, arm64, arm, 386 and riscv64; mips, ppc
-// and sparc encode the direction otherwise and would need their own.
+// and sparc encode the direction otherwise and would need their own, so
+// this file builds only on those five (the others use usbreset_other.go).
 const (
 	usbdevfsReset = 0x5514 // _IO('U', 20)
 )
