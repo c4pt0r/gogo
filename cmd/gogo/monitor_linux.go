@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64 || arm || 386 || riscv64)
+
 package main
 
 import (
@@ -9,6 +11,10 @@ const (
 	cbaud   = 0x100f     // CBAUD, not exported by package syscall
 	crtscts = 0x80000000 // CRTSCTS, likewise
 )
+
+// Only where syscall.Termios has Ispeed and Ospeed (not on mips) and the
+// termios ioctls are the asm-generic ones; elsewhere monitor_other.go
+// says the serial port is not supported.
 
 // setRaw: cfmakeraw + 8N1, CLOCAL, CREAD, no HUPCL, 115200 baud.
 func setRaw(fd int) error {

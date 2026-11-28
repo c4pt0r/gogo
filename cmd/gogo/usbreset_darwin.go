@@ -26,6 +26,9 @@ import (
 	"unsafe"
 )
 
+// usbResetSupported: this OS has usbResetPort and usbProbe.
+const usbResetSupported = true
+
 //go:cgo_import_dynamic libc_dlopen dlopen "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_dlsym dlsym "/usr/lib/libSystem.B.dylib"
 
@@ -338,6 +341,17 @@ func openDeviceInterface(dev uintptr) (usbIface, error) {
 		return 0, fmt.Errorf("cannot reach the USB device (QueryInterface: %#x)", hr)
 	}
 	return usbIface(iface), nil
+}
+
+// usbDescribe finds the USB device behind port and checks it is an
+// Espressif one.
+func usbDescribe(port string) (usbDevice, error) {
+	dev, d, err := findUSBDevice(port)
+	if err != nil {
+		return usbDevice{}, err
+	}
+	ccall(iokit.IOObjectRelease, dev)
+	return d, checkEspressif(port, d)
 }
 
 // usbResetPort re-enumerates the Espressif USB device behind port.

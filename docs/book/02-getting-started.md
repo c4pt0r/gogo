@@ -123,8 +123,10 @@ to the board:
    Linux), so a second run downloads only `SHA256SUMS` again.
 4. **Flash.** First it asks the firmware already on the board which
    version it is (`gogo device info`, chapter 12). If that is exactly
-   the version about to be flashed, built for the same board, it says
-   `the board already runs gogo <version> (<board>); not reflashing` and
+   the version about to be flashed, built for the same board, and the
+   board's app is that very build (its SHA256, read from the board's
+   flash, the same as the firmware's) with the same partition table, it says
+   `the board already runs gogo <version> (<board>, app <sha>); not reflashing` and
    moves on; `-reflash` flashes anyway. Otherwise (another version, a
    new board, a firmware too old to answer, a development build) it says
    why in one line and writes the bootloader, the partition table and the
@@ -315,17 +317,17 @@ Run it without arguments to see what it can do:
 ```text
 $ build/gogo
 usage: gogo build [-path dirs] [-o out.ggb] <dir|file.gg>
-       gogo run [--key c=pin]... [--fs-root DIR] [-path dirs] <dir|file.gg|file.ggb>
+       gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
        gogo env [-path dirs]
        gogo dis <file.ggb>
        gogo info [-path dirs] <file.ggb|dir|file.gg>
-       gogo flash [-port P] [-esptool path] [-path dirs] <app.ggb|dir|file.gg>
-       gogo push [-port P] [-timeout seconds] <file.ggb> [/flash/path]
-       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset]
-       gogo firmware (-board sticks3|cardputer | -port P [-esptool path]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
-       gogo config [-port P | -local] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
-       gogo device [-port P] [-yes] info | scan | stats | format-flash
-       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run]
+       gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
+       gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
+       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
+       gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
+       gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
+       gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset
+       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]
        gogo version
 ```
 
@@ -533,8 +535,8 @@ gogo monitor -reset -timeout 5 -until "gogo: vm exited"
 - `gogo flash` writes the image to the board's program partition. It needs
   `esptool` on your `PATH` (the one you installed for `gogo setup`, or
   ESP-IDF's, which its `export.sh` puts there) and uses
-  the only `/dev/cu.usbmodem*` port it finds; pass `-port` if there are
-  several. It also takes a directory, and builds it first:
+  the only board port it finds (`/dev/cu.usbmodem*` on macOS,
+  `/dev/ttyACM*` on Linux); pass `-port` if there are several. It also takes a directory, and builds it first:
   `gogo flash docs/book/examples/02-hello` does both steps.
 - `gogo monitor` copies the board's console to your terminal. `-reset`
   restarts the board first, so you see the program from the beginning;

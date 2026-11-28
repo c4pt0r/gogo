@@ -2394,7 +2394,8 @@ gogo flash app.ggb                             # image, into the gogo partition 
 gogo monitor [-port P] [-timeout seconds] [-until text] [-reset]
 ```
 
-`gogo flash` uses the only `/dev/cu.usbmodem*` by default. `gogo monitor`
+`gogo flash` uses the only board port by default (`/dev/cu.usbmodem*` on
+macOS; `/dev/ttyACM*` of an Espressif USB device on Linux). `gogo monitor`
 sets the serial port to raw, CLOCAL and no HUP on its own descriptor, and
 resets the chip only with `-reset` (DTR/RTS are the reset and boot
 pins). Only one program can open the serial port at a time. Boot

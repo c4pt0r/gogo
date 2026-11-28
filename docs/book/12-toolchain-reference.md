@@ -71,6 +71,9 @@ other users; if it cannot tell, it does not reset). `-no-usb-reset` (or `GOGO_NO
 the environment) turns this off; `gogo device usb-reset` resets by hand.
 On Linux the reset needs a udev rule (`gogo` prints it; known issues has
 it too); on Windows gogo cannot reset a USB device, so replug the board.
+Where no reset can happen (turned off, or Windows), an esptool failure
+is reported alone, and a board that did not answer gets a line on what
+to do about a silent link.
 
 ## gogo build
 
@@ -538,8 +541,11 @@ header and a CRC that the firmware checks at boot. Given a directory or a
 `gogo flash` in one step. Needs the board's gogo firmware to be installed
 already (chapter 2).
 
-- `-port P`: the serial port. Default: the only `/dev/cu.usbmodem*`; with
-  none or several, `gogo flash` stops and asks for `-port`.
+- `-port P`: the serial port. Default: the only board port, a
+  `/dev/cu.usbmodem*` on macOS, a `/dev/ttyACM*` on Linux (one whose USB
+  device sysfs shows is not Espressif's, vendor id 303a, is left out);
+  with none or several, `gogo flash` stops and asks for `-port`. Windows
+  has no default: pass `-port COM5`.
 - `-esptool path`: the esptool to run. Default: `esptool` or `esptool.py`
   from `PATH` (`. ~/esp/esp-idf/export.sh` puts it there).
 - `-no-usb-reset`: no automatic USB reset when esptool fails on a
@@ -657,7 +663,10 @@ driver nobody uses. It reads the requirement names each file carries
   `EXTRA_COMPONENT_DIRS`; without `-component` both are off again. A
   component's name is its directory's, so two components may not share
   one, and none may be called `main`, `driver` or like one of gogo's or
-  ESP-IDF's components; a path may not contain `;`. The
+  ESP-IDF's components (a list built into the tool, plus the components
+  of an ESP-IDF at `$IDF_PATH` or `~/esp/esp-idf`, so the check holds
+  without ESP-IDF exported); the name takes letters, digits, `_` and `-`
+  (`acme_dice`), and a path may not contain `;`, a space or `$`. The
   json's names go into `CONFIG_GOGO_BOARD_PORT_NAMES`, and the firmware
   says at boot each one it did not register; with `-build` the tool also
   checks the linker map and fails for a component that put no
@@ -813,11 +822,18 @@ shows a run):
    and reads the version of the firmware about to be flashed from its
    app image (`gogo.bin`'s ESP-IDF app descriptor, which carries the same
    `git describe`). When both are the same release or clean commit and
-   the board matches, it skips the flash: `the board already runs gogo
-   <version> (<board>); not reflashing (-reflash to flash it anyway)`.
+   the board matches, it reads the app's descriptor from the board's
+   flash too (`read-flash` of 4 KB at the app's offset, read-only; `info`
+   has no build id) and compares its `app_elf_sha256` with the
+   firmware's: the same version may be another build (`-with`,
+   `-without`, `-component`). Only for the same build and partition table
+   does it skip the flash: `the board already runs gogo <version>
+   (<board>, app <first 4 bytes of the SHA256>); not reflashing (-reflash
+   to flash it anyway)`. The bootloader is not compared.
    Otherwise it says why in one line (`board firmware unknown (...)`:
    no answer, a firmware older than `info`, a `dev` or `-dirty` build on
-   the board; or `board runs gogo <x> (<board>), flashing ...`) and
+   the board; `board runs gogo <x> (<board>), flashing ...`; or `board
+   runs gogo <x> (<board>), but another build of it (...)`) and
    flashes the bootloader, partition table and app at the offsets in the
    firmware's `flasher_args.json`, then resets the board with a watchdog
    reset (the Cardputer ADV does not come back from esptool's default

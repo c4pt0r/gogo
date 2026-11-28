@@ -67,10 +67,10 @@ func (s *setup) openBoard() (*console, error) {
 }
 
 // console owns the board's serial port while gogo setup talks to it. One
-// goroutine reads the port; each exchange (a config command, a watch)
-// reads through its own view. boardConfig and capture leave a reader
-// goroutine behind when they return; through a closed view it gets EOF
-// instead of output meant for the next exchange.
+// goroutine reads the port, until it is closed; each exchange (a config
+// command, a watch) reads through its own view. boardConfig and capture
+// leave a reader goroutine behind when they return; through a closed view
+// it gets EOF instead of output meant for the next exchange.
 type console struct {
 	rw   io.ReadWriteCloser
 	mu   sync.Mutex
@@ -101,7 +101,17 @@ func newConsole(rw io.ReadWriteCloser) *console {
 	return c
 }
 
+// Close closes the port; its reader then ends (openSerial's descriptor
+// is in the poller, so the close interrupts the read).
 func (c *console) Close() error { return c.rw.Close() }
+
+// ended reports whether the reader has stopped: the port went away (the
+// board re-enumerated) or was closed.
+func (c *console) ended() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err != nil
+}
 
 // consoleView is one exchange's reader. With endOnReply it ends itself
 // right after the reply frame of a config command (\x02ok or \x02err up

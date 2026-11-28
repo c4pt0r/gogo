@@ -187,6 +187,8 @@ type setup struct {
 	// boardNVS is the NVS of the partition table on the board before
 	// flashing; nil if it could not be read.
 	boardNVS []partition
+	// boardParts is that whole table; nil if it could not be read.
+	boardParts []partition
 	// foreignTable: the partition table sector holds data that is not a
 	// partition table setup can read.
 	foreignTable bool
@@ -327,17 +329,6 @@ func (s *setup) checkEsptool() error {
 	return nil
 }
 
-// setupPortGlobs are the serial ports a board shows up as, per OS.
-func setupPortGlobs(goos string) []string {
-	switch goos {
-	case "darwin":
-		return []string{"/dev/cu.usbmodem*"}
-	case "linux":
-		return []string{"/dev/ttyACM*"}
-	}
-	return nil
-}
-
 // pickPort uses -port, the only serial port found, or asks which one.
 func (s *setup) pickPort() error {
 	if s.o.port != "" {
@@ -345,19 +336,17 @@ func (s *setup) pickPort() error {
 		fmt.Fprintf(s.env.out, "  port %s (-port)\n", s.port)
 		return nil
 	}
-	globs := setupPortGlobs(s.env.goos)
-	if globs == nil {
+	if boardPortGlobs(s.env.goos) == nil {
 		return setupFail("pass the board's port, e.g. -port COM5 (Device Manager, Ports)", "cannot list serial ports on %s", s.env.goos)
 	}
-	var ports []string
-	for _, g := range globs {
-		m, _ := s.env.glob(g)
-		ports = append(ports, m...)
+	ports, others, err := boardPorts(s.env.goos, s.env.glob, sysRoot)
+	if err != nil {
+		return setupFail("pass the board's port with -port", "cannot list serial ports: %v", err)
 	}
 	switch len(ports) {
 	case 0:
 		return setupFail("connect the board with a USB data cable (some cables only charge) and check it is switched on, or pass -port",
-			"no board found (%s)", strings.Join(globs, ", "))
+			"%s", noBoardFound(s.env.goos, others))
 	case 1:
 		s.port = ports[0]
 		fmt.Fprintf(s.env.out, "  port %s\n", s.port)
@@ -487,10 +476,13 @@ func (s *setup) identify() error {
 	b, _ := os.ReadFile(ptFile)
 	if parts, err := parsePartitions(b); err == nil {
 		s.boardNVS = nvsParts(parts)
+		s.boardParts = parts
 	} else {
 		// Blank flash (all 0xFF) is a new board; anything else is a layout
 		// setup cannot read, so where its settings are is unknown.
-		s.foreignTable = len(b) > 0 && len(bytes.Trim(b, "\xff")) > 0
+		// (Not bytes.Trim(b, "\xff"): its cutset is UTF-8, so it would
+		// also strip every byte that is not valid UTF-8.)
+		s.foreignTable = len(b) > 0 && bytes.Count(b, []byte{0xff}) != len(b)
 		fmt.Fprintf(s.env.out, "  the board has no readable partition table (%v); NVS at %#x..%#x stays protected\n", err, defaultNVS[0].offset, defaultNVS[0].end())
 	}
 	s.nvs = protectedRanges(s.boardNVS)
@@ -554,6 +546,15 @@ func (s *setup) flashFirmware(fw *firmwareSet) error {
 		}
 		info, why := s.boardFirmware()
 		skip, line := flashDecision(info, why, want, s.board)
+		if skip {
+			// The same version may be another build (other features, a
+			// driver): skip only for the very same app and layout.
+			if sha, why := s.sameBuild(fw.plan); why != "" {
+				skip, line = false, fmt.Sprintf("  board runs gogo %s (%s), but %s; flashing it", info["fw"], s.board, why)
+			} else {
+				line = fmt.Sprintf("  the board already runs gogo %s (%s, app %x); not reflashing (-reflash to flash it anyway)", info["fw"], s.board, sha[:4])
+			}
+		}
 		fmt.Fprintln(s.env.out, line)
 		if skip {
 			return nil
@@ -611,24 +612,41 @@ func (s *setup) boardFirmware() (map[string]string, string) {
 	if !serialSupported(s.env.goos) {
 		return nil, "gogo cannot read the serial console on " + s.env.goos
 	}
-	// Four tries while the board restarts; then, if it never answered and
-	// its USB device fails the probe too (a silent USB link, not a board
-	// without gogo firmware: recover resets only then), one more after a
-	// USB reset.
+	// Four tries while the board restarts, on one console: a reply that
+	// comes late is still read by the next try. The port is opened again
+	// only when it went away (the board re-enumerated). Then, if it never
+	// answered and its USB device fails the probe too (a silent USB link,
+	// not a board without gogo firmware: recover resets only then), one
+	// more after a USB reset, with the port closed during the reset.
+	var c *console
+	defer func() {
+		if c != nil {
+			c.Close()
+		}
+	}()
 	for try := 0; try < 5; try++ {
 		if try == 4 {
+			if c != nil {
+				c.Close()
+				c = nil
+			}
 			if s.usb.recover(s.port) != nil {
 				break
 			}
 		} else if try > 0 {
 			time.Sleep(s.env.retryDelay)
 		}
-		c, err := s.openBoard()
-		if err != nil {
-			return nil, fmt.Sprintf("cannot open %s: %v", s.port, err)
+		if c != nil && c.ended() {
+			c.Close()
+			c = nil
+		}
+		if c == nil {
+			var err error
+			if c, err = s.openBoard(); err != nil {
+				return nil, fmt.Sprintf("cannot open %s: %v", s.port, err)
+			}
 		}
 		_, text, err := c.request("info", nil, s.env.infoTimeout)
-		c.Close()
 		var be errBoard
 		if errors.As(err, &be) {
 			if be.reason == "bad key" || strings.HasPrefix(be.reason, "usage:") {
@@ -641,6 +659,53 @@ func (s *setup) boardFirmware() (map[string]string, string) {
 		}
 	}
 	return nil, "no answer on its console"
+}
+
+// sameBuild reports whether the board runs plan's very build: its
+// partition table (read by identify) has plan's ranges, and the app at
+// plan's offset has plan's app SHA256 (one more read-only esptool
+// command: the firmware's info has no build id). It returns that SHA256,
+// or why not ("" when the same).
+func (s *setup) sameBuild(plan *firmwarePlan) ([]byte, string) {
+	switch {
+	case plan == nil || plan.appSHA == nil:
+		return nil, "this firmware's app SHA256 is unknown"
+	case s.boardParts == nil || !sameRanges(s.boardParts, plan.parts):
+		return nil, "with another partition table"
+	}
+	tmp, err := os.MkdirTemp("", "gogo-setup-")
+	if err != nil {
+		return nil, fmt.Sprintf("its app could not be read (%v)", err)
+	}
+	defer os.RemoveAll(tmp)
+	file := filepath.Join(tmp, "app.bin")
+	args := []string{"--port", s.port, "--after", "watchdog-reset", "read-flash", fmt.Sprintf("%#x", plan.appOffset), "4096", file}
+	if err := checkEsptoolArgs(args, s.nvs); err != nil {
+		return nil, fmt.Sprintf("its app could not be read (%v)", err)
+	}
+	var out []byte
+	err = s.usb.retry(s.port, func() error {
+		fmt.Fprintf(s.env.out, "  $ %s %s\n", s.esptool, strings.Join(args, " "))
+		var err error
+		out, err = exec.Command(s.esptool, args...).CombinedOutput()
+		return esptoolErr(err)
+	})
+	if err != nil {
+		tail := strings.TrimSpace(string(out))
+		if i := strings.LastIndex(tail, "\n"); i >= 0 {
+			tail = tail[i+1:]
+		}
+		return nil, fmt.Sprintf("its app could not be read (%v: %s)", strings.SplitN(err.Error(), "\n", 2)[0], tail)
+	}
+	b, _ := os.ReadFile(file)
+	have := appSHA256(b)
+	switch {
+	case have == nil:
+		return nil, "its app SHA256 is unknown"
+	case !bytes.Equal(have, plan.appSHA):
+		return nil, fmt.Sprintf("another build of it (app %x, this firmware's %x)", have[:4], plan.appSHA[:4])
+	}
+	return have, ""
 }
 
 // parseBoardInfo splits an `info` answer (key=value fields, space

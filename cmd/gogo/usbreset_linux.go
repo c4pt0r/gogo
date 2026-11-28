@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64 || arm || 386 || riscv64)
+
 package main
 
 // The USB reset on Linux: the USBDEVFS_RESET ioctl on the device's usbfs
@@ -16,13 +18,17 @@ import (
 	"unsafe"
 )
 
+// usbResetSupported: this OS has usbResetPort and usbProbe.
+const usbResetSupported = true
+
 // portReady reports whether this user may open port (udev sets the
 // group of a new tty a moment after it appears).
 func portReady(port string) bool { return syscall.Access(port, 0x6) == nil } // R_OK|W_OK
 
 // The ioctl numbers use the asm-generic encoding (direction in bits 30-31,
 // size in 16-29), right for amd64, arm64, arm, 386 and riscv64; mips, ppc
-// and sparc encode the direction otherwise and would need their own.
+// and sparc encode the direction otherwise and would need their own, so
+// this file builds only on those five (the others use usbreset_other.go).
 const (
 	usbdevfsReset = 0x5514 // _IO('U', 20)
 )
@@ -51,6 +57,13 @@ func linuxUSBDevice(port string) (usbDevice, string, error) {
 		return usbDevice{}, "", err
 	}
 	return d, fmt.Sprintf("/dev/bus/usb/%03d/%03d", d.bus, d.addr), nil
+}
+
+// usbDescribe finds the USB device behind port and checks it is an
+// Espressif one.
+func usbDescribe(port string) (usbDevice, error) {
+	d, _, err := linuxUSBDevice(port)
+	return d, err
 }
 
 func openUSBNode(node string, d usbDevice) (int, error) {

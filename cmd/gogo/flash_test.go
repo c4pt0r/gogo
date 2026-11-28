@@ -84,6 +84,9 @@ func TestPackImageRejects(t *testing.T) {
 	}
 }
 
+// The tests' fake globs answer the macOS pattern, on every host.
+func init() { portOS = "darwin" }
+
 func globOf(matches ...string) func(string) ([]string, error) {
 	return func(pattern string) ([]string, error) {
 		if pattern != "/dev/cu.usbmodem*" {
@@ -104,6 +107,48 @@ func TestDetectPort(t *testing.T) {
 	_, err = detectPort(globOf("/dev/cu.usbmodem1", "/dev/cu.usbmodem2"))
 	if err == nil || !strings.Contains(err.Error(), "/dev/cu.usbmodem2") {
 		t.Errorf("two ports: err = %v, want both listed", err)
+	}
+}
+
+// TestBoardPorts: macOS and Linux have their globs; on Linux an ACM port
+// of another vendor is left out (and named), one sysfs knows nothing
+// about is kept; other systems cannot list ports.
+func TestBoardPorts(t *testing.T) {
+	sys := t.TempDir()
+	dev := func(tty, dir, vid string) {
+		d := filepath.Join(sys, "devices/pci0000:00/0000:00:14.0", dir)
+		os.MkdirAll(filepath.Join(d, dir+":1.0"), 0o755)
+		writeFile(t, d, "busnum", "3\n")
+		writeFile(t, d, "devnum", "7\n")
+		writeFile(t, d, "idVendor", vid+"\n")
+		os.MkdirAll(filepath.Join(sys, "class/tty", tty), 0o755)
+		if err := os.Symlink(filepath.Join(d, dir+":1.0"), filepath.Join(sys, "class/tty", tty, "device")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dev("ttyACM0", "usb3/3-1", "303a")
+	dev("ttyACM1", "usb3/3-2", "2341") // an Arduino
+	glob := func(pat string) ([]string, error) {
+		switch pat {
+		case "/dev/ttyACM*":
+			return []string{"/dev/ttyACM2", "/dev/ttyACM1", "/dev/ttyACM0"}, nil
+		case "/dev/cu.usbmodem*":
+			return []string{"/dev/cu.usbmodem5101"}, nil
+		}
+		return nil, errors.New("unexpected pattern " + pat)
+	}
+	ports, others, err := boardPorts("linux", glob, sys)
+	if err != nil || strings.Join(ports, " ") != "/dev/ttyACM0 /dev/ttyACM2" || strings.Join(others, " ") != "/dev/ttyACM1" {
+		t.Errorf("linux: %q, others %q, %v", ports, others, err)
+	}
+	if got := noBoardFound("linux", others); got != "no board found (/dev/ttyACM*); not Espressif devices: /dev/ttyACM1" {
+		t.Errorf("noBoardFound = %q", got)
+	}
+	if ports, _, err := boardPorts("darwin", glob, sys); err != nil || len(ports) != 1 || ports[0] != "/dev/cu.usbmodem5101" {
+		t.Errorf("darwin: %q, %v", ports, err)
+	}
+	if _, _, err := boardPorts("windows", glob, sys); err == nil {
+		t.Error("windows: ports listed")
 	}
 }
 

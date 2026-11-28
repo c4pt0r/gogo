@@ -162,6 +162,9 @@ type fakeUSB struct {
 	probeErr error
 	probes   int
 	failRst  error
+	// other: the port is not an Espressif device (describe refuses it).
+	other     bool
+	holderAsk int
 }
 
 func (f *fakeUSB) env() usbEnv {
@@ -173,10 +176,17 @@ func (f *fakeUSB) env() usbEnv {
 			}
 			return "USB device 303a:1001 at location 0x05100000", nil
 		},
-		holders: func(string) ([]int, error) { return f.holders, nil },
-		wait:    func(string, os.FileInfo) error { return nil },
-		probe:   func(string) (bool, error) { f.probes++; return f.silent, f.probeErr },
-		getenv:  func(string) string { return "" },
+		holders: func(string) ([]int, error) { f.holderAsk++; return f.holders, nil },
+		describe: func(port string) (usbDevice, error) {
+			d := usbDevice{vendor: 0x303a, product: 0x1001, location: 0x05100000}
+			if f.other {
+				d.vendor = 0x0403
+			}
+			return d, checkEspressif(port, d)
+		},
+		wait:   func(string, os.FileInfo) error { return nil },
+		probe:  func(string) (bool, error) { f.probes++; return f.silent, f.probeErr },
+		getenv: func(string) string { return "" },
 	}
 }
 
@@ -260,6 +270,20 @@ func TestUSBRetry(t *testing.T) {
 		t.Errorf("no reset available: %v, calls %d", err, *calls)
 	}
 
+	// An esptool failure where no reset can happen (not on this OS, or
+	// turned off) is reported alone: it is most likely not the USB link.
+	esptoolFail := esptoolExitError{errors.New("exit status 2")}
+	for _, off := range []bool{false, true} {
+		env := usbEnv{}
+		if off {
+			env = (&fakeUSB{silent: true}).env()
+		}
+		op, calls = failing(esptoolFail)
+		if err := newUSBRecovery(env, off, io.Discard).retry(port, op); err != error(esptoolFail) || *calls != 1 {
+			t.Errorf("esptool, no reset possible (off %v): %v, calls %d", off, err, *calls)
+		}
+	}
+
 	// The reset failing (no permission): the error and the reset's hint.
 	f = &fakeUSB{silent: true, failRst: errors.New("no permission to reset it: allow it with a udev rule")}
 	op, calls = failing(noAnswer)
@@ -299,6 +323,24 @@ func TestUSBRetry(t *testing.T) {
 	err = newUSBRecovery(f.env(), false, io.Discard).retry(port, op)
 	if err == nil || !strings.Contains(err.Error(), "pid 4242") || *calls != 1 || len(f.resets) != 0 {
 		t.Errorf("port held: %v, calls %d, resets %d", err, *calls, len(f.resets))
+	}
+
+	// A refused or failed reset is not a reset: a later recover of the
+	// same command (setup's steps share one) does not claim one, and does
+	// not probe again.
+	for _, held := range []bool{true, false} {
+		f = &fakeUSB{silent: true}
+		if held {
+			f.holders = []int{4242}
+		} else {
+			f.failRst = errors.New("no permission to reset it")
+		}
+		r := newUSBRecovery(f.env(), false, io.Discard)
+		first := r.recover(port)
+		second := r.recover(port)
+		if first == nil || second == nil || second.Error() != first.Error() || strings.Contains(second.Error(), "after a USB bus reset") || f.probes != 1 {
+			t.Errorf("held %v: first %v, second %v, probes %d", held, first, second, f.probes)
+		}
 	}
 }
 
@@ -656,6 +698,21 @@ func TestDeviceUSBReset(t *testing.T) {
 	err = deviceMain([]string{"-port", "/dev/cu.usbmodem5101", "usb-reset"}, deviceEnv{out: io.Discard, errOut: io.Discard, usb: f.env()})
 	if err == nil || !strings.Contains(err.Error(), "pid 77") || len(f.resets) != 0 {
 		t.Errorf("held port: %v, resets %d", err, len(f.resets))
+	}
+	// Many holders: a few pids and a count.
+	f = &fakeUSB{}
+	for p := 1; p <= 800; p++ {
+		f.holders = append(f.holders, p)
+	}
+	err = deviceMain([]string{"-port", "/dev/cu.usbmodem5101", "usb-reset"}, deviceEnv{out: io.Discard, errOut: io.Discard, usb: f.env()})
+	if err == nil || !strings.Contains(err.Error(), "pid 1, 2, 3, 4, 5, 6, 7, 8, and 792 more)") || len(f.resets) != 0 {
+		t.Errorf("800 holders: %v", err)
+	}
+	// Not an Espressif device: said first, whoever holds it.
+	f = &fakeUSB{other: true, holders: []int{77}}
+	err = deviceMain([]string{"-port", "/dev/cu.usbserial1", "usb-reset"}, deviceEnv{out: io.Discard, errOut: io.Discard, usb: f.env()})
+	if err == nil || !strings.Contains(err.Error(), "not an Espressif board") || strings.Contains(err.Error(), "pid 77") || f.holderAsk != 0 || len(f.resets) != 0 {
+		t.Errorf("not Espressif: %v, holders asked %d", err, f.holderAsk)
 	}
 	err = deviceMain([]string{"-port", "/dev/cu.usbmodem5101", "usb-reset"}, deviceEnv{out: io.Discard, errOut: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "unplug the board") {

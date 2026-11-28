@@ -133,7 +133,7 @@ your computer it is a text file of `key=value` lines: `$GOGO_CONFIG`, or
 4. Otherwise it stops with an error and writes nothing:
 
 ```text
-$ gogo config set wifi.ssid home          # no board plugged in
+$ gogo config set wifi.ssid home          # no board plugged in (macOS)
 gogo config: no board found (/dev/cu.usbmodem*); connect one, pass -port, or -local for this computer's store
 $ gogo config set wifi.ssid home          # two boards plugged in
 gogo config: several boards found (/dev/cu.usbmodem1101, /dev/cu.usbmodem1201); pick one with -port, or -local for this computer's store
@@ -217,7 +217,10 @@ gogo config: nothing imported:
 `-n` (or `-dry-run`) checks the file and prints what would be set,
 writing nothing; `import -` reads the file from standard input. A
 secret in the file is shown as `set wifi.password (set)`, never with its
-value. A board takes the keys one by one: if it refuses one (its storage
+value. On a board, the keys its limits bound (`vm.memory`,
+`vm.max_actors`, `vm.actor_memory`, `vm.handles`) are first checked
+against them, as `set` does, also with `-n`; one that does not fit stops
+the import before anything is written. A board takes the keys one by one: if it refuses one (its storage
 full, say), the import stops there and the error lists the keys written
 and those not written. The local store is written in one go.
 
@@ -249,7 +252,7 @@ The board talks to `gogo config` over the USB serial console, so close
 | `net.ip`, `net.mask`, `net.gw`, `net.dns` | ip (`a.b.c.d`) | `gogo/dhcp` | a static address instead of DHCP (`net.mask` defaults to 255.255.255.0) |
 | `fs.flash.size` | size | firmware | size of `/flash` (chapter 9) |
 | `fs.flash.format` | `yes` | firmware | deprecated: format `/flash` once at the next boot; use `gogo device format-flash` |
-| `ports.post_bytes` | size | firmware, `gogovm`, at boot | the bytes the board ports' posts (book 22.7) may queue at once: 16 KB on a board, 1 MB on the host, at least 1 KB, at most 64 MB; a post with no room left is `GOGO_EFULL`, one larger than the budget `GOGO_E2BIG` |
+| `ports.post_bytes` | size | firmware, `gogovm`, at boot | the bytes the board ports' posts (book 22.7) may queue at once: 16 KB on a board, 1 MB on the host; 1 KB to 64 MB (0: the default; a smaller value is raised to 1 KB, with a line at boot); a post with no room left is `GOGO_EFULL`, one larger than the budget `GOGO_E2BIG` |
 | `code.mem` | size | VM (`gogo/code`), at boot | budget for loaded module code: 64 KB on a board, 16 MB on the host (chapter 14) |
 | `node.token` | string (at most 200 bytes) | `gogo/node` | the shared secret of distributed actors (chapter 20); never printed |
 | `node.name` | string (at most 32 bytes) | `gogo/node` | this node's name when a program gives none |

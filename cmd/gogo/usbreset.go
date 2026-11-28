@@ -114,16 +114,24 @@ type usbEnv struct {
 	// string descriptor 0 times out or cannot be read. Any other failure
 	// of the request, or of reaching the device, is an error.
 	probe func(port string) (silent bool, err error)
+	// describe finds the USB device behind port and refuses one that is
+	// not Espressif's; cheap, and touches neither port nor device.
+	describe func(port string) (usbDevice, error)
 	// getenv reads $GOGO_NO_USB_RESET.
 	getenv func(string) string
 }
 
-// defaultUSBEnv is the real one, on this OS.
+// defaultUSBEnv is the real one, on this OS; without reset and probe
+// where gogo cannot reset a USB device.
 func defaultUSBEnv() usbEnv {
-	return usbEnv{reset: usbResetPort, holders: portHolders, probe: usbProbe, getenv: os.Getenv,
+	env := usbEnv{holders: portHolders, getenv: os.Getenv,
 		wait: func(port string, before os.FileInfo) error {
 			return waitPort(port, before, os.Stat, portReady, time.Sleep)
 		}}
+	if usbResetSupported {
+		env.reset, env.probe, env.describe = usbResetPort, usbProbe, usbDescribe
+	}
+	return env
 }
 
 // addNoUSBResetFlag defines -no-usb-reset on fs.
@@ -134,7 +142,11 @@ type usbRecovery struct {
 	env    usbEnv
 	off    bool
 	errOut io.Writer
-	used   bool
+	// used: the device was reset. refused: why a reset the probe called
+	// for did not happen (the port was held, the reset failed); a later
+	// recover answers that again without probing.
+	used    bool
+	refused error
 }
 
 func newUSBRecovery(env usbEnv, noReset bool, errOut io.Writer) *usbRecovery {
@@ -175,6 +187,8 @@ func (r *usbRecovery) recover(port string) error {
 		return fmt.Errorf("if the board's USB link went silent, `gogo device usb-reset` or replugging it brings it back (the automatic reset is off: -no-usb-reset or $%s)", usbResetEnvVar)
 	case r.used:
 		return fmt.Errorf("still no answer after a USB bus reset: %s", replugHint)
+	case r.refused != nil:
+		return r.refused
 	}
 	if r.env.probe == nil {
 		return fmt.Errorf("if the board's USB link went silent, %s", replugHint)
@@ -186,14 +200,16 @@ func (r *usbRecovery) recover(port string) error {
 	if !silent {
 		return errLinkHealthy
 	}
-	r.used = true
 	if err := checkPortFree(port, r.env.holders); err != nil {
-		return fmt.Errorf("the board's USB link is silent, but not resetting it: %v", err)
+		r.refused = fmt.Errorf("the board's USB link is silent, but not resetting it: %v", err)
+		return r.refused
 	}
 	before, _ := os.Stat(port)
 	if _, err := r.env.reset(port); err != nil {
+		r.refused = err
 		return err
 	}
+	r.used = true
 	fmt.Fprintln(r.errOut, usbResetLine)
 	if r.env.wait != nil {
 		return r.env.wait(port, before)
@@ -205,9 +221,17 @@ func (r *usbRecovery) recover(port string) error {
 // port. If op fails because the board's USB link may be silent, it resets
 // the port's USB device once (recover) and runs op once more. A failure
 // is the first one plus a hint, unless the second run failed otherwise.
+//
+// An esptool failure gets no hint when no reset can happen (turned off,
+// or not on this OS): most have nothing to do with the USB link (bad
+// arguments, another chip, a missing file). A board that did not answer
+// keeps its hint.
 func (r *usbRecovery) retry(port string, op func() error) error {
 	err := op()
 	if err == nil || !silentLink(err) {
+		return err
+	}
+	if !errors.Is(err, errNoAnswer) && (r == nil || r.off || r.env.reset == nil || r.env.probe == nil) {
 		return err
 	}
 	if rerr := r.recover(port); rerr == errLinkHealthy {
@@ -240,9 +264,13 @@ func checkPortFree(port string, holders func(string) ([]int, error)) error {
 		return fmt.Errorf("cannot tell whether another program uses %s (%v)", port, err)
 	}
 	if len(pids) > 0 {
+		const most = 8 // pids listed; /dev/null has hundreds
 		var s []string
-		for _, p := range pids {
+		for _, p := range pids[:min(len(pids), most)] {
 			s = append(s, strconv.Itoa(p))
+		}
+		if len(pids) > most {
+			s = append(s, fmt.Sprintf("and %d more", len(pids)-most))
 		}
 		return fmt.Errorf("another program (pid %s) has %s open; close it first", strings.Join(s, ", "), port)
 	}
@@ -280,6 +308,13 @@ func waitPort(port string, before os.FileInfo, stat func(string) (os.FileInfo, e
 func deviceUSBReset(port string, env usbEnv, out io.Writer) error {
 	if env.reset == nil {
 		return fmt.Errorf("gogo device: usb-reset is not available on this OS: %s", replugHint)
+	}
+	// What the port is comes first: who holds a port gogo would not
+	// reset anyway (not a USB device, not Espressif's) does not matter.
+	if env.describe != nil {
+		if _, err := env.describe(port); err != nil {
+			return fmt.Errorf("gogo device: not resetting: %v", err)
+		}
 	}
 	if err := checkPortFree(port, env.holders); err != nil {
 		return fmt.Errorf("gogo device: not resetting: %v", err)

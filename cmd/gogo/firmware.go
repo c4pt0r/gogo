@@ -5,6 +5,7 @@ package main
 // prints (or runs, with -build) the idf.py command that builds it.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -125,6 +127,9 @@ func fwReadComponent(dir string) (fwComponent, error) {
 	if strings.Contains(abs, ";") {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: a path with ';' (EXTRA_COMPONENT_DIRS is a CMake list)", dir)
 	}
+	if strings.ContainsAny(abs, " \t$") {
+		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: a path with a space or '$' (ESP-IDF's build cannot take it): move the component", dir)
+	}
 	if err := fwComponentName(filepath.Base(abs)); err != nil {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: %v", dir, err)
 	}
@@ -135,10 +140,10 @@ func fwReadComponent(dir string) (fwComponent, error) {
 	if err != nil {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: no gogo-driver.json (it names the ports the component provides: {\"ports\": [\"name\"]})", dir)
 	}
-	// Exactly the keys of this format, spelled exactly: a key this tool
-	// does not know may be one a newer format needs understood.
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(b, &raw); err != nil {
+	// Exactly the keys of this format, spelled exactly, each once: a key
+	// this tool does not know may be one a newer format needs understood.
+	raw, err := jsonObject(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+	if err != nil {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: gogo-driver.json: %v", dir, err)
 	}
 	var j struct {
@@ -168,12 +173,49 @@ func fwReadComponent(dir string) (fwComponent, error) {
 	if len(j.Ports) > fwBoardPortsMax {
 		return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: %d ports; a firmware takes %d board ports", dir, len(j.Ports), fwBoardPortsMax)
 	}
-	for _, p := range j.Ports {
+	for i, p := range j.Ports {
 		if err := fwBoardPortName(p); err != nil {
 			return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: %v", dir, err)
 		}
+		if slices.Contains(j.Ports[:i], p) {
+			return fwComponent{}, fmt.Errorf("gogo firmware: -component %s: gogo-driver.json lists port %q twice", dir, p)
+		}
 	}
 	return fwComponent{dir: abs, ports: j.Ports}, nil
+}
+
+// jsonObject decodes b, one JSON object, into its members, refusing a
+// key given twice (encoding/json keeps the last one silently).
+func jsonObject(b []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil {
+		return nil, err
+	} else if t != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	m := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k := t.(string) // a member's name: the decoder checks the syntax
+		if _, dup := m[k]; dup {
+			return nil, fmt.Errorf("key %q given twice", k)
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		m[k] = v
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the JSON object")
+	}
+	return m, nil
 }
 
 // fwBoardPortsMax is the most board ports a firmware registers
@@ -197,23 +239,37 @@ func fwBoardPortName(p string) error {
 	return nil
 }
 
-// fwComponentName refuses a component directory name ESP-IDF would mix up
-// with another component (a component's name is its directory's): main,
-// driver (IDF's legacy driver component, and the likeliest name for a
-// driver's directory), one of gogo's own components
-// (platform/esp32s3/components) or managed ones, or, with IDF_PATH set,
-// one of ESP-IDF's.
+// fwComponentNameRe is a component directory name CMake and ESP-IDF take
+// as a target name.
+var fwComponentNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+
+// fwComponentName refuses a component directory name ESP-IDF cannot use
+// or would mix up with another component (a component's name is its
+// directory's, and one in EXTRA_COMPONENT_DIRS replaces a component of
+// that name): main, driver (IDF's legacy driver component, and the
+// likeliest name for a driver's directory), one of gogo's own components
+// (platform/esp32s3/components, managed ones), or one of ESP-IDF's. The
+// check needs neither ESP-IDF nor the repository: fwReservedComponents
+// holds the names of both, and the ESP-IDF found as gogo setup finds it
+// ($IDF_PATH, ~/esp/esp-idf) and the repository around the working
+// directory add any newer ones.
 func fwComponentName(name string) error {
-	taken := name == "main" || name == "driver"
+	if !fwComponentNameRe.MatchString(name) {
+		return fmt.Errorf("bad component name %q (its directory's): letters, digits, '_' and '-', not first (acme_sensor)", name)
+	}
+	taken := slices.Contains(fwReservedComponents, name)
+	var dirs []string
 	if repo, ok := findRepoFromWd(); ok {
-		for _, d := range []string{"platform/esp32s3/components", "platform/esp32s3/managed_components"} {
-			if _, err := os.Stat(filepath.Join(repo, d, name)); err == nil {
-				taken = true
-			}
-		}
+		dirs = append(dirs, filepath.Join(repo, "platform/esp32s3/components"), filepath.Join(repo, "platform/esp32s3/managed_components"))
 	}
 	if idf := os.Getenv("IDF_PATH"); idf != "" {
-		if _, err := os.Stat(filepath.Join(idf, "components", name)); err == nil {
+		dirs = append(dirs, filepath.Join(idf, "components"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		dirs = append(dirs, filepath.Join(home, "esp", "esp-idf", "components"))
+	}
+	for _, d := range dirs {
+		if _, err := os.Stat(filepath.Join(d, name)); err == nil {
 			taken = true
 		}
 	}
@@ -221,6 +277,53 @@ func fwComponentName(name string) error {
 		return fmt.Errorf("the component name %q (its directory's) is gogo's or ESP-IDF's: name the directory after your driver (acme_sensor)", name)
 	}
 	return nil
+}
+
+// fwReservedComponents are the component names -component refuses
+// without looking: main and driver, gogo's components (platform/esp32s3:
+// components, and the managed littlefs), and ESP-IDF's (v6.1.1, which
+// gogo builds with, and the v5 names since removed or moved).
+var fwReservedComponents = []string{
+	"main", "gogo_api", "joltwallet__littlefs",
+	"app_trace", "app_update", "bootloader", "bootloader_support", "bt",
+	"cmock", "console", "cxx", "driver", "efuse", "esp-tls", "esp_adc",
+	"esp_app_format", "esp_asrc_adapter", "esp_blockdev",
+	"esp_blockdev_util", "esp_bootloader_format", "esp_coex", "esp_common",
+	"esp_driver_ana_cmpr", "esp_driver_bitscrambler", "esp_driver_cam",
+	"esp_driver_cordic", "esp_driver_dac", "esp_driver_dma",
+	"esp_driver_gpio", "esp_driver_gptimer", "esp_driver_i2c",
+	"esp_driver_i2s", "esp_driver_i3c", "esp_driver_isp",
+	"esp_driver_jpeg", "esp_driver_ledc", "esp_driver_mcpwm",
+	"esp_driver_parlio", "esp_driver_pcnt", "esp_driver_ppa",
+	"esp_driver_rmt", "esp_driver_sd_intf", "esp_driver_sdio",
+	"esp_driver_sdm", "esp_driver_sdmmc", "esp_driver_sdspi",
+	"esp_driver_spi", "esp_driver_touch_sens", "esp_driver_tsens",
+	"esp_driver_twai", "esp_driver_uart", "esp_driver_usb_serial_jtag",
+	"esp_eth", "esp_event", "esp_gdbstub", "esp_hal_ana_cmpr",
+	"esp_hal_ana_conv", "esp_hal_asrc", "esp_hal_cam", "esp_hal_clock",
+	"esp_hal_cordic", "esp_hal_dma", "esp_hal_emac", "esp_hal_gpio",
+	"esp_hal_gpspi", "esp_hal_i2c", "esp_hal_i2s", "esp_hal_i3c",
+	"esp_hal_ieee802154", "esp_hal_jpeg", "esp_hal_lcd", "esp_hal_ledc",
+	"esp_hal_mcpwm", "esp_hal_mspi", "esp_hal_parlio", "esp_hal_pcnt",
+	"esp_hal_pmu", "esp_hal_ppa", "esp_hal_regi2c", "esp_hal_rmt",
+	"esp_hal_rtc_timer", "esp_hal_sd", "esp_hal_security",
+	"esp_hal_systimer", "esp_hal_timg", "esp_hal_touch_sens",
+	"esp_hal_twai", "esp_hal_uart", "esp_hal_usb", "esp_hal_wdt",
+	"esp_hid", "esp_http_client", "esp_http_server", "esp_https_ota",
+	"esp_https_server", "esp_hw_support", "esp_lcd", "esp_libc",
+	"esp_local_ctrl", "esp_mm", "esp_netif", "esp_netif_stack",
+	"esp_partition", "esp_phy", "esp_pm", "esp_psram", "esp_ringbuf",
+	"esp_rom", "esp_security", "esp_serial_slave_link", "esp_stdio",
+	"esp_system", "esp_tee", "esp_timer", "esp_trace",
+	"esp_usb_cdc_rom_console", "esp_vfs_console",
+	"esp_wifi", "espcoredump", "esptool_py", "fatfs", "freertos", "hal",
+	"heap", "http_parser", "idf_test", "ieee802154", "json", "linux",
+	"log", "lwip", "mbedtls", "mqtt", "newlib", "nvs_flash",
+	"nvs_sec_provider", "openthread", "partition_table", "perfmon",
+	"protobuf-c", "protocomm", "pthread", "riscv", "rt", "sdmmc", "soc",
+	"spi_flash", "spiffs", "tcp_transport", "touch_element", "ulp",
+	"unity", "usb", "vfs", "wear_levelling", "wifi_provisioning",
+	"wpa_supplicant", "xtensa",
 }
 
 // findRepoFromWd is findRepo from the working directory.
@@ -543,7 +646,12 @@ var detectBoard = func(esptool, port string, noReset bool) (string, error) {
 		return esptoolErr(err)
 	})
 	if err != nil {
-		return "", fmt.Errorf("gogo firmware: esptool cannot read the chip on %s (%v); pass -board", port, err)
+		// retry's hint, if any, follows on its own lines.
+		msg, hint, _ := strings.Cut(err.Error(), "\n")
+		if hint != "" {
+			hint = "\n" + hint
+		}
+		return "", fmt.Errorf("gogo firmware: esptool cannot read the chip on %s (%s); pass -board%s", port, msg, hint)
 	}
 	chip, err := parseChip(string(out))
 	if err != nil {

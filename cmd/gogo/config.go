@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -119,6 +120,7 @@ type cfgKey struct {
 	values   []string // if set, the only values allowed
 	giga     bool     // a size that may also take a G suffix (the VM's keys, runtime/board/params.c)
 	min, max uint64   // a size's, int's or pair's range (max 0: the type's own)
+	zeroOK   bool     // a size of 0 (the default) is taken below min
 	about    string
 }
 
@@ -133,7 +135,7 @@ var cfgKeys = []cfgKey{
 	{name: "net.dns", typ: cfgIP, about: "its DNS server"},
 	{name: "fs.flash.size", typ: cfgSize, platform: true, about: "the size of /flash"},
 	{name: "fs.flash.format", typ: cfgString, platform: true, values: []string{"yes"}, about: "deprecated: gogo device format-flash"},
-	{name: "ports.post_bytes", typ: cfgSize, platform: true, max: 64 << 20, about: "the bytes board ports' posts may queue (default 16K on a board, 1M on the host; at most 64M)"},
+	{name: "ports.post_bytes", typ: cfgSize, platform: true, min: 1 << 10, zeroOK: true, max: 64 << 20, about: "the bytes board ports' posts may queue (default 16K on a board, 1M on the host; 1K to 64M, 0: the default)"},
 	{name: "code.mem", typ: cfgSize, platform: true, giga: true, max: 0xFFFFFFFF, about: "the budget for loaded module code (default 64K on a board, 16M on the host)"},
 	{name: "vm.actor_memory", typ: cfgSize, platform: true, giga: true, min: 1 << 10, max: 1 << 30, about: "an actor's default memory limit (default 16K on a board, 1M on the host; at most 256K on a board, 1G on the host)"},
 	{name: "vm.memory", typ: cfgSize, platform: true, giga: true, max: 1 << 48, about: "memory for all actors together (default the arena, 160K, on a board; no limit on the host; 0: none)"},
@@ -219,7 +221,7 @@ func checkSetting(key, value string) error {
 			}
 			return bad("bytes, with an optional K or M suffix, like 65536, 64K or 1M")
 		}
-		if c.max > 0 && (n < c.min || n > c.max) {
+		if c.max > 0 && (n < c.min && !(n == 0 && c.zeroOK) || n > c.max) {
 			return bad(fmt.Sprintf("%s to %s", sizeText(c.min), sizeText(c.max)))
 		}
 	case cfgIP:
@@ -443,13 +445,13 @@ func configTargetFor(port string, local bool, env configEnv) (configTarget, erro
 	if local || os.Getenv("GOGO_CONFIG") != "" {
 		return configTarget{path: path}, nil
 	}
-	ports, err := env.glob(portGlob)
+	ports, others, err := boardPorts(portOS, env.glob, sysRoot)
 	if err != nil {
-		return configTarget{}, fmt.Errorf("gogo config: %v", err)
+		return configTarget{}, fmt.Errorf("gogo config: %v; pass -port, or -local for this computer's store", err)
 	}
 	switch len(ports) {
 	case 0:
-		return configTarget{}, fmt.Errorf("gogo config: no board found (%s); connect one, pass -port, or -local for this computer's store", portGlob)
+		return configTarget{}, fmt.Errorf("gogo config: %s; connect one, pass -port, or -local for this computer's store", noBoardFound(portOS, others))
 	case 1:
 		fmt.Fprintf(env.errOut, "gogo config: board on %s (-local for this computer's store)\n", ports[0])
 		return configTarget{port: ports[0]}, nil
@@ -839,6 +841,12 @@ func configImport(file, port string, local, dry bool, usb *usbRecovery, env conf
 		}
 	}
 	if dry {
+		if target.port != "" {
+			// The board's fit check runs in a dry run too.
+			if err := usb.retry(target.port, func() error { return importOnBoard(target.port, name, sets, nil, nil, env) }); err != nil {
+				return err
+			}
+		}
 		for _, s := range sets {
 			fmt.Fprintf(env.out, "would set %s\n", line(s))
 		}
@@ -871,7 +879,14 @@ func configImport(file, port string, local, dry bool, usb *usbRecovery, env conf
 // a failure stops it and says which keys were written. Setting a key again
 // is harmless, so a retry starts from the first one; *printed counts the
 // "set" lines already printed, so a retry does not print them twice.
+// First, as `config set` does, the keys the board's limits bound are
+// checked against them (importFit), and nothing is written if one does
+// not fit. With line nil it only checks (a dry run).
 func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) string, printed *int, env configEnv) error {
+	fit := slices.ContainsFunc(sets, func(s cfgSetting) bool { return boardFitKeys[s.key] })
+	if !fit && line == nil {
+		return nil
+	}
 	f, err := env.open(port)
 	if err != nil {
 		return err
@@ -879,6 +894,20 @@ func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) s
 	defer f.Close()
 	c := newBoardConn(f)
 	defer c.close()
+	if fit {
+		_, text, err := c.request("info", nil, boardTimeout)
+		if errors.Is(err, errNoAnswer) {
+			return fmt.Errorf("gogo config: %w", err)
+		}
+		if err == nil { // a firmware without info is not checked
+			if err := importFit(parseBoardInfo(text), name, sets); err != nil {
+				return err
+			}
+		}
+	}
+	if line == nil {
+		return nil
+	}
 	for i, s := range sets {
 		if _, _, err := c.request("set", []string{s.key, s.value}, boardTimeout); err != nil {
 			keys := func(ss []cfgSetting) string {
@@ -897,6 +926,32 @@ func importOnBoard(port, name string, sets []cfgSetting, line func(cfgSetting) s
 		if i >= *printed {
 			fmt.Fprintf(env.out, "set %s\n", line(s))
 			*printed = i + 1
+		}
+	}
+	return nil
+}
+
+// importFit checks the keys of sets that the board's limits bound against
+// the board whose info fields are info, as the import leaves it: its
+// vm.memory and vm.max_actors are checked with each other's new value.
+func importFit(info map[string]string, name string, sets []cfgSetting) error {
+	final := maps.Clone(info)
+	for _, s := range sets {
+		switch s.key {
+		case "vm.memory":
+			if n, _ := sizeVal(s.value, true); n != 0 {
+				final["memory"] = s.value
+			}
+		case "vm.max_actors":
+			final["max_actors"] = s.value
+		}
+	}
+	for _, s := range sets {
+		if !boardFitKeys[s.key] {
+			continue
+		}
+		if err := boardFit(final, s.key, s.value); err != nil {
+			return fmt.Errorf("gogo config: %s:%d: %s; nothing written", name, s.line, strings.TrimPrefix(err.Error(), "gogo config: "))
 		}
 	}
 	return nil
