@@ -373,6 +373,15 @@ static esp_err_t on_config(uint32_t session_id, const uint8_t *in, ssize_t inlen
 }
 
 #if !CONFIG_GOGO_PROV_DRYRUN
+/* No network of that name the station could use: none in range, or only
+ * one below the security the settings ask for (an open network when a
+ * password was given), or too weak; anything else is reported as a
+ * failure to authenticate. */
+static bool not_found(uint8_t reason) {
+    return reason == WIFI_REASON_NO_AP_FOUND || reason == WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY ||
+           reason == WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD || reason == WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD;
+}
+
 /* The station's events while a session applies settings (event-loop task). */
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
@@ -398,7 +407,7 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
             } else {
                 ss.applying = false;
                 ss.sta = PROV_STA_FAILED;
-                ss.fail = d->reason == WIFI_REASON_NO_AP_FOUND ? PROV_FAIL_NOT_FOUND : PROV_FAIL_AUTH;
+                ss.fail = not_found(d->reason) ? PROV_FAIL_NOT_FOUND : PROV_FAIL_AUTH;
                 failed = true;
             }
         }
@@ -413,8 +422,7 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
         }
         if (failed)
             platform_esp_say("gogo: Wi-Fi setup: %s (reason %u); send it again",
-                             d->reason == WIFI_REASON_NO_AP_FOUND ? "network not found" : "could not join",
-                             (unsigned)d->reason);
+                             not_found(d->reason) ? "network not found" : "could not join", (unsigned)d->reason);
     }
 }
 #endif
