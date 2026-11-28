@@ -233,7 +233,11 @@ typedef struct gogo_config {
      * (vm.handles; default 4096, at most 65535) and per actor
      * (default 256, at most bytes_handles; set alone, it beats the M of
      * the host's vm.handles=N/M and keeps its N). mem_limit and max_actors above
-     * are the vm.memory and vm.max_actors of the same order. */
+     * are the vm.memory and vm.max_actors of the same order. So whoever
+     * can edit the host's config store can raise every parameter the
+     * config leaves 0: a host whose store is not its own (its users' or
+     * tenants' settings) sets these fields or filters the keys of book
+     * 18.3 out of config_get. */
     GOGO_EXPERIMENTAL uint32_t actor_memory;
     GOGO_EXPERIMENTAL uint32_t bytes_handles;
     GOGO_EXPERIMENTAL uint32_t bytes_per_actor;

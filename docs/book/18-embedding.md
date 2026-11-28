@@ -188,7 +188,11 @@ has one), which beats the library's default, and a value past the most is
 cut to it with one line on stream 2. `code.mem` has no field: its key or
 16 MB. The VM's `config_get` answers the fields that are set before
 asking the host's store, so `sys.Config("vm.actor_memory")` in a program
-sees them. The last three fields were appended after v0.2.0 (the struct is
+sees them. So whoever can edit the host's config store can raise any
+parameter the configuration leaves 0: a host that serves `sys.Config`
+from settings its users or tenants edit sets these fields, or filters
+the keys of this section (`vm.*`, `node.max_links`, `code.mem`) out of
+its `config_get`. The last three fields were appended after v0.2.0 (the struct is
 size-first: a host compiled against an older header passes a smaller
 `size`, and they read as 0).
 
