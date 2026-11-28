@@ -52,9 +52,16 @@
  * time, also while or after the owner frees the VM: the type says which
  * calls are which. Hooks run on the owning thread unless noted.
  *
- * Re-entrancy. Hooks run inside gogo_step. A hook must not call gogo_step,
- * gogo_run, gogo_load or gogo_start (they return GOGO_EBUSY) nor gogo_free
- * (undefined); gogo_post is fine.
+ * Re-entrancy. Hooks run inside the calls that take a gogo_vm, gogo_step
+ * above all. gogo_new runs some too, on its caller's thread, before it
+ * returns: alloc and free; config_get, asked for the VM's parameters (the
+ * keys of book 18.3: vm.actor_memory, vm.memory, vm.max_actors,
+ * vm.max_ports, node.max_links, code.mem, vm.handles; those the config
+ * sets are not asked); and write (stream 2), for a line about a parameter
+ * clamped or bad. So the ctx must be ready for them when gogo_new is
+ * called. A hook must not call gogo_step, gogo_run, gogo_load or
+ * gogo_start (they return GOGO_EBUSY) nor gogo_free (undefined);
+ * gogo_post is fine.
  *
  * Names. Every name the API takes is a pointer and a length (it need not
  * be NUL-terminated), except the config's paths and grant list. A name
@@ -146,7 +153,8 @@ typedef struct gogo_host {
     uint32_t (*random)(void *ctx);
     /* sys.Config: copies the value of the kl-byte key k into buf (at most
      * cap bytes; buf may be NULL when cap is 0) and returns the value's full
-     * length, or -1 if unset. NULL: nothing is set. */
+     * length, or -1 if unset. NULL: nothing is set. Also asked by gogo_new,
+     * before it returns, for the VM's parameters (see Re-entrancy). */
     int32_t  (*config_get)(void *ctx, const uint8_t *k, uint32_t kl, uint8_t *buf, uint32_t cap);
     /* Special memory for hot-loaded module code (e.g. PSRAM): n bytes,
      * 4-byte aligned, only read as words; NULL = none (the VM keeps the

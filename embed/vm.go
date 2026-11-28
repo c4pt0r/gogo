@@ -25,8 +25,9 @@ import (
 // Host is what a VM asks of the program that embeds it: gogo_host's hooks
 // as Go values. Every field may be left zero, for the default. Memory
 // comes from C's malloc and is not a hook. The hooks run inside the VM's
-// calls (Step, Load, ...), on the goroutine that makes them, and must
-// not block: the VM, and Run's context, wait for them.
+// calls (New, Step, Load, ...), on the goroutine that makes them, and must
+// not block: the VM, and Run's context, wait for them. A panic in a hook
+// comes out of the call that ran it.
 type Host struct {
 	// Stdout gets the program's output (println), Stderr its
 	// diagnostics: crash reports, and why a load or a start was
@@ -182,6 +183,9 @@ func ImageFormat() uint32 { return uint32(C.gogo_image_format()) }
 var errLibVersion = errors.New("gogo: libgogo.a is not the version of gogo.h: rebuild it (make lib)")
 
 // New makes a VM. cfg may be nil (the zero Config). Free it with Close.
+// New itself runs two hooks: Host.Config, asked for the VM's parameters
+// (book 18.3), and Host.Stderr, for a line about a clamped one; a panic
+// in either comes out of New, which then leaves no VM behind.
 func New(cfg *Config) (*VM, error) {
 	v := uint32(C.gogo_version())
 	if v>>8 != uint32(C.GOGO_VERSION)>>8 || v < uint32(C.GOGO_VERSION) {
@@ -249,7 +253,21 @@ func New(cfg *Config) (*VM, error) {
 
 	st.handle = cgo.NewHandle(st)
 	vm := &VM{st: st}
-	if rc := C.bind_new(C.uintptr_t(st.handle), hooks, &c, &vm.vm); rc != C.GOGO_OK {
+	rc := C.bind_new(C.uintptr_t(st.handle), hooks, &c, &vm.vm)
+	if p := st.panic; p != nil {
+		// gogo_new ran a hook that panicked (Host.Config for the VM's
+		// parameters, Stderr for a clamp line): it comes out of New, as
+		// a hook's panic comes out of the call that ran it, with nothing
+		// left behind.
+		st.panic = nil
+		if rc == C.GOGO_OK {
+			C.gogo_free(vm.vm) // its destroy releases the state
+		} else {
+			st.release()
+		}
+		panic(p)
+	}
+	if rc != C.GOGO_OK {
 		st.release()
 		return nil, check("new", rc)
 	}

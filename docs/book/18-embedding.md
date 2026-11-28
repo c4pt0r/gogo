@@ -268,7 +268,11 @@ they return. `destroy` runs after the VM's last reference is dropped
 if `gogo_new` failed.
 
 The hooks run on the VM's thread, inside `gogo_step`, except `wake` (and
-`alloc`/`free` for posts). A hook must not call `gogo_step`, `gogo_run`,
+`alloc`/`free` for posts). `gogo_new` runs some before it returns, on
+its caller's thread: `alloc` and `free`, `config_get` for the VM's
+parameters (the keys of section 18.3 the configuration leaves unset),
+and `write` for a line about one it clamped; so the `ctx` must be ready
+when `gogo_new` is called. A hook must not call `gogo_step`, `gogo_run`,
 `gogo_load` or `gogo_start` (they return `GOGO_EBUSY`), nor `gogo_free`.
 
 The one rule that matters is **the latched wake**. A VM that has nothing
@@ -819,7 +823,9 @@ The Go values the C hooks reach cross as `cgo.Handle` numbers, so no Go
 pointer is kept by C; memory comes from C's `malloc`, counted, and the
 binding's tests check that every byte comes back when a VM is closed. A
 panic in a hook or driver is caught at the C boundary and raised again
-when the call that ran it (`Step`, `Load`, ...) returns. `make
+when the call that ran it (`Step`, `Load`, ...) returns; `New` too runs
+`Host.Config` and `Host.Stderr`, and a panic there comes out of `New`,
+which leaves no VM behind. `make
 test-gobind` runs the binding's tests, also under the race detector.
 
 ## 18.13 Compiling in process
