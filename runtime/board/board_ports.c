@@ -64,15 +64,19 @@ static size_t post_bytes(const gogo_host *h) {
     return x ? (size_t)x : GOGO_BOARD_POST_BYTES;
 }
 
-/* gogo_board_port's first size, which never changes. */
-#define ENTRY_SIZE_V1 (offsetof(gogo_board_port, ctx) + sizeof(void *))
-
 static size_t entries(void) {
     (void)no_port;
     return (size_t)(bp_stop - bp_start);
 }
 
-static const char *name_of(size_t i) { return bp_start[i]->name ? bp_start[i]->name : ""; }
+/* gogo_board_port's first size, which never changes. */
+#define ENTRY_SIZE_V1 (offsetof(gogo_board_port, ctx) + sizeof(void *))
+
+/* Entry e's name, or NULL: none, or an entry too small to have one (its
+ * size is checked before its name is read). */
+static const char *entry_name(const gogo_board_port *e) { return e->size >= ENTRY_SIZE_V1 ? e->name : NULL; }
+
+static const char *name_of(size_t i) { return entry_name(bp_start[i]) ? entry_name(bp_start[i]) : ""; }
 
 /* True if entry i comes before entry j: by name, then in link order. */
 static bool before(size_t i, size_t j) {
@@ -108,9 +112,12 @@ static bool api_ok(uint32_t api) {
 /* True if an entry other than i has i's name. */
 static bool named_twice(size_t i) {
     size_t n = entries();
-    if (!bp_start[i]->name) return false;
-    for (size_t k = 0; k < n; k++)
-        if (k != i && bp_start[k] && bp_start[k]->name && !strcmp(bp_start[k]->name, bp_start[i]->name)) return true;
+    const char *a = entry_name(bp_start[i]);
+    if (!a) return false;
+    for (size_t k = 0; k < n; k++) {
+        const char *b = k != i && bp_start[k] ? entry_name(bp_start[k]) : NULL;
+        if (b && !strcmp(a, b)) return true;
+    }
     return false;
 }
 
@@ -232,7 +239,7 @@ static void reg_one(void *ctx, const gogo_board_port *e, int v) {
                       : v == GOGO_EFULL ? "too many board ports"
                       : v == GOGO_EINVAL ? "a bad name (letters, digits, '_', '-', '.') or entry (its size or driver)"
                                          : "refused";
-    int n = snprintf(m, sizeof m, "gogo: board port \"%.40s\" not registered: %s\n", e->name ? e->name : "", why);
+    int n = snprintf(m, sizeof m, "gogo: board port \"%.40s\" not registered: %s\n", entry_name(e) ? entry_name(e) : "", why);
     if (n > 0) r->h->write(NULL, 2, m, (size_t)n < sizeof m ? (size_t)n : sizeof m - 1u);
 }
 

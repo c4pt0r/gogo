@@ -469,7 +469,7 @@ typedef struct gogo_port_driver {
 #define GOGO_PORT_DRIVER_INIT { .size = sizeof(gogo_port_driver) }
 
 /* The longest host port name. A VM takes a few host ports (4 in this
- * version; GOGO_EFULL beyond). */
+ * version of libgogo, 8 on a board; GOGO_EFULL beyond). */
 #define GOGO_PORT_NAME_MAX 31u
 
 /* Names. The runtime's own driver names (and requirement names that are
@@ -544,7 +544,8 @@ GOGO_API GOGO_EXPERIMENTAL int gogo_port_close(gogo_vm *vm, gogo_port port, int3
  * At boot, after the VM is made and before the image loads, the board
  * registers every such port as gogo_register_port would (so an image
  * requirement of "acme.dice" is satisfied), in name order. A port refused
- * (no vendor prefix, a bad or too long name, too many ports, a bad
+ * (no vendor prefix, a bad or too long name, more than the board takes:
+ * 8 in this version, a bad
  * entry) is named on stream 2 at boot and
  * left out; so are all the entries of a name two or more of them have. The driver then works exactly
  * as a host port: its callbacks run on the VM's thread (the VM task) and
