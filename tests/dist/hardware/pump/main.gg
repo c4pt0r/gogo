@@ -1,0 +1,38 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/port"
+)
+
+func checkPump(refused bool) {
+	conn := actor.Spawn(func() {
+		for {
+			actor.Receive()
+		}
+	})
+	np := actor.Self()
+	p := actor.SpawnOpt(func() { pump(ends{}, conn, np, nil, "peer", 2, 1) }, actor.Options{MaxMemory: 40960})
+	ref := actor.Monitor(p)
+	if refused {
+		actor.Send(p, port.Done{From: conn, Seq: -1})
+	} else {
+		data := bytes.FromSlice(make([]byte, 1024))
+		for i := 0; i < 12; i++ {
+			actor.Send(p, port.Chunk{From: np, Data: data})
+			actor.Sleep(2)
+		}
+	}
+	m, ok := actor.ReceiveTimeout(2000)
+	if !ok {
+		panic("pump stayed alive")
+	}
+	d := m.(actor.DownMsg)
+	if d.Ref != ref || d.Reason.Code != actor.NoConnection {
+		panic("wrong pump failure")
+	}
+	actor.Kill(conn, actor.Killed)
+	println("pump failed explicitly")
+}
+func main() { checkPump(false); checkPump(true) }

@@ -1,0 +1,146 @@
+// Real-board regression. Compile once for both peers. Host: --host-net
+// hardware.ggb server. Board: set the p1.server config key to the server's
+// IPv4 address and port (for example 192.168.1.10:14370).
+// The token is deliberately test-only; never use it for a deployed node.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/dhcp"
+	"gogo/errors"
+	"gogo/node"
+	"gogo/sys"
+)
+
+const token = "gogo-p1-hardware-regression-only"
+
+func worker() {
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			if n, ok := m.Body.(int); ok {
+				actor.Reply(m, n+1)
+			}
+		case string:
+			if m == "stop" {
+				actor.Exit(actor.Killed)
+			}
+		}
+	}
+}
+
+func server() {
+	if err := node.ListenOpt(14370, node.Options{Name: "server", Token: token}); err != nil {
+		panic(err.Error())
+	}
+	if err := node.Register("factory", actor.Self()); err != nil {
+		panic(err.Error())
+	}
+	println("HARDWARE SERVER READY")
+	for {
+		if r, ok := actor.Receive().(actor.Request); ok {
+			actor.Reply(r, actor.Spawn(worker))
+		}
+	}
+}
+
+func newWorker(factory actor.PID) actor.PID {
+	r, err := actor.Call(factory, "new", 5000)
+	if err != nil {
+		panic(err.Error())
+	}
+	return r.(actor.PID)
+}
+
+func round(addr string) {
+	if err := node.ConnectOpt(addr, node.Options{Name: "esp-p1", Token: token, TimeoutMs: 10000}); err != nil {
+		panic(err.Error())
+	}
+	factory, err := node.Whereis("server", "factory", 5000)
+	if err != nil {
+		panic(err.Error())
+	}
+	p := newWorker(factory)
+	ref := actor.Monitor(p)
+	for i := 0; i < 32; i++ {
+		r, err := actor.Call(p, i, 5000)
+		if err != nil || r.(int) != i+1 {
+			panic("RPC failed")
+		}
+	}
+	actor.Send(p, "stop")
+	m, ok := actor.ReceiveTimeout(5000)
+	if !ok {
+		panic("monitor timeout")
+	}
+	d := m.(actor.DownMsg)
+	if d.Ref != ref || d.Reason.Code != actor.Killed {
+		panic("wrong Down")
+	}
+	println("RPC 32 + remote Down PASS")
+
+	p = newWorker(factory)
+	actor.TrapExit(true)
+	actor.Link(p)
+	actor.Send(p, "stop")
+	m, ok = actor.ReceiveTimeout(5000)
+	if !ok {
+		panic("link timeout")
+	}
+	x := m.(actor.ExitMsg)
+	if x.From != p || x.Reason.Code != actor.Killed {
+		panic("wrong Exit")
+	}
+	actor.TrapExit(false)
+	println("remote Exit PASS")
+
+	p = newWorker(factory)
+	ref = actor.Monitor(p)
+	me := actor.Self()
+	actor.Spawn(func() {
+		_, err := actor.Call(p, "never-reply", 20000)
+		actor.Send(me, err == errors.NoConnection)
+	})
+	actor.Sleep(200)
+	node.Disconnect()
+	down, call := false, false
+	for i := 0; i < 2; i++ {
+		m, ok := actor.ReceiveTimeout(5000)
+		if !ok {
+			panic("disconnect notification timeout")
+		}
+		switch v := m.(type) {
+		case actor.DownMsg:
+			down = v.Ref == ref && v.Reason.Code == actor.NoConnection
+		case bool:
+			call = v
+		}
+	}
+	if !down || !call {
+		panic("disconnect did not fail monitor and Call")
+	}
+	println("disconnect Down + pending Call PASS")
+	actor.Sleep(500)
+}
+
+func main() {
+	args := sys.Args()
+	if len(args) > 0 && args[0] == "server" {
+		server()
+		return
+	}
+	addr, _ := sys.Config("p1.server")
+	if len(args) > 0 {
+		addr = args[0]
+	}
+	if addr == "" {
+		panic("set p1.server to the test server's IPv4 address:14370")
+	}
+	if err := dhcp.Start(dhcp.Config{TimeoutMs: 30000}); err != nil {
+		panic(err.Error())
+	}
+	println("HARDWARE NETWORK READY")
+	round(addr)
+	round(addr)
+	println("GOGO DIST P1 HARDWARE PASS")
+}

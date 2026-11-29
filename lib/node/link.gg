@@ -41,7 +41,7 @@ const (
 	hsMax        = 512 // longest handshake frame
 
 	linkMemory = 40 * 1024 // a link actor's memory limit
-	queueMax   = 8 * 1024  // frames waiting for TCP; more are dropped (at most once)
+	queueMax   = 8 * 1024  // frames waiting for TCP; overflow ends the link
 	outMax     = 1400      // frames are packed into Outs of up to this
 )
 
@@ -363,14 +363,22 @@ func pump(e ends, conn, np actor.PID, rest []byte, peerName string, peerID, self
 			if m.From == conn {
 				actor.Send(np, port.Out{Data: m.Data})
 			} else if m.From == np {
-				if qb+m.Data.Len() <= queueMax {
-					q = append(q, m.Data)
-					qb += m.Data.Len()
+				if qb+m.Data.Len() > queueMax {
+					// A Chunk may contain a monitor/exit signal. Never drop
+					// an accepted frame while keeping the connection alive.
+					actor.Exit(actor.NoConnection)
+					return
 				}
+				q = append(q, m.Data)
+				qb += m.Data.Len()
 				q, qb, inflight = flush(conn, q, qb, inflight)
 			}
 		case port.Done:
 			if m.From == conn {
+				if m.Seq < 0 {
+					actor.Exit(actor.NoConnection)
+					return
+				}
 				inflight--
 				q, qb, inflight = flush(conn, q, qb, inflight)
 			}

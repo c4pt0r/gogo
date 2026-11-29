@@ -245,7 +245,7 @@ supervisor as for any other failure, and a fresh node starts.
 ## 20.6 Delivery
 
 - **At most once.** A message is never duplicated. It may be lost: when
-  the link is full, when the receiver does not have its struct type, or
+  the connection fails, when the receiver does not have its struct type, or
   when it would take the receiver over its memory limit. A `Call` whose
   request or reply is lost that way waits for its timeout and fails with
   `errors.Timeout` (a Call to a node that is gone fails at once with
@@ -253,12 +253,22 @@ supervisor as for any other failure, and a fresh node starts.
 - **In order** between one sender and one receiver, relayed or not.
 - **Backpressure.** Each connection's link actor sends frames to TCP at
   TCP's pace (the stream protocol's `Out` and `Done`, chapter 10.7) and
-  queues up to 8 KB more; beyond that, messages are dropped and the link
-  stays up. On a host VM the node port writes the socket itself (20.9)
+  queues up to 8 KB more; overflow ends the link with `NoConnection`.
+  On a host VM the node port writes the socket itself (20.9)
   and queues up to 256 KB per link in the host's memory, outside the
-  VM's limits, before it drops. Senders never block. Unlike a local send, a remote message that would take its
+  VM's limits, before ending the link. Senders never block. This is a
+  bounded queue with explicit failure, not sender-side flow control.
+  Unlike a local send, a remote message that would take its
   receiver over its memory limit is dropped: a peer cannot end a local
   actor by sending it data.
+- **Failure notifications under OOM.** If the local VM cannot allocate a
+  `DownMsg`, trapped `ExitMsg` or failed Call notification, the recipient
+  exits with `OutOfMemory`. It does not continue silently after losing
+  the notification. A supervisor must handle that local failure too.
+- **Session lifetime.** Frame numbers are 32 bits. After sending number
+  `0xFFFFFFFE`, the next send ends the link locally. Reconnect as in 20.5;
+  a new handshake establishes a new key and sequence. There is no
+  transparent retry of messages from the previous connection.
 
 ## 20.7 Security
 
@@ -371,9 +381,8 @@ used entry that no link or monitor names makes room. A remote PID that an
 actor kept without monitoring it can so go *stale*: sends to it are
 dropped, and it is no longer `==` a fresh copy of the same PID from a new
 message. Monitor the remote PIDs you keep (a subscriber list on the
-server, say): a monitored PID is never evicted. When the link's queue is
-full, the message is dropped (counted), and the link stays up: frames
-carry their number, and the receiver accepts gaps (20.6).
+server, say): a monitored PID is never evicted. When a transport queue
+is full, the link ends and its remote monitors and Calls fail (20.6).
 
 The VM core gains only the hooks; the rest is the `"node"` port
 (`runtime/dist/`) and the `gogo/node` library. The programs of this

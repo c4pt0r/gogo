@@ -80,7 +80,12 @@ extern const PortDriver dist_node_driver;
  *    false (the link keeps conn and its owner pumps, as without a carrier).
  *    Data conn had not sent yet goes out first; nothing is read until
  *    resume.
- *  - write: queues n bytes; false if it has no room (the frame is lost).
+ *  - write: accepts all n bytes for ordered delivery, or returns false
+ *    (no room or a transport error, possibly after a partial write).
+ *    False makes the link unusable immediately and schedules its owner's
+ *    exit; release then closes the transport. Never discard accepted bytes
+ *    while keeping a healthy link: report asynchronous failures with
+ *    dist_carried_end instead.
  *  - resume: starts reading (dist_carried_input).
  *  - release: the node port closed: the connection ends. */
 typedef struct DistCarrier {

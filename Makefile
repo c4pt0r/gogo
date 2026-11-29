@@ -737,8 +737,26 @@ $(BUILD)/test_sockopts_off: platform/unix/test/test_sockopts.c platform/unix/soc
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DGOGO_NET_KEEPALIVE_IDLE_MS=0 -Iplatform/unix -Iruntime/net -o $@ platform/unix/test/test_sockopts.c platform/unix/sockopts.c
 
-test-dist-c: $(BUILD)/test_hmac
+DIST_FAILURE_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c runtime/dist/test/test_failure.c runtime/dist/hmac.c
+
+test-dist-c: $(BUILD)/test_hmac $(BUILD)/test_dist_failure $(BUILD)/test_dist_failure_mcu $(BUILD)/test_carrier
 	$(BUILD)/test_hmac
+	$(BUILD)/test_dist_failure
+	$(BUILD)/test_dist_failure_mcu
+	$(BUILD)/test_carrier
+
+CARRIER_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_carrier.c platform/unix/sockopts.c $(DIST_SRCS)
+$(BUILD)/test_carrier: $(CARRIER_TEST_SRCS) platform/unix/hostnet.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(CARRIER_TEST_SRCS) $(VM_SRCS)
+
+$(BUILD)/test_dist_failure: $(DIST_FAILURE_SRCS) runtime/dist/dist.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(DIST_FAILURE_SRCS) $(VM_SRCS)
+
+$(BUILD)/test_dist_failure_mcu: $(DIST_FAILURE_SRCS) runtime/dist/dist.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(MCU_FLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(DIST_FAILURE_SRCS) $(VM_SRCS)
 
 $(BUILD)/test_hmac: runtime/dist/test/test_hmac.c runtime/dist/hmac.c runtime/dist/hmac.h
 	@mkdir -p $(BUILD)

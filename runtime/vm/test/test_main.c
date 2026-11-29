@@ -33,6 +33,10 @@ void test_fail_eq(const char *file, int line, const char *ea, const char *eb,
 }
 
 int main(void) {
+    if (!n_tests) {
+        printf("ERROR: no tests registered\n");
+        return 1;
+    }
     int passed = 0, failed = 0;
     for (int i = 0; i < n_tests; i++) {
         n_failed_checks = 0;

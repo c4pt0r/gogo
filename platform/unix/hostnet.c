@@ -392,6 +392,7 @@ static bool carried_flush(HConn *c) {
     while (c->out_len) {
         ssize_t w = send(c->fd, c->out, c->out_len, 0);
         if (w < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+        if (!w) return false;
         memmove(c->out, c->out + w, c->out_len - (uint32_t)w);
         c->out_len -= (uint32_t)w;
     }
@@ -452,7 +453,12 @@ static bool car_take(Vm *vm, term conn, Port *node, void **ctx) {
     for (uint32_t k = 0; k < c->so.n; k++) {
         uint32_t len;
         const uint8_t *d = stream_out_at(vm, &c->so, k, &len);
-        if (d) carried_queue(n, d + (k ? 0 : c->off), len - (k ? 0 : c->off));
+        if (d && !carried_queue(n, d + (k ? 0 : c->off), len - (k ? 0 : c->off))) {
+            free(n->out);
+            memset(n, 0, sizeof *n);
+            n->fd = -1;
+            return false;  /* conn still owns its fd and pending Outs */
+        }
     }
     c->fd = -1;
     port_close(vm, conn);
@@ -465,6 +471,8 @@ static bool car_write(Vm *vm, void *ctx, const uint8_t *d, uint32_t n) {
     HConn *c = &conns[(uintptr_t)ctx];
     if (!c->out_len) {                        /* try at once: no wait for a poll */
         ssize_t w = send(c->fd, d, n, 0);
+        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+        if (w == 0) return false;
         if (w > 0) {
             d += w;
             n -= (uint32_t)w;

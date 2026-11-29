@@ -25,6 +25,10 @@
 // once and in order between two actors; when a node becomes unreachable,
 // monitors of its actors get a DownMsg with reason actor.NoConnection,
 // links an exit signal with it, and Calls to it fail at once.
+// Transport queue overflow ends the connection with NoConnection, as
+// does exhausting its frame sequence; reconnect with Connect. If local
+// memory cannot hold a termination notification, its recipient exits
+// with OutOfMemory instead of continuing without the notification.
 //
 // A peer reaches a node's door (its zero PID), which only answers
 // Whereis for names exported with Register, and the PIDs the node gave

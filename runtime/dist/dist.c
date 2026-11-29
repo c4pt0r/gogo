@@ -58,6 +58,7 @@ typedef struct Link {
     uint16_t self;           /* this node's id on the link: every MAC's sender */
     HmacKey key;             /* the session key from the handshake */
     uint8_t name_len;
+    uint8_t failed;          /* no route/sends; owner exits at the next scheduler turn */
     uint8_t carried;         /* the board's carrier has the connection (cctx) */
     uint8_t name[DIST_NAME_MAX];   /* the peer's name (NODEUP) */
     void *cctx;
@@ -253,12 +254,24 @@ static Link *link_of(DistState *ds, const Port *p) {
     return NULL;
 }
 
+/* Failure never closes a port inside a codec/close callback: that could
+ * invalidate the current watch traversal or recursively relay NODEDOWN.
+ * The link actor owns both node and TCP (also on ESP without a carrier).
+ * Marking it guarantees cleanup at its next scheduler turn, even when its
+ * mailbox is full or allocating a Closed notification is impossible. */
+static void link_fail(Vm *vm, Link *l) {
+    if (!l || !l->port || l->failed) return;
+    l->failed = 1;
+    Actor *owner = actor_lookup(vm, l->port->owner);
+    if (owner) actor_mark_exit(vm, owner, R_NO_CONNECTION, T_EMPTYSTR);
+}
+
 /* The link frames for node take: its own, else the relay; NULL: none. */
 static Link *route(DistState *ds, uint16_t node) {
     Link *relay = NULL;
     for (uint32_t i = 0; i < ds->nlinks; i++) {
         Link *l = ds->links[i];
-        if (!l || !l->port) continue;
+        if (!l || !l->port || l->failed) continue;
         if (l->peer == node) return l;
         if (l->relay) relay = l;
     }
@@ -282,12 +295,15 @@ static void frame_mac(const HmacKey *k, const uint8_t num[NUM], uint16_t sender,
  * (CARRIED); the caller writes the frame at *data, then sends it with
  * chunk_send or drops it with chunk_drop. NULL if it cannot be made. */
 static Msg *chunk_new(Vm *vm, DistState *ds, Link *l, uint32_t n, uint8_t **data) {
+    if (l->failed) return NULL;
     if (l->carried) {
         *data = ds->scratch;
         return n + NUM + TAG <= DIST_FRAME_MAX ? CARRIED : NULL;
     }
     l->seq = l->seq >= 0x7FFFFFFFu ? 1u : l->seq + 1u;
-    return stream_chunk_new(vm, l->port->id, l->seq, (uint32_t)vm_now(vm), 0, n + NUM + TAG, data);
+    Msg *m = stream_chunk_new(vm, l->port->id, l->seq, (uint32_t)vm_now(vm), 0, n + NUM + TAG, data);
+    if (!m) link_fail(vm, l);
+    return m;
 }
 
 static void chunk_drop(Vm *vm, Msg *m) {
@@ -298,10 +314,15 @@ static void chunk_drop(Vm *vm, Msg *m) {
  * owner, or writes it to l's carrier; counted as sent, or dropped. */
 static void chunk_send(Vm *vm, DistState *ds, Link *l, Msg *m, uint8_t *d, uint32_t n) {
     uint8_t mac[32];
-    /* [len][number][body][MAC]: the number goes between the prefix and the
-     * body; a frame lost after it was numbered is a gap, which the peer
-     * accepts (it refuses only numbers that do not count up). */
-    if (l->tx == UINT32_MAX) {        /* numbers spent: the peer ends the link (take_frame) */
+    /* [len][number][body][MAC]: the number goes between prefix and body.
+     * A local transport refusal ends this session, including after a
+     * partial write; no later frame may follow a truncated one. */
+    if (l->failed) { chunk_drop(vm, m); ds->st.dropped++; return; }
+    /* Retire locally BEFORE using the terminal number. Depending on the
+     * peer to receive that frame leaves a permanent black hole if it is
+     * refused. A new connection handshakes with a new key; never wrap. */
+    if (l->tx >= UINT32_MAX - 1u) {
+        link_fail(vm, l);
         chunk_drop(vm, m);
         ds->st.dropped++;
         return;
@@ -314,7 +335,7 @@ static void chunk_send(Vm *vm, DistState *ds, Link *l, Msg *m, uint8_t *d, uint3
     n += NUM;
     if (m == CARRIED) {
         if (vm->board->dist_carrier->write(vm, l->cctx, d, n + TAG)) ds->st.sent++;
-        else ds->st.dropped++;
+        else { ds->st.dropped++; link_fail(vm, l); }
         return;
     }
     Actor *o = port_owner(vm, l->port);
@@ -324,6 +345,7 @@ static void chunk_send(Vm *vm, DistState *ds, Link *l, Msg *m, uint8_t *d, uint3
     }
     msg_free(vm, m);
     ds->st.dropped++;
+    link_fail(vm, l);
 }
 
 /* Sends the frame b[0..n) (length prefix included) on l. */
@@ -385,7 +407,10 @@ static void put_reason(uint32_t *d, uint32_t at, uint32_t code) {
 /* Queues a notification outside w's quota (as the VM's own link and
  * monitor notes); false only when out of memory. */
 static bool note_send(Vm *vm, Actor *w, Msg *m) {
-    if (!m) return false;
+    if (!m) {
+        actor_mark_exit(vm, w, R_OUT_OF_MEMORY, T_EMPTYSTR);
+        return false;
+    }
     if (w->state == A_EXITED || (w->flags & AF_EXIT_PENDING)) msg_free(vm, m);
     else msg_enqueue(vm, w, m, false);
     return true;
@@ -1047,7 +1072,10 @@ static void calls_fail(Vm *vm, DistState *ds, uint16_t node) {
         Actor *a = actor_lookup(vm, c->caller);
         c->caller = 0;
         Msg *m = a ? msg_new(vm, MSG_REPLY_HDR) : NULL;
-        if (!m) continue;
+        if (!m) {
+            if (a) actor_mark_exit(vm, a, R_OUT_OF_MEMORY, T_EMPTYSTR);
+            continue;
+        }
         m->flags = MSG_REPLY | MSG_FAILED;
         m->root = T_NIL;
         m->data[0] = (uint32_t)c->serial;
@@ -1421,8 +1449,11 @@ static void link_ended(Vm *vm, Port *p, int32_t reason) {
         m->data[1] = TYPE_CLOSED;
         m->data[2] = p->id;
         m->data[3] = term_from_int(reason);
-        if (!msg_try_enqueue(vm, o, m)) msg_free(vm, m);
-    }
+        if (!msg_try_enqueue(vm, o, m)) {
+            msg_free(vm, m);
+            actor_mark_exit(vm, o, R_NO_CONNECTION, T_EMPTYSTR);
+        }
+    } else if (o) actor_mark_exit(vm, o, R_OUT_OF_MEMORY, T_EMPTYSTR);
     port_close(vm, p->id);
 }
 
@@ -1454,6 +1485,7 @@ static bool take_frame(Vm *vm, DistState *ds, Link *l, const uint8_t *b, uint32_
 
 /* Takes n bytes of the link's stream; false if it broke. */
 static bool feed(Vm *vm, DistState *ds, Link *l, const uint8_t *d, uint32_t n) {
+    if (l->failed) return true;  /* owner cleanup is deferred; ignore more input */
     while (n) {
         if (!l->rx) {
             if (!l->hb_n && n >= 2u) {
@@ -1461,7 +1493,7 @@ static bool feed(Vm *vm, DistState *ds, Link *l, const uint8_t *d, uint32_t n) {
                 if (len < NUM + HDR + TAG || len + 2u > DIST_FRAME_MAX) return false;
                 if (n >= 2u + len) {             /* whole: in place */
                     if (!take_frame(vm, ds, l, d + 2, len)) return false;
-                    if (!l->port) return true;   /* closed meanwhile */
+                    if (!l->port || l->failed) return true;
                     d += 2u + len;
                     n -= 2u + len;
                     continue;
@@ -1493,7 +1525,7 @@ static bool feed(Vm *vm, DistState *ds, Link *l, const uint8_t *d, uint32_t n) {
             bool ok = take_frame(vm, ds, l, rx, len);
             va_free(vm, rx, len);
             if (!ok) return false;
-            if (!l->port) return true;
+            if (!l->port || l->failed) return true;
         }
     }
     return true;
@@ -1561,16 +1593,19 @@ void dist_carried_end(Vm *vm, Port *node) { link_ended(vm, node, GOGO_E_RESET); 
 static void hello(Vm *vm, Link *l, const uint8_t *d, uint32_t n) {
     if (!n) return;
     if (l->carried) {
-        vm->board->dist_carrier->write(vm, l->cctx, d, n);
+        if (!vm->board->dist_carrier->write(vm, l->cctx, d, n)) link_fail(vm, l);
         return;
     }
     uint8_t *w;
     l->seq = l->seq >= 0x7FFFFFFFu ? 1u : l->seq + 1u;
     Msg *m = stream_chunk_new(vm, l->port->id, l->seq, (uint32_t)vm_now(vm), 0, n, &w);
     Actor *o = port_owner(vm, l->port);
-    if (!m) return;
+    if (!m) { link_fail(vm, l); return; }
     memcpy(w, d, n);
-    if (!o || !msg_try_enqueue(vm, o, m)) msg_free(vm, m);
+    if (!o || !msg_try_enqueue(vm, o, m)) {
+        msg_free(vm, m);
+        link_fail(vm, l);
+    }
 }
 
 /* NodeLink{Self, Peer, Relay int; Agent PID; Name string; Key Bytes;

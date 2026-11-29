@@ -3058,12 +3058,14 @@ u16 dst node, u16 src node` + fields + a 16-byte MAC: HMAC-SHA-256 under
 the link's session key over the number, the sender's id on the link (the
 hop's, never the header's src) and the body (`runtime/dist/hmac.c`). Each
 side numbers its frames from 1 up; the receiver accepts any number above
-the last one it accepted, so a frame dropped after it was numbered (a
-full queue) is only a gap, while a replayed or reordered frame is
-refused (counted as bad, the link stays). The last number, 0xFFFFFFFF,
-ends the link once its frame is taken (a sender at it drops further
-frames), so a link that has sent 2^32 - 1 frames goes down and the board
-connects again with a new key. A wrong MAC ends the link. Frames:
+the last one it accepted (including gaps from older senders), while a
+replayed or reordered frame is refused (counted as bad, the link stays).
+A sender that has used 0xFFFFFFFE retires the link locally on its next
+send, before assigning another number. Retirement disables routing at
+once and schedules the link owner's exit; it does not depend on delivery
+of a terminal frame. The receiver still closes on 0xFFFFFFFF from an
+older peer. Reconnection handshakes with a new key; the counter never
+wraps or resets within a session. A wrong MAC ends the link. Frames:
 SEND (u32 dst PID, 0 = the door; term), REPLY (u32 dst PID, u64 Ref
 serial; term), LINK/UNLINK (u32 from, u32 to), EXIT and KILL (from, to,
 u32 code), MONITOR/DEMONITOR (u32 watcher, u32 target, u64 serial), DOWN
@@ -3104,11 +3106,22 @@ refs, own types only of the receiver's module).
 per hop, FIFO mailboxes, synchronous decode into the receiver's mailbox).
 Unlike a local send, a remote message over the receiver's quota is
 dropped, never the receiver killed. Dropped (counted in `DistStats`): a
-stale proxy, a full proxy or export table, the link actor's mailbox or 8
-KB queue full (the frame is a gap in the numbers; the link stays), an
-undecodable or unmatched term, a destination that is not exported or
-dead. The link actor paces frames into `port.Out`s of up
-to 1400 bytes with TCP's `Done`s (two in flight).
+stale proxy, a full proxy or export table, an undecodable or unmatched
+term, a destination that is not exported or dead. Failure to allocate or
+enqueue an outgoing frame, a full 8 KB pump queue (256 KB for a host
+carrier), a refused TCP Out or a carrier write failure ends that link.
+Its route is disabled immediately when the codec detects failure; port
+cleanup is deferred through the owner's pending exit to avoid recursive
+close callbacks. A partly written frame can therefore never be followed
+by another frame on the same session. The link actor paces frames into
+`port.Out`s of up to 1400 bytes with TCP's `Done`s (two in flight).
+
+Termination notifications are fail-stop under local memory pressure:
+if a Down, trapped Exit, failed Call or Closed notification cannot be
+allocated, its local recipient is marked for OutOfMemory exit. If a
+Closed cannot fit the owner mailbox, the owner exits with NoConnection.
+Thus exhaustion may take down the watcher itself; it cannot leave it
+silently waiting after the corresponding watch/Call record is removed.
 
 **Links, monitors, Kill.** A watch is `{kind, local actor, node, peer,
 serial}`: MON_OUT (a local actor monitors a proxy), MON_IN (a remote
