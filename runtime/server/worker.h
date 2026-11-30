@@ -80,7 +80,8 @@ typedef struct ServerPeerQueueStats {
     uint64_t channel_rejected;
     uint64_t rejected_full;   /* queue refusals, including channel and budget */
     uint64_t budget_rejected; /* subset of rejected_full refused by the process budget */
-    uint64_t fenced_full;     /* sessions/channels the bridge ended because a queue was full */
+    uint64_t fenced_full;     /* sessions/pairs the bridge fenced because a queue/budget was full */
+    uint64_t fenced_nomem;    /* sessions/pairs fenced because buffer allocation failed */
     uint64_t credit_requests, credit_grants, credit_received;
     size_t credit_waiting, credit_buffers;
 } ServerPeerQueueStats;

@@ -72,10 +72,11 @@ typedef struct ServerBudgetConfig {
     size_t domain_rx_items, domain_rx_bytes;   /* each worker RX inbox: 256, 2 MiB */
     size_t bridge_tx_items, bridge_tx_bytes;   /* process TX to the I/O owner: 256, 2 MiB */
     size_t channel_items, channel_bytes;       /* each logical channel: 64, 256 KiB */
-    size_t net_rx_items, net_rx_bytes;         /* network RX inbox: 4096, 16 MiB */
+    size_t net_rx_items, net_rx_bytes;         /* network RX inbox: 4096, 16 MiB; 1/8 control */
     size_t net_tx_items, net_tx_bytes;         /* socket TX (peer runtime): 8192, 32 MiB */
     size_t connection_tx_bytes;                /* each peer connection's TX */
     size_t tls_connection_bytes;               /* charged per TLS session: 64 KiB */
+    /* Not host buffers: per-domain dispatch tables in VM memory (--memory-mb). */
     size_t max_calls, max_watches;             /* per domain: 1024, 4096 */
 } ServerBudgetConfig;
 void server_budget_config_defaults(ServerBudgetConfig *config);

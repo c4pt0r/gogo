@@ -120,7 +120,7 @@ struct ServerPeerBridge {
     uint64_t credit_requests, credit_grants, credit_received;
     ServerPeerQueueStats credit_snapshot; /* shared under mu */
     ServerBudgetConfig budget; /* immutable after new */
-    uint64_t fenced_full;      /* under mu: sessions/channels ended by a full queue */
+    uint64_t fenced_full, fenced_nomem; /* under mu: sessions/pairs ended by a full queue / OOM */
 };
 static bool source_idle(const Vm *vm, void *ctx) { (void)vm; (void)ctx; return false; }
 static uint64_t now_ms(void) {
@@ -191,9 +191,10 @@ static void event_local_locked(Endpoint *e, uint32_t kind) {
     event_append_locked(b, &event);
 }
 static void watches_drain(Endpoint *e);
-static void fence_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) {
+/* Returns true only when this call fenced a live route. */
+static bool fence_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) {
     SharedRoute *r = &b->routes[slot];
-    if (!r->active || r->fenced) return;
+    if (!r->active || r->fenced) return false;
     r->fail_requested = true; r->reason = reason;
     /* Send admission closes for the entire failed connection immediately. */
     for (uint32_t i = 0; i < b->capacity; i++) {
@@ -203,6 +204,11 @@ static void fence_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) 
         s->fenced = true;
     }
     routes_changed_locked(b); server_inbox_wake(b->commands);
+    return true;
+}
+/* Counts sessions/pairs ended by queue exhaustion, not refused attempts. */
+static void fence_full_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) {
+    if (fence_locked(b, slot, reason)) { if (reason == PEER_NOMEM) b->fenced_nomem++; else b->fenced_full++; }
 }
 static bool ready(void *ctx, const PeerRouteSpec *s) {
     Endpoint *e = ctx; pthread_mutex_lock(&e->bridge->mu);
@@ -226,8 +232,7 @@ static PeerResult reserve(void *ctx, const PeerRouteSpec *s, uint32_t cap, PeerR
     if (rc != SERVER_OK) {
         PeerResult why = rc == SERVER_NOMEM ? PEER_NOMEM : PEER_FULL;
         if (route->local) b->local_stats.rejected_frames++;
-        b->fenced_full++;
-        fence_locked(b, (uint32_t)slot, why); pthread_mutex_unlock(&b->mu); return why;
+        fence_full_locked(b, (uint32_t)slot, why); pthread_mutex_unlock(&b->mu); return why;
     }
     Record record = {.reserved_slot=(uint32_t)slot,
         .token = b->routes[route->local ? route->reverse : (uint32_t)slot].value.token};
@@ -450,7 +455,7 @@ static void outgoing(ServerPeerBridge *b) {
         pthread_mutex_lock(&b->mu); bool live = tx_live(b, e, &record.token, record.source_boot); pthread_mutex_unlock(&b->mu);
         Egress *f = live ? egress(b, e, &record.token, record.source_boot, true) : NULL;
         if (!f) {
-            if (live) { pthread_mutex_lock(&b->mu); b->fenced_full++; fence_locked(b, record.token.slot, PEER_FULL); pthread_mutex_unlock(&b->mu); }
+            if (live) { pthread_mutex_lock(&b->mu); fence_full_locked(b, record.token.slot, PEER_FULL); pthread_mutex_unlock(&b->mu); }
             outgoing_release(b, m);
         }
         else {
@@ -645,6 +650,9 @@ static void *run_io(void *ctx) {
     return NULL;
 }
 size_t server_peer_bridge_frame_cost(void) { return server_message_cost(sizeof(Record)+PEER_FRAME_MAX); }
+uint64_t server_peer_bridge_vm_tables(const ServerBudgetConfig *c) {
+    return peer_dispatch_table_bytes((uint32_t)c->max_calls, (uint32_t)c->max_watches);
+}
 ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReactorConfig *reactor,
                                     const ServerBudgetConfig *budget, ServerBudget *process,
                                     const uint32_t *ids, uint32_t count, ServerPeerBridge **out) {
@@ -780,7 +788,7 @@ void server_peer_bridge_queue_stats(ServerPeerBridge *b, ServerPeerQueueStats *o
         out->channels += stats.used_channels; out->channel_rejected += stats.rejected_channel;
         out->rejected_full += stats.rejected_full; out->budget_rejected += stats.rejected_budget;
     }
-    pthread_mutex_lock(&b->mu); out->fenced_full = b->fenced_full; pthread_mutex_unlock(&b->mu);
+    pthread_mutex_lock(&b->mu); out->fenced_full = b->fenced_full; out->fenced_nomem = b->fenced_nomem; pthread_mutex_unlock(&b->mu);
 }
 bool server_peer_bridge_failed(ServerPeerBridge *b) {
     pthread_mutex_lock(&b->mu); bool failed = b->failed; pthread_mutex_unlock(&b->mu); return failed;

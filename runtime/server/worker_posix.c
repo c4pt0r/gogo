@@ -158,8 +158,20 @@ ServerResult server_runtime_budget_check(const ServerRuntimeConfig *c, const Ser
     if (field) *field = "limit";
     if (!c || (n && !d)) return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
-    ServerResult r = server_budget_config_check(&c->budget, server_peer_bridge_frame_cost(), field);
+    size_t frame = server_peer_bridge_frame_cost();
+    ServerResult r = server_budget_config_check(&c->budget, frame, field);
     if (r != SERVER_OK) return r;
+    /* One TLS session (its fixed charge plus handshake frames) must fit in
+     * the control headroom, or every session would be refused. */
+    ServerBudgetLimits process = server_budget_config_process(&c->budget);
+    if (field) *field = "process-control-bytes (below tls-connection-bytes plus two frames)";
+    if (c->peer && c->peer->security == PEER_TLS && process.bytes != SERVER_BUDGET_UNLIMITED &&
+        (c->budget.tls_connection_bytes > process.control_bytes ||
+         process.control_bytes - c->budget.tls_connection_bytes < 2*frame)) return SERVER_INVALID;
+    /* Pending-Call/watch tables are VM memory, not host buffers. */
+    if (field) *field = "max-calls/max-watches (tables above half of a domain's --memory-mb)";
+    uint64_t tables = server_peer_bridge_vm_tables(&c->budget);
+    for (uint32_t i = 0; i < n; i++) if (d[i].vm.mem_limit && tables > d[i].vm.mem_limit/2) return SERVER_INVALID;
 #else
     ServerResult r = server_budget_config_check(&c->budget, server_message_cost(DIST_FRAME_MAX), field);
     if (r != SERVER_OK) return r;
@@ -170,6 +182,8 @@ ServerResult server_runtime_budget_check(const ServerRuntimeConfig *c, const Ser
         return SERVER_INVALID;
     size_t left = c->budget.total_bytes - c->budget.process_bytes;
     for (uint32_t i = 0; i < n; i++) {
+        /* mem_limit 0 means no VM cap: no finite total can cover it. */
+        if (!d[i].vm.mem_limit) { if (field) *field = "total-bytes (a domain has no memory limit)"; return SERVER_INVALID; }
         if (d[i].vm.mem_limit > left) return SERVER_INVALID;
         left -= d[i].vm.mem_limit;
     }

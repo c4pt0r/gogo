@@ -17,6 +17,8 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *, const ServerReacto
                                     const ServerBudgetConfig *, ServerBudget *process,
                                     const uint32_t *domains, uint32_t count, ServerPeerBridge **out);
 size_t server_peer_bridge_frame_cost(void); /* largest queued worker frame */
+/* VM memory each domain spends on its max-calls/max-watches tables. */
+uint64_t server_peer_bridge_vm_tables(const ServerBudgetConfig *);
 ServerResult server_peer_bridge_start(ServerPeerBridge *);
 void server_peer_bridge_free(ServerPeerBridge *); /* workers must be joined */
 void server_peer_bridge_stop(ServerPeerBridge *);

@@ -54,6 +54,8 @@ typedef struct PeerDispatchConfig {
 /* Install once on a wide VM before actors/start. VM-owned bounded storage;
  * no detach/reset/reinstall. Failure leaves wide state unchanged. */
 PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *config, PeerDispatch **out);
+/* VM bytes install allocates for the pending-Call and watch tables. */
+uint64_t peer_dispatch_table_bytes(uint32_t max_calls, uint32_t max_watches);
 /* Host has stopped listening and closed/fenced its transports: fence every route and
  * release the scheduler's external-input keepalive. Idempotent; terminal,
  * cannot restart this dispatcher. Identity/export lifetimes are unchanged. */
