@@ -1,0 +1,324 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// Multi-host and fault-injection modes (tests/dist/peer_multihost_test.go,
+// tests/dist/peer_netns_test.go). Servers obtain a faultWorker through the
+// "fault-worker" request of the main door.
+
+type faultSend struct{ Seq int }
+type faultCall struct {
+	Seq, Delay int
+	Pad        string
+}
+
+func code(err error) int {
+	if err == nil {
+		return 0
+	}
+	return int(err.(errors.Code))
+}
+
+// faultWorker echoes Calls, optionally after a delay, and checks that the
+// one-way Sends of its single client arrive in order and never twice:
+// at-most-once permits gaps after a fenced session, not replays.
+func faultWorker() {
+	last, slow := -1, 0
+	for {
+		switch m := actor.Receive().(type) {
+		case faultSend:
+			require(m.Seq > last, "fault send replayed or reordered")
+			last = m.Seq
+			if slow > 0 {
+				actor.Sleep(slow)
+			}
+		case actor.PID:
+			actor.Send(m, 42)
+		case actor.Request:
+			switch b := m.Body.(type) {
+			case faultCall:
+				if b.Delay > 0 {
+					actor.Sleep(b.Delay)
+				}
+				actor.Reply(m, b.Seq)
+			case string:
+				if b == "hold" {
+					continue
+				}
+				if b == "panic" {
+					panic("requested panic")
+				}
+				if b == "exit" {
+					actor.Exit(105)
+				}
+				if b == "slow" {
+					slow = 20
+				}
+				if b == "last" {
+					actor.Reply(m, last)
+					continue
+				}
+				actor.Reply(m, b)
+			default:
+				actor.Reply(m, m.Body)
+			}
+		}
+	}
+}
+
+func semLine(label string, v int) { println("sem", label, v) }
+
+// semantics runs one fixed sequence of Actor operations against domain 2 of
+// peer id and prints a transcript. The test runs it once against a domain
+// of the same process (in-memory transport) and once across the network and
+// requires identical transcripts.
+func semantics(id string) {
+	d := door(id, 2)
+	v, err := actor.Call(d, "fault-worker", 5000)
+	require(err == nil, "semantics worker")
+	w := v.(actor.PID)
+	self := actor.Self()
+	v, err = actor.Call(w, "text", 3000)
+	semLine("call-string", code(err))
+	require(err == nil && v.(string) == "text", "string reply")
+	v, err = actor.Call(w, self, 3000)
+	require(err == nil && v.(actor.PID) == self, "PID reply")
+	v, err = actor.Call(w, factoryArgument{Text: "struct", PID: self}, 3000)
+	require(err == nil && v.(factoryArgument).PID == self && v.(factoryArgument).Text == "struct", "struct reply")
+	semLine("call-values", 0)
+	actor.Send(w, self)
+	msg, ok := actor.ReceiveTimeout(3000)
+	require(ok && msg.(int) == 42, "send")
+	semLine("send", 42)
+	for i := 0; i < 50; i++ {
+		actor.Send(w, faultSend{Seq: i})
+	}
+	v, err = actor.Call(w, "last", 3000)
+	semLine("send-order-last", v.(int))
+	_, err = actor.Call(w, "hold", 200)
+	semLine("call-timeout", code(err))
+	// A delayed reply arrives after its Call timed out: it must be dropped,
+	// and the next Call must get its own reply.
+	_, err = actor.Call(w, faultCall{Seq: 7, Delay: 400}, 100)
+	semLine("call-late", code(err))
+	actor.Sleep(600)
+	v, err = actor.Call(w, faultCall{Seq: 8}, 3000)
+	require(err == nil && v.(int) == 8, "reply after late completion")
+	_, ok = actor.ReceiveTimeout(50)
+	semLine("late-reply-leaked", boolInt(ok))
+
+	actor.TrapExit(true)
+	for _, how := range []string{"kill", "kill-user", "panic", "exit"} {
+		v, err = actor.Call(d, "fault-worker", 5000)
+		require(err == nil, "semantics worker")
+		p := v.(actor.PID)
+		ref := actor.Monitor(p)
+		actor.Link(p)
+		_, err = actor.Call(p, 1, 3000) // watch setup barrier
+		require(err == nil, "watch barrier")
+		if how == "kill" {
+			actor.Kill(p, actor.Shutdown)
+		} else if how == "kill-user" {
+			actor.Kill(p, 123)
+		} else {
+			actor.Call(p, how, 300) // the worker panics or exits instead of replying
+		}
+		down, exit := watchReasons(p, ref)
+		semLine(how+"-down", down)
+		semLine(how+"-exit", exit)
+		_, err = actor.Call(p, 1, 1000)
+		semLine(how+"-call-dead", code(err))
+		ref = actor.Monitor(p)
+		m, ok := actor.ReceiveTimeout(3000)
+		require(ok, "monitor of dead Actor")
+		semLine(how+"-monitor-dead", m.(actor.DownMsg).Reason.Code)
+		actor.Link(p)
+		m, ok = actor.ReceiveTimeout(3000)
+		require(ok, "link to dead Actor")
+		semLine(how+"-link-dead", m.(actor.ExitMsg).Reason.Code)
+	}
+	v, err = actor.Call(d, "fault-worker", 5000)
+	require(err == nil, "semantics worker")
+	p := v.(actor.PID)
+	ref := actor.Monitor(p)
+	actor.Link(p)
+	actor.Demonitor(ref)
+	actor.Unlink(p)
+	_, err = actor.Call(p, 1, 3000)
+	require(err == nil, "cancel barrier")
+	actor.Kill(p, actor.Shutdown)
+	_, ok = actor.ReceiveTimeout(300)
+	semLine("cancelled-watch", boolInt(ok))
+	println("semantics pass")
+}
+
+func watchReasons(p actor.PID, ref actor.Ref) (int, int) {
+	down, exit := -1, -1
+	for i := 0; i < 2; i++ {
+		m, ok := actor.ReceiveTimeout(5000)
+		require(ok, "semantics watch timeout")
+		switch n := m.(type) {
+		case actor.DownMsg:
+			require(down < 0 && n.Ref == ref && n.From == p, "semantics Down")
+			down = n.Reason.Code
+		case actor.ExitMsg:
+			require(exit < 0 && n.From == p, "semantics Exit")
+			exit = n.Reason.Code
+		default:
+			panic("semantics unexpected message")
+		}
+	}
+	return down, exit
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// domainRestartClient holds a pending Call and watches on domain 1 of peer
+// id while the test restarts only that domain. Domain 2 of the same process
+// keeps its Actor; domain 1's old identities are rejected afterwards.
+func domainRestartClient(id string) {
+	stable := getWorker(door(id, 2))
+	roundtrip(stable)
+	actor.TrapExit(true)
+	for phase := 0; phase < 2; phase++ {
+		old := door(id, 1)
+		p := getWorker(old)
+		ref := actor.Monitor(p)
+		actor.Link(p)
+		roundtrip(p)
+		println("restart waiting", phase)
+		_, err := actor.Call(p, "hold", 30000)
+		require(err == errors.NoConnection, "pending Call not fenced by domain restart")
+		localWatches(p, ref, actor.NoConnection)
+		roundtrip(stable) // the other domain kept its Actor and route
+		var fresh actor.PID
+		for {
+			fresh = door(id, 1)
+			if fresh != old {
+				break
+			}
+			actor.Sleep(10)
+		}
+		_, err = actor.Call(p, "stale", 1000)
+		require(err == errors.NoConnection, "old Actor accepted after domain restart")
+		_, err = actor.Call(old, "stale", 1000)
+		require(err == errors.NoConnection, "old door accepted after domain restart")
+		roundtrip(getWorker(fresh))
+		println("restart recovered", phase)
+	}
+	println("domain restart pass")
+}
+
+func configInt(key string, fallback int) int {
+	text, ok := sys.Config(key)
+	if !ok {
+		return fallback
+	}
+	n, err := strconv.Atoi(text)
+	require(err == nil, "integer setting "+key)
+	return n
+}
+
+// faultClient drives Send+Call traffic to a faultWorker on domain 1 of peer
+// id for test.duration ms, re-resolving after the session is fenced. It
+// checks that every reply matches its own Call, that each Monitor reports at
+// most one Down, and that no late reply or other stray message reaches the
+// mailbox. It then prints a summary and stays idle (no traffic).
+func faultClient(id string) {
+	duration := configInt("test.duration", 5000)
+	timeout := configInt("test.call-ms", 2000)
+	delay := configInt("test.delay", 0)
+	padding := configInt("test.pad", 0)
+	pad := ""
+	for len(pad) < padding {
+		pad = pad + "0123456789abcdef"
+	}
+	ok, noconn, timeouts, other, downs, resolveErrors, sessions := 0, 0, 0, 0, 0, 0, 0
+	start := actor.Now()
+	next := start
+	seq := 0
+	for actor.Now()-start < int64(duration) {
+		d, err := peer.Door(id, 1, 2000)
+		if err != nil {
+			resolveErrors++
+			actor.Sleep(20)
+			continue
+		}
+		v, err := actor.Call(d, "fault-worker", 2000)
+		if err != nil {
+			resolveErrors++
+			actor.Sleep(20)
+			continue
+		}
+		w := v.(actor.PID)
+		ref := actor.Monitor(w)
+		sessions++
+		seen := 0
+		failed := false
+		for actor.Now()-start < int64(duration) && !failed {
+			seq++
+			actor.Send(w, faultSend{Seq: seq})
+			r, err := actor.Call(w, faultCall{Seq: seq, Delay: delay, Pad: pad}, timeout)
+			if err == nil {
+				require(r.(int) == seq, "reply belongs to another Call")
+				ok++
+			} else if err == errors.NoConnection {
+				noconn++
+				failed = true
+			} else if err == errors.Timeout {
+				timeouts++
+			} else {
+				other++
+				println("fault call error", code(err))
+			}
+			for {
+				m, got := actor.ReceiveTimeout(0)
+				if !got {
+					break
+				}
+				down, isDown := m.(actor.DownMsg)
+				require(isDown && down.Ref == ref, "stray message (late reply?)")
+				seen++
+				require(seen == 1, "second Down for one Monitor")
+				failed = true
+			}
+			if actor.Now() >= next {
+				faultReport("progress", ok, noconn, timeouts, other, downs, resolveErrors, sessions)
+				next = actor.Now() + 250
+			}
+		}
+		if failed && seen == 0 {
+			// The fenced Call reported NoConnection: its Monitor must report
+			// exactly one Down within the cleanup deadline.
+			m, got := actor.ReceiveTimeout(15000)
+			require(got, "Down missing after NoConnection")
+			down, isDown := m.(actor.DownMsg)
+			require(isDown && down.Ref == ref && down.Reason.Code == actor.NoConnection, "Down after NoConnection")
+			seen = 1
+		}
+		if seen == 0 {
+			actor.Demonitor(ref)
+		}
+		downs += seen
+	}
+	_, got := actor.ReceiveTimeout(200)
+	require(!got, "stray message after traffic")
+	faultReport("done", ok, noconn, timeouts, other, downs, resolveErrors, sessions)
+}
+
+func faultReport(tag string, ok, noconn, timeouts, other, downs, resolveErrors, sessions int) {
+	println("fault "+tag, "ok="+strconv.Itoa(ok), "noconn="+strconv.Itoa(noconn), "timeout="+strconv.Itoa(timeouts),
+		"other="+strconv.Itoa(other), "downs="+strconv.Itoa(downs), "resolve_errors="+strconv.Itoa(resolveErrors),
+		"sessions="+strconv.Itoa(sessions))
+}

@@ -760,6 +760,15 @@ func main() {
 	if mode == "status-client" {
 		actor.Spawn(func() { statusClient(target) })
 	}
+	if mode == "semantics" {
+		actor.Spawn(func() { semantics(target) })
+	}
+	if mode == "domain-restart-client" {
+		actor.Spawn(func() { domainRestartClient(target) })
+	}
+	if mode == "fault-client" {
+		actor.Spawn(func() { faultClient(target) })
+	}
 	if mode == "conflict-client" {
 		actor.Spawn(func() { conflictClient(target) })
 	}
@@ -833,6 +842,9 @@ func main() {
 			if req.Body.(string) == "ready" || req.Body.(string) == "unready" {
 				require(peer.SetReady(req.Body.(string) == "ready") == nil, "application ready update")
 				actor.Reply(req, true)
+			}
+			if req.Body.(string) == "fault-worker" {
+				actor.Reply(req, actor.Spawn(faultWorker))
 			}
 			if req.Body.(string) == "worker" {
 				actor.Reply(req, actor.Spawn(worker))

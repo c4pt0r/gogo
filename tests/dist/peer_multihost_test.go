@@ -1,0 +1,517 @@
+package disttest
+
+// Peer scenarios over explicit hosts. Every scenario takes the hosts that run
+// each process, so the same code runs on one machine in normal CI
+// (TestPeerWorkersSemantics, TestPeerWorkersDomainRestart) and across two
+// physical machines in TestPeerMultiHost when GOGO_PEER_REMOTE names an ssh
+// host (see docs/plans/2026-11-30-peer-multihost-faults.md):
+//
+//	GOGO_PEER_REMOTE=workstation            ssh destination (BatchMode)
+//	GOGO_PEER_REMOTE_ADDR=192.168.1.96      remote numeric IPv4 address
+//	GOGO_PEER_LOCAL_ADDR=192.168.1.16       local numeric IPv4 address
+//	GOGO_PEER_REMOTE_BUILD=/tmp/gogo-x/build  remote dir with gogopeer,
+//	                                         gogopeer-tls and peer-worker.ggb
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type mhHost struct {
+	label  string
+	remote string // ssh destination; empty for this machine
+	addr   string
+	build  string // remote build directory
+	dir    string // working directory on that host
+	local  string // local staging directory (certificates)
+}
+
+type mhProc struct {
+	*node
+	host    *mhHost
+	pidfile string
+}
+
+func localHost(t *testing.T, addr string) *mhHost {
+	dir := t.TempDir()
+	return &mhHost{label: "local", addr: addr, dir: dir, local: dir}
+}
+
+func remoteHost(t *testing.T) *mhHost {
+	t.Helper()
+	remote, addr, build := os.Getenv("GOGO_PEER_REMOTE"), os.Getenv("GOGO_PEER_REMOTE_ADDR"), os.Getenv("GOGO_PEER_REMOTE_BUILD")
+	if remote == "" || addr == "" || build == "" {
+		t.Skip("set GOGO_PEER_REMOTE, GOGO_PEER_REMOTE_ADDR, GOGO_PEER_REMOTE_BUILD and GOGO_PEER_LOCAL_ADDR")
+	}
+	var tag [6]byte
+	rand.Read(tag[:])
+	h := &mhHost{label: "remote", remote: remote, addr: addr, build: build,
+		dir: "/tmp/gogo-mh-" + hex.EncodeToString(tag[:]), local: t.TempDir()}
+	h.run(t, nil, "umask 077 && mkdir -p "+h.dir)
+	t.Cleanup(func() {
+		// Kill anything a failed scenario left behind, then remove state.
+		exec.Command("ssh", "-o", "BatchMode=yes", h.remote,
+			"for f in $(find "+h.dir+" -name '*.pid'); do kill -9 $(cat \"$f\") 2>/dev/null; done; rm -rf "+h.dir).Run()
+	})
+	return h
+}
+
+// sub returns a fresh working directory on each distinct host of hosts, so
+// scenarios sharing a host never share state directories or credentials.
+func sub(t *testing.T, hosts []*mhHost) []*mhHost {
+	t.Helper()
+	fresh := map[*mhHost]*mhHost{}
+	out := make([]*mhHost, len(hosts))
+	for i, h := range hosts {
+		if fresh[h] == nil {
+			var tag [4]byte
+			rand.Read(tag[:])
+			c := *h
+			c.dir, c.local = h.dir+"/"+hex.EncodeToString(tag[:]), t.TempDir()
+			if h.remote != "" {
+				c.run(t, nil, "umask 077 && mkdir "+shellQuote(c.dir))
+			} else {
+				c.dir = c.local
+			}
+			fresh[h] = &c
+		}
+		out[i] = fresh[h]
+	}
+	return out
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func (h *mhHost) run(t *testing.T, stdin []byte, script string) []byte {
+	t.Helper()
+	cmd := exec.Command("ssh", "-o", "BatchMode=yes", h.remote, script)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %s: %v\n%s", h.remote, script, err, out)
+	}
+	return out
+}
+
+func (h *mhHost) binary(tls bool) string {
+	name, env := "gogopeer", "GOGO_PEER_SERVER"
+	if tls {
+		name, env = "gogopeer-tls", "GOGO_PEER_TLS_SERVER"
+	}
+	if h.remote != "" {
+		return h.build + "/" + name
+	}
+	return os.Getenv(env)
+}
+
+func (h *mhHost) image() string {
+	if h.remote != "" {
+		return h.build + "/peer-worker.ggb"
+	}
+	return os.Getenv("GOGO_PEER_WORKER_IMAGE")
+}
+
+func (h *mhHost) path(name string) string { return h.dir + "/" + name }
+
+func (h *mhHost) mkdir(t *testing.T, name string) string {
+	t.Helper()
+	p := h.path(name)
+	if h.remote != "" {
+		h.run(t, nil, "umask 077 && mkdir "+shellQuote(p))
+	} else if err := os.Mkdir(p, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func (h *mhHost) write(t *testing.T, name string, data []byte) string {
+	t.Helper()
+	p := h.path(name)
+	if h.remote != "" {
+		h.run(t, data, "umask 077 && cat > "+shellQuote(p))
+	} else if err := os.WriteFile(p, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// credentials returns the security lines of one peer's configuration and
+// installs its files on h.
+func (h *mhHost) credentials(t *testing.T, ca *peerTestCA, key []byte, id, cluster string) string {
+	t.Helper()
+	if ca == nil {
+		return "security=experimental-hmac\npsk-file=" + h.write(t, "key-"+id, key) + "\n"
+	}
+	text := ca.leaf(t, h.local, id, cluster)
+	if h.remote == "" {
+		return text
+	}
+	for _, name := range []string{id + ".pem", id + ".key", "ca.pem"} {
+		data, err := os.ReadFile(filepath.Join(h.local, name))
+		if err != nil {
+			data, err = os.ReadFile(ca.path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write(t, name, data)
+	}
+	text = strings.ReplaceAll(text, ca.path, h.path("ca.pem"))
+	return strings.ReplaceAll(text, h.local+"/", h.dir+"/")
+}
+
+func (h *mhHost) start(t *testing.T, name string, tls bool, args ...string) *mhProc {
+	t.Helper()
+	argv := append([]string{h.binary(tls)}, args...)
+	if h.remote == "" {
+		return &mhProc{node: launch(t, name, exec.Command(argv[0], argv[1:]...)), host: h}
+	}
+	var tag [4]byte
+	rand.Read(tag[:])
+	pidfile := h.path(hex.EncodeToString(tag[:]) + ".pid")
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellQuote(a)
+	}
+	script := "echo $$ > " + pidfile + " && exec " + strings.Join(quoted, " ")
+	p := &mhProc{node: launch(t, name+"@"+h.remote, exec.Command("ssh", "-T", "-o", "BatchMode=yes", h.remote, script)), host: h, pidfile: pidfile}
+	return p
+}
+
+func (p *mhProc) signal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if p.host.remote == "" {
+		if err := p.cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out, err := exec.Command("ssh", "-o", "BatchMode=yes", p.host.remote,
+			fmt.Sprintf("kill -%d $(cat %s)", int(sig), p.pidfile)).CombinedOutput()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote signal %v: %v %s", sig, err, out)
+		}
+		time.Sleep(50 * time.Millisecond) // the pid file appears once ssh started the shell
+	}
+}
+
+// mhCluster writes static peer configurations: process i runs on hosts[i].
+type mhCluster struct {
+	hosts   []*mhHost
+	ids     []string
+	ports   []int
+	configs []string
+	tls     bool
+}
+
+func newCluster(t *testing.T, hosts []*mhHost, tls bool, cluster, extra string) *mhCluster {
+	t.Helper()
+	hosts = sub(t, hosts)
+	c := &mhCluster{hosts: hosts, tls: tls}
+	key := []byte(strings.Repeat("71", 32) + "\n")
+	var ca *peerTestCA
+	if tls {
+		ca = newPeerTestCA(t, t.TempDir())
+	}
+	for i := range hosts {
+		c.ids = append(c.ids, fmt.Sprintf("%032x", i+1))
+		c.ports = append(c.ports, freePort(t))
+	}
+	for i, h := range hosts {
+		state := h.mkdir(t, fmt.Sprintf("state-%s", c.ids[i]))
+		h.write(t, fmt.Sprintf("state-%s/peer.id", c.ids[i]), []byte("gogo-peer-id-v1\n"+c.ids[i]+"\n"))
+		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=%s:%d\nadvertise=%s:%d\n", cluster, state, h.addr, c.ports[i], h.addr, c.ports[i])
+		config += h.credentials(t, ca, key, c.ids[i], cluster) + extra
+		for j := range hosts {
+			if j != i {
+				config += fmt.Sprintf("peer=%s@%s:%d\n", c.ids[j], hosts[j].addr, c.ports[j])
+			}
+		}
+		c.configs = append(c.configs, h.write(t, fmt.Sprintf("peer-%s.conf", c.ids[i]), []byte(config)))
+	}
+	return c
+}
+
+func (c *mhCluster) start(t *testing.T, i int, args ...string) *mhProc {
+	t.Helper()
+	h := c.hosts[i]
+	argv := append([]string{"--peer-config", c.configs[i], "--domain", "1:" + h.image(), "--domain", "2:" + h.image(), "--stats-ms", "25"}, args...)
+	return h.start(t, fmt.Sprintf("peer%d", i), c.tls, argv...)
+}
+
+// semanticsCrashes are the Actor exits the semantics program causes on purpose.
+var semanticsCrashes = []string{"crashed: exit(123)", "panic: requested panic", "crashed: panic in faultWorker", "crashed: exit(105)"}
+
+func stopClean(t *testing.T, procs ...*mhProc) { stopExpect(t, nil, procs...) }
+
+// stopExpect stops procs with SIGTERM and requires a clean exit; diagnostic
+// lines containing one of expected are deliberate Actor failures.
+func stopExpect(t *testing.T, expected []string, procs ...*mhProc) {
+	t.Helper()
+	for _, p := range procs {
+		p.signal(t, syscall.SIGTERM)
+		p.wait()
+		var kept []string
+	line:
+		for _, l := range strings.Split(p.errs, "\n") {
+			for _, e := range expected {
+				if strings.Contains(l, e) {
+					continue line
+				}
+			}
+			kept = append(kept, l)
+		}
+		if p.err != nil || strings.Contains(strings.Join(kept, "\n"), "crashed") || strings.Contains(strings.Join(p.output(), "\n"), "FAIL") {
+			t.Fatalf("%s shutdown: %v\n%s", p.name, p.err, p.errs)
+		}
+	}
+}
+
+func semanticsLines(p *mhProc) []string {
+	var lines []string
+	for _, l := range p.output() {
+		if strings.HasPrefix(l, "[domain 1/1] sem ") {
+			lines = append(lines, strings.TrimPrefix(l, "[domain 1/1] "))
+		}
+	}
+	return lines
+}
+
+// runSemantics runs the same Actor program against domain 2 of its own
+// process (in-memory transport) and of a peer on hosts[1], and requires the
+// two transcripts (replies, Send order, timeouts, late replies, Down/Exit
+// reasons, dead-Actor Calls/watches, cancelled watches) to be identical.
+func runSemantics(t *testing.T, hosts []*mhHost, tls bool) {
+	c := newCluster(t, hosts, tls, strings.Repeat("c1", 16), "")
+	b := c.start(t, 1)
+	a := c.start(t, 0, "--set", "1:test.mode=semantics", "--set", "1:test.target="+c.ids[0])
+	a.waitLine("[domain 1/1] semantics pass")
+	local := semanticsLines(a)
+	stopExpect(t, semanticsCrashes, a)
+	a = c.start(t, 0, "--set", "1:test.mode=semantics", "--set", "1:test.target="+c.ids[1])
+	a.waitLine("[domain 1/1] semantics pass")
+	remote := semanticsLines(a)
+	if strings.Join(local, "\n") != strings.Join(remote, "\n") || len(local) < 20 {
+		t.Fatalf("same-process and network transcripts differ\n--- same process ---\n%s\n--- network ---\n%s",
+			strings.Join(local, "\n"), strings.Join(remote, "\n"))
+	}
+	t.Logf("transcript (%d lines) identical:\n%s", len(local), strings.Join(local, "\n"))
+	stopExpect(t, semanticsCrashes, a, b)
+}
+
+// runDomainRestart restarts only domain 1 of the process on hosts[1] (twice)
+// while the client on hosts[0] holds a Call, a Monitor and a Link on it. The
+// peer session and domain 2 stay up; old identities are rejected.
+func runDomainRestart(t *testing.T, hosts []*mhHost, tls bool) {
+	c := newCluster(t, hosts, tls, strings.Repeat("c2", 16), "")
+	b := c.start(t, 1, "--restart-on-usr1", "1")
+	a := c.start(t, 0, "--set", "1:test.mode=domain-restart-client", "--set", "1:test.target="+c.ids[1])
+	for phase := 0; phase < 2; phase++ {
+		a.waitLine(fmt.Sprintf("[domain 1/1] restart waiting %d", phase))
+		b.signal(t, syscall.SIGUSR1)
+		a.waitLine(fmt.Sprintf("[domain 1/1] restart recovered %d", phase))
+	}
+	a.waitLine("[domain 1/1] domain restart pass")
+	b.waitLine("[domain 1/3] serving") // two restarts: domain boot 3
+	for _, p := range []*mhProc{a, b} {
+		waitPeerConnections(t, p.node, 1)
+		if !strings.Contains(p.diagnostics(), " disconnected=0\n") || strings.Contains(p.diagnostics(), " disconnected=1") {
+			t.Fatalf("%s: domain restart closed the peer session\n%s", p.name, p.diagnostics())
+		}
+	}
+	if strings.Count(b.diagnostics(), "server domain=1 restart=ok") != 2 {
+		t.Fatalf("missing restarts\n%s", b.diagnostics())
+	}
+	stopClean(t, a, b)
+}
+
+// runMesh is the three-process A/B/C lifecycle of TestPeerWorkersProcesses on
+// explicit hosts: B is killed (SIGKILL) and later stopped (SIGTERM) and
+// restarted with its persistent ID while C keeps probing A directly.
+func runMesh(t *testing.T, hosts []*mhHost, tls bool) {
+	c := newCluster(t, hosts, tls, strings.Repeat("c3", 16), "")
+	start := func(i int) *mhProc {
+		switch i {
+		case 0:
+			return c.start(t, 0, "--set", "1:test.mode=client", "--set", "1:test.target="+c.ids[1])
+		case 2:
+			return c.start(t, 2, "--set", "1:test.mode=probe", "--set", "1:test.target="+c.ids[0])
+		}
+		return c.start(t, 1)
+	}
+	b, a, cc := start(1), start(0), start(2)
+	a.waitLine("[domain 1/1] waiting 0")
+	cc.waitLine("[domain 1/1] probe ok")
+	for phase := 0; phase < 2; phase++ {
+		if phase > 0 {
+			a.waitLine(fmt.Sprintf("[domain 1/1] waiting %d", phase))
+		}
+		waitPeerConnections(t, b.node, 2)
+		sig := syscall.SIGKILL
+		if phase > 0 {
+			sig = syscall.SIGTERM
+		}
+		before := len(cc.output())
+		b.signal(t, sig)
+		b.wait()
+		if phase > 0 && b.err != nil {
+			t.Fatalf("graceful stop: %v\n%s", b.err, b.errs)
+		}
+		// With B down, A and C keep their direct session.
+		deadline := time.Now().Add(5 * time.Second)
+		for len(cc.output()) < before+3 {
+			if time.Now().After(deadline) {
+				t.Fatalf("C stalled while B was down")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		b = start(1)
+		a.waitLine(fmt.Sprintf("[domain 1/1] recovered %d", phase))
+	}
+	a.waitLine("[domain 1/1] client pass")
+	if strings.Contains(strings.Join(cc.output(), "\n"), "probe target gone") {
+		t.Fatalf("A became unreachable from C while B restarted:\n%s", strings.Join(cc.output(), "\n"))
+	}
+	for _, p := range []*mhProc{a, b, cc} {
+		waitPeerConnections(t, p.node, 2)
+	}
+	stopClean(t, a, b, cc)
+	for _, p := range []*mhProc{a, b, cc} {
+		checkPeerDrain(t, p.node)
+	}
+}
+
+// runDiscovery: B bootstraps; A and C join through B's address only, form a
+// direct mesh across hosts and probe each other; then the seed leaves and
+// A–C stays connected.
+func runDiscovery(t *testing.T, hosts []*mhHost) {
+	hosts = sub(t, hosts)
+	root := t.TempDir()
+	ca := newPeerTestCA(t, root)
+	cluster := strings.Repeat("c4", 16)
+	ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 3)}
+	ports := []int{freePort(t), freePort(t), freePort(t)}
+	cidrs := ""
+	for _, h := range hosts {
+		cidrs += "allow-peer-cidr=" + h.addr + "/32\n"
+	}
+	configs := make([]string, 3)
+	for i, h := range hosts {
+		state := h.mkdir(t, "dstate-"+ids[i])
+		h.write(t, "dstate-"+ids[i]+"/peer.id", []byte("gogo-peer-id-v1\n"+ids[i]+"\n"))
+		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=%s:%d\nadvertise=%s:%d\n", cluster, state, h.addr, ports[i], h.addr, ports[i])
+		config += h.credentials(t, ca, nil, ids[i], cluster) + cidrs
+		config += fmt.Sprintf("peer-name=node%d\nmax-peers=8\nmax-pending=8\nmax-discovery=2\ndiscovery-ms=200\n", i)
+		if i == 1 {
+			config += "discovery=bootstrap\n"
+		} else {
+			config += fmt.Sprintf("discovery=join\nseed=%s:%d\n", hosts[1].addr, ports[1])
+		}
+		configs[i] = h.write(t, "dpeer-"+ids[i]+".conf", []byte(config))
+	}
+	start := func(i int) *mhProc {
+		h := hosts[i]
+		args := []string{"--peer-config", configs[i], "--domain", "1:" + h.image(), "--domain", "2:" + h.image(), "--stats-ms", "25"}
+		if i != 1 {
+			args = append(args, "--set", "1:test.mode=probe", "--set", "1:test.target="+ids[2-i])
+		}
+		return h.start(t, fmt.Sprintf("discovery%d", i), true, args...)
+	}
+	b := start(1)
+	waitPeerDiscovery(t, b.node, "bootstrap", 0, 0)
+	a := start(0)
+	waitPeerDiscovery(t, a.node, "joined", 1, 0)
+	c := start(2)
+	for _, n := range []*mhProc{a, c} {
+		n.waitLine("[domain 1/1] probe ok")
+		waitPeerDiscovery(t, n.node, "joined", 2, 0)
+	}
+	stopClean(t, b)
+	checkPeerDrain(t, b.node)
+	for _, n := range []*mhProc{a, c} {
+		waitPeerLeave(t, n.node, 1, 1)
+		waitPeerConnections(t, n.node, 1)
+	}
+	before := len(a.output())
+	deadline := time.Now().Add(5 * time.Second)
+	for len(a.output()) < before+3 {
+		if time.Now().After(deadline) {
+			t.Fatal("A-C traffic stopped after the seed left")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stopClean(t, a, c)
+}
+
+func TestPeerWorkersSemantics(t *testing.T) {
+	if os.Getenv("GOGO_PEER_SERVER") == "" || os.Getenv("GOGO_PEER_WORKER_IMAGE") == "" {
+		t.Skip("make test-peer-server")
+	}
+	h := localHost(t, "127.0.0.1")
+	runSemantics(t, []*mhHost{h, h}, false)
+}
+
+func TestPeerWorkersDomainRestart(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tls), func(t *testing.T) {
+			h := localHost(t, "127.0.0.1")
+			if h.binary(tls) == "" || h.image() == "" {
+				t.Skip("make test-peer-server[-tls]")
+			}
+			runDomainRestart(t, []*mhHost{h, h}, tls)
+		})
+	}
+}
+
+// TestPeerMultiHost splits processes between this machine and
+// GOGO_PEER_REMOTE in every placement that crosses hosts.
+func TestPeerMultiHost(t *testing.T) {
+	remote := remoteHost(t)
+	addr := os.Getenv("GOGO_PEER_LOCAL_ADDR")
+	if addr == "" || os.Getenv("GOGO_PEER_SERVER") == "" || os.Getenv("GOGO_PEER_TLS_SERVER") == "" || os.Getenv("GOGO_PEER_WORKER_IMAGE") == "" {
+		t.Skip("GOGO_PEER_LOCAL_ADDR and local GOGO_PEER_SERVER/GOGO_PEER_TLS_SERVER/GOGO_PEER_WORKER_IMAGE required")
+	}
+	local := localHost(t, addr)
+	L, R := local, remote
+	placements := []struct {
+		name  string
+		hosts []*mhHost
+	}{
+		{"AB-local_C-remote", []*mhHost{L, L, R}},
+		{"A-local_BC-remote", []*mhHost{L, R, R}},
+		{"AB-remote_C-local", []*mhHost{R, R, L}},
+		{"A-remote_BC-local", []*mhHost{R, L, L}},
+	}
+	for _, sec := range []bool{false, true} {
+		mode := "hmac"
+		if sec {
+			mode = "tls"
+		}
+		for _, p := range placements {
+			t.Run("mesh/"+mode+"/"+p.name, func(t *testing.T) { runMesh(t, p.hosts, sec) })
+		}
+		t.Run("semantics/"+mode+"/local-to-remote", func(t *testing.T) { runSemantics(t, []*mhHost{L, R}, sec) })
+		t.Run("semantics/"+mode+"/remote-to-local", func(t *testing.T) { runSemantics(t, []*mhHost{R, L}, sec) })
+		t.Run("domain-restart/"+mode+"/remote-restarts", func(t *testing.T) { runDomainRestart(t, []*mhHost{L, R}, sec) })
+		t.Run("domain-restart/"+mode+"/local-restarts", func(t *testing.T) { runDomainRestart(t, []*mhHost{R, L}, sec) })
+	}
+	for _, p := range placements {
+		t.Run("discovery/"+p.name, func(t *testing.T) { runDiscovery(t, p.hosts) })
+	}
+}
