@@ -261,3 +261,22 @@ func TestLastFrameNumberEndsLink(t *testing.T) {
 	srv.waitLine("down spent")
 	noCrash(t, srv)
 }
+
+// A struct from another node that holds a struct of a type the receiver
+// never names itself (declared in a //gogo:ondemand file, only as a field
+// type): the receiver's image has a row for it, so the message decodes
+// instead of being dropped as an unknown type.
+func TestNestedOnDemandStruct(t *testing.T) {
+	port := freePort(t)
+	srv := start(t, "odrx", fmt.Sprintf("test.port=%d", port))
+	srv.waitLine("listening")
+	p, err := dial(t, port, "sender", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := own("odrx/od.Report", tStr("weekly"), own("odrx/od.Stats", tInt32(3), tInt32(4)))
+	if got := p.call(p.whereis("rx"), report, 3000); string(got) != string(tStr("weekly")) {
+		t.Errorf("Report with a nested Stats: got %x", got)
+	}
+	noCrash(t, srv)
+}

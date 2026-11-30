@@ -59,7 +59,10 @@ is compiled in whole. The libraries keep every function that calls
 image format 15.7, so a program that does not reach them keeps an older
 minor. A struct type declared in such a file gets a row in the image's
 type table only when code the image keeps uses it (outside such files, or
-in an on-demand function the program reaches), so a library's unused
+in an on-demand function the program reaches) or a kept struct holds it in
+a field (embedded or not, also as an array, slice, map or pointer element:
+field paths rebuild it, and another node's message is decoded by its row),
+so a library's unused
 on-demand code, such as `gogo/node`'s adapter to `gogo/peer` in a compact
 image, adds nothing to the image.
 

@@ -245,3 +245,67 @@ func main() { println(node.Connect("10.0.0.1:4369", "b") == nil) }
 		}
 	}
 }
+
+// A kept struct keeps the rows of the structs its fields hold, embedded or
+// not, directly or in arrays, slices and pointers (maps alike), though only an
+// on-demand file declares them and no kept code names them: a field path
+// rebuilds them, and a node decodes a nested struct by its row
+// (tests/dist TestNestedOnDemandStruct). Both profiles compile.
+func TestOnDemandFieldTypeRows(t *testing.T) {
+	sys, err := lib.StubFS.ReadFile("sys/sys.gg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libs := fakeLibs(t, map[string]string{
+		"sys/sys.gg": string(sys),
+		"od/od.gg": `//gogo:ondemand
+package od
+type Stats struct{ N int; M int }
+type Report struct{ Stats; Name string }
+type In struct{ A int; B int }
+type Mid struct{ I In; X int }
+type Deep struct{ M Mid; C int }
+type ElemA struct{ A int }
+type ElemS struct{ A int }
+type Target struct{ T int }
+type Holder struct{ Arr [2]ElemA; Sl []ElemS; Ptr *Target }
+type Unused struct{ A int }
+func Set() int { var s Report; s.N = 5; return s.N }
+`,
+	})
+	for _, c := range []struct {
+		prog string
+		rows []string
+	}{
+		// The promoted field set through a type switch (rebuild of Stats).
+		{`switch r := x.(type) { case od.Report: r.N = 1; println(r.N) }`, []string{"od.Report", "od.Stats"}},
+		// A row only: the receiver names Report, never Stats.
+		{`switch r := x.(type) { case od.Report: println(r.Name) }`, []string{"od.Report", "od.Stats"}},
+		// A nested field path through types main never names.
+		{`var d od.Deep; d.M.I.A = 5; println(d.M.I.A, x == nil)`, []string{"od.Deep", "od.Mid", "od.In"}},
+		// An on-demand function's own embedded use.
+		{`println(od.Set(), x == nil)`, []string{"od.Report", "od.Stats"}},
+		{`switch h := x.(type) { case od.Holder: println(len(h.Sl)) }`,
+			[]string{"od.Holder", "od.ElemA", "od.ElemS", "od.Target"}},
+	} {
+		p, err := LoadWith(writeProg(t, "package main\nimport \"gogo/od\"\nfunc main() {\n\tvar x any\n\t"+c.prog+"\n}\n"), libs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, wide := range []bool{false, true} {
+			img, err := CompileWithOptions(p, CompileOptions{WideIdentity: wide})
+			if err != nil {
+				t.Errorf("wide=%v %s: %v", wide, c.prog, err)
+				continue
+			}
+			for _, row := range c.rows {
+				if !bytes.Contains(img, []byte(row+"\x00")) && !bytes.Contains(img, []byte(row)) {
+					t.Errorf("wide=%v %s: no row for %s", wide, c.prog, row)
+				}
+			}
+			if bytes.Contains(img, []byte("od.Unused")) {
+				t.Errorf("wide=%v %s: a row for od.Unused", wide, c.prog)
+			}
+		}
+	}
+}

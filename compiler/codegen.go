@@ -519,7 +519,59 @@ func (g *gen) onDemandTypes() (needed, onDemand map[*types.TypeName]bool) {
 			}
 		}
 	}
+	// A needed struct needs the structs its fields hold (embedded or not,
+	// in arrays, slices, maps and pointers too): a field path rebuilds
+	// them (rebuild), and a node decodes a nested struct by its type row.
+	var work []*types.TypeName
+	for tn := range needed {
+		work = append(work, tn)
+	}
+	for len(work) > 0 {
+		tn := work[len(work)-1]
+		work = work[:len(work)-1]
+		st, ok := tn.Type().Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			for _, n := range fieldStructs(st.Field(i).Type(), nil) {
+				if !needed[n.Obj()] {
+					needed[n.Obj()] = true
+					work = append(work, n.Obj())
+				}
+			}
+		}
+	}
 	return needed, onDemand
+}
+
+// fieldStructs appends to out the named struct types a field of type t holds
+// directly or as array, slice, map or pointer elements; an interface field
+// holds none statically (what it holds is named where it is built).
+func fieldStructs(t types.Type, out []*types.Named) []*types.Named {
+	switch u := types.Unalias(t).(type) {
+	case *types.Named:
+		if n := structType(u); n != nil {
+			return append(out, n)
+		}
+		if _, ok := u.Underlying().(*types.Struct); ok {
+			return out // PID, Ref, Bytes, Buffer: not rows
+		}
+		return fieldStructs(u.Underlying(), out)
+	case *types.Array:
+		return fieldStructs(u.Elem(), out)
+	case *types.Slice:
+		return fieldStructs(u.Elem(), out)
+	case *types.Pointer:
+		return fieldStructs(u.Elem(), out)
+	case *types.Map:
+		return fieldStructs(u.Elem(), fieldStructs(u.Key(), out))
+	case *types.Struct: // an anonymous struct field: its fields
+		for i := 0; i < u.NumFields(); i++ {
+			out = fieldStructs(u.Field(i).Type(), out)
+		}
+	}
+	return out
 }
 
 // typeIndex returns the image type index of named struct type n, giving
