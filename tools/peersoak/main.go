@@ -430,6 +430,7 @@ func (s *soak) checkRSSTrend(n *node) {
 		return
 	}
 	last := n.rssQuiet[len(n.rssQuiet)-1]
+	n.rssTrend = append(n.rssTrend, [2]float64{time.Since(n.started).Hours(), float64(last)})
 	if n.rssBase == 0 {
 		n.rssBase = last
 		s.event("rss_baseline", n, map[string]any{"rss_kb": last})
@@ -747,10 +748,9 @@ func (s *soak) summary(interrupted bool) int {
 	}
 	nodes := []map[string]any{}
 	for _, n := range s.nodes {
-		var trend []uint64
-		trend = append(trend, n.rssQuiet...)
 		nodes = append(nodes, map[string]any{"node": n.name(), "incarnations": n.inc, "rebuilds": n.rebuilds,
-			"rss_max_kb": n.rssMaxKB, "rss_quiet_kb_last_incarnation": trend, "rss_baseline_kb": n.rssBase, "budget_peak": n.budgetPeak})
+			"rss_max_kb": n.rssMaxKB, "rss_quiet_kb_last_incarnation": n.rssQuiet, "rss_baseline_kb": n.rssBase,
+			"rss_slope_kb_per_hour": slope(n.rssTrend), "budget_peak": n.budgetPeak})
 	}
 	total := 0
 	for _, v := range s.viol {
@@ -788,7 +788,12 @@ func (s *soak) summary(interrupted bool) int {
 		b.WriteString("\n")
 	}
 	for _, n := range s.nodes {
-		fmt.Fprintf(&b, "  %s: incarnations=%d rebuilds=%d rss_max=%dMiB quiet_rss_kb=%v\n", n.name(), n.inc, n.rebuilds, n.rssMaxKB/1024, n.rssQuiet)
+		q := n.rssQuiet
+		if len(q) > 8 {
+			q = append(append([]uint64{}, q[:4]...), q[len(q)-4:]...)
+		}
+		fmt.Fprintf(&b, "  %s: incarnations=%d rebuilds=%d rss_max=%dMiB quiet_rss_kb=%v (%d windows) slope_after_warmup=%.0fKiB/h\n",
+			n.name(), n.inc, n.rebuilds, n.rssMaxKB/1024, q, len(n.rssQuiet), slope(n.rssTrend))
 	}
 	var vk []string
 	for k := range s.viol {
@@ -811,4 +816,21 @@ func (s *soak) summary(interrupted bool) int {
 		return 1
 	}
 	return 0
+}
+
+// slope is the least-squares slope of (x, y) points, 0 for fewer than 3.
+func slope(points [][2]float64) float64 {
+	if len(points) < 3 {
+		return 0
+	}
+	var sx, sy, sxx, sxy float64
+	for _, p := range points {
+		sx, sy, sxx, sxy = sx+p[0], sy+p[1], sxx+p[0]*p[0], sxy+p[0]*p[1]
+	}
+	n := float64(len(points))
+	d := n*sxx - sx*sx
+	if d == 0 {
+		return 0
+	}
+	return (n*sxy - sx*sy) / d
 }

@@ -72,3 +72,12 @@ func TestFaultGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestSlope(t *testing.T) {
+	if got := slope([][2]float64{{0, 100}, {1, 110}, {2, 120}}); got != 10 {
+		t.Fatalf("slope = %v", got)
+	}
+	if got := slope([][2]float64{{0, 100}, {1, 110}}); got != 0 {
+		t.Fatalf("short slope = %v", got)
+	}
+}

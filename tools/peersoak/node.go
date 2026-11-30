@@ -68,8 +68,9 @@ type node struct {
 
 	rssKB      uint64
 	rssMaxKB   uint64
-	rssQuiet   []uint64 // RSS at the end of each quiet window, this incarnation
-	rssBase    uint64   // first quiet sample after warmup
+	rssQuiet   []uint64     // RSS at the end of each quiet window, this incarnation
+	rssBase    uint64       // first quiet sample after warmup
+	rssTrend   [][2]float64 // (hours since start, KiB) of quiet samples after warmup
 	rssFlagged bool
 }
 
@@ -144,7 +145,7 @@ func (s *soak) startNode(n *node) error {
 	n.active, n.activeAt = -1, n.started
 	n.discovery, n.queue, n.blocking, n.budgets = map[string]string{}, map[string]uint64{}, map[string]uint64{}, map[string]budgetLine{}
 	n.zeroSeen = map[string]bool{}
-	n.rssQuiet, n.rssBase, n.rssFlagged, n.rssKB = nil, 0, false, 0
+	n.rssQuiet, n.rssBase, n.rssFlagged, n.rssKB, n.rssTrend = nil, 0, false, 0, nil
 	inc, pid := n.inc, cmd.Process.Pid
 	s.event("node_start", n, map[string]any{"pid": pid, "args": strings.Join(args, " ")})
 	s.mu.Unlock()
