@@ -103,15 +103,22 @@ func semantics(id string) {
 	semLine("send-order-last", v.(int))
 	_, err = actor.Call(w, "hold", 200)
 	semLine("call-timeout", code(err))
-	// A delayed reply arrives after its Call timed out: it must be dropped,
-	// and the next Call must get its own reply.
+	// A delayed reply arrives after its Call timed out: it must be dropped
+	// without disturbing the session (the Monitor sees no Down), both while
+	// no Call is pending and while the next Call is already waiting.
+	late := actor.Monitor(w)
 	_, err = actor.Call(w, faultCall{Seq: 7, Delay: 400}, 100)
 	semLine("call-late", code(err))
 	actor.Sleep(600)
 	v, err = actor.Call(w, faultCall{Seq: 8}, 3000)
 	require(err == nil && v.(int) == 8, "reply after late completion")
+	_, err = actor.Call(w, faultCall{Seq: 9, Delay: 300}, 100)
+	semLine("call-late-overlap", code(err))
+	v, err = actor.Call(w, faultCall{Seq: 10, Delay: 400}, 3000)
+	require(err == nil && v.(int) == 10, "reply while a late reply arrives")
 	_, ok = actor.ReceiveTimeout(50)
 	semLine("late-reply-leaked", boolInt(ok))
+	actor.Demonitor(late)
 
 	actor.TrapExit(true)
 	for _, how := range []string{"kill", "kill-user", "panic", "exit"} {

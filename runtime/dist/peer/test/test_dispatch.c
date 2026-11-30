@@ -148,8 +148,38 @@ static void receive_failures(ValueImage image) {
     CHECK(send_to(&a, 1, &b, 0, 0, T_TRUE, WIDE_SEND) == 1);
     finish_fixture(&a); finish_fixture(&b);
 }
+/* A Reply that arrives after its Call timed out (or a duplicate) names a
+ * serial this VM issued but no longer waits for. It is dropped as STALE, not
+ * treated as forged: failing the route would fail every other Call and watch
+ * on the session. A serial never issued here, or one still pending on
+ * another route, remains FORGED. */
+static void late_reply(ValueImage image) {
+    DispatchFixture a, b; init(&a, image, 1, 8); init(&b, image, 2, 8); route(&a, 2); route(&b, 1);
+    Vm *vm = &a.value.g->vm; term out;
+    CHECK(wide_ref_new(vm, a.value.actor[1], NULL) != T_NIL);
+    uint64_t late = vm->next_ref - 1;
+    CHECK(send_to(&a, 1, &b, 0, late, T_TRUE, WIDE_CALL) == 0 && deliver(&a, &b) == PEER_OK);
+    (void)take(&b, 0);
+    wide_call_done(vm, a.value.actor[1], late); /* the Call timed out */
+    CHECK(!peer_dispatch_pending(a.dispatch));
+    CHECK(send_to(&b, 1, &a, 1, late, T_TRUE, WIDE_REPLY) == 0 && deliver(&b, &a) == PEER_STALE);
+    CHECK(msg_take_reply(vm, a.value.actor[1], late, &out) == 0 && !a.value.actor[1]->mbox_head);
+    CHECK(deliver(&b, &a) == PEER_STALE); /* duplicate */
+    /* The next Call is already pending when the late Reply arrives. */
+    CHECK(wide_ref_new(vm, a.value.actor[1], NULL) != T_NIL);
+    uint64_t next = vm->next_ref - 1;
+    CHECK(send_to(&a, 1, &b, 0, next, T_TRUE, WIDE_CALL) == 0 && peer_dispatch_pending(a.dispatch) == 1);
+    CHECK(deliver(&b, &a) == PEER_STALE && peer_dispatch_pending(a.dispatch) == 1);
+    CHECK(send_to(&b, 1, &a, 1, next, term_from_int(7), WIDE_REPLY) == 0 && deliver(&b, &a) == PEER_OK);
+    CHECK(msg_take_reply(vm, a.value.actor[1], next, &out) == 1 && out == term_from_int(7));
+    wide_call_done(vm, a.value.actor[1], next);
+    CHECK(!peer_dispatch_pending(a.dispatch));
+    CHECK(send_to(&b, 1, &a, 1, vm->next_ref, T_TRUE, WIDE_REPLY) == 0 && deliver(&b, &a) == PEER_FORGED);
+    finish_fixture(&a); finish_fixture(&b);
+}
 int main(void) {
     ValueImage image = value_image();
     round_trip(image); permissions(image); failed_admission(image); disconnect_and_fencing(image); receive_failures(image);
-    free(image.data); puts("peer native Actor dispatcher: 5 passed, 0 failed"); return 0;
+    late_reply(image);
+    free(image.data); puts("peer native Actor dispatcher: 6 passed, 0 failed"); return 0;
 }

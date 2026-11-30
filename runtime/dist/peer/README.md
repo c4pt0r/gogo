@@ -588,7 +588,11 @@ caller before publishing a Call. A disconnected route can therefore enqueue
 NoConnection with no allocation, even at the VM memory limit. Reply, timeout,
 nonpositive timeout, actor exit and failed submission release the reservation.
 Disconnect only fails calls on the affected route; a late Reply or terminal
-callback cannot revive or fail calls in a new route incarnation.
+callback cannot revive or fail calls in a new route incarnation. A Reply whose
+Call already completed (it timed out, or the Reply is a duplicate) is dropped
+as stale before decoding and the session stays up; only a Reply naming a serial
+this VM never issued, or one still pending for another route, is treated as
+forged and fails the session.
 
 Published local Actor PIDs are transferable capabilities inside the
 authenticated cluster, as with v1 exports. Encoding a local PID or publishing

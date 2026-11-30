@@ -590,7 +590,17 @@ PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const Pe
             if (p->caller == to && p->actor == actor && p->serial == serial &&
                 p->route == token.slot && p->generation == token.generation) { pending = p; break; }
         }
-        if (!pending) return PEER_FORGED;
+        if (!pending) {
+            /* A Reply after its Call timed out, or a duplicate, names a
+             * serial this VM issued and no longer waits for: drop it
+             * without failing the session's other Calls and watches. A
+             * serial never issued here, or still pending elsewhere, is not
+             * an answer to any Call of this caller. */
+            bool issued = !d->vm->next_ref || serial < d->vm->next_ref;
+            for (uint32_t i = 0; issued && i < d->ncalls; i++)
+                if (d->calls[i].caller == to && d->calls[i].serial == serial) issued = false;
+            return issued ? PEER_STALE : PEER_FORGED;
+        }
     } else if (!peer_dispatch_exported(d, actor)) return PEER_FORGED;
     Admission admission = { .dispatch = d, .route = r };
     PeerValuePolicy policy = { &admission, begin, identity, finish };
