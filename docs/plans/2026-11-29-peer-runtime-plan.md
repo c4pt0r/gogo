@@ -154,8 +154,8 @@ flowchart TD
 - [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库及 `gogopeer` 配置入口已验证。
 - [x] 证书 URI SAN 绑定 cluster/持久 PeerID；离线身份初始化、严格凭据加载及失败不更换身份。
 - [x] host 双向 TLS 1.3，HELLO/READY 处于同一认证 channel，绑定 cluster/身份/版本/能力；独立 `gogopeer-tls` 入口与显式实验 HMAC，无降级。Linux 三进程 Actor 与 sanitizer/TSan 通过。
-- [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
+- [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。有界成员表与事务分页核心已验证，TLS seed/controller 接线待实现。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、动态槽位和拨号预算待接入。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；当前 probe、真实 worker adapter 和全部旧 route/宿主缓冲退役后的 ACK gate 已实现，channel credit 尚未完成。
 
@@ -208,7 +208,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通，保留 HMAC、持久身份、心跳和精确清理 | TLS 组件 9、网络 4、进程/配置 2 组及 sanitizer/TSan 通过；成员发现、worker/channel 配额和最终性能验收尚未完成 |
+| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通；成员发现核心已验证，动态接线待完成 | TLS 组件 9、网络 4、进程/配置 2 组及 sanitizer/TSan；成员核心 12 组、sanitizer 和 297 万次 fuzz 通过；多 seed/controller、worker/channel 配额和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -794,3 +794,26 @@ TSan 无报告。HMAC network 9、mux 27、heartbeat 5+34、worker 3、process/C
 该里程碑完成静态 peer 的 mTLS 功能闭环。动态成员发现、channel credit/公平性、
 进程内 transport、统一预算/生命周期和跨主机性能/24h 验收仍未完成，08–11
 保持原范围。证书热加载、CRL/OCSP 不在此适配器实现中；macOS TLS 结果待 CI。
+
+### 08 成员记录与事务分页核心里程碑
+
+新增 `runtime/dist/peer/members.{h,c}`：512 条有界候选记录、每身份最多两个
+opaque boot；owner revision、TTL、活连接 pin、精确 owner LEAVE/tombstone，
+冲突感知的连接名称查询。转发 revision 不能覆盖已验证 owner，批量容量/冲突
+失败完整回滚；核心没有 socket、VM、线程或业务路由回调。
+
+新增 64-byte header/512-byte record 的严格 codec、TTL 无关 SHA-256 摘要、
+冻结快照与分页组装。发送端扣除冻结耗时，接收端先应用本地 TTL 上限再扣除
+组装耗时；整份排序/摘要/期限校验通过才原子合并，缺席记录不表示删除。
+记录到期改变快照内容时推进 epoch；旧 epoch 和同 epoch 异内容被拒绝。
+
+Linux 12 组 native 与 ASan/UBSan/LSan 通过，包含 512 条/74 页完整传输；
+Clang 静态分析、无可变 globals 检查通过；fuzz 2,971,703 次/46 秒无发现。
+协议 9、session 8、TCP/reactor 2 组回归通过。目标加入标准测试和 CI；
+可复现的独立 Python vectors/corpus、内存成本与 wire 布局见
+[发现实现记录](2026-11-29-peer-discovery.md)。
+
+该里程碑只交付发现核心；多 seed TLS 通道、动态 peer 槽位与退役 gate、
+地址准入和拨号额度、join/bootstrap 状态、周期反熵以及真实冷启动/seed 退出
+尚待接入与验收。08 两项发现 checkbox 保持未完成；同进程 transport、
+channel credit、公平性、配额/生命周期和 11 最终验收均保持原范围。

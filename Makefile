@@ -885,6 +885,22 @@ test-hostnet: $(BUILD)/test_hostnet
 
 .PHONY: test-peer-c test-peer-san fuzz-peer
 test: test-peer-c test-peer-session
+.PHONY: test-peer-members test-peer-members-san fuzz-peer-members
+test: test-peer-members
+PEER_MEMBERS_SRCS = runtime/dist/peer/members.c runtime/dist/peer/protocol.c runtime/dist/hmac.c
+$(BUILD)/test_peer_members: runtime/dist/peer/test/test_members.c $(PEER_MEMBERS_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ runtime/dist/peer/test/test_members.c $(PEER_MEMBERS_SRCS)
+test-peer-members: $(BUILD)/test_peer_members
+	$(BUILD)/test_peer_members
+test-peer-members-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-members-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-members
+$(BUILD)/fuzz_peer_members: runtime/dist/peer/test/fuzz_members.c $(PEER_MEMBERS_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	clang $(CFLAGS) -g -fsanitize=fuzzer,address,undefined -o $(BUILD)/fuzz_peer_members runtime/dist/peer/test/fuzz_members.c $(PEER_MEMBERS_SRCS)
+fuzz-peer-members: $(BUILD)/fuzz_peer_members
+	python3 runtime/dist/peer/test/members_vectors.py --corpus $(BUILD)/peer-members-corpus
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/fuzz_peer_members -max_len=16384 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/peer-members-corpus
 .PHONY: test-peer-session test-peer-session-san test-peer-session-tsan
 $(BUILD)/test_peer_session: runtime/dist/peer/test/test_session.c runtime/dist/peer/test/session_fixture.h $(PEER_SESSION_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)

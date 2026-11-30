@@ -122,6 +122,8 @@ jobs:
         run: make CC=clang test-peer-worker-tsan
       - name: Peer protocol and VM codec memory checks
         run: |
+          make test-peer-members-san
+          GLOBALS_CFLAGS="-std=c99" tools/globals.sh --allow /dev/null runtime/dist/peer/members.c
           make test-peer-host-san
           make test-peer-network-san
           make test-peer-mux-san
@@ -139,6 +141,9 @@ jobs:
       - name: Peer VM codec bounded fuzz
         if: runner.os == 'Linux'
         run: make FUZZ_SECONDS=10 fuzz-peer-value fuzz-wide-codec
+      - name: Membership parser and snapshot bounded fuzz
+        if: runner.os == 'Linux'
+        run: make FUZZ_SECONDS=10 fuzz-peer-members
       - name: Wide identity value and socket memory checks
         run: make test-wide-values-san test-wide-hostnet-san test-wide-host-api-san test-wide-codec-san test-wide-net-san test-wide-input-san test-wide-profile-san
       - name: Wide host poster thread checks

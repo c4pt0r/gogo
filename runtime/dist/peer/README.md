@@ -11,8 +11,12 @@ The [host startup library](../../server/README.md#peer-host-startup-implemented-
 now parses static peer configuration and owns persistent identity/OS entropy.
 The [static network controller](../../server/README.md#static-peer-network-controller-implemented-library)
 performs real listening/dialing and authentication on one process I/O owner.
-Its domain/worker adapter and server entry remain unfinished; `gogoserver`
-still uses v1.
+The domain/worker adapter is available through `gogopeer` and its optional
+`gogopeer-tls` build; see [server usage](../../../PEER_SERVER.md).
+`gogoserver` still uses v1. Static mTLS is implemented; the independent
+[membership core](../../../docs/plans/2026-11-29-peer-discovery.md) provides
+candidate records, owner revisions and transactional paged snapshots, but
+multi-seed discovery is not yet wired into the server.
 
 ## Identities
 
