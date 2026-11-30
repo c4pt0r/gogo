@@ -849,6 +849,18 @@ rebuilt:
   every TLS dial (about 200 KB of heap with the system bundle).
 - **The wall clock has no access control.** Any code may call
   `sys.SetTime`; the only guard is the build-time floor.
+- **Server name resolution (`gogo/resolve`) is IPv4-only and bounded.**
+  It returns at most 8 addresses, carries one request per `resolve` port
+  (the library opens one per lookup) and refuses with `errors.Busy` when
+  the server's blocking pool (`--blocking-threads`, `--blocking-queue`) or
+  a domain's 64-task share is full. `getaddrinfo` cannot be interrupted: a
+  lookup past its deadline returns `errors.Timeout` at once but keeps its
+  pool thread until the host resolver gives up. One domain's lookups may
+  hold at most all but one thread (timed-out ones included), so another
+  domain's lookups are delayed, not blocked; threads still inside the resolver at shutdown are
+  detached after 1 s, not cancelled. An answer that does not fit the
+  owner's mailbox quota is dropped and reported as `errors.Timeout`.
+  Boards have no `resolve` port (`errors.Unsupported`); use `gogo/dns`.
 - **Wi-Fi power saving is off** on the boards (fast responses, shorter
   battery life). After every reset the first association may be refused
   (`wifi: access point busy (reason 208)`); it connects about a second

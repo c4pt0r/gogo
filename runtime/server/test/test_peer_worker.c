@@ -492,6 +492,7 @@ static void budget_ownership_test(const void *image, size_t bytes) {
         CHECK(s.limits.bytes == expect[i].limit && s.limits.items == expect[i].items && s.limits.control_bytes == expect[i].control);
     }
     ServerBudgetStats s; CHECK(!budget_node(&nodes[0], "tls", &s)); /* HMAC: no TLS sessions */
+    CHECK(budget_node(&nodes[0], "blocking", &s) && !strcmp(s.parent, "process") && s.limits.bytes == 1u << 20);
     unsigned before = occurrences(&nodes[0].capture, "probe ok"); uint64_t until = now()+5000;
     while (occurrences(&nodes[0].capture, "probe ok") < before+3) { CHECK(now() < until); nap(); }
     budget_settled(&nodes[0]); budget_settled(&nodes[1]);
@@ -639,6 +640,72 @@ static void compact_image_test(const void *wide, size_t wide_bytes) {
     free(image); finish(nodes);
     puts("peer worker: compact-profile image refused at setup PASS");
 }
+/* Resolver for resolve_budget_test: names starting "slow" block until
+ * released; anything else answers at once. Static: outlives the pool. */
+static struct { pthread_mutex_t mu; pthread_cond_t cv; bool release; } slow_resolver = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false };
+static int budget_resolve(void *ctx, const char *name, uint32_t *ip, size_t cap, size_t *count) {
+    (void)ctx; (void)cap;
+    if (!strncmp(name, "slow", 4)) {
+        pthread_mutex_lock(&slow_resolver.mu);
+        while (!slow_resolver.release) pthread_cond_wait(&slow_resolver.cv, &slow_resolver.mu);
+        pthread_mutex_unlock(&slow_resolver.mu);
+    }
+    ip[0] = 0x0a000009u; *count = 1; return 0;
+}
+static const ServerResolveHook budget_hook = { budget_resolve, NULL };
+/* The pool's tasks are charged to a "blocking" child of the process node.
+ * Its own byte bound refuses as Busy (attributed to "blocking"); the
+ * process cap refuses as NoMemory (attributed to "process"); every charge
+ * returns to zero after stop. */
+static void resolve_budget_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    ServerSetting mode = {"test.mode", "resolve-budget"}; ServerDomainConfig d; server_domain_defaults(&d);
+    d.id = 1; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    CHECK(server_budget_config_set(&c.budget, "process-bytes=1m", NULL) == SERVER_OK);
+    c.resolve = &budget_hook;
+    size_t one = server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u);
+    ServerRuntime *none = NULL; c.blocking.max_bytes = one - 1; /* cannot hold one lookup */
+    CHECK(server_runtime_new(&c, &d, 1, &none) == SERVER_INVALID && !none);
+    c.blocking.max_bytes = one; /* exactly one long lookup */
+    CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+    ServerBudgetStats s; CHECK(budget_node(n, "blocking", &s));
+    CHECK(!strcmp(s.parent, "process") && s.limits.bytes == one && s.limits.items == c.blocking.client_tasks + c.blocking.threads);
+    wait_text(&n->capture, "budget busy");
+    CHECK(budget_node(n, "blocking", &s) && s.refused_data >= 1 && s.used_items == 1);
+    ServerBudgetRefusal refusal; CHECK(server_runtime_budget_refusal(n->runtime, &refusal) && !strcmp(refusal.node, "blocking"));
+    /* Free the pool's bytes, then keep the process node's DATA room below
+     * one lookup: top it up as the program's lookups return their bytes. */
+    pthread_mutex_lock(&slow_resolver.mu); slow_resolver.release = true;
+    pthread_cond_broadcast(&slow_resolver.cv); pthread_mutex_unlock(&slow_resolver.mu);
+    wait_text(&n->capture, "budget slow done");
+    ServerBudget *process = server_runtime_budget(n->runtime); size_t held = 0; uint64_t until = now()+12000;
+    while (!occurrences(&n->capture, "budget nomemory")) {
+        for (size_t step = (size_t)1 << 20; step >= 64; step /= 2)
+            while (server_budget_reserve(process, SERVER_BUDGET_DATA, step, 0) == SERVER_OK) held += step;
+        CHECK(now() < until); nap();
+    }
+    CHECK(server_runtime_budget_refusal(n->runtime, &refusal) && !strcmp(refusal.node, "process"));
+    server_budget_release(process, held, 0);
+    wait_text(&n->capture, "budget resolved");
+    server_runtime_stop(n->runtime); server_runtime_join(n->runtime);
+    budget_zero(n);
+    finish(nodes);
+    puts("peer worker: blocking pool charged to its budget node; Busy vs NoMemory refusals PASS");
+}
+static void resolve_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    ServerSetting mode = {"test.mode", "resolve"}; ServerDomainConfig d; server_domain_defaults(&d);
+    d.id = 1; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+    wait_text(&n->capture, "resolve pass");
+    ServerBlockingStats s; server_runtime_blocking_stats(n->runtime, &s);
+    CHECK(s.taken == 1 && s.refused_argument == 0);
+    finish(nodes);
+    puts("peer worker: host name resolution on the blocking pool PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -652,5 +719,7 @@ int main(void) {
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     budget_ownership_test(image, (size_t)n); budget_pressure_test(image, (size_t)n);
     budget_inbound_test(image, (size_t)n); budget_validation_test();
+    resolve_test(image, (size_t)n);
+    resolve_budget_test(image, (size_t)n);
     free(image); return 0;
 }

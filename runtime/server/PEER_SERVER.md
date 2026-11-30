@@ -18,6 +18,9 @@ build/gogopeer --peer-config /absolute/path/peer.conf \
 
 The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
 `--cpu-limit`, `--memory-mb` and scheduler `--budget` options still apply.
+`--blocking-threads N` (1..64, default 4) and `--blocking-queue N`
+(1..65536, default 256) size the process-wide
+[blocking pool](#blocking-work-and-host-name-resolution).
 This entry supports 1..32 local domains and up to 32 historical domain IDs
 per remote session. Domain IDs need not be consecutive; `peer.Door` takes
 an `int`, so the library lookup API addresses nonnegative signed-int IDs.
@@ -648,6 +651,7 @@ node of one budget tree before allocation and released after it is freed:
 | `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
 | `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
 | `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
+| `blocking` | blocking-pool tasks (resolve lookups): header, copied name, reserved answer | `--blocking-bytes` (1 MiB); items = domains × 64 + threads |
 
 A charge covers header plus reserved capacity, and stays while a buffer is
 reserved, queued, detached for decoding/writing or waiting for credit.
@@ -725,6 +729,37 @@ returned aborts the process when it is freed.
 The tree covers host buffers only. OpenSSL's real allocations are estimated
 by `tls-connection-bytes`, kernel socket buffers are not counted, and the
 default process cap is unlimited. See the [budget record](../../docs/plans/2026-11-30-peer-budget.md).
+
+## Blocking work and host name resolution
+
+Domains resolve host names with `gogo/resolve` (`resolve.Lookup`,
+`resolve.LookupAll`; book 10.3). The `resolve` port copies the name into a
+task of the process-wide bounded blocking pool; a pool thread runs
+`getaddrinfo` without any VM access, and the owning worker turns the
+result into a message after checking the domain incarnation and the exact
+port incarnation. A lookup stuck in a slow resolver blocks only its pool
+thread: the domain's other Actors, timers and connections, and all other
+domains, continue. The timeout (1..60000 ms) cancels the request; a late
+answer is dropped and counted. A stopped or restarted domain never receives
+an old lookup's answer.
+
+The pool holds 4 threads, at most 256 waiting tasks, 1 MiB of task memory
+and 64 outstanding tasks per domain by default; a full pool or domain share
+answers `errors.Busy` at once rather than queuing without bound. One domain
+runs at most all but one thread at a time, counting lookups that already
+timed out but are still inside the resolver.
+Task memory is charged to the `blocking` budget node (see
+[Resource budgets](#resource-budgets)): the pool's own limits refuse with
+`errors.Busy` and are attributed to that node; the process cap refuses
+with `errors.NoMemory`. Size it with `--blocking-bytes N`.
+`--stats-ms` prints `server blocking threads=... busy=... queued=...
+completed=... held_bytes=... peak_bytes=... submitted=... refused_queue=...
+refused_bytes=... refused_domain=... expired=... canceled=... late_dropped=...`.
+At shutdown the workers stop first; the pool then waits up to one second
+for running lookups and detaches (never cancels) threads still inside the
+resolver. The full contract is in
+[README.md](README.md#bounded-blocking-pool-implemented) and the
+[plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
 
 ## Validation and limits
 
