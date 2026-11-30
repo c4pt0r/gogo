@@ -132,6 +132,7 @@ jobs:
           make test-peer-san
           make test-peer-session-san
           make test-peer-dispatch-san
+          make test-peer-churn-san
           tools/globals.sh --allow /dev/null runtime/dist/peer/protocol.c runtime/dist/peer/registry.c runtime/dist/peer/value.c runtime/dist/peer/vm.c
           tools/globals.sh --allow /dev/null runtime/dist/peer/session.c
           tools/globals.sh --allow /dev/null runtime/dist/peer/heartbeat.c

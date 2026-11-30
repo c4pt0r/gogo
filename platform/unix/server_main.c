@@ -281,6 +281,13 @@ invalid:
         entries[i].config.step_budget = (uint32_t)budget;
         entries[i].config.vm.mem_limit = memory_mb * 1024u * 1024u;
         if (!read_image(&entries[i])) { fprintf(stderr, "gogoserver: cannot load domain %u image\n", entries[i].config.id); goto cleanup; }
+#if GOGO_WIDE_IDENTITY
+        if (!server_image_wide(entries[i].config.image, entries[i].config.image_bytes)) {
+            fprintf(stderr, "gogoserver: domain %u image does not require wide_identity; "
+                    "build it with 'gogo build -actor-identity wide'\n", entries[i].config.id);
+            goto cleanup;
+        }
+#endif
         image_total += entries[i].config.image_bytes;
         if (image_total > 64u * 1024u * 1024u) { fputs("gogoserver: image total exceeds 64 MiB\n", stderr); goto cleanup; }
         configs[i] = entries[i].config;

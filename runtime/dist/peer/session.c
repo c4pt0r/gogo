@@ -39,9 +39,10 @@ static PeerResult fail(PeerSession *s, PeerResult why) { peer_session_fail(s, wh
 static PeerResult init(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
                         uint64_t now, uint32_t timeout) {
     uint8_t hello[PEER_HELLO_BYTES];
-    if (!s || !l || !local || !peer128_valid(&l->peer) || !timeout ||
-        now > UINT64_MAX-timeout || peer_hello_write(local, hello, sizeof hello) != PEER_OK)
+    if (!s || !l || !local || !peer128_valid(&l->peer) || !timeout || now > UINT64_MAX-timeout)
         return PEER_INVALID;
+    PeerResult valid = peer_hello_write(local, hello, sizeof hello);
+    if (valid != PEER_OK) return valid == PEER_PROFILE ? valid : PEER_INVALID;
     int cmp = peer128_compare(&local->peer, &l->peer);
     if (!cmp || local->role != (cmp < 0 ? PEER_DIALER : PEER_ACCEPTOR)) return PEER_CONFLICT;
     if (local->role == PEER_DIALER) {

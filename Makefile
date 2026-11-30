@@ -997,6 +997,17 @@ test-peer-dispatch-san:
 test-peer-dispatch-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-dispatch-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-dispatch
 
+.PHONY: test-peer-churn test-peer-churn-san
+test: test-peer-churn
+# Identity capacity/churn. GOGO_PEER_CHURN_SCALE=N lengthens the loops (default 1).
+$(BUILD)/test_peer_churn: runtime/dist/peer/test/test_peer_churn.c runtime/dist/peer/test/dispatch_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_peer_churn.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+test-peer-churn: $(BUILD)/test_peer_churn peer-value-image
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_churn
+test-peer-churn-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-churn-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-churn
+
 .PHONY: test-wide-net test-wide-net-san
 $(BUILD)/test_wide_net: runtime/dist/peer/test/test_wide_net.c runtime/dist/peer/test/value_fixture.h $(NET_SRCS) $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(wildcard runtime/net/*.h) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -1251,11 +1262,12 @@ $(BUILD)/gogopeer: platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERV
 .PHONY: test-peer-worker test-peer-worker-san test-peer-worker-tsan peer-worker-images
 peer-worker-images: gogo-cmd
 	$(BUILD)/gogo build -actor-identity wide runtime/server/test/progs/peer -o $(BUILD)/peer-worker.ggb
+	$(BUILD)/gogo build runtime/server/test/progs/domain -o $(BUILD)/peer-compact.ggb
 $(BUILD)/test_peer_worker: runtime/server/test/test_peer_worker.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_worker.c $(SERVER_PEER_WORKER_SRCS)
 test-peer-worker: $(BUILD)/test_peer_worker peer-worker-images
-	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb $(BUILD)/test_peer_worker
+	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb GOGO_PEER_COMPACT_IMAGE=$(CURDIR)/$(BUILD)/peer-compact.ggb $(BUILD)/test_peer_worker
 test-peer-worker-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker
 test-peer-worker-tsan:

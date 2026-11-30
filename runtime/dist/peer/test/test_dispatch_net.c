@@ -148,7 +148,7 @@ static void attach(Node *n, unsigned slot, unsigned remote, int fd) {
     End *e = &n->ends[slot]; uint64_t token = e->token+1;
     memset(e, 0, sizeof *e); e->used = true; e->token = token; e->remote = remote;
     PeerHello h = {.role = n->id < remote ? PEER_DIALER : PEER_ACCEPTOR, .auth = PEER_HMAC,
-        .capabilities = 7, .required = 1, .max_frame = PEER_FRAME_MAX,
+        .capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE, .required = PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE, .max_frame = PEER_FRAME_MAX,
         .cluster = value_id(9), .peer = n->domain.peer, .boot = n->domain.boot};
     memset(h.nonce, (int)(n->id+20+ ++n->attempt), sizeof h.nonce);
     uint8_t key[32]; memset(key, 0x42, sizeof key);

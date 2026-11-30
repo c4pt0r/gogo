@@ -253,6 +253,7 @@ static void retry(ServerPeerNetwork *n, uint32_t peer) {
 static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
     PeerEnd *e = &n->ends[slot];
     if (e->state == END_FREE || e->state == END_CLOSING) return;
+    if (why == PEER_PROFILE) n->stats.profile_rejected++;
     if (e->state != END_ACTIVE) { assert(n->stats.pending); n->stats.pending--; }
     else {
         assert(n->stats.active); n->stats.active--;

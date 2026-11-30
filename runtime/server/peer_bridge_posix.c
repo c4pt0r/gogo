@@ -570,7 +570,7 @@ static void local_routes(ServerPeerBridge *b) {
                 .connection={.token={UINT32_MAX, generation, session}, .peer=*server_peer_host_id(b->host),
                     .boot=*server_peer_host_boot(b->host), .negotiated={.session=session, .ref_bits=64,
                         .max_frame=PEER_FRAME_MAX, .capabilities=b->config.network.capabilities &
-                            (PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_FLOAT | PEER_CAP_DOMAIN_MUX)}},
+                            (PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE | PEER_CAP_FLOAT | PEER_CAP_DOMAIN_MUX)}},
                 .remote={*server_peer_host_id(b->host), *server_peer_host_boot(b->host), target->id, target->boot}};
             r->active = true; r->fenced = r->fail_requested = false;
             r->source_boot = b->endpoints[r->owner].boot;
@@ -714,8 +714,9 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->names = calloc(b->peer_capacity ? b->peer_capacity : 1, sizeof *b->names);
     if (!b->names) { rc = SERVER_NOMEM; goto failed; }
     b->config.network.capabilities &= ~PEER_CAP_REF48;
-    b->config.network.capabilities |= PEER_CAP_CREDIT | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
-    b->config.network.required |= PEER_CAP_REF64 | PEER_CAP_CREDIT | PEER_CAP_LEAVE | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
+    /* Wide identity profile: a compact peer fails the handshake with PEER_PROFILE. */
+    b->config.network.capabilities |= PEER_CAP_WIDE | PEER_CAP_CREDIT | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
+    b->config.network.required |= PEER_CAP_WIDE | PEER_CAP_REF64 | PEER_CAP_CREDIT | PEER_CAP_LEAVE | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
 #if GOGO_FLOAT
     b->config.network.capabilities |= PEER_CAP_FLOAT;
 #endif

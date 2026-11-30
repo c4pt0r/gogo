@@ -50,7 +50,13 @@ ServerResult server_runtime_budget_check(const ServerRuntimeConfig *config, cons
 void server_domain_defaults(ServerDomainConfig *config);
 /* Copies images and settings; 1..256 explicit domains, unique IDs.
  * vm.grant/fs_root are currently unsupported: no shared filesystem roots.
+ * The wide (peer) build returns SERVER_INVALID for any image that does not
+ * declare `wide_identity` (see server_image_wide); compact images stay on v1.
  * new/start/restart/join/free belong to one controller thread. */
+#if GOGO_WIDE_IDENTITY
+/* True only for a well-formed image requiring the wide identity profile. */
+bool server_image_wide(const void *image, size_t bytes);
+#endif
 ServerResult server_runtime_new(const ServerRuntimeConfig *config, const ServerDomainConfig *domains,
                                 uint32_t count, ServerRuntime **out);
 ServerResult server_runtime_start(ServerRuntime *runtime);

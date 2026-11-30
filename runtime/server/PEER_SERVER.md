@@ -399,6 +399,26 @@ keys `peer.id`, `peer.boot`, `domain.id` and `domain.boot` cannot be
 shadowed by user settings. Wide images require Ref64 and domain mux support
 from their peers; compact node images remain on the v1 server.
 
+`gogopeer` accepts only images that declare `wide_identity`. A compact image
+fails at startup (`domain N image does not require wide_identity`; the
+library returns `SERVER_INVALID` from `server_runtime_new`) instead of running
+compact-compiled code under wide semantics. On the wire, `gogopeer` offers
+and requires the wide identity profile (capability 2048) together with
+Ref64. A compact-profile peer fails the handshake with `PEER_PROFILE` on the
+wide side (an older peer reports an unknown required capability); the
+attempt is counted in the network `rejected` statistic, no session or Actor
+route is created, and nothing is downgraded. The accepting side, which reads
+the dialer's HELLO before sending its own, also counts it in
+`profile_rejected`; the dialer only observes the connection closing.
+
+**Upgrade note: no rolling upgrade.** A `gogopeer` built before the wide
+profile capability and one built after it never form a session (the old one
+reports `PEER_CAPABILITY`, the new one `PEER_PROFILE`). Stop and upgrade all
+hosts of a cluster together; there is no mixed-version mode. Compact images
+must be rebuilt with `-actor-identity wide`. See
+[known issues](../../docs/known-issues.md#distributed-actors-gogonode). See the
+[profile negotiation table](../dist/peer/README.md#identity-profile-negotiation).
+
 ## Communication between local domains
 
 Use this process's PeerID to address a different fixed VM domain with the
@@ -633,6 +653,13 @@ The Go integration test runs three OS processes with two domains each,
 strongly kills and gracefully restarts a process using its persistent ID,
 and verifies Call/Monitor/Link cleanup, stale Actor/door rejection,
 unrelated-peer progress, one connection per peer and clean shutdown.
+
+Identity capacity: a wide domain keeps no per-remote-Actor or per-origin
+table; its fixed costs are 152 B per route slot, 56 B per pending Call,
+72 B per watch and 16 B per local Actor slot. ActorIDs, Ref64 serials, Link
+serials and route tokens retire at their limits instead of wrapping. See
+[identity capacity and churn](../dist/peer/README.md#identity-capacity-and-churn)
+(`make test-peer-churn`, `GOGO_PEER_CHURN_SCALE=N` for longer runs).
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.

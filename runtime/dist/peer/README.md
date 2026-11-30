@@ -67,7 +67,7 @@ alone cannot admit traffic.
 Capabilities currently assign bits 0–7 to full identities, Ref48, Ref64,
 domain multiplexing, float values, transport heartbeat, membership exchange
 and channel credit; bits 8–10 add owner LEAVE, domain status and service
-directory publication. The worker server requires these four capabilities; older peers
+directory publication; bit 11 is the wide identity profile (below). The worker server requires these four capabilities; older peers
 without this capability are rejected during negotiation. Unknown optional bits are ignored;
 unknown required bits fail negotiation. Both sides must offer full
 identities and at least one shared Ref width. Negotiation intersects known
@@ -77,6 +77,39 @@ compact registry supports Ref48, not a Ref64 VM object. The negotiated
 maximum frame is the smaller offer. Cluster mismatch, equal PeerIDs (even
 with different boots), equal roles, and authentication-mode mismatch fail.
 There is no implicit downgrade to HMAC or plaintext.
+
+### Identity profile negotiation
+
+Bit 11 (`PEER_CAP_WIDE`, 2048) declares the **wide identity profile**: every
+domain behind the HELLO uses full 52-byte PID/Ref heap objects, no proxy or
+origin tables, and Ref64 serials. Its absence is the **compact profile**
+(bounded proxy/origin tables, Ref48), so compact HELLOs are unchanged on the
+wire. The two never share a session:
+
+| Case | Result |
+|---|---|
+| wide HELLO without bit 11 in *required*, or without Ref64 offered **and** required | `PEER_PROFILE` from write, negotiate and `peer_session_init*`; read accepts it structurally so the receiver's cluster, known-peer and PeerID checks report first |
+| exactly one side wide (either role, either argument order), including a compact side that offers or requires Ref64 | `PEER_PROFILE` on both ends, before AUTH/READY, no lease claim |
+| both wide | Ref64; negotiated capabilities include bit 11 |
+| both compact | unchanged: Ref64 if shared, otherwise Ref48 |
+| magic or version wrong | `PEER_VERSION`, checked first |
+| cluster / PeerID / auth mode mismatch | `PEER_CLUSTER` / `PEER_CONFLICT` / `PEER_AUTH`, checked before profile |
+| other required capability missing, or unknown required bit | `PEER_CAPABILITY` |
+
+A peer built before bit 11 existed sees the wide side's required bit as
+unknown and fails with `PEER_CAPABILITY`; the wide side reports
+`PEER_PROFILE`. `peer_wire_init` refuses a wide negotiation that is not
+Ref64. The dispatcher's `peer_dispatch_route_up` refuses any route that did
+not negotiate bit 11 with Ref64 (`PEER_PROFILE`), so a compact or Ref48
+session never reaches a wide VM; a compact `PeerCodec` refuses bit 11 in
+both directions. The worker server (`gogopeer`) offers and requires bit 11
+and Ref64, and refuses compact images at setup. There is no fallback mode.
+
+Deterministic vectors (`test/vectors.py`, checked in `test_peer.c`): the
+wide dialer HELLO with capabilities/required `0x805` is
+`6c000000474750320200010205080000000000000508000000000000001000007777…`
+(cluster/peer/boot/nonce as in the compact vector), and the wide session for
+the vector pair is `3073838f27aaf429ca1e5c099a14d115`.
 
 SessionID is the first 16 bytes of
 `SHA256("gogo-peer-v2-session" || dialer_hello || acceptor_hello)`, where both
@@ -450,7 +483,8 @@ must preserve that requirement when introducing a separate peer API.
 fields, frame header and MAC; it cannot exceed 4096. Depth is limited to 16.
 The receiver permits at most `2 * input_bytes + 64` heap words (plus a reply
 header). This limits allocation amplification, including many empty slices.
-Compact VMs support Ref48; native wide VMs support negotiated Ref48 or Ref64.
+Compact VMs support Ref48; the native wide codec supports Ref48 or Ref64 as a
+primitive, but the dispatcher admits only wide-profile Ref64 routes.
 A serial exceeding the negotiated width returns `PEER_CAPABILITY`, including
 the explicit reply serial. A wide VM can still forward existing values after
 exhausting its own Ref allocator. Width negotiation never truncates a Ref.
@@ -594,7 +628,8 @@ LINK/UNLINK/EXIT/MONITOR/DEMONITOR/DOWN/KILL use a 32-byte payload:
 | 29 | 3 | zero reserved bytes |
 
 MONITOR/DEMONITOR use the watcher's Ref serial and origin=1; DOWN uses the
-same serial and origin=0. Ref48 negotiation is enforced without truncation.
+same serial and origin=0. Routes are always Ref64 (wide profile), so a
+serial is never truncated.
 DOWN is authorized by the exact local watcher incarnation, remote target,
 serial and route generation. Demonitor removes local state before sending
 its cancellation; a delayed DOWN is ignored and cannot recreate the watch.
@@ -641,6 +676,62 @@ watch metadata. The release hook also handles direct destruction and marks
 the dying Actor exited before transport failure can wake it. No queued
 notification may put a soon-to-be-freed Actor back on the run queue.
 
+## Identity capacity and churn
+
+`test_peer_churn.c` (`make test-peer-churn`, `-san`) drives every identity
+table and counter to its documented limit and runs sustained churn.
+`GOGO_PEER_CHURN_SCALE=N` multiplies the long loops; CI uses 1.
+
+| Table / counter | Limit and behaviour at the limit (tested) |
+|---|---|
+| compact proxy table | 3072 slots with 1024 ports; 3073rd distinct import is `PEER_FULL` (no eviction); generations 1..4095 per slot, the last is usable once, then the slot retires; the whole table retired refuses forever and old terms stay `PEER_STALE` |
+| compact export IDs | monotonic from 1, never reused after forget; table full is `PEER_FULL`; `UINT64_MAX-1` is the last ID, then `PEER_EXHAUSTED` permanently |
+| compact Ref origins | 65535 handles, append-only for the VM lifetime (session down frees none); handle 65535 usable, next distinct origin `PEER_FULL` |
+| wide ActorID | `incarnation << 16 \| slot`; strictly increasing per slot across real reuse; incarnation `2^48-1` is usable and exported, then the slot retires and the old ID gets GONE; with every free slot retired creation fails with `SystemLimit` |
+| wide Ref64 serial | `2^64-2`, `2^64-1` usable for remote Monitor; then `SystemLimit` without wrapping; existing Refs still travel |
+| dispatcher Link edge serial | `UINT64_MAX` is the last edge; later Links are refused, no wrap |
+| dispatcher route generation | token `UINT64_MAX` valid; the slot then retires; all slots retired is `PEER_FULL` |
+
+Sustained churn uses three wide VMs (A, B, C) with real dispatchers. Each
+round B creates and publishes an Actor, its PID travels B→A→C, A and C send
+to it, C monitors it, it exits (DOWN to C), and A's stale send gets GONE.
+Every 64 rounds A↔B reconnect with a new session; every 256 rounds C is
+destroyed and restarted as a new domain instance (new origin for A and B).
+Checkpoints every 128 rounds alternate between "C just restarted" and "C
+after 128 rounds". Each later checkpoint must equal the first checkpoint of
+the same phase byte for byte: VM allocator bytes of A, B and C, and host
+bytes of all three VMs. Every C instance must reach its teardown with the
+first instance's exact byte counts and free all host memory. The measured
+deviation is 0 B.
+
+Measured memory per entry (macOS arm64; `sizeof` is the same on 64-bit Linux):
+
+| Entry | Bytes | Lifetime |
+|---|---:|---|
+| compact proxy (per simultaneously imported remote Actor) | 80 | preallocated, 3072 max |
+| compact Ref origin (per historical remote domain instance) | 48 | **never freed**; 65535 max = 3,145,680 B |
+| compact export | 16 | preallocated |
+| wide remote Actor / origin, outside live values | 0 (measured: receiving 1024 distinct remote PIDs and collecting them leaves VM and host bytes at or below the starting point) | no proxy, origin or tombstone table |
+| wide PID or Ref value (from the [identity audit](../../../docs/plans/2026-11-29-peer-wide-identity-audit.md)) | 56 + 4 (array slot) | while the value is live in a heap |
+| wide queued message carrying one remote PID | 72 | until received |
+| dispatcher route slot | 152 | preallocated (`max_routes`) |
+| dispatcher pending Call | 56 + charged reply header | preallocated (`max_calls`) |
+| dispatcher watch (Monitor/Link edge) | 72 + charged notice | preallocated (`max_watches`) |
+| per local Actor slot (export word + 48-bit incarnation) | 16 | VM lifetime |
+| dispatcher base | 960 | VM lifetime |
+
+A longer macOS arm64 run (`GOGO_PEER_CHURN_SCALE=1000`, 41 s, 7.5 MB max RSS)
+completed 2,048,000 remote Actor lifecycles (14,336,000 frames, 32,000
+session reconnects, 8,000 domain restarts) with A, B and C memory identical
+to the first same-phase checkpoint at all 16,000 checkpoints (0 B deviation), 4,096,000 reuses of one Actor slot,
+4,002 full compact proxy-table generations and 65,535 real origin imports.
+The default CI scale takes well under a second.
+
+The dispatcher sizes are measured as allocator deltas over 1024 entries and
+equal `sizeof`. A wide server therefore has no count limit on remote Actors
+or historical origins beyond live values and its configured route/call/watch
+tables; compact mode keeps the 3072/65535 limits above.
+
 ## Verification
 
 ```sh
@@ -655,7 +746,8 @@ GOTOOLCHAIN=go1.27.1 make test-peer-dispatch test-peer-dispatch-san
 GOTOOLCHAIN=go1.27.1 make CC=clang-18 test-peer-dispatch-tsan
 ```
 
-The nine protocol/registry test groups cover identity vectors, HELLO/capabilities, frames,
+The ten protocol/registry test groups cover identity vectors, HELLO/capabilities,
+compact/wide profile vectors and every mismatch combination, frames,
 header/length limits, A→B→C→A identity round trips, export/reconnect lifetimes,
 capacity/generation retirement, compact Ref origin boundaries, and transaction
 commit/abort/reentry/journal limits. Python
@@ -713,7 +805,7 @@ Normal, ASan/UBSan/LSan and Clang 18 TSan runs pass. This is not production
 listener/domain-mux integration, automatic reconnect, mTLS or a load benchmark.
 
 Ten additional remote signal groups cover monitor lifetime/order/cancellation,
-full Ref64 and Ref48 refusal, inbound quota/OOM, bounded watch capacity,
+full Ref64 beyond 48 bits and Ref48-route refusal, inbound quota/OOM, bounded watch capacity,
 allocation-free disconnect, crossed links, same-session Unlink/relink races,
 late-session controls, unready Unlink, direct-destruction cleanup, boxed reason
 codes, TrapExit/Killed semantics, export/door protection, GONE and critical

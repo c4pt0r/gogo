@@ -124,10 +124,24 @@ static void receive_failures(ValueImage image) {
     CHECK(deliver(&a, &b) == PEER_QUOTA && !to->mbox_head && !(to->flags & AF_EXIT_PENDING)); to->max_words = limit;
     CHECK(deliver(&a, &b) == PEER_OK); (void)take(&b, 0);
     CHECK(peer_dispatch_route_down(a.dispatch, a.routes[1]) == PEER_OK);
-    a.specs[1].ref_bits = 48; a.specs[1].connection++; a.specs[1].session = value_id(220);
-    CHECK(peer_dispatch_route_up(a.dispatch, &a.specs[1], &a.routes[1]) == PEER_OK);
-    CHECK(send_to(&a, 1, &b, 0, UINT64_MAX, T_TRUE, WIDE_CALL) == -R_BAD_MSG);
-    CHECK(send_to(&a, 1, &b, 0, PEER_REF48_MAX, T_TRUE, WIDE_CALL) == 0);
+    /* Compact-profile and Ref48 sessions are refused at admission: no
+     * route, so no frame of either kind reaches this wide VM. */
+    a.specs[1].connection++; a.specs[1].session = value_id(220);
+    PeerRouteSpec wide = a.specs[1], *s = &a.specs[1];
+    s->ref_bits = 48; s->capabilities |= PEER_CAP_REF48;
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_PROFILE);
+    *s = wide; s->capabilities &= ~PEER_CAP_WIDE;
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_PROFILE);
+    *s = wide; s->capabilities &= ~PEER_CAP_REF64; s->capabilities |= PEER_CAP_REF48;
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_PROFILE);
+    *s = wide; s->ref_bits = 32;
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_PROFILE);
+    *s = wide; s->capabilities &= ~PEER_CAP_IDENTITY;
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_CAPABILITY);
+    uint32_t published = a.publishes; *s = wide;
+    CHECK(send_to(&a, 1, &b, 0, UINT64_MAX, T_TRUE, WIDE_CALL) == 1 && a.publishes == published);
+    CHECK(peer_dispatch_route_up(a.dispatch, s, &a.routes[1]) == PEER_OK);
+    CHECK(send_to(&a, 1, &b, 0, UINT64_MAX, T_TRUE, WIDE_CALL) == 0);
     CHECK(peer_dispatch_pending(a.dispatch) == 1);
     peer_dispatch_stop(a.dispatch);
     CHECK(peer_dispatch_route_up(a.dispatch, &a.specs[1], &a.routes[1]) == PEER_CLOSED);

@@ -12,7 +12,8 @@ typedef enum PeerResult {
     PEER_OK, PEER_INVALID, PEER_VERSION, PEER_CAPABILITY, PEER_CLUSTER,
     PEER_CONFLICT, PEER_AUTH, PEER_SIZE, PEER_SEQUENCE, PEER_CLOSED,
     PEER_EXHAUSTED, PEER_FULL, PEER_STALE, PEER_UNKNOWN_ROUTE, PEER_FORGED,
-    PEER_BUSY, PEER_NOMEM, PEER_BAD_VALUE, PEER_BAD_CODE, PEER_QUOTA, PEER_TIMEOUT
+    PEER_BUSY, PEER_NOMEM, PEER_BAD_VALUE, PEER_BAD_CODE, PEER_QUOTA, PEER_TIMEOUT,
+    PEER_PROFILE /* compact/wide identity profile mismatch or an inconsistent wide claim */
 } PeerResult;
 typedef struct Peer128 { uint8_t bytes[16]; } Peer128;
 typedef struct PeerDomain {
@@ -56,7 +57,14 @@ PeerResult peer_ref_read(const uint8_t *data, size_t size, PeerRef *out);
 #define PEER_CAP_LEAVE UINT64_C(256)
 #define PEER_CAP_DOMAIN_STATUS UINT64_C(512)
 #define PEER_CAP_DIRECTORY UINT64_C(1024)
-#define PEER_CAP_KNOWN UINT64_C(2047)
+/* Identity profile. Set: every domain behind this HELLO uses the native wide
+ * representation (full 52-byte PID/Ref objects, no proxy/origin tables,
+ * Ref64 serials). Clear: the compact profile (bounded proxy/origin tables,
+ * Ref48). A wide HELLO must also REQUIRE this bit and REQUIRE Ref64, so a
+ * wide endpoint can never negotiate an optional, Ref48 or compact session.
+ * Profiles never mix: a mismatch is PEER_PROFILE, never a downgrade. */
+#define PEER_CAP_WIDE UINT64_C(2048)
+#define PEER_CAP_KNOWN UINT64_C(4095)
 enum { PEER_DIALER = 1, PEER_ACCEPTOR = 2 };
 enum { PEER_TLS = 1, PEER_HMAC = 2 };
 typedef struct PeerHello {
@@ -76,7 +84,13 @@ typedef struct PeerNegotiated {
 /* HELLO is a bounded transcript input, NOT an authentication proof. The
  * caller must authenticate BOTH complete hellos before using negotiation
  * to activate a session. Unknown optional capabilities are ignored; unknown
- * required ones fail. CSPRNG, certificates and READY belong to the host. */
+ * required ones fail. CSPRNG, certificates and READY belong to the host.
+ * Write and negotiate return PEER_PROFILE for a wide HELLO that does not
+ * require both PEER_CAP_WIDE and PEER_CAP_REF64, and negotiation returns it
+ * when exactly one side is wide. Read accepts a structurally valid HELLO
+ * regardless of profile so that cluster, PeerID, role and auth-mode errors
+ * keep priority; negotiation checks the profile after those and before
+ * generic capabilities. */
 PeerResult peer_hello_write(const PeerHello *hello, uint8_t *out, size_t size);
 PeerResult peer_hello_read(const uint8_t *data, size_t size, PeerHello *out);
 PeerResult peer_negotiate(const PeerHello *local, const PeerHello *remote, PeerNegotiated *out);

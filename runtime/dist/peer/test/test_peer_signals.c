@@ -229,10 +229,13 @@ static void malformed_and_width(ValueImage image) {
     finish_fixture(&a); finish_fixture(&b);
     pair(&a, &b, image); CHECK(peer_dispatch_route_down(a.dispatch, a.routes[1]) == PEER_OK);
     a.specs[1].ref_bits = 48; a.specs[1].connection++; a.specs[1].session = value_id(221);
+    CHECK(peer_dispatch_route_up(a.dispatch, &a.specs[1], &a.routes[1]) == PEER_PROFILE); /* no Ref48 downgrade */
+    a.specs[1].ref_bits = 64;
     CHECK(peer_dispatch_route_up(a.dispatch, &a.specs[1], &a.routes[1]) == PEER_OK);
-    a.value.g->vm.next_ref = PEER_REF48_MAX+1; uint32_t why = 0;
-    CHECK(sig_monitor_value(&a.value.g->vm, a.value.actor[1], pid(&a, &b, 0), &why) == T_NIL && why == R_SYSTEM_LIMIT);
-    CHECK(!peer_dispatch_watches(a.dispatch));
+    a.value.g->vm.next_ref = PEER_REF48_MAX+1; uint32_t why = 0; /* beyond 48 bits is fine on Ref64 */
+    term mon = sig_monitor_value(&a.value.g->vm, a.value.actor[1], pid(&a, &b, 0), &why);
+    CHECK(mon != T_NIL && peer_dispatch_watches(a.dispatch) == 1 && a.sent.type == PEER_MONITOR);
+    CHECK(a.payload[22] == 1 && !a.payload[23]); /* serial 2^48 travels without truncation */
     finish_fixture(&a); finish_fixture(&b);
 }
 static void unlink_unready_and_link_oom(ValueImage image) {

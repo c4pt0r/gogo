@@ -386,6 +386,24 @@ end:
     return NULL;
 }
 
+#if GOGO_WIDE_IDENTITY
+/* Peer domains only run images compiled for the wide identity profile. A
+ * compact image is refused at setup, before any VM exists, instead of
+ * running compact-compiled code under wide semantics. */
+bool server_image_wide(const void *image, size_t bytes) {
+    /* The compiler appends wide_identity after every driver/mount
+     * requirement, so scan the complete list, however long. */
+    gogo_name stack[16], *names = stack; uint32_t count = 0;
+    if (gogo_image_requires(image, bytes, NULL, 0, &count) != GOGO_OK) return false;
+    if (count > 16 && !(names = malloc((size_t)count * sizeof *names))) return false;
+    bool wide = false; uint32_t again = 0;
+    if (gogo_image_requires(image, bytes, names, count, &again) == GOGO_OK && again == count)
+        for (uint32_t i = 0; i < count && !wide; i++)
+            wide = names[i].len == 13 && !memcmp(names[i].ptr, "wide_identity", 13);
+    if (names != stack) free(names);
+    return wide;
+}
+#endif
 ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomainConfig *configs,
                                 uint32_t n, ServerRuntime **out) {
     if (!out) return SERVER_INVALID;
@@ -408,6 +426,9 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
             d->cpu < -1 || d->numa_node < -1 || d->vm.grant || d->vm.fs_root ||
             d->setting_count > 128 || (d->setting_count && !d->settings)) return SERVER_INVALID;
         bytes += d->image_bytes;
+#if GOGO_WIDE_IDENTITY
+        if (!server_image_wide(d->image, d->image_bytes)) return SERVER_INVALID;
+#endif
         for (uint32_t j = 0; j < i; j++) if (configs[j].id == d->id) return SERVER_INVALID;
         for (size_t j = 0; j < d->setting_count; j++) {
             const ServerSetting *s = &d->settings[j];

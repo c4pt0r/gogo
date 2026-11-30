@@ -180,6 +180,14 @@ static void encoder_rejection(ValueImage image) {
     a.registry.next_export = 1;
     uint32_t out;
     a.codec.ref_bits = 64; CHECK(peer_value_encode(&a.codec, a.actor[1], T_TRUE, data, sizeof data, &out) == PEER_CAPABILITY);
+    /* A compact VM bound to a wide session refuses both directions explicitly. */
+    a.codec.ref_bits = 48; a.codec.capabilities |= PEER_CAP_WIDE | PEER_CAP_REF64;
+    CHECK(peer_value_encode(&a.codec, a.actor[1], T_TRUE, data, sizeof data, &out) == PEER_PROFILE);
+    static const uint8_t yes[] = {2, 1};
+    CHECK(peer_value_receive(&a.codec, a.actor[1], yes, sizeof yes, 0) == PEER_PROFILE && !a.actor[1]->mbox_head);
+    a.codec.ref_bits = 64;
+    CHECK(peer_value_encode(&a.codec, a.actor[1], T_TRUE, data, sizeof data, &out) == PEER_PROFILE);
+    a.codec.capabilities &= ~(PEER_CAP_WIDE | PEER_CAP_REF64);
     a.codec.ref_bits = 48; a.g->vm.next_ref = PEER_REF48_MAX+2;
     CHECK(peer_value_encode(&a.codec, a.actor[1], T_TRUE, data, sizeof data, &out) == PEER_EXHAUSTED);
     value_finish(&a);

@@ -3,6 +3,9 @@
 #include "peer_network.h"
 #include "peer_bridge.h"
 #include "peer_host_fixture.h"
+#include "term.h"
+#include "image.h"
+#include "opcodes.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <time.h>
@@ -579,10 +582,58 @@ static void budget_validation_test(void) {
     CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK);
     puts("peer worker: budget startup validation (TLS reserve, VM tables, uncapped total) PASS");
 }
+/* Minimal valid image whose requirement list is n driver names followed by
+ * wide_identity last (as the compiler orders it) when wide is set. */
+static uint32_t *requirements_image(unsigned n, bool wide, size_t *bytes) {
+    unsigned total = n + (wide ? 1 : 0), nc = 3 + n * 4u + (wide ? 6u : 0u); /* "drvNN": 4 words; wide_identity: 6 */
+    unsigned cmap = (nc + 31) / 32, words = 11 + nc + 1 + cmap + 1 + total + 1 + 2;
+    uint32_t *w = calloc(words, 4); CHECK(w);
+    w[0] = IMAGE_MAGIC; w[1] = IMAGE_VERSION; w[2] = 1; w[4] = nc; w[5] = 1; w[9] = 4u << 16;
+    uint32_t *c = w + 11, at = 0, offsets[64]; CHECK(total < 64);
+    uint32_t *bits = w + 11 + nc + 1;
+    c[at] = hdr_make(3, K_STRING); c[at+1] = 4; memcpy(c+at+2, "main", 4); bits[0] |= 1; at += 3;
+    for (unsigned i = 0; i < total; i++) {
+        char name[16]; int len = i < n ? snprintf(name, sizeof name, "drv%02u", i) : snprintf(name, sizeof name, "wide_identity");
+        uint32_t size = 2 + ((uint32_t)len + 3) / 4;
+        bits[at / 32] |= 1u << (at % 32); offsets[i] = at;
+        c[at] = hdr_make(size, K_STRING); c[at+1] = (uint32_t)len; memcpy(c+at+2, name, (size_t)len); at += size;
+    }
+    CHECK(at == nc);
+    uint32_t pos = 11 + nc; w[pos] = OP_MAKE(OP_RET, 0, 0, 0); pos += 1 + cmap;
+    w[pos++] = total; for (unsigned i = 0; i < total; i++) w[pos++] = offsets[i];
+    w[pos++] = 1; pos += 2; CHECK(pos == words);
+    *bytes = words * 4u; return w;
+}
+/* A compact-profile image never starts in a wide peer runtime. */
+static void compact_image_test(const void *wide, size_t wide_bytes) {
+    const char *path = getenv("GOGO_PEER_COMPACT_IMAGE"); CHECK(path);
+    FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
+    void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
+    CHECK(!server_image_wide(image, (size_t)n) && server_image_wide(wide, wide_bytes));
+    CHECK(!server_image_wide(image, 8) && !server_image_wide(NULL, 0));
+    for (unsigned n = 0; n <= 40; n += (n < 18 ? 1 : 11)) { /* wide_identity after 16+ driver names */
+        size_t size; uint32_t *built = requirements_image(n, true, &size);
+        gogo_name first; uint32_t count;
+        CHECK(gogo_image_requires(built, size, &first, 1, &count) == GOGO_OK && count == n + 1);
+        CHECK(server_image_wide(built, size)); free(built);
+        built = requirements_image(n, false, &size); CHECK(!server_image_wide(built, size)); free(built);
+    }
+    Node nodes[3]; setup(nodes); ServerDomainConfig d[2];
+    for (unsigned i = 0; i < 2; i++) {
+        server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = i ? image : wide; d[i].image_bytes = i ? (size_t)n : wide_bytes;
+    }
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
+    c.write = capture; c.ctx = &nodes[0].capture;
+    nodes[0].runtime = (ServerRuntime *)&c;
+    CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_INVALID && !nodes[0].runtime);
+    free(image); finish(nodes);
+    puts("peer worker: compact-profile image refused at setup PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
+    compact_image_test(image, (size_t)n);
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);

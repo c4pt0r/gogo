@@ -76,7 +76,7 @@ static inline void init(DispatchFixture *f, ValueImage image, unsigned n, uint32
 static inline void route(DispatchFixture *f, unsigned n) {
     PeerRouteSpec *s = &f->specs[n-1];
     *s = (PeerRouteSpec){ .remote = value_domain(n), .session = value_id(100+n), .connection = 1,
-        .capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64 | PEER_CAP_FLOAT,
+        .capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE | PEER_CAP_FLOAT,
         .max_frame = PEER_FRAME_MAX, .ref_bits = 64 };
     CHECK(peer_dispatch_route_up(f->dispatch, s, &f->routes[n-1]) == PEER_AUTH);
     f->live[n-1] = true;

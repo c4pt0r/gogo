@@ -55,6 +55,7 @@ typedef struct ServerPeerNetworkStats {
     uint32_t members;
     uint8_t discovery_state; /* 0 static, 1 joining, 2 joined, 3 bootstrap */
     uint64_t leave_sent, leave_received, leave_tombstones, leave_unrecorded;
+    uint64_t profile_rejected; /* connections ended by PEER_PROFILE (compact/wide identity mismatch) */
 } ServerPeerNetworkStats;
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
 /* Binds/listens synchronously, or rolls back all network setup. Borrows
