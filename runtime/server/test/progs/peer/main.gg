@@ -653,8 +653,34 @@ func eventsGap() {
 	peer.Unsubscribe(sub)
 	println("events gap pass")
 }
+
+// spawnUntilFull fills this domain's actor table (gogopeer --max-actors):
+// a spawner starts waiting Actors until a Spawn fails and ends it.
+func spawnUntilFull() {
+	root := actor.Self()
+	spawner := actor.Spawn(func() {
+		for n := 1; ; n++ {
+			actor.Spawn(func() { actor.Receive() })
+			actor.Send(root, n)
+		}
+	})
+	actor.Monitor(spawner)
+	count := 0
+	for {
+		switch m := actor.Receive().(type) {
+		case int:
+			count = m
+		case actor.DownMsg:
+			println("actors", count, int(m.Reason.Code))
+			return
+		}
+	}
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
+	if mode == "actors" {
+		spawnUntilFull()
+	}
 	target, _ := sys.Config("test.target")
 	if mode == "factory-client" || mode == "factory-restart" {
 		actor.Spawn(func() { factoryClient(target, mode == "factory-restart") })

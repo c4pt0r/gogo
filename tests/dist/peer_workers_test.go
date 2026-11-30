@@ -434,4 +434,25 @@ func TestPeerWorkersCLI(t *testing.T) {
 	if err == nil || !strings.Contains(string(out), "domain 1 image does not require wide_identity") {
 		t.Fatalf("gogopeer and a v1 image: %v %s", err, out)
 	}
+	// --max-actors: 1..64512 (65536 PID slots less the 1024 ports). A wide
+	// domain fills its table and the failed Spawn ends the spawner with
+	// SystemLimit (13): main, the spawner and N-2 waiting Actors.
+	for _, bad := range []string{"0", "64513", "x"} {
+		out, err := exec.Command(server, "--peer-config", p.config, "--max-actors", bad, "--domain", "1:"+image).CombinedOutput()
+		if err == nil || strings.Contains(string(out), "Sanitizer") {
+			t.Fatalf("--max-actors %s accepted: %v %s", bad, err, out)
+		}
+	}
+	for _, limit := range []struct{ max, spawned string }{{"64", "62"}, {"20000", "19998"}} {
+		n := launch(t, "max-actors", exec.Command(server, "--peer-config", p.config, "--max-actors", limit.max,
+			"--domain", "1:"+image, "--set", "1:test.mode=actors"))
+		n.waitLine("[domain 1/1] actors " + limit.spawned + " 13")
+		if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		n.wait()
+		if n.err != nil {
+			t.Fatalf("--max-actors %s shutdown: %v\n%s", limit.max, n.err, n.errs)
+		}
+	}
 }

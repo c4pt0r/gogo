@@ -570,9 +570,18 @@ owner) and `gogo-blocking` (blocking pool).
 The CLI limits each image to 16 MiB and their total to 64 MiB; the runtime
 copies images and settings before starting workers. It supports 1–256
 domains and at most 128 settings per domain. The default VM allocation limit
-is 64 MiB per domain, excluding host transport buffers, copied images and
-thread stacks. The embedding filesystem grant/root options are not yet
-supported by this host.
+is 64 MiB per domain (`--memory-mb`), excluding host transport buffers,
+copied images and thread stacks. Each domain's actor table holds 16384 live
+Actors by default; `--max-actors N` sets it for every domain (the VM's
+`vm.max_actors`; the config key itself is not read, since the server sets
+the field). Actor and port PIDs share 65536 slots and each domain has 1024
+ports, so `gogopeer` accepts 1..64512; `gogoserver` stops at 61440, below the
+v1 node links' remote PIDs, as `gogovm` does (book 6.2). The runtime refuses
+a larger `vm.max_actors` (`server_domain_max_actors`). A Spawn past the
+table ends the spawning Actor (`OutOfMemory` in a compact domain,
+`SystemLimit` in a wide one). The table costs 8 bytes per slot of VM memory,
+plus 16 in a wide domain, charged to `--memory-mb`. The embedding filesystem
+grant/root options are not yet supported by this host.
 
 The owner alone creates, loads, steps, stops and frees its VM. The default
 step budget is 32 scheduler passes (configurable 1–4096). Idle workers wait
@@ -602,7 +611,9 @@ Runtime lifecycle and observability:
   the configuration **array index**, while emitted `id` is the configured ID.
 - A terminal domain may restart with the same immutable image/config via
   the C API. Its boot increases without wrapping; old stop/probe requests
-  return `SERVER_STALE`. The CLI does not yet expose a restart command.
+  return `SERVER_STALE`. `gogoserver` has no restart command; `gogopeer`
+  rebuilds domains on `SIGHUP` and `--rebuild-on-usr1`
+  ([PEER_SERVER.md](PEER_SERVER.md#application-lifecycle)).
 - A load failure, placement failure or main Actor crash marks that domain
   failed and leaves other owners running. A normal main return permits its
   remaining Actors to finish. The CLI reports each terminal domain and exits
@@ -645,10 +656,10 @@ gogovm, gogovm_mcu and CLI) and of the current tree in one star, each side
 as the server. See
 [the compatibility record](../../docs/plans/2026-11-30-peer-compat.md).
 
-This mode still uses v1 connections. Peer v2 identities, one inter-peer
+`gogoserver` uses v1 connections only. Peer v2 identities, one inter-peer
 connection multiplexing domains, in-process cross-domain Actor delivery and
-placement APIs are later work packages; shared I/O alone does not provide
-them. The worker API is internal and experimental, not a new public libgogo
+placement are the separate `gogopeer` entry ([PEER_SERVER.md](PEER_SERVER.md)).
+The worker API is internal and experimental, not a new public libgogo
 ABI commitment.
 
 ```sh
@@ -657,14 +668,15 @@ GOTOOLCHAIN=go1.27.1 make test-workers-san       # includes detect_leaks=1
 GOTOOLCHAIN=go1.27.1 make CC=clang-18 test-workers-tsan
 ```
 
-The seven worker test groups cover multiple real VMs, timer/busy/idle isolation,
+The 13 worker test groups cover multiple real VMs, timer/busy/idle isolation,
 configuration, stop/restart generations, local failures, CPU throttling,
 independent probes, repeated startup/shutdown, 4095 entry-slot reuses after
-main returns, and Linux affinity. Go tests
+main returns, the domain lifecycle rule, the blocking pool and resolve port,
+the actor-table cap, and Linux affinity. Go tests
 run two TCP Actor servers and a busy VM in one process, plus CLI rejection
-and lifecycle cases. Hostnet tests verify that releasing one owner of a
-shared reactor preserves another owner's connection. Linux normal,
-ASan/UBSan/LSan and Clang TSan runs pass; macOS execution remains pending CI.
+and lifecycle cases (including `--max-actors`). Hostnet tests verify that releasing one owner of a
+shared reactor preserves another owner's connection. Normal,
+ASan/UBSan (plus LSan on Linux) and Clang TSan runs pass on Linux and macOS.
 
 ## Bounded blocking pool (implemented)
 

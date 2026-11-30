@@ -18,6 +18,9 @@ build/gogopeer --peer-config /absolute/path/peer.conf \
 
 The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
 `--cpu-limit`, `--memory-mb` and scheduler `--budget` options still apply.
+`--max-actors N` (1..64512, default 16384) sizes every domain's actor table:
+actor and port PIDs share 65536 slots and each domain keeps 1024 ports. A
+Spawn past it ends the spawning Actor with `SystemLimit`.
 `--blocking-threads N` (1..64, default 4) and `--blocking-queue N`
 (1..65536, default 256) size the process-wide
 [blocking pool](#blocking-work-and-host-name-resolution).
