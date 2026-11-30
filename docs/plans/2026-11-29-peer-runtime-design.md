@@ -208,9 +208,9 @@ v2 wire 的 RefSerial 固定为 u64；紧凑 profile 只接受其低 48 位范�
 
 ### 5.4 名称只做发现
 
-名称建议为 `compute-a/0`、`compute-a/1`，标识服务器上的 domain。`node.Register("worker", pid)` 仍是当前 domain 的注册；`node.Whereis("compute-b/2", "worker", timeout)` 查询指定 domain 的 door。
+名称建议为 `compute-a/0`、`compute-a/1`，标识服务器上的 domain。`node.Register("worker", pid)` 仍是当前 domain 的注册；`node.Whereis("compute-b/2", "worker", timeout)` 查询指定 domain 的独立服务目录 Actor，main door 保留给应用。
 
-`compute-b` 可作为 `/0` 的约定别名，但一个名称对应多个已验证实例时应报告冲突，不自动踢掉旧实例。初期用 `errors.Exists` 配合可读诊断；如需专用错误码，按现有错误空间统一分配。
+当前实现要求显式 `/domain`，不提供 `compute-b` 隐式 `/0` 别名。一个名称对应多个已验证实例时应报告冲突，不自动踢掉旧实例。初期用 `errors.Exists` 配合可读诊断；如需专用错误码，按现有错误空间统一分配。
 
 服务名到 Actor 的解析在目标 domain 完成；成员 gossip 不传播每一个 Actor 名称。Peer 已连接并不意味着业务 worker 已经注册，业务 ready 与传输 ready 分开。
 

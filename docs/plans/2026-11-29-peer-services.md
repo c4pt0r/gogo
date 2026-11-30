@@ -1,7 +1,8 @@
 # Peer Actor 服务名称目录
 
 2026-11-29，工作包 10 的服务查询切片。固定 VM 分片、现有 Actor 消息/能力规则保持；
-本阶段提供 `gogo/peer` API，`gogo/node` 的 wide 适配随后完成。
+提供 `gogo/peer` API；后续接入的 `gogo/node` wide facade 使用同一目录，
+见 [node 适配契约](2026-11-29-node-peer-facade.md)。
 
 ## API 与语义
 
@@ -88,5 +89,5 @@ PeerID/peer-name 两种寻址、私有名称隔离、只读目录拒绝变更、
 实际执行结果记录在[开发进度](2026-11-29-peer-runtime-plan.md)。扩展错误注入、并发
 启动压力、资源耗尽恢复、长稳和性能测试按用户顺序后补。当前线性表扫描、每次查询
 的 helper/Call，以及单个目录 Actor 的串行处理都是明确成本；后续依据 profile 优化，
-不宣称已经达到高吞吐目录性能。node 适配、factory 放置、统一预算、阻塞池和应用
-生命周期仍属于未完成计划。
+不宣称已经达到高吞吐目录性能。node 事件订阅、factory 放置、统一预算、阻塞池和
+应用生命周期仍属于未完成计划。

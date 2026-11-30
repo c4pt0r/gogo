@@ -83,6 +83,12 @@ func (f *fn) bytesMethodCall(call *ast.CallExpr, sel *ast.SelectorExpr, name str
 // into dst.
 func (f *fn) actorCall(call *ast.CallExpr, name string, dst uint8) {
 	switch name {
+	case "sys.WideIdentity":
+		value := uint32(TermFalse)
+		if f.g.wideIdentity {
+			value = TermTrue
+		}
+		f.asm.EmitExt(OpLoadk, dst, 0, 0, value)
 	case "Info": // ProcInfo{Memory: MEMORY(p)}
 		st := structType(f.g.p.Info.TypeOf(call))
 		if st == nil {

@@ -1,0 +1,108 @@
+//gogo:ondemand
+package node
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/strings"
+	"gogo/sys"
+)
+
+func peerRegister(name string, p actor.PID) error { return peer.Register(name, p) }
+func peerUnregister(name string)                  { peer.Unregister(name) }
+
+// Qualified peer targets always name a domain explicitly. A 32-character
+// component is a PeerID; configured human names are at most 31 characters.
+func peerWhereis(node, name string, timeoutMs int) (actor.PID, error) {
+	owner, domainText, ok := strings.Cut(node, "/")
+	if !ok || owner == "" || domainText == "" {
+		return actor.NoPID, errors.BadArg
+	}
+	domain, err := strconv.ParseUint(domainText, 10, 32)
+	if err != nil {
+		return actor.NoPID, errors.BadArg
+	}
+	if len(owner) == 32 {
+		return peer.Whereis(owner, uint32(domain), name, timeoutMs)
+	}
+	return peer.WhereisName(owner, uint32(domain), name, timeoutMs)
+}
+
+func peerContext() (string, uint32, bool) {
+	id, ok := sys.Config("peer.id")
+	if !ok {
+		return "", 0, false
+	}
+	text, ok := sys.Config("domain.id")
+	if !ok {
+		return "", 0, false
+	}
+	domain, err := strconv.ParseUint(text, 10, 32)
+	return id, uint32(domain), err == nil
+}
+
+func peerSelf() string {
+	id, domain, ok := peerContext()
+	if !ok {
+		return ""
+	}
+	d, err := peer.Status(id, domain)
+	if err != nil {
+		return ""
+	}
+	owner := id
+	if d.Name != "" {
+		owner = d.Name
+	}
+	return owner + "/" + strconv.FormatUint(uint64(domain), 10)
+}
+
+// peerNodes is the legacy convenience projection of live domain observations.
+// Conflicting names fall back to explicit PeerID/domain identifiers. The
+// snapshots can change during enumeration; actual lookup checks conflicts.
+func peerNodes() []string {
+	self, domain, ok := peerContext()
+	if !ok {
+		return nil
+	}
+	var peers []peer.PeerStatus
+	cursor := 0
+	for cursor >= 0 {
+		page, next, err := peer.Peers(cursor, 64)
+		if err != nil {
+			return nil
+		}
+		peers = append(peers, page...)
+		cursor = next
+	}
+	var result []string
+	cursor = 0
+	for cursor >= 0 {
+		page, next, err := peer.Domains(cursor, 64)
+		if err != nil {
+			return nil
+		}
+		for _, d := range page {
+			if d.PeerID == self && d.Domain == domain {
+				continue
+			}
+			owner := d.PeerID
+			if d.Known && d.Name != "" {
+				count := 0
+				for _, p := range peers {
+					if p.Name == d.Name {
+						count++
+					}
+				}
+				if count == 1 {
+					owner = d.Name
+				}
+			}
+			result = append(result, owner+"/"+strconv.FormatUint(uint64(d.Domain), 10))
+		}
+		cursor = next
+	}
+	return result
+}

@@ -1,0 +1,24 @@
+package main
+
+import "gogo/sys"
+
+func initialize() int {
+	println("initializer")
+	return 42
+}
+
+func main() {
+	println(sys.WideIdentity())
+	if value := initialize(); sys.WideIdentity() {
+		panic("wide branch in a compact image")
+	} else {
+		println(value)
+	}
+	if !sys.WideIdentity() {
+		println("compact")
+	} else {
+		panic("negated profile selected the wrong branch")
+	}
+	profile := sys.WideIdentity()
+	println(profile, !profile)
+}

@@ -62,6 +62,12 @@ func isEmptyIface(t types.Type) bool {
 // nothing. A non-constant driver name requires nothing, with a warning
 // per call ("file:line: ..."). The names are sorted.
 func Requires(p *Program) (names []string, warnings []string) {
+	return RequiresWithOptions(p, CompileOptions{})
+}
+
+// RequiresWithOptions follows the image-profile branches used by codegen.
+// It preserves the package-local optional-driver rules of Requires.
+func RequiresWithOptions(p *Program, options CompileOptions) (names []string, warnings []string) {
 	seen := map[string]bool{}
 	add := func(n string) {
 		if !seen[n] {
@@ -71,7 +77,7 @@ func Requires(p *Program) (names []string, warnings []string) {
 	}
 	for _, pkg := range p.packages() {
 		for _, f := range pkg.Files {
-			ast.Inspect(f, func(n ast.Node) bool {
+			inspectProfile(p, f, options.WideIdentity, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
 					return true

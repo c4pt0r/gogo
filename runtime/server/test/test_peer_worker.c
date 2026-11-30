@@ -257,6 +257,20 @@ static void drain_test(const void *image, size_t bytes, bool timeout) {
     puts(timeout ? "peer worker: absolute transport drain deadline and buffer reclamation PASS" :
         "peer worker: accepted credit-waiting sends drain after worker stop, then owner LEAVE PASS");
 }
+static void node_facade_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
+    start(&nodes[1], image, bytes, "node-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "node-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "node facade pass");
+    finish(nodes); puts("peer worker: node facade registration, qualified lookup, topology and legacy mode rejection PASS");
+}
+static void node_anonymous_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); nodes[0].fixture.config.peer_count = 0;
+    start(&nodes[0], image, bytes, "node-anonymous", &nodes[0].id);
+    wait_text(&nodes[0].capture, "anonymous node pass"); finish(nodes);
+    puts("peer worker: unnamed node Self/Nodes use qualified persistent PeerIDs PASS");
+}
 static void services_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes);
     strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
@@ -345,6 +359,6 @@ int main(void) {
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
-    services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
+    node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     free(image); return 0;
 }

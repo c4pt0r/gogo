@@ -3,6 +3,7 @@ package main
 import (
 	"gogo/actor"
 	"gogo/errors"
+	"gogo/node"
 	"gogo/peer"
 	"gogo/port"
 	"gogo/strconv"
@@ -299,6 +300,17 @@ func conflictClient(id string) {
 	}
 	require(named == 2, "peer name conflict diagnostics")
 	roundtrip(getWorker(door(id, 1)))
+	_, err = node.Whereis("worker/1", "echo", 1000)
+	require(err == errors.Exists, "node name conflict")
+	nodes := node.Nodes()
+	require(len(nodes) == 5, "node conflict domain view")
+	for _, name := range nodes {
+		require(name != "worker/1" && name != "worker/2", "node conflict uses explicit IDs")
+	}
+	serviceCall(door(id, 1), "service-start")
+	p, err := node.Whereis(id+"/1", "echo", 1000)
+	require(err == nil, "node explicit ID avoids name conflict")
+	roundtrip(p)
 	println("conflict pass")
 }
 func serviceDirectory() actor.PID {
@@ -412,9 +424,74 @@ func services(id string) {
 	serviceLimits()
 	println("services pass")
 }
+func nodeClient(id string) {
+	require(sys.WideIdentity(), "wide compile-time profile")
+	require(node.Self() == "client/1", "qualified node Self")
+	require(node.Listen(4370, "legacy") == errors.Unsupported, "peer rejects legacy Listen")
+	require(node.Connect("127.0.0.1", "legacy") == errors.Unsupported, "peer rejects legacy Connect")
+	require(node.ListenOpt(4370, node.Options{}) == errors.Unsupported, "peer rejects legacy ListenOpt")
+	require(node.ConnectOpt("127.0.0.1", node.Options{}) == errors.Unsupported, "peer rejects legacy ConnectOpt")
+	p := actor.Spawn(worker)
+	require(node.Register("local", p) == nil, "node local registration")
+	q, err := node.Whereis(node.Self(), "local", 1000)
+	require(err == nil && q == p, "node local lookup")
+	node.Unregister("local")
+	_, err = node.Whereis(node.Self(), "local", 1000)
+	require(err == errors.NotFound, "node unregistration")
+	roundtrip(p)
+	actor.Kill(p, actor.Shutdown)
+	serviceCall(door(id, 1), "service-start")
+	q, err = node.Whereis("worker/1", "echo", 1000)
+	require(err == nil, "node remote named lookup")
+	roundtrip(q)
+	p, err = node.Whereis(id+"/1", "echo", 1000)
+	require(err == nil && p == q, "node explicit PeerID lookup")
+	self, _ := sys.Config("peer.id")
+	serviceCall(door(self, 2), "service-start")
+	p, err = node.Whereis("client/2", "echo", 1000)
+	require(err == nil, "node cross-domain lookup")
+	roundtrip(p)
+	_, err = peer.Resolve("worker", 2, 1000)
+	require(err == nil, "second remote domain barrier")
+	var nodes []string
+	for {
+		nodes = node.Nodes()
+		found := 0
+		for _, n := range nodes {
+			if n == "client/2" || n == "worker/1" || n == "worker/2" {
+				found++
+			}
+		}
+		if found == 3 {
+			break
+		}
+		actor.Sleep(10)
+	}
+	require(len(nodes) == 3, "node reachable domains exclude Self")
+	for _, invalid := range []string{"worker", "worker/", "/1", "worker/-1", "worker/4294967296", "worker/1/2"} {
+		_, err = node.Whereis(invalid, "echo", 100)
+		require(err == errors.BadArg, "node malformed qualified target")
+	}
+	println("node facade pass")
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
+	if mode == "node-client" {
+		actor.Spawn(func() { nodeClient(target) })
+	}
+	if mode == "node-anonymous" {
+		self, _ := sys.Config("peer.id")
+		require(node.Self() == self+"/1", "anonymous node Self")
+		require(node.Register("main", actor.Self()) == nil, "anonymous node register")
+		p, err := node.Whereis(node.Self(), "main", 1000)
+		require(err == nil && p == actor.Self(), "anonymous node lookup")
+		node.Unregister("main")
+		door(self, 2)
+		nodes := node.Nodes()
+		require(len(nodes) == 1 && nodes[0] == self+"/2", "anonymous node domains")
+		println("anonymous node pass")
+	}
 	if mode == "status-high" {
 		self, _ := sys.Config("peer.id")
 		d, err := peer.Status(self, 4294967295)
@@ -424,6 +501,11 @@ func main() {
 		require(peer.SetReady(true) == nil, "full-width ready")
 		p, err = peer.WaitReady(self, 4294967295, 1000)
 		require(err == nil && p == actor.Self(), "full-width ready lookup")
+		require(node.Self() == "worker/4294967295", "full-width node Self")
+		require(node.Register("high", actor.Self()) == nil, "full-width node registration")
+		q, err := node.Whereis(node.Self(), "high", 1000)
+		require(err == nil && q == actor.Self(), "full-width node lookup")
+		node.Unregister("high")
 		println("high status pass")
 	}
 	if mode == "client" {
@@ -472,7 +554,11 @@ func main() {
 			}
 			if req.Body.(string) == "service-start" || req.Body.(string) == "service-register" {
 				service = actor.Spawn(worker)
-				require(peer.Register("echo", service) == nil, "service registration")
+				if mode == "node-server" {
+					require(node.Register("echo", service) == nil, "node service registration")
+				} else {
+					require(peer.Register("echo", service) == nil, "service registration")
+				}
 				actor.Reply(req, true)
 			}
 			if req.Body.(string) == "service-duplicate" {

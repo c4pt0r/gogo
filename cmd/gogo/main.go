@@ -399,7 +399,7 @@ func buildImageWithOptions(target, out string, path []string, options compiler.C
 	if err != nil {
 		return "", err
 	}
-	_, warnings := compiler.Requires(prog)
+	_, warnings := compiler.RequiresWithOptions(prog, options)
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, "gogo: warning:", w)
 	}

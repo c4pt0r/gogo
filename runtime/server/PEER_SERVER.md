@@ -295,7 +295,28 @@ Worker peers require DIRECTORY capability 1024. Names occupy a fixed,
 VM-charged table allocated on first registration (36 KiB on 64-bit Linux).
 The table currently uses a bounded linear scan and the directory serializes
 queries. See the [ownership, protocol and lifecycle contract](../../docs/plans/2026-11-29-peer-services.md).
-The `gogo/node` wide adapter remains follow-up work; use `gogo/peer` for now.
+The `gogo/node` facade is also available in wide images:
+
+```go
+node.Register("echo", actor.Self())
+p, err := node.Whereis("worker-a/2", "echo", 1000)
+```
+
+The target must include `/domain` explicitly; a 32-hex PeerID can replace the
+peer name. `node.Self()` returns `name/domain` (or `PeerID/domain` when no
+name is configured). `node.Nodes()` lists other routable domains, including
+those in this process, and uses PeerID/domain for unnamed or conflicting
+names. It is a convenience live view; `peer.Peers/Domains` provide paged
+observations with errors and full instance identities. `node.Unregister`
+retains its void signature; use `peer.Unregister` when the error matters.
+
+Build with `-actor-identity wide`: the compiler selects the peer facade and
+omits the legacy agent/handshake code. Default compact images keep v1 and do
+not include peer functions. `node.Listen/Connect` and their Opt variants
+return Unsupported in wide images because the host owns the transport.
+`node.Subscribe` peer events remain unimplemented, and `node.Disconnect` is
+v1-only; wide builds reject these two operations explicitly. See the
+[profile and facade contract](../../docs/plans/2026-11-29-node-peer-facade.md).
 
 ## Application entry
 

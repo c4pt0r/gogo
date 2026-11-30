@@ -18,7 +18,7 @@ const maxRegs = 255
 type CompileOptions struct {
 	// WideIdentity requires full Actor/port identities and Ref64. It also
 	// includes own-struct shapes for the peer codec. It does not require or
-	// establish a peer network. The v1 gogo/node API cannot use this profile.
+	// establish a peer network. gogo/node selects its peer facade in this profile.
 	WideIdentity bool
 }
 
@@ -39,9 +39,6 @@ func CompileWithOptions(p *Program, options CompileOptions) ([]byte, error) {
 		funcIdx:      map[*types.Func]uint32{},
 		typeIdx:      map[*types.TypeName]uint32{},
 	}
-	if options.WideIdentity && g.usesNode() {
-		return nil, fmt.Errorf("gogo: wide Actor identities cannot use the v1 gogo/node API")
-	}
 	if err := g.collectTypes(); err != nil {
 		return nil, err
 	}
@@ -51,7 +48,20 @@ func CompileWithOptions(p *Program, options CompileOptions) ([]byte, error) {
 	// later ones resolve: all but the builtins, those of the system
 	// packages, which get an index when first used (funcIndex), and a
 	// //gogo:ondemand file's, which are compiled only if used.
-	used := onDemandUsed(p)
+	used := onDemandUsed(p, options.WideIdentity)
+	if options.WideIdentity {
+		for fn := range used {
+			if fn.Pkg().Path() != "gogo/node" {
+				continue
+			}
+			switch fn.Name() {
+			case "Subscribe":
+				return nil, fmt.Errorf("gogo: node.Subscribe peer events are not implemented yet; use peer.Peers/peer.Domains for current observations")
+			case "Disconnect":
+				return nil, fmt.Errorf("gogo: node.Disconnect is v1-only; peer connections belong to the host runtime")
+			}
+		}
+	}
 	var decls, all []*ast.FuncDecl
 	g.lazy = map[*types.Func]*ast.FuncDecl{}
 	for _, pkg := range p.packages() {
@@ -121,7 +131,7 @@ func CompileWithOptions(p *Program, options CompileOptions) ([]byte, error) {
 	if m, ok := p.Pkg.Scope().Lookup("main").(*types.Func); ok {
 		g.b.SetEntry(g.funcIdx[m])
 	}
-	names, _ := Requires(p)
+	names, _ := RequiresWithOptions(p, options)
 	if options.WideIdentity {
 		names = append(names, WideIdentityRequirement)
 	}
@@ -1318,6 +1328,15 @@ func (f *fn) ifStmt(s *ast.IfStmt) {
 	if s.Init != nil {
 		f.stmt(s.Init)
 	}
+	if value, known := profileBool(f.g.p, s.Cond, f.g.wideIdentity); known {
+		if value {
+			f.block(s.Body.List)
+		} else if s.Else != nil {
+			f.stmt(s.Else)
+		}
+		f.next = scope
+		return
+	}
 	elseL := f.asm.NewLabel()
 	mark := f.next
 	f.jump(OpJmpf, f.operand(s.Cond), elseL)
@@ -2078,7 +2097,7 @@ func (f *fn) callValue(call *ast.CallExpr, dst uint8) {
 // program refers to: from any other file, or from the body of an on-demand
 // function it refers to (transitively). A reference is any use of the
 // function's name: a call, or a func value.
-func onDemandUsed(p *Program) map[*types.Func]bool {
+func onDemandUsed(p *Program, wide bool) map[*types.Func]bool {
 	decls := map[*types.Func]*ast.FuncDecl{}
 	var others []*ast.File
 	for _, pkg := range p.packages() {
@@ -2100,7 +2119,7 @@ func onDemandUsed(p *Program) map[*types.Func]bool {
 	}
 	var visit func(n ast.Node)
 	visit = func(n ast.Node) {
-		ast.Inspect(n, func(n ast.Node) bool {
+		inspectProfile(p, n, wide, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok {
 				if fn, ok := p.Info.Uses[id].(*types.Func); ok && decls[fn] != nil && !used[fn] {
 					used[fn] = true

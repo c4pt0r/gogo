@@ -354,8 +354,11 @@ compact PID. Mic Chunk admission includes the extra wide From words.
 The image/embedding contract is now available experimentally. Compile with
 `gogo build -actor-identity wide` (or `compiler.CompileWithOptions`) to
 require `wide_identity` and format 15.9, and include own-struct wire shapes
-without the v1 `gogo/node` import, which this mode rejects. Compact images
-keep their minimum format. A library built with `GOGO_WIDE_IDENTITY=1`
+without requiring a `gogo/node` import. When imported, `gogo/node` now
+selects its peer service facade in wide images; compact images keep v1 and
+their minimum format. `sys.WideIdentity()` describes this compile-time
+choice. Wide Listen/Connect return Unsupported; Subscribe/Disconnect remain
+explicitly rejected. See the [facade contract](../../../docs/plans/2026-11-29-node-peer-facade.md). A library built with `GOGO_WIDE_IDENTITY=1`
 still starts each VM in compact mode: the owner must call
 `gogo_set_wide_identity` once before loading, supplying nonzero PeerID,
 PeerBoot and DomainBoot, and a DomainID (zero allowed). The host is

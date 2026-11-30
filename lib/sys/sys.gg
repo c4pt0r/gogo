@@ -5,7 +5,8 @@
 // executed. The C side is vm_unix_time_ms, vm_set_unix_time_ms, vm_random
 // and vm_config_get (runtime/vm/host.h), over the host's optional RTC,
 // random and config hooks. Args has no builtin: the compiler expands it into
-// a lookup of the config key "\x00args" and a split (see Args).
+// a lookup of the config key "\x00args" and a split (see Args). WideIdentity
+// is a compile-time profile value and requires no VM builtin.
 //
 // The wall clock is separate from actor.Now (milliseconds since the VM
 // started): it can be unknown. gogo/sntp sets it from the network; a TLS
@@ -67,3 +68,11 @@ func Args() []string { panic("gogo only") }
 //
 //gogo:builtin
 func Config(key string) (value string, ok bool) { panic("gogo only") }
+
+// WideIdentity reports the image's compile-time identity profile. It is true
+// only for -actor-identity wide, independent of network availability. A direct
+// if WideIdentity() (or its negation) compiles only the selected branch; both
+// branches are still type-checked. No runtime configuration can change it.
+//
+//gogo:builtin
+func WideIdentity() bool { panic("gogo only") }

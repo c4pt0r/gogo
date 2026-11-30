@@ -1,5 +1,6 @@
-// Package node makes a VM a node of a star of distributed actors (import
-// path gogo/node): boards connect to one server node, which relays
+// Package node names distributed Actor services. In the default compact
+// image profile it makes a VM a node of a star (import path gogo/node):
+// boards connect to one server node, which relays
 // board-to-board messages. A remote actor's PID is an ordinary actor.PID:
 // actor.Send, Call, Reply, Monitor, Link and == work on it as on a local
 // one (docs/design.md §5.13, the book's chapter 20).
@@ -33,6 +34,14 @@
 // A peer reaches a node's door (its zero PID), which only answers
 // Whereis for names exported with Register, and the PIDs the node gave
 // out in messages; never the agent that keeps the names.
+//
+// With -actor-identity wide, Register/Unregister and Whereis use gogo/peer's
+// per-domain public directory. Whereis requires "peer-name/domain" or
+// "32-hex-PeerID/domain". Self returns that domain's name; Nodes lists other
+// routable domains, including the same process. Registration does not set
+// business readiness. Listen/Connect return Unsupported; the host runtime
+// owns peer connections. Subscribe and Disconnect are currently compile-time
+// errors in the wide profile. Compact images keep their legacy behavior.
 //
 // Drivers: "tcp", "tcp_listen" and "node", opened without requiring them,
 // so a program that only may join a node runs on a firmware without
@@ -135,8 +144,8 @@ type assignReq struct {
 }
 type nodeGone struct{ ID int }
 
-// peer is a node the agent knows.
-type peer struct {
+// starPeer is a legacy node the agent knows.
+type starPeer struct {
 	Name string
 	ID   int
 	Link actor.PID // the local link actor to it (monitored), or the zero PID (through the relay)
@@ -191,8 +200,13 @@ func call(req any, ms int) (any, error) { return actor.Call(agent(), req, ms) }
 func Listen(port int, name string) error { return ListenOpt(port, Options{Name: name}) }
 
 // ListenOpt is Listen with Options (TimeoutMs bounds each handshake).
+// Wide images return Unsupported; the host runtime configures the listener.
 func ListenOpt(port int, opts Options) error {
-	return asError(call(listenReq{Port: port, Opts: opts}, 5000))
+	if sys.WideIdentity() {
+		return errors.Unsupported
+	} else {
+		return asError(call(listenReq{Port: port, Opts: opts}, 5000))
+	}
 }
 
 // Connect makes this VM the node name of the server at addr ("a.b.c.d:port";
@@ -211,33 +225,51 @@ func ListenOpt(port int, opts Options) error {
 // Connect again to rejoin.
 func Connect(addr, name string) error { return ConnectOpt(addr, Options{Name: name}) }
 
-// ConnectOpt is Connect with Options.
+// ConnectOpt is Connect with Options. Wide images return Unsupported.
 func ConnectOpt(addr string, opts Options) error {
-	ip, p, ok := parseAddr(addr)
-	if !ok {
-		return errors.BadArg
+	if sys.WideIdentity() {
+		return errors.Unsupported
+	} else {
+		ip, p, ok := parseAddr(addr)
+		if !ok {
+			return errors.BadArg
+		}
+		ms := opts.TimeoutMs
+		if ms <= 0 {
+			ms = 5000
+		}
+		return asError(call(connectReq{IP: ip, Port: p, Opts: Options{Name: opts.Name, Token: opts.Token, TimeoutMs: ms}}, ms+1000))
 	}
-	ms := opts.TimeoutMs
-	if ms <= 0 {
-		ms = 5000
-	}
-	return asError(call(connectReq{IP: ip, Port: p, Opts: Options{Name: opts.Name, Token: opts.Token, TimeoutMs: ms}}, ms+1000))
 }
 
 // Disconnect drops this board's link to the server (a server keeps
-// listening). Its remote monitors and links fire with NoConnection.
+// listening). Its remote monitors and links fire with NoConnection. This
+// v1-only operation is rejected in wide images; the host owns peer connections.
 func Disconnect() { call(disconnectReq{}, 2000) }
 
 // Register makes p reachable from other nodes as name (node.Whereis);
 // errors.Exists if the name is taken, or the agent Call's error
 // (Timeout, NoProc if the node agent died). actor.Register names stay
-// local.
+// local. Wide images use peer.Register: only a live current-domain Actor
+// is accepted, with at most 256 public names of 1..128 bytes per VM.
 func Register(name string, p actor.PID) error {
-	return asError(call(registerReq{Name: name, PID: p}, 2000))
+	if sys.WideIdentity() {
+		return peerRegister(name, p)
+	} else {
+		return asError(call(registerReq{Name: name, PID: p}, 2000))
+	}
 }
 
-// Unregister removes a name Register made.
-func Unregister(name string) { call(unregisterReq{Name: name}, 2000) }
+// Unregister removes a name Register made. It preserves the legacy void
+// signature; in peer mode use peer.Unregister to observe an error. Removing
+// a name never revokes a PID already given to another Actor.
+func Unregister(name string) {
+	if sys.WideIdentity() {
+		peerUnregister(name)
+	} else {
+		call(unregisterReq{Name: name}, 2000)
+	}
+}
 
 // Whereis finds the actor registered as name on node (this node's own name
 // included), waiting at most timeoutMs for the answer. The errors
@@ -245,74 +277,95 @@ func Unregister(name string) { call(unregisterReq{Name: name}, 2000) }
 // the name is not known, Timeout if the answer did not come in time,
 // NoConnection if the node went away during the lookup. Unlike
 // actor.Whereis, a local table lookup, it asks another node over the
-// network, so it can fail for reasons the network has.
+// network, so it can fail for reasons the network has. In wide images node
+// must explicitly include /domain (uint32), with a configured peer name or
+// a 32-hex PeerID. Timeout must be 1..60000 ms; name conflicts return Exists.
 func Whereis(node, name string, timeoutMs int) (actor.PID, error) {
-	deadline := actor.Now() + int64(timeoutMs) // the whole lookup, all its steps
-	r, err := call(peerReq{Node: node, Name: name}, timeoutMs)
-	if err != nil {
-		return actor.NoPID, err
+	if sys.WideIdentity() {
+		return peerWhereis(node, name, timeoutMs)
+	} else {
+		deadline := actor.Now() + int64(timeoutMs) // the whole lookup, all its steps
+		r, err := call(peerReq{Node: node, Name: name}, timeoutMs)
+		if err != nil {
+			return actor.NoPID, err
+		}
+		a, ok := r.(peerAns)
+		if !ok {
+			return actor.NoPID, errors.Timeout
+		}
+		if a.Err != errors.OK {
+			return actor.NoPID, a.Err
+		}
+		if a.Local {
+			return a.PID, nil
+		}
+		left := int(deadline - actor.Now())
+		if left <= 0 {
+			return actor.NoPID, errors.Timeout
+		}
+		d, err := actor.Call(a.PID, doorReq{ID: a.ID, Until: deadline}, left)
+		if err != nil {
+			return actor.NoPID, err // Timeout, or NoConnection: the node went away
+		}
+		door, _ := d.(actor.PID)
+		if door == actor.NoPID {
+			return actor.NoPID, errors.NotFound // gone meanwhile
+		}
+		left = int(deadline - actor.Now())
+		if left <= 0 {
+			return actor.NoPID, errors.Timeout
+		}
+		r2, err := actor.Call(door, whereisReq{Name: name}, left)
+		if err != nil {
+			return actor.NoPID, err
+		}
+		p, _ := r2.(actor.PID)
+		if p == actor.NoPID {
+			return actor.NoPID, errors.NotFound
+		}
+		return p, nil
 	}
-	a, ok := r.(peerAns)
-	if !ok {
-		return actor.NoPID, errors.Timeout
-	}
-	if a.Err != errors.OK {
-		return actor.NoPID, a.Err
-	}
-	if a.Local {
-		return a.PID, nil
-	}
-	left := int(deadline - actor.Now())
-	if left <= 0 {
-		return actor.NoPID, errors.Timeout
-	}
-	d, err := actor.Call(a.PID, doorReq{ID: a.ID, Until: deadline}, left)
-	if err != nil {
-		return actor.NoPID, err // Timeout, or NoConnection: the node went away
-	}
-	door, _ := d.(actor.PID)
-	if door == actor.NoPID {
-		return actor.NoPID, errors.NotFound // gone meanwhile
-	}
-	left = int(deadline - actor.Now())
-	if left <= 0 {
-		return actor.NoPID, errors.Timeout
-	}
-	r2, err := actor.Call(door, whereisReq{Name: name}, left)
-	if err != nil {
-		return actor.NoPID, err
-	}
-	p, _ := r2.(actor.PID)
-	if p == actor.NoPID {
-		return actor.NoPID, errors.NotFound
-	}
-	return p, nil
 }
 
-// Nodes lists the nodes this one can reach (itself not included).
+// Nodes lists the nodes this one can reach (itself not included). In wide
+// images entries include same-process domains, qualified with /domain;
+// unnamed or conflicting peers use PeerID/domain. This is a live observation,
+// not an atomic membership snapshot; nil can also mean observation failed.
+// Use peer.Peers/Domains for paged results with full identities and errors.
 func Nodes() []string {
-	r, _ := call(nodesReq{}, 2000)
-	switch l := r.(type) {
-	case nodeList:
-		return l.Names
+	if sys.WideIdentity() {
+		return peerNodes()
+	} else {
+		r, _ := call(nodesReq{}, 2000)
+		switch l := r.(type) {
+		case nodeList:
+			return l.Names
+		}
+		return nil
 	}
-	return nil
 }
 
 type nodeList struct{ Names []string }
 
-// Self is this node's name ("" before Listen or Connect).
+// Self is this node's name ("" before Listen or Connect). In wide images it
+// returns configured-name/domain, or PeerID/domain when unnamed; "" means no
+// peer context is available. A configured name does not guarantee uniqueness.
 func Self() string {
-	r, _ := call(selfReq{}, 2000)
-	switch s := r.(type) {
-	case string:
-		return s
+	if sys.WideIdentity() {
+		return peerSelf()
+	} else {
+		r, _ := call(selfReq{}, 2000)
+		switch s := r.(type) {
+		case string:
+			return s
+		}
+		return ""
 	}
-	return ""
 }
 
 // Subscribe makes the caller receive Up and Down for every node that joins
-// or goes (until it exits).
+// or goes (until it exits). Peer event subscriptions are not yet implemented;
+// this operation is rejected when compiling a wide image.
 func Subscribe() { call(subscribeReq{PID: actor.Self()}, 2000) }
 
 // asError is the agent's answer (an errors.Code) as an error: nil for OK,
@@ -400,7 +453,7 @@ func notify(subs []actor.PID, msg any) {
 }
 
 // (In place: the last entry takes i's place; the order does not matter.)
-func without(ps []peer, i int) []peer {
+func without(ps []starPeer, i int) []starPeer {
 	last := len(ps) - 1
 	ps[i] = ps[last]
 	return ps[:last]
@@ -443,7 +496,7 @@ func agentRun(full int) {
 	selfID, nextID := 0, 2
 	server := false
 	ms := 5000
-	var peers []peer
+	var peers []starPeer
 	var relay actor.PID // a board: its link actor to the server
 	var names []string
 	var namePIDs []actor.PID
@@ -596,7 +649,7 @@ func agentRun(full int) {
 				}
 			}
 			actor.Monitor(m.Link) // its DownMsg comes From m.Link
-			peers = append(peers, peer{Name: m.Name, ID: m.ID, Link: m.Link})
+			peers = append(peers, starPeer{Name: m.Name, ID: m.ID, Link: m.Link})
 			if !server {
 				relay = m.Link
 			}
@@ -619,7 +672,7 @@ func agentRun(full int) {
 				}
 			}
 			if !server && !known {
-				peers = append(peers, peer{Name: m.Name, ID: m.ID})
+				peers = append(peers, starPeer{Name: m.Name, ID: m.ID})
 				notify(subs, Up{Node: m.Name})
 			}
 		case nodeGone: // the server reported a node gone

@@ -53,11 +53,19 @@ A file of a library can carry the directive line `//gogo:ondemand`
 (no methods) are compiled into an image only when the program uses them,
 directly or through another such function. Everything else in a library
 is compiled in whole. The libraries keep every function that calls
-`actor.Call` or `actor.Register` in such files (all of `gogo/node`,
+`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`,
 `gogo/dns`, `gogo/dhcp` and `gogo/sntp`; `http/client.gg`,
 `supervisor/module.gg`, `sound/record.gg`, `tui/open.gg`): those need
 image format 15.7, so a program that does not reach them keeps an older
 minor.
+
+`sys.WideIdentity()` is the image's compile-time profile: true for
+`-actor-identity wide`, false otherwise. A direct `if sys.WideIdentity()`
+(or `if !sys.WideIdentity()`) emits only its selected branch, including
+transitive on-demand functions and driver requirements. Both branches are
+type-checked and an if initializer still executes. The intrinsic also works
+as an ordinary boolean expression; it needs no new opcode or compact image
+minor. It describes identity semantics, not network availability.
 
 A library whose port drivers are soft (opened only when a call asks for
 them at run time, their absence reported as that call's failure) names
@@ -75,7 +83,8 @@ calls). Any driver name is accepted (a board's or a host port's); an
 empty list or a misspelt `//gogo:` directive is a compile error
 (`directives` in `compiler/load.go`).
 `gogo/http` declares `tls`, `gogo/sound` declares `mic speaker`, `gogo/tui`
-declares `kbd`, `gogo/node` declares `tcp tcp_listen node`. Book chapter
+declares `kbd`, `gogo/node` declares `tcp tcp_listen node`, and `gogo/peer`
+declares `peer` (absence is returned by the API as Unsupported). Book chapter
 12 has the details.
 
 | package | kind | imports | requires |
@@ -92,7 +101,7 @@ declares `kbd`, `gogo/node` declares `tcp tcp_listen node`. Book chapter
 | `gogo/imu` | system | | none (the `imu` port: `imu`) |
 | `gogo/ir` | system | | none (the `ir_tx` / `ir_rx` ports: `ir_tx` / `ir_rx`) |
 | `gogo/audio` | system | | none (the `mic` / `speaker` ports: `mic` / `speaker`) |
-| `gogo/sys` | system | | none (the clock, randomness, `sys.Config`, the configuration store, and `sys.Args`, the program's command-line arguments) |
+| `gogo/sys` | system | | none (the clock, randomness, `sys.Config`, the configuration store, and `sys.Args`, the program's command-line arguments; compile-time `sys.WideIdentity`) |
 | `gogo/screen` | system | | none (the `screen` port: `screen`) |
 | `gogo/errors` | system | | none (`New`, `Is`, `Unwrap`; the shared error codes, `errors.Code`, an `error`; `GOGO_E_*` in `runtime/include/gogo_errors.h`; loaded by every program that uses `error`, compiled only where used) |
 | `gogo/fmt` | system | errors, strconv | none (`Sprint`, `Sprintf`, `Println`, `Printf`, `Errorf`, ...; `sprint` is `B_SPRINT`, 15.6; compiled only where used; its float formatting needs no `float` requirement) |
@@ -111,6 +120,7 @@ declares `kbd`, `gogo/node` declares `tcp tcp_listen node`. Book chapter
 | `gogo/wav` | library | bytes, fs | none |
 | `gogo/sound` | library | actor, audio, errors, fs, port, wav | none (opens `mic` for Record and `speaker` for Play without requiring them: `//gogo:optional mic speaker`) |
 | `gogo/irproto` | library | bytes | none |
-| `gogo/node` | library | actor, bytes, net, port, strconv, strings, sys | none (distributed actors: a server node and the boards that connect to it; opens `tcp`, `tcp_listen` and `node` without requiring them: `//gogo:optional tcp tcp_listen node`) |
+| `gogo/node` | library | actor, bytes, net, peer, port, strconv, strings, sys | none (compact: v1 star; wide: peer service facade with explicit domain names; legacy drivers optional) |
+| `gogo/peer` | library | actor, errors, port, strconv, strings | none (optional peer host port; wide server service lookup, domain status and readiness; functions compiled on demand) |
 | `gogo/tui` | library | actor, bytes, gpio, kbd, port, screen, strconv | `gpio`, `screen` (opens `kbd` without requiring it: `//gogo:optional kbd`) |
 | `gogo/ble` | library | actor, bytes, errors, port | `ble` (the Bluetooth LE peripheral port; its types are library types over the generic `port.Host` / `port.Post`, so no reserved type: `runtime/ble/ble.h` is the other half of its encoding) |

@@ -157,7 +157,7 @@ flowchart TD
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
 - [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
 - [x] owner LEAVE 广播与有界传输 shutdown drain：冻结源实例、关闭准入、排空已接受发送、按序 LEAVE、到期回收已接通；HMAC/mTLS 正常退出、动态 owner tombstone 和 credit 等待排空基本验证通过。业务停服和 native 回调强制终止不在此项承诺内。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。完整候选/重复身份诊断及 Actor 名称服务仍待实现。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。Actor 名称服务已接通；完整候选/重复身份诊断和携带完整实例的事件订阅仍待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
 
@@ -177,7 +177,7 @@ flowchart TD
 ### 10 — 放置、配额与服务生命周期
 
 - [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
-- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。已接通 peer.Resolve/ResolveReady、SetReady、Peers/Domains；peer.Register/Unregister/Whereis/WhereisName 服务目录已接通；node wide 适配继续实现。
+- [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。peer 事件订阅仍属于 08 的后续工作。
 - [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
 - [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
 - [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
@@ -211,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready、分页状态和 Actor 服务目录；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready 和服务目录均通过基本验证；node wide 适配、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录和 node wide facade；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready 和服务目录均通过基本验证；完整事件订阅、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -1033,3 +1033,28 @@ Call、私有名称隔离、只读查询、冲突、Ready 独立、注销后旧 
 此次完成服务目录切片。node wide 适配、factory 放置、统一预算、blocking pool 和
 应用生命周期仍继续开发；完整工作包未标为完成。扩展异常、长稳、性能和跨物理主机
 验收按要求后补。本轮日志：`/tmp/gogo-peer-services-{basic,feature,process,final,process-final}.log`。
+
+### 10 node wide 服务 facade 里程碑（2026-11-29）
+
+`node.Register/Unregister/Whereis/Self/Nodes` 已接入 peer 服务目录。目标名称要求显式
+`peer-name/domain` 或 `PeerID/domain`，完整 uint32 DomainID，不把同进程的其他 VM
+当作当前 VM。Self/Nodes 支持匿名 peer 的 ID 回退，Nodes 对冲突名称使用显式 ID；
+实际名称查找仍返回 Exists，连接保持。注册与 Ready 独立，注销不撤销已发出的 PID。
+
+新增编译时 `sys.WideIdentity()`，直接条件只生成对应实现，同时裁剪按需函数和
+镜像 driver requirements。默认 compact 不编入 peer 函数，wide 不编入 v1 agent/
+握手；同一 Program 可交替编译两个 profile。peer port 为 optional，API 处理其缺失。
+compact 最低格式保持，三个样例增加 164–172 B 类型元数据。新 profile 判断没有
+新增 VM opcode 或内存字段。迁移契约见 [node facade 记录](2026-11-29-node-peer-facade.md)。
+
+基本验证（Go 1.27.1）：compiler/cmd/gogo 通过；identity_profile golden 在 host 和
+MCU 配置 VM 通过；peer worker 13 组、普通/TLS 进程目标 7/10 个执行的顶层用例、
+TLS seed 2 组通过；compact server worker 7 组与进程/CLI 2 项通过。v1 host 的
+Star/NoNetwork/NodeHello 和 MCU 配置的 Star/NoNetwork 均通过。
+
+wide Listen/Connect 及 Opt 变体明确返回 Unsupported。Disconnect 是 v1-only，
+Subscribe 的 peer 事件尚未实现，两个入口仍在 wide 编译时明确拒绝。08 的完整实例
+事件/候选诊断、10 的 factory/统一预算/阻塞池/应用生命周期以及 11 的完整验收均
+继续保留；本次只勾选 10 的 domain 名称与服务注册项。扩展异常与长稳验证后补。
+
+日志：`/tmp/gogo-node-profile-{compiler-final,final,golden,v1,mcu}.log`。

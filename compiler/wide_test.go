@@ -58,8 +58,8 @@ func TestWideIdentityContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if img, err := CompileWithOptions(p, CompileOptions{WideIdentity: true}); img != nil || err == nil || !strings.Contains(err.Error(), "v1 gogo/node") {
-		t.Fatalf("v1 accepted: %v", err)
+	if img, err := CompileWithOptions(p, CompileOptions{WideIdentity: true}); img == nil || err != nil {
+		t.Fatalf("peer node facade: %v", err)
 	}
 }
 
