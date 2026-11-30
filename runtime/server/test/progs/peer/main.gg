@@ -101,6 +101,7 @@ func client(id string) {
 	}
 	println("client pass")
 }
+
 // probe proves the path once, then keeps probing until the target leaves:
 // the test stops the peers one by one, so a later probe may find it gone.
 func probe(id string) {
