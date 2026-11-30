@@ -3,6 +3,8 @@
 #define GOGO_SERVER_WORKER_H
 #include "reactor.h"
 #include "budget.h"
+#include "blocking.h"
+#include "resolve.h"
 #include "../include/gogo.h"
 
 typedef struct ServerRuntime ServerRuntime;
@@ -23,6 +25,12 @@ typedef struct ServerRuntimeConfig {
     ServerBudgetConfig budget;   /* peer runtime host-buffer capacities (budget.h) */
     const struct ServerPeerConfig *peer; /* optional; copied by new; wide build only */
     size_t max_image_bytes; /* sum of copied images */
+    /* Bounded blocking pool shared by all domains (blocking.h). ops are
+     * set by the runtime; threads/queue/bytes/budget hooks are the
+     * caller's. Each domain incarnation is one pool client. */
+    ServerBlockingConfig blocking;
+    int blocking_grace_ms; /* free waits this long for running ops, then detaches */
+    const ServerResolveHook *resolve; /* optional "resolve" port resolver; must outlive the pool */
     void *ctx;
     /* Called on domain owners, possibly concurrently; must return promptly.
      * Bytes are borrowed for this call. No VM pointer is exposed. */
@@ -72,6 +80,7 @@ ServerResult server_domain_stop(ServerRuntime *runtime, uint32_t index, uint64_t
 ServerResult server_domain_probe(ServerRuntime *runtime, uint32_t index, uint64_t boot, uint64_t *serial);
 ServerResult server_domain_stats(ServerRuntime *runtime, uint32_t index, ServerDomainStats *stats);
 ServerResult server_runtime_io_probe(ServerRuntime *runtime, uint64_t *serial);
+void server_runtime_blocking_stats(ServerRuntime *runtime, ServerBlockingStats *stats);
 void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
 #if GOGO_WIDE_IDENTITY
 struct ServerPeerNetworkStats;

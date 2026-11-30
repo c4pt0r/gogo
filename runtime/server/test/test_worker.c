@@ -200,6 +200,137 @@ static void affinity(Image image) {
 #endif
 }
 
+/* Resolver hook for the "resolve" port: slow.test's k-th call blocks on
+ * the pool thread until the test releases k, then answers 10.0.0.k and
+ * 10.0.0.100. The struct is static: it outlives every pool thread. */
+typedef struct Resolver { pthread_mutex_t mu; pthread_cond_t cv; int calls, released; } Resolver;
+static Resolver resolver = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0 };
+static int resolve_hook(void *ctx, const char *name, uint32_t *ip, size_t cap, size_t *count) {
+    (void)ctx; CHECK(cap == 8);
+    if (!strcmp(name, "fast.test")) { ip[0] = 0x0a000009u; *count = 1; return 0; }
+    if (strcmp(name, "slow.test")) return GOGO_E_NOTFOUND;
+    pthread_mutex_lock(&resolver.mu);
+    int k = ++resolver.calls; pthread_cond_broadcast(&resolver.cv);
+    while (resolver.released < k) pthread_cond_wait(&resolver.cv, &resolver.mu);
+    pthread_mutex_unlock(&resolver.mu);
+    ip[0] = 0x0a000000u | (uint32_t)k; ip[1] = 0x0a000064u; *count = 2;
+    return 0;
+}
+static const ServerResolveHook hook = { resolve_hook, NULL };
+static void resolver_reset(void) {
+    pthread_mutex_lock(&resolver.mu); resolver.calls = resolver.released = 0; pthread_mutex_unlock(&resolver.mu);
+}
+static void resolver_release(int k) {
+    pthread_mutex_lock(&resolver.mu); resolver.released = k; pthread_cond_broadcast(&resolver.cv); pthread_mutex_unlock(&resolver.mu);
+}
+static int resolver_calls(void) {
+    pthread_mutex_lock(&resolver.mu); int n = resolver.calls; pthread_mutex_unlock(&resolver.mu); return n;
+}
+static void wait_calls(int n) { uint64_t until = now_ms() + 4000; while (resolver_calls() < n) { CHECK(now_ms() < until); sleep_ms(1); } }
+static void wait_text(Capture *c, unsigned id, const char *text) {
+    uint64_t until = now_ms() + 4000;
+    while (!contains(c, id, text)) { CHECK(now_ms() < until); sleep_ms(1); }
+}
+static ServerBlockingStats pool_stats(ServerRuntime *r) { ServerBlockingStats s; server_runtime_blocking_stats(r, &s); return s; }
+static ServerRuntime *create_resolving(Capture *capture_ctx, ServerDomainConfig *d, unsigned n, const ServerResolveHook *h) {
+    ServerRuntimeConfig c; server_runtime_defaults(&c);
+    c.reactor.max_connections = 16; c.write = capture; c.ctx = capture_ctx; c.resolve = h;
+    c.blocking.threads = 2; c.blocking_grace_ms = 2000;
+    ServerRuntime *r; CHECK(server_runtime_new(&c, d, n, &r) == SERVER_OK); return r;
+}
+
+/* A lookup blocked inside the host resolver stalls neither another
+ * domain's timers nor its own domain's other Actors or control. */
+static void blocked_lookup(Image image) {
+    resolver_reset();
+    Capture c; capture_init(&c);
+    ServerSetting slow[] = {{"test.mode", "resolve"}, {"test.name", "slow.test"}, {"test.timeout", "5000"}};
+    ServerSetting tick[] = {{"test.mode", "ticker"}};
+    ServerSetting missing[] = {{"test.mode", "resolve"}, {"test.name", "missing.test"}, {"test.timeout", "5000"}};
+    ServerDomainConfig d[3]; config(d, image, 0, slow, 3); config(d+1, image, 1, tick, 1); config(d+2, image, 2, missing, 3);
+    ServerRuntime *r = create_resolving(&c, d, 3, &hook); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_calls(1);
+    wait_text(&c, 1, "ticker done"); wait_text(&c, 0, "self done");
+    wait_probe(r, 0, 1); io_probe(r);
+    CHECK(resolver_calls() == 1 && !contains(&c, 0, "resolve ok"));
+    ServerBlockingStats s = pool_stats(r); CHECK(s.running == 1 && s.busy_threads == 1);
+    wait_terminal(r, 1, SERVER_DOMAIN_DONE);
+    wait_text(&c, 2, "resolve error 1"); /* NotFound through the other pool thread */
+    resolver_release(1);
+    wait_text(&c, 0, "resolve ok 2 167772161");
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE); wait_terminal(r, 2, SERVER_DOMAIN_DONE);
+    CHECK(contains(&c, 0, "resolve empty 0 true"));
+    s = pool_stats(r);
+    CHECK(s.taken == 2 && s.held_bytes == 0 && s.late_dropped == 0 && s.clients == 0);
+    server_runtime_free(r); capture_end(&c);
+}
+/* A stopped domain's in-flight lookup never reaches its next incarnation,
+ * and a lookup past its deadline is cancelled. */
+static void stale_completion(Image image) {
+    resolver_reset();
+    Capture c; capture_init(&c);
+    ServerSetting slow[] = {{"test.mode", "resolve"}, {"test.name", "slow.test"}, {"test.timeout", "5000"}};
+    ServerDomainConfig d; config(&d, image, 0, slow, 3);
+    ServerRuntime *r = create_resolving(&c, &d, 1, &hook); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_calls(1);
+    CHECK(server_domain_stop(r, 0, 1) == SERVER_OK); wait_terminal(r, 0, SERVER_DOMAIN_STOPPED);
+    CHECK(pool_stats(r).clients == 0 && pool_stats(r).running == 1);
+    CHECK(server_runtime_restart(r, 0) == SERVER_OK);
+    wait_calls(2); /* boot 2 asks again; call 1 (boot 1) is still running */
+    resolver_release(1);
+    uint64_t until = now_ms() + 4000;
+    while (pool_stats(r).late_dropped != 1) { CHECK(now_ms() < until); sleep_ms(1); }
+    wait_probe(r, 0, 2);
+    CHECK(!contains(&c, 0, "resolve ok"));
+    resolver_release(2);
+    wait_text(&c, 0, "resolve ok 2 167772162");
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE);
+    CHECK(!contains(&c, 0, "167772161"));
+    server_runtime_free(r); capture_end(&c);
+
+    resolver_reset(); capture_init(&c);
+    ServerSetting quick[] = {{"test.mode", "resolve"}, {"test.name", "slow.test"}, {"test.timeout", "100"}};
+    config(&d, image, 0, quick, 3);
+    r = create_resolving(&c, &d, 1, &hook); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_text(&c, 0, "resolve error 9"); /* Timeout while the op still runs */
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE);
+    CHECK(resolver_calls() == 1 && pool_stats(r).canceled_running == 1);
+    resolver_release(1);
+    until = now_ms() + 4000;
+    while (pool_stats(r).late_dropped != 1) { CHECK(now_ms() < until); sleep_ms(1); }
+    CHECK(pool_stats(r).held_bytes == 0);
+    server_runtime_free(r); capture_end(&c);
+}
+/* Freeing the runtime with an uninterruptible lookup in flight detaches
+ * the pool thread instead of cancelling it; nothing reaches a VM. */
+static void shutdown_blocked(Image image) {
+    resolver_reset();
+    Capture c; capture_init(&c);
+    ServerSetting slow[] = {{"test.mode", "resolve"}, {"test.name", "slow.test"}, {"test.timeout", "5000"}};
+    ServerDomainConfig d; config(&d, image, 0, slow, 3);
+    ServerRuntimeConfig rc; server_runtime_defaults(&rc);
+    rc.reactor.max_connections = 16; rc.write = capture; rc.ctx = &c; rc.resolve = &hook; rc.blocking_grace_ms = 20;
+    ServerRuntime *r; CHECK(server_runtime_new(&rc, &d, 1, &r) == SERVER_OK); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_calls(1);
+    server_runtime_free(r);
+    CHECK(server_blocking_detached() == 1);
+    resolver_release(1);
+    uint64_t until = now_ms() + 4000;
+    while (server_blocking_detached()) { CHECK(now_ms() < until); sleep_ms(1); }
+    CHECK(!contains(&c, 0, "resolve ok"));
+    capture_end(&c);
+}
+/* The real host resolver (getaddrinfo) answers localhost. */
+static void host_resolver(Image image) {
+    Capture c; capture_init(&c);
+    ServerSetting local[] = {{"test.mode", "resolve"}, {"test.name", "localhost"}, {"test.timeout", "5000"}};
+    ServerDomainConfig d; config(&d, image, 0, local, 3);
+    ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE);
+    CHECK(contains(&c, 0, " 2130706433")); /* 127.0.0.1 */
+    server_runtime_free(r); capture_end(&c);
+}
+
 /* Optional scheduling smoke measurement, separate from test assertions.
  * No network traffic, no pinning, 32 passes per step, one busy Actor/VM. */
 static void measure(Image image) {
@@ -229,7 +360,8 @@ int main(void) {
     Image image = image_read();
     if (getenv("GOGO_WORKER_MEASURE")) { measure(image); free(image.data); return 0; }
     fixed_domains(image); failures_are_local(image); main_incarnation(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
+    blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image);
     free(image.data);
-    puts("server worker: 7 passed, 0 failed (affinity conditional on Linux)");
+    puts("server worker: 11 passed, 0 failed (affinity conditional on Linux)");
     return 0;
 }

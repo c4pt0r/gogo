@@ -109,6 +109,9 @@ func TestServerWorkerCLI(t *testing.T) {
 		{"--domain", "1:" + image, "--cpu-limit", "1:0"},
 		{"--domain", "1:" + image, "--set", "2:wrong=domain"},
 		{"--domain", "1:" + image, "--set", "1:domain.boot=9"},
+		{"--domain", "1:" + image, "--blocking-threads", "0"},
+		{"--domain", "1:" + image, "--blocking-threads", "65"},
+		{"--domain", "1:" + image, "--blocking-queue", "0"},
 	} {
 		out, err := exec.Command(server, args...).CombinedOutput()
 		if err == nil {
@@ -122,5 +125,19 @@ func TestServerWorkerCLI(t *testing.T) {
 	n.finish("[domain 9/1] ready 9 1 explicit-entry\n")
 	if n.err != nil {
 		t.Fatalf("clean exit: %v\n%s", n.err, n.errs)
+	}
+	// The resolve port on a one-thread, one-slot blocking pool.
+	n = launch(t, "worker-resolve", exec.Command(server, "--blocking-threads", "1", "--blocking-queue", "1", "--stats-ms", "10",
+		"--domain", "4:"+image, "--set", "4:test.mode=resolve", "--set", "4:test.name=localhost", "--set", "4:test.timeout=5000"))
+	n.wait()
+	if n.err != nil {
+		t.Fatalf("resolve exit: %v\n%s", n.err, n.errs)
+	}
+	out := strings.Join(n.output(), "\n")
+	if !strings.Contains(out, "resolve ok") || !strings.Contains(out, " 2130706433") || !strings.Contains(out, "resolve empty 0 true") {
+		t.Fatalf("resolve output:\n%s\n%s", out, n.errs)
+	}
+	if !strings.Contains(n.errs, "server blocking threads=1 ") {
+		t.Fatalf("no blocking pool stats:\n%s", n.errs)
 	}
 }

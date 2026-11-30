@@ -27,6 +27,10 @@ reports explicit gaps; the VM owner delivers events through a waiting port.
 journal bytes, active subscriptions, overrun reads and sequence exhaustion.
 See the [event contract](../../docs/plans/2026-11-29-peer-events.md).
 
+Blocking host work (host name resolution through the `resolve` port and
+`gogo/resolve`) runs on a [bounded blocking pool](#bounded-blocking-pool-implemented)
+with copied inputs/outputs and owner-checked completions.
+
 Factories now support key/load/affinity placement across explicit domains.
 The target executes local SpawnLink; no closure or VM pointer crosses threads.
 `peer.LocalLoad` samples the owning VM's queue and allocator on demand.
@@ -570,7 +574,8 @@ worker waits for the next window while still handling stop/probe requests.
 This is a cooperative soft quota: a batch or blocking native callback can
 overshoot it. It does not preempt arbitrary host code. The output callback
 runs on owners and must return promptly; CLI output to a blocked pipe can
-stall an owner. Asynchronous blocking operations belong to work package 10.
+stall an owner. Blocking host work goes through the
+[bounded blocking pool](#bounded-blocking-pool-implemented), never an owner.
 
 `--cpu ID:CPU` requests Linux thread affinity. `--numa ID:NODE` restricts the
 worker to CPUs of that node, intersected with its allowed CPU set, before
@@ -627,6 +632,104 @@ run two TCP Actor servers and a busy VM in one process, plus CLI rejection
 and lifecycle cases. Hostnet tests verify that releasing one owner of a
 shared reactor preserves another owner's connection. Linux normal,
 ASan/UBSan/LSan and Clang TSan runs pass; macOS execution remains pending CI.
+
+## Bounded blocking pool (implemented)
+
+[`blocking.h`](blocking.h) / `blocking_posix.c` run operations that cannot
+be made nonblocking on a fixed set of host threads shared by all domains of
+a runtime (design §8.1/§8.5). The representative operation is host name
+resolution: the `resolve` port ([`resolve.h`](resolve.h)) and its library
+`gogo/resolve` (book 10.3). `getaddrinfo` has no cancel and no nonblocking
+form, it is genuinely useful on a server (hostnet has no UDP for
+`gogo/dns`), and its input/output copy trivially: a name in, at most eight
+IPv4 addresses out. File access is not used because the server host does
+not yet grant file system roots.
+
+Ownership. A submit copies the input into a host task that also reserves
+the output buffer; the pool thread sees only that task, never a VM. The
+owner's port command records `(port index, full port incarnation, task id,
+deadline)` in an owner-only table and the Actor waits in an ordinary
+Receive, so its domain keeps running timers, I/O and other Actors. The
+completion is published to the submitting **client** (one per domain
+incarnation: index + boot) and wakes that owner through its control inbox.
+Only the owner takes it, checks the client generation and the exact port
+incarnation, and builds the `port.Post` answer. No existing synchronous
+callback moved to a thread.
+
+Bounds and refusals (checked and charged before allocation):
+
+| Limit | Default | Refusal (`ServerBlockingRefusal`) | Program sees |
+|---|---|---|---|
+| `threads` (`--blocking-threads`) | 4 (1..64) | — | — |
+| `queue_capacity` (`--blocking-queue`) | 256 waiting tasks | `QUEUE` (`SERVER_FULL`) | `errors.Busy` |
+| `max_bytes` (queued + running + completed, header included) | 1 MiB | `BYTES` (`SERVER_FULL`) | `errors.Busy` |
+| `client_tasks` per domain incarnation | 64 | `CLIENT` (`SERVER_BUSY`) | `errors.Busy` |
+| `max_input` / `max_output` per task | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
+| budget hook `charge` | none | `BUDGET` (`SERVER_FULL`) | `errors.Busy` |
+
+A resolve task holds at most about 420 bytes (header + name + 32 output
+bytes).
+`ServerBlockingConfig.charge/uncharge` is the single hook where the unified
+process budget (work package 10 item 1) will charge each task: `charge`
+runs before allocation and may refuse; `uncharge` runs exactly once when
+the task memory is freed, whichever thread frees it.
+`server_runtime_blocking_stats` reports threads, busy threads, queued,
+running and completed-not-taken items, held/peak bytes, peak queue, and
+counters for submissions, every refusal reason, expiries, cancellations
+(queued/running/completed), late drops and close drops; `--stats-ms`
+prints them as `server blocking ...`.
+
+Semantics:
+
+- **Exactly one terminal per accepted task**: taken with a result, or
+  cancelled by the owner (`server_blocking_cancel` returned true), or
+  dropped with the owner's client. A client never sees another client's or
+  incarnation's task.
+- **Cancellation**: a queued or completed task is freed at once. A running
+  operation cannot be interrupted; it is flagged
+  (`server_blocking_canceled`) and its late result is dropped and counted
+  when it returns. Closing a `resolve` port cancels its request.
+- **Deadline**: the program's timeout (1..60000 ms) is enforced by the
+  owner, a scheduler event source with `next_deadline`: at the deadline
+  the Actor gets `errors.Timeout` and the task is cancelled. The pool also
+  completes a task whose deadline passed before any thread started it with
+  `SERVER_TIMEOUT` without running it, and frees such tasks first when the
+  queue is full.
+- **Late completion and restart**: stopping a domain closes its ports
+  (cancelling their tasks) and then its client; results that arrive later
+  are dropped as `late_dropped`. A restarted domain opens a new client with
+  the new boot, so the old incarnation's completion has no path to it.
+- **Shutdown** (§8.4): workers stop and close their clients first; then
+  `server_runtime_free` stops the pool (queued tasks of live clients would
+  complete with `SERVER_CLOSED`), waits `blocking_grace_ms` (default 1000)
+  for running operations, joins idle threads and **detaches** threads still
+  inside an operation. Threads are never cancelled; the last detached
+  thread frees the pool. Such a thread holds no VM or runtime pointer; a
+  custom `ServerResolveHook` and its ctx must outlive it
+  (`server_blocking_detached()` reaches 0).
+
+Each port carries one request at a time; a dropped answer (the owner's
+mailbox over its quota) surfaces as `errors.Timeout` from the library.
+The worker build raises `GOGO_MAX_SOURCES` to 5 for the extra event source.
+
+```sh
+make test-server-blocking test-server-blocking-san
+make CC=clang test-server-blocking-tsan
+make test-server-workers     # + test-workers-san, CC=clang test-workers-tsan
+make test-peer-worker
+```
+
+The 7 pool unit groups cover results and copies, every refusal reason,
+cancellation in each state, deadlines and expiry purge, client generations,
+shutdown with detached in-flight operations, and concurrent owners. Worker
+integration tests block a lookup inside the resolver while another domain's
+timers and the same domain's other Actor keep running and the owner keeps
+answering probes; stop and restart a domain with its lookup in flight and
+check that boot 2 receives only its own answer; time out a lookup; free a
+runtime with a lookup stuck in the resolver; and use the real `getaddrinfo`
+for `localhost` (also from a wide `gogopeer` domain and through the
+`gogoserver` CLI).
+See the [plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
 
 ## Runtime baselines
 

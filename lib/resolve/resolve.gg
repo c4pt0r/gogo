@@ -1,0 +1,91 @@
+// Package resolve looks up host names with the server host's own resolver
+// (getaddrinfo: /etc/hosts, DNS, whatever the host is configured with).
+// It works on gogoserver and gogopeer, whose "resolve" port runs each
+// lookup on the bounded blocking pool so that a slow name server never
+// stalls the domain's other Actors, timers or I/O, nor any other domain.
+// Boards without the port (MCU firmware) answer errors.Unsupported; use
+// gogo/dns there.
+//
+//gogo:optional resolve
+//gogo:ondemand
+package resolve
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/port"
+)
+
+// MaxAddresses is the most addresses one lookup returns.
+const MaxAddresses = 8
+
+type answer struct {
+	IPs []int
+	Err error
+}
+
+// LookupAll returns up to MaxAddresses IPv4 addresses of name (a.b.c.d as
+// a<<24|b<<16|c<<8|d, in the resolver's order), or an error (an
+// errors.Code): errors.NotFound for no such name or no IPv4 address,
+// errors.Timeout if the host resolver did not answer within timeoutMs
+// (1..60000), errors.Busy if the server's blocking pool or this domain's
+// share of it is full, errors.BadArg for a name of 0 or over 253 bytes or
+// a bad timeout, errors.IO for another resolver failure and
+// errors.Unsupported where the runtime has no "resolve" port. A dotted
+// IPv4 address is returned as it is. The lookup runs in a helper Actor,
+// so the caller's mailbox is untouched; a lookup that times out is
+// cancelled and its late answer is dropped.
+func LookupAll(name string, timeoutMs int) ([]int, error) {
+	if len(name) == 0 || len(name) > 253 || timeoutMs < 1 || timeoutMs > 60000 {
+		return nil, errors.BadArg
+	}
+	helper := actor.Spawn(func() {
+		req := actor.Receive().(actor.Request)
+		p, err := port.Open("resolve", port.Host{})
+		if err != nil {
+			if err == errors.NotFound {
+				err = errors.Unsupported
+			}
+			actor.Reply(req, answer{Err: err})
+			return
+		}
+		actor.Send(p, port.Post{Kind: timeoutMs, Data: bytes.FromString(name)})
+		// The port answers at its deadline at the latest; the extra
+		// margin only covers a dropped answer.
+		m, ok := actor.ReceiveTimeout(timeoutMs + 1000)
+		port.Close(p)
+		if !ok {
+			actor.Reply(req, answer{Err: errors.Timeout})
+			return
+		}
+		post := m.(port.Post)
+		if post.Kind != 0 {
+			actor.Reply(req, answer{Err: errors.Code(post.Kind)})
+			return
+		}
+		n := post.Data.Len() / 4
+		ips := make([]int, n)
+		for i := 0; i < n; i++ {
+			d := post.Data
+			ips[i] = int(d.At(4*i))<<24 | int(d.At(4*i+1))<<16 | int(d.At(4*i+2))<<8 | int(d.At(4*i+3))
+		}
+		actor.Reply(req, answer{IPs: ips})
+	})
+	reply, err := actor.Call(helper, nil, timeoutMs+2000)
+	actor.Kill(helper, actor.Shutdown)
+	if err != nil {
+		return nil, err
+	}
+	a := reply.(answer)
+	return a.IPs, a.Err
+}
+
+// Lookup returns the first IPv4 address LookupAll finds for name.
+func Lookup(name string, timeoutMs int) (int, error) {
+	ips, err := LookupAll(name, timeoutMs)
+	if err != nil {
+		return 0, err
+	}
+	return ips[0], nil
+}

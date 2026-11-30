@@ -150,6 +150,27 @@ as is. Behind it is a resolver actor registered as `"dns"`, started by the
 first lookup; it sends one query at a time, retries twice, and caches 4
 answers by their time-to-live. You rarely call it directly: `http.Get` does.
 
+On a server (`gogoserver`, `gogopeer`) there is no DHCP and no UDP port;
+names go to the host's own resolver instead, with `gogo/resolve`:
+
+```go
+func Lookup(name string, timeoutMs int) (int, error)      // the first address
+func LookupAll(name string, timeoutMs int) ([]int, error) // up to 8 IPv4 addresses
+```
+
+It opens the server's `resolve` port in a helper actor, so the caller's
+mailbox is untouched. The host lookup (`getaddrinfo`: `/etc/hosts`, DNS)
+runs on a bounded pool of host threads, never on the domain's own thread:
+while one lookup waits for a slow name server, the domain's other actors,
+timers and connections keep running, and so do the other domains. The
+timeout must be 1..60000 ms; at the deadline the lookup returns
+`errors.Timeout` and its late answer is dropped. Other errors:
+`errors.NotFound` (no such name, no IPv4 address), `errors.Busy` (the
+server's blocking pool or this domain's share of it is full: try again
+later), `errors.BadArg` (an empty name, one over 253 bytes, or a bad
+timeout), `errors.IO`, and `errors.Unsupported` on a board, which has no
+`resolve` port (use `gogo/dns` there).
+
 To set the date from the network, see section 10.8.
 
 ## 10.4 HTTP client

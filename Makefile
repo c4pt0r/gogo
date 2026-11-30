@@ -1114,8 +1114,9 @@ test-hostnet-tsan:
 
 HOSTNET_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_hostnet.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(SERVER_REACTOR_SRCS)
 
-SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
-SERVER_WORKER_FLAGS = -DGOGO_EMBED -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
+SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) $(SERVER_BLOCKING_SRCS) runtime/server/resolve_posix.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
+# Sources: hostnet, embed inbox, resolve, and with peers the dispatcher and bridge.
+SERVER_WORKER_FLAGS = -DGOGO_EMBED -DGOGO_MAX_SOURCES=5u -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
 
 $(BUILD)/gogoserver: platform/unix/server_main.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)

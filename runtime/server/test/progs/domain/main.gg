@@ -2,8 +2,21 @@ package main
 
 import (
 	"gogo/actor"
+	"gogo/errors"
+	"gogo/resolve"
+	"gogo/strconv"
 	"gogo/sys"
 )
+
+// ticks sleeps 5 ms n times and reports how long that took, proving the
+// domain's timers ran while something else (a host lookup) was blocked.
+func ticks(label string, n int) {
+	start := actor.Now()
+	for i := 0; i < n; i++ {
+		actor.Sleep(5)
+	}
+	println(label, "done", int(actor.Now()-start))
+}
 
 func main() {
 	id, _ := sys.Config("domain.id")
@@ -46,6 +59,29 @@ func main() {
 			println("reuse finished")
 		})
 		return
+	}
+	if mode == "ticker" {
+		ticks("ticker", 40)
+	}
+	if mode == "resolve" {
+		name, _ := sys.Config("test.name")
+		text, _ := sys.Config("test.timeout")
+		timeout, _ := strconv.Atoi(text)
+		root := actor.Self()
+		actor.Spawn(func() {
+			ticks("self", 40)
+			actor.Send(root, true)
+		})
+		ips, err := resolve.LookupAll(name, timeout)
+		if err != nil {
+			c, _ := err.(errors.Code)
+			println("resolve error", int(c))
+		} else {
+			println("resolve ok", len(ips), ips[0])
+		}
+		actor.Receive()
+		ip, err := resolve.Lookup("", 10)
+		println("resolve empty", ip, err == errors.BadArg)
 	}
 	if mode == "timer" {
 		actor.Sleep(30)

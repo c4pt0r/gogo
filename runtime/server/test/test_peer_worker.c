@@ -629,6 +629,18 @@ static void compact_image_test(const void *wide, size_t wide_bytes) {
     free(image); finish(nodes);
     puts("peer worker: compact-profile image refused at setup PASS");
 }
+static void resolve_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    ServerSetting mode = {"test.mode", "resolve"}; ServerDomainConfig d; server_domain_defaults(&d);
+    d.id = 1; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+    wait_text(&n->capture, "resolve pass");
+    ServerBlockingStats s; server_runtime_blocking_stats(n->runtime, &s);
+    CHECK(s.taken == 1 && s.refused_argument == 0);
+    finish(nodes);
+    puts("peer worker: host name resolution on the blocking pool PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -642,5 +654,6 @@ int main(void) {
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     budget_ownership_test(image, (size_t)n); budget_pressure_test(image, (size_t)n);
     budget_inbound_test(image, (size_t)n); budget_validation_test();
+    resolve_test(image, (size_t)n);
     free(image); return 0;
 }
