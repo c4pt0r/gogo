@@ -6,6 +6,7 @@ package disttest
 import (
 	"encoding/binary"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -38,9 +39,11 @@ func TestReplayRefusedGapAccepted(t *testing.T) {
 	noCrash(t, srv)
 }
 
-// A peer that stops reading while the server answers: the server drops
-// what it cannot queue, and every frame that does arrive is valid.
-func TestSlowReaderKeepsLink(t *testing.T) {
+// A peer that stops reading while the server answers: when the server
+// cannot queue an answer it ends the link (fail closed, book 20.6) rather
+// than leave a gap. Every frame that did arrive is valid, the connection
+// is closed, and the peer can connect again with a new session.
+func TestSlowReaderEndsLink(t *testing.T) {
 	srv, port := startServer(t)
 	p, err := dial(t, port, "slowreader", token)
 	if err != nil {
@@ -53,19 +56,26 @@ func TestSlowReaderKeepsLink(t *testing.T) {
 		f := binary.LittleEndian.AppendUint32(hdr(fSend, p.server, p.self), echo)
 		p.send(append(f, req...))
 	}
-	time.Sleep(time.Second)
-	good := 0
-	for {
-		r := p.recv(1000) // fails the test on a bad frame
-		if r == nil {
-			break
-		}
-		good++
+	srv.waitLine("down slowreader")
+	for p.recv(1000) != nil { // fails the test on a bad frame
 	}
-	if got := p.call(echo, tStr("after"), 3000); string(got) != string(tStr("after")) {
-		t.Errorf("link unusable after the drops (%d frames read): %x", good, got)
+	p.c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := p.c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Errorf("connection still open after the link ended: %v", err)
+	}
+	q, err := dial(t, port, "slowreader", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := q.call(q.whereis("echo"), tStr("after"), 3000); string(got) != string(tStr("after")) {
+		t.Errorf("new session after the overflow: %x", got)
 	}
 	noCrash(t, srv)
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
 }
 
 // A board's burst beyond its link actor's queue loses messages, not the
