@@ -1,6 +1,7 @@
 /* Owner-thread native-wide Actor dispatcher. No socket, heap pointer or
  * VM pointer crosses into the reactor. A host controller installs routes
- * only after authenticated READY and serializes all calls with VM execution. */
+ * for authenticated remote sessions or trusted in-process worker bindings,
+ * and serializes all calls with VM execution. */
 #ifndef GOGO_PEER_DISPATCH_H
 #define GOGO_PEER_DISPATCH_H
 #include "value.h"
@@ -23,8 +24,9 @@ typedef struct PeerReservation {
 } PeerReservation;
 typedef struct PeerTransport {
     void *ctx;
-    /* Must verify exact authenticated peer/boot/session/connection and
-     * announced domain instance, including when called after admission. */
+    /* Must verify exact authenticated remote session or trusted local worker
+     * binding, including peer/boot/session/connection and both domain instances
+     * when called again after admission. */
     bool (*ready)(void *ctx, const PeerRouteSpec *route);
     /* Reserve space/credit for one entire frame BEFORE value encoding.
      * data holds payload only; capacity >= requested payload capacity.

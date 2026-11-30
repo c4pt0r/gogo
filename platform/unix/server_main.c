@@ -291,6 +291,11 @@ invalid:
                     (unsigned long long)peers.anti_entropy_syncs, (unsigned long long)peers.delta_sent,
                     (unsigned long long)peers.delta_received, (unsigned long long)peers.delta_dropped);
             }
+            ServerLocalStats local;
+            if (server_runtime_local_stats(runtime, &local))
+                fprintf(stderr, "server local_channels=%u local_frames=%llu local_bytes=%llu local_rejected=%llu\n",
+                    local.active_channels, (unsigned long long)local.sent_frames,
+                    (unsigned long long)local.sent_bytes, (unsigned long long)local.rejected_frames);
 #endif
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;

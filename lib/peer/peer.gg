@@ -1,4 +1,4 @@
-// Package peer locates static peer domain entry Actors in gogopeer.
+// Package peer locates local or remote domain entry Actors in gogopeer.
 // It requires a wide identity image. The main Actor is its domain's door;
 // applications can use Call to obtain service PIDs from that Actor.
 package peer
@@ -15,10 +15,10 @@ type result struct {
 	Err error
 }
 
-// Door waits for an authenticated, announced remote domain. timeoutMs must
+// Door waits for a ready local domain or an authenticated remote domain. timeoutMs must
 // be 1..60000. A returned PID identifies that exact peer/domain instance;
 // after restart call Door again. Availability does not imply application
-// readiness. There is no transparent routing between local domains yet.
+// readiness. Domains in the same process use bounded in-memory transport.
 func Door(peerID string, domain, timeoutMs int) (actor.PID, error) {
 	if len(peerID) != 32 || domain < 0 || timeoutMs < 1 || timeoutMs > 60000 {
 		return actor.NoPID, errors.BadArg

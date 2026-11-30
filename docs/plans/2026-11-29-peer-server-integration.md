@@ -69,10 +69,25 @@
 - 没有另外两台 Linux 主机，因此未声称完成三台物理 Linux 的部署验证。
   当前三进程测试是真实 TCP 和独立进程；ESP 是真实设备，但两者证据不混用。
 - StickS3 只有构建/体积验证；实际板卡是 Cardputer ADV。
-- mTLS/证书身份、动态发现、每 channel credit/公平性、进程内跨 VM transport、
-  统一进程预算、运维/监督与发布生命周期仍未完成。
+- 后续里程碑已实现 mTLS/证书身份、基本动态发现与 gossip、同进程跨 VM 内存
+  transport；见主计划 08/09。每 channel credit/公平性、统一进程预算、运维/监督
+  与发布生命周期仍未完成。
 - 现有 codec 会拒绝来自远端、指向当前本地 domain 的普通 Ref 值，并终止相应会话。
   Call/Reply 的授权 Ref 使用独立路径。本轮保留既有安全约束；透明 Ref 往返需要
   明确的引用授权/导出设计，不能直接删除自引用伪造检查。
 - 没有做吞吐、P99、1/2/4/8/16 worker 的网络扩展和 24 小时混合故障验收。
   本轮完成可运行与故障语义闭环，不能称为 OTP 级生产就绪。
+
+
+## 后续：同进程内存 transport
+
+`peer_bridge_posix.c` 为本地 domain pair 分配独立的双向 route/session，直接向目标
+worker 的 inbox 预留、编码和投递宿主 buffer。网络路由保持原有共享 peer 会话；
+本地通道只在两个相关 worker 及旧 buffer 清理完成后重建。`peer.Door` 支持自身
+PeerID，当前域的 door 走 VM 本地操作，其他域走内存队列。
+
+新增 C 基本场景是一个进程、三个 VM：Actor Send/Call/Reply、第三域 PID 传递、
+监控/链接及取消、Kill 和单 domain 受控重启；全程 socket active/RX frames/TX bytes
+为零，其他本地 pair 保持通信。`test-peer-worker` 现在共 4 组通过；Go CLI 增加三
+分片正常收发，HMAC suite 3 个、TLS-enabled suite 6 个顶层测试通过。新路径未新增
+sanitizer/故障/长稳轮次，按当前优先级留待功能完成后补。

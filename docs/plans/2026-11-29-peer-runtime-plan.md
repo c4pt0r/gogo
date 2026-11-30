@@ -166,7 +166,7 @@ flowchart TD
 ### 09 — domain 复用与进程内 transport
 
 - [x] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。每 peer 两个 domain 的三进程 Actor 测试确认每进程仅两条 peer 连接。
-- [ ] 同进程跨 VM 用内存 transport，复用可序列化值规则，不走 loopback TCP。
+- [x] 同进程跨 VM 用内存 transport：直接预留目标 worker inbox、沿用宽值 codec/dispatcher，不经过 I/O owner 或 loopback TCP。三 VM 消息、信号、第三方 PID 传递及受控 domain 重启基本测试通过。
 - [ ] 每 channel 的 credit、预算、公平出队与有序 Actor 信号。
 - [x] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。C 集成测试覆盖单 domain 重启、阻塞 owner、满队列和相邻 peer 持续工作。
 - [x] worker 串行处理解码/邮箱；I/O owner 只处理边界、安全与传输。共享结构不含 VM/Actor/heap 指针；TSan 与 globals 检查通过。
@@ -210,7 +210,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；owner LEAVE/drain、同进程跨 VM、channel credit、服务生命周期及最终验收待完成 |
+| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；同进程跨 VM 内存 transport 基本验证通过；owner LEAVE/drain、channel credit、服务生命周期及最终验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -881,3 +881,30 @@ PID/整数 Call 成功。没有配置 seed 的 B 完成已发现 peer 的快照�
 
 下一步继续同进程跨 VM 内存 transport；owner LEAVE 与有界 drain 保留为生命周期任务。
 按当前要求，扩展异常、重连风暴、sanitizer/fuzz 和长稳验收仍在功能完成后补。
+
+
+### 09 同进程跨 VM 内存 transport 里程碑（2026-11-29）
+
+同一个 `gogopeer` 进程内可使用 `peer.Door(自身 PeerID, domain, timeout)`，
+通过原 Actor API 调用另一个固定分片。源 worker 先预留目标 worker 的有界 inbox，
+随后直接编码进宿主 buffer；目标 owner 解码/投递。数据不经过 I/O owner、TLS、
+loopback TCP 或额外宿主复制，VM/Actor/heap 指针不跨线程。
+
+每两个 domain 一条独立双向通道，session 绑定进程身份、双方 domain 实例和不回绕
+代次。共享 route 槽位与网络 mux 分区；旧双方 pending/watch、预留和队列 buffer
+清完后才允许重建。离线准入立即关闭，一个 domain 重启不更换其他本地 pair 的通道。
+控制面沿用 I/O owner，有界目标队列同时承载普通消息与 Actor 信号。
+
+本轮基本验证（`GOTOOLCHAIN=go1.27.1`）：
+
+- `make test-peer-worker`：4 组通过。新增三 VM 单进程场景：本域 door、跨 VM
+  Send/Call/Reply、第三域 PID 传递、Monitor/Link/Kill/Demonitor/Unlink；受控重启
+  domain 2 清理旧 Call/Down/Exit，旧 PID/door 失效，domain 1↔3 保持通信。
+- 整个新增 C 场景中 `io.active / io.rx_frames / io.tx_bytes` 均为 0，明确未走 loopback。
+- `make test-peer-server test-peer-server-tls`：HMAC 3 个、TLS-enabled 6 个 Go 顶层测试
+  通过，包含新增真实 CLI 的三分片内存收发及已有远端/发现场景。
+- CLI 新增独立 `local_channels / local_frames / local_bytes / local_rejected` 计数。
+
+每 pair 两个预分配路由槽，N≤32，共 N*(N-1)；接收预算仍是每 worker 256 条/2 MiB，
+预留和脱队处理中 buffer 持续计费。每 channel credit、公平性和统一进程预算尚待完成。
+本次按要求不扩展 sanitizer、故障注入或长稳测试；原有回归仍执行以确认兼容。

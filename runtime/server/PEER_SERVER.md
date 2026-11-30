@@ -261,6 +261,48 @@ keys `peer.id`, `peer.boot`, `domain.id` and `domain.boot` cannot be
 shadowed by user settings. Wide images require Ref64 and domain mux support
 from their peers; compact node images remain on the v1 server.
 
+## Communication between local domains
+
+Use this process's PeerID to address a different fixed VM domain with the
+same API. No static self-peer configuration or loopback connection is needed:
+
+```go
+import "gogo/sys"
+
+id, _ := sys.Config("peer.id")
+entry, err := peer.Door(id, 2, 5000)
+// actor.Call(entry, ...) reaches domain 2 in this process.
+```
+
+The sender reserves space in the destination worker's bounded host inbox,
+then encodes directly into that buffer. The receiving worker alone decodes
+and delivers it. Local data does not pass through the I/O thread, sockets,
+TLS or an extra host copy. Actor/heap pointers never cross workers, and the
+same serializable value, PID/export and Ref rules apply as across peers.
+Messages and Actor controls share the ordered destination queue.
+
+Each pair of local domains has an independent bidirectional channel. Its
+session binds PeerID/PeerBoot, both DomainIDs/DomainBoots and a non-reused
+generation. A domain exit closes admission immediately; replacement waits
+for the pair's owners to clear Calls/watches and all reserved, queued and
+detached buffers. Only pairs involving that domain are retired. Other local
+pairs and network peers remain independent. After restart, resolve a fresh
+door; old Actor addresses identify the old domain instance.
+
+The host preallocates two route slots per pair (`N*(N-1)` total), separately
+from network routes. At most 32 VM domains are supported. Local traffic
+shares the destination's existing 256-item/2-MiB RX budget. A refused local
+send fences that pair; per-channel credits and fair admission remain pending.
+The current-domain door is also available and uses normal same-VM operations.
+
+`--stats-ms` reports `local_channels`, `local_frames`, `local_bytes` and
+`local_rejected` separately from socket counters. Frames/bytes count accepted
+cross-VM payloads, not delivery acknowledgments. The basic one-process,
+three-domain tests complete Send/Call/Reply, third-domain PID transfer,
+Monitor/Link/Kill/Demonitor/Unlink and a controlled domain restart while
+the I/O connection/frame/byte counters stay zero. Expanded exception and
+stability testing remains a later step.
+
 ## Ownership, overload and shutdown
 
 Workers only encode/decode on their VM owner. I/O sees immutable host
@@ -301,8 +343,7 @@ unrelated-peer progress, one connection per peer and clean shutdown.
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
-There is still no per-domain credit/fairness,
-local in-memory cross-domain routing, durable delivery or production
+There is still no per-domain credit/fairness, durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref
 cannot be echoed back into its origin domain as message data. Call/Reply authorization uses a separate path.

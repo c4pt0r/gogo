@@ -63,6 +63,11 @@ void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
 #if GOGO_WIDE_IDENTITY
 struct ServerPeerNetworkStats;
 bool server_runtime_peer_stats(ServerRuntime *runtime, struct ServerPeerNetworkStats *stats);
+typedef struct ServerLocalStats {
+    uint32_t active_channels; /* bidirectional VM pairs, excludes same-VM sends */
+    uint64_t sent_frames, sent_bytes, rejected_frames;
+} ServerLocalStats;
+bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats);
 #endif
 bool server_domain_terminal(ServerDomainState state);
 const char *server_domain_state_name(ServerDomainState state);

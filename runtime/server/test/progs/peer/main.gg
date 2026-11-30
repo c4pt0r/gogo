@@ -15,11 +15,14 @@ func require(ok bool, why string) {
 }
 func worker() {
 	for {
-		if req, ok := actor.Receive().(actor.Request); ok {
+		switch req := actor.Receive().(type) {
+		case actor.Request:
 			if text, ok := req.Body.(string); ok && text == "hold" {
 				continue
 			}
 			actor.Reply(req, req.Body)
+		case actor.PID:
+			actor.Send(req, 42)
 		}
 	}
 }
@@ -112,6 +115,80 @@ func flood(id string) {
 	require(err == errors.NoConnection, "overflow did not fence")
 	println("overflow pass")
 }
+func localWatches(p actor.PID, ref actor.Ref, code int) {
+	down, exit := false, false
+	for i := 0; i < 2; i++ {
+		msg, ok := actor.ReceiveTimeout(5000)
+		require(ok, "local watch timeout")
+		switch m := msg.(type) {
+		case actor.DownMsg:
+			require(!down && m.From == p && m.Ref == ref && m.Reason.Code == code, "local Down")
+			down = true
+		case actor.ExitMsg:
+			require(!exit && m.From == p && m.Reason.Code == code, "local Exit")
+			exit = true
+		default:
+			panic("local unexpected notification")
+		}
+	}
+	require(down && exit, "local notifications missing")
+}
+func local(restart bool) {
+	id, _ := sys.Config("peer.id")
+	roundtrip(getWorker(door(id, 1))) // current-domain door remains a local VM operation
+	p := getWorker(door(id, 2))
+	q := getWorker(door(id, 3))
+	roundtrip(p)
+	roundtrip(q)
+	v, err := actor.Call(p, q, 5000) // a third domain's transferable PID
+	require(err == nil && v.(actor.PID) == q, "local third-domain PID")
+	actor.Send(v.(actor.PID), actor.Self())
+	msg, ok := actor.ReceiveTimeout(5000)
+	require(ok && msg.(int) == 42, "local Send")
+	actor.TrapExit(true)
+	ref := actor.Monitor(p)
+	actor.Link(p)
+	roundtrip(p)
+	actor.Kill(p, actor.Shutdown)
+	localWatches(p, ref, actor.Shutdown)
+	p = getWorker(door(id, 2))
+	ref = actor.Monitor(p)
+	actor.Link(p)
+	actor.Demonitor(ref)
+	actor.Unlink(p)
+	roundtrip(p)
+	actor.Kill(p, actor.Shutdown)
+	_, ok = actor.ReceiveTimeout(20)
+	require(!ok, "local cancelled watch")
+	println("local basic pass")
+	if !restart {
+		return
+	}
+	old := door(id, 2)
+	p = getWorker(old)
+	ref = actor.Monitor(p)
+	actor.Link(p)
+	roundtrip(p)
+	println("local waiting")
+	_, err = actor.Call(p, "hold", 30000)
+	require(err == errors.NoConnection, "local pending Call not fenced")
+	localWatches(p, ref, actor.NoConnection)
+	roundtrip(q) // the pair to domain 3 survives domain 2's lifecycle
+	var fresh actor.PID
+	for {
+		fresh = door(id, 2)
+		if fresh != old {
+			break
+		}
+		actor.Sleep(10)
+	}
+	_, err = actor.Call(p, "old", 1000)
+	require(err == errors.NoConnection, "local old Actor accepted")
+	_, err = actor.Call(old, "old", 1000)
+	require(err == errors.NoConnection, "local old door accepted")
+	roundtrip(getWorker(fresh))
+	println("local restart pass")
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
@@ -123,6 +200,9 @@ func main() {
 	}
 	if mode == "flood" {
 		actor.Spawn(func() { flood(target) })
+	}
+	if mode == "local" || mode == "local-basic" {
+		actor.Spawn(func() { local(mode == "local") })
 	}
 	if mode == "blocked" {
 		println("block worker")

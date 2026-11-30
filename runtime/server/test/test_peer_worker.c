@@ -152,9 +152,36 @@ static void failed_start_test(const void *image, size_t bytes) {
     CHECK(stats(&nodes[0], 0).state == SERVER_DOMAIN_FAILED);
     finish(nodes); puts("peer worker: partial VM startup OOM and failed-domain restart cleanup PASS");
 }
+static void local_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    ServerDomainConfig domains[3]; ServerSetting mode = {"test.mode", "local"};
+    for (unsigned i = 0; i < 3; ++i) {
+        server_domain_defaults(&domains[i]); domains[i].id = i+1;
+        domains[i].image = image; domains[i].image_bytes = bytes;
+    }
+    domains[0].settings = &mode; domains[0].setting_count = 1;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config;
+    c.write = capture; c.ctx = &n->capture;
+    CHECK(server_runtime_new(&c, domains, 3, &n->runtime) == SERVER_OK);
+    CHECK(server_runtime_start(n->runtime) == SERVER_OK);
+    wait_text(&n->capture, "local basic pass"); wait_text(&n->capture, "local waiting");
+    ServerLocalStats local; CHECK(server_runtime_local_stats(n->runtime, &local));
+    CHECK(local.active_channels == 3 && local.sent_frames > 20 && local.sent_bytes && !local.rejected_frames);
+    ServerReactorStats io; server_runtime_io_stats(n->runtime, &io);
+    CHECK(!io.active && !io.rx_frames && !io.tx_bytes); /* no loopback transport */
+    CHECK(server_domain_stop(n->runtime, 1, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(n, 1).state)) { CHECK(now() < until); nap(); }
+    probe(n, 2);
+    CHECK(server_runtime_restart(n->runtime, 1) == SERVER_OK);
+    wait_text(&n->capture, "local restart pass");
+    for (unsigned i = 0; i < 3; ++i) { probe(n, i); CHECK(stats(n, i).state != SERVER_DOMAIN_FAILED); }
+    server_runtime_io_stats(n->runtime, &io); CHECK(!io.active && !io.rx_frames && !io.tx_bytes);
+    finish(nodes); puts("peer worker: direct in-memory domains, Actor messages/signals and domain restart PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
-    failed_start_test(image, (size_t)n); restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
+    local_test(image, (size_t)n); failed_start_test(image, (size_t)n); restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
 }

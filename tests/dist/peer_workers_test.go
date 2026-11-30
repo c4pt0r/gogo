@@ -27,6 +27,57 @@ func TestPeerWorkersTLSProcesses(t *testing.T) {
 	runPeerWorkersProcesses(t, server, image, true)
 }
 
+func TestPeerWorkersLocal(t *testing.T) {
+	server, image := os.Getenv("GOGO_PEER_SERVER"), os.Getenv("GOGO_PEER_WORKER_IMAGE")
+	if server == "" || image == "" {
+		t.Skip("make test-peer-server")
+	}
+	root := t.TempDir()
+	state, key := filepath.Join(root, "state"), filepath.Join(root, "key")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	port := freePort(t)
+	config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\nsecurity=experimental-hmac\npsk-file=%s\n", strings.Repeat("b1", 16), state, port, port, key)
+	path := filepath.Join(root, "peer.conf")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n := launch(t, "local VM domains", exec.Command(server, "--peer-config", path,
+		"--domain", "1:"+image, "--domain", "2:"+image, "--domain", "3:"+image,
+		"--set", "1:test.mode=local-basic", "--stats-ms", "25"))
+	n.waitLine("[domain 1/1] local basic pass")
+	waitPeerConnections(t, n, 0)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		matched := false
+		for _, line := range strings.Split(n.diagnostics(), "\n") {
+			var channels int
+			var frames, bytes, rejected uint64
+			if count, _ := fmt.Sscanf(line, "server local_channels=%d local_frames=%d local_bytes=%d local_rejected=%d", &channels, &frames, &bytes, &rejected); count == 4 && channels == 3 && frames > 20 && bytes > 0 && rejected == 0 {
+				matched = true
+			}
+		}
+		if matched {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing in-memory transport counters\n%s", n.diagnostics())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	n.wait()
+	if n.err != nil || strings.Contains(n.errs, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
+		t.Fatalf("local transport shutdown: %v\n%s", n.err, n.errs)
+	}
+}
+
 // Applications can finish A-B recovery before B-C completes its independent
 // reconnect. Observe the actual current I/O connection count before injecting
 // the next failure or shutting down, instead of assuming a 25 ms stats sample

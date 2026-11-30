@@ -270,7 +270,9 @@ IDs per remote session, and 65,536 total active/retiring route instances
 (default 4,096). IDs stay in the catalog after DOWN, preventing unbounded
 domain-ID churn. A reconnect resets the remote catalog after cleanup. Route
 lookup currently scans bounded arrays; this is not a throughput claim.
-Per-channel credits, fairness and in-memory delivery remain separate work.
+Per-channel credits and fairness remain separate work. The bridge now
+provides direct in-memory worker-to-worker delivery for local domains; see
+[local communication](PEER_SERVER.md#communication-between-local-domains).
 The VM worker/CLI adapter is described in PEER_SERVER.md. These tests exchange authenticated host frames,
 not language Actor values.
 
