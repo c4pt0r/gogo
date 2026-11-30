@@ -865,7 +865,7 @@ func hostEnv(h *Host) map[string]any {
 
 func main() {
 	matrixName := flag.String("matrix", "smoke", "smoke or full")
-	only := flag.String("only", "", "comma-separated case-name prefixes to run")
+	only := flag.String("only", "", "comma-separated case-name prefixes to run (NAME$: exact)")
 	out := flag.String("out", "build/peerbench.jsonl", "JSONL output (appended)")
 	ms := flag.Int("ms", 3000, "measurement window per case (ms)")
 	warm := flag.Int("warm", 1000, "warmup per case (ms)")
@@ -876,7 +876,15 @@ func main() {
 	remoteIP := flag.String("remote-ip", "", "address of the remote host")
 	statsMS := flag.Int("stats-ms", 500, "gogopeer --stats-ms")
 	build := flag.String("build", "build", "build directory (make BUILD=...) on every host")
+	summary := flag.Bool("summary", false, "print a markdown table of the JSONL files given as arguments and exit")
 	flag.Parse()
+	if *summary {
+		if err := summarize(flag.Args(), os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	wd, _ := os.Getwd()
 	local := &Host{Name: "local", IP: *localIP, Dir: wd, Build: *build}
 	var remote *Host
@@ -926,7 +934,7 @@ func main() {
 		if prefixes != nil {
 			match := false
 			for _, p := range prefixes {
-				if strings.HasPrefix(c.Name, p) {
+				if strings.HasPrefix(c.Name, p) || (strings.HasSuffix(p, "$") && c.Name == strings.TrimSuffix(p, "$")) {
 					match = true
 				}
 			}

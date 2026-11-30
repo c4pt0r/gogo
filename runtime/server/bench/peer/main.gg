@@ -236,7 +236,7 @@ func coordinator(role string) {
 	for i := 0; i < 1000; i++ {
 		nowUs()
 	}
-	clockNs := int(nowUs()-c0) // us per 1000 reads == ns per read
+	clockNs := int(nowUs() - c0) // us per 1000 reads == ns per read
 
 	var workers []actor.PID
 	if role == "cpu" {
