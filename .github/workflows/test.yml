@@ -93,6 +93,8 @@ jobs:
         run: make test
       - name: Reactor distribution regression (native epoll or kqueue)
         run: make test-dist-reactor
+      - name: Distribution regression on a one-worker gogoserver
+        run: make test-dist-server1
       - name: Server transport memory checks
         run: make test-server-san test-hostnet-san
       - name: Server transport thread checks
