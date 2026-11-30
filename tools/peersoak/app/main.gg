@@ -1,0 +1,355 @@
+// Command app is the domain program of the peer soak harness
+// (tools/peersoak). Every domain of every gogopeer process runs it. It
+// serves requests (Call/Reply, Send streams to a sink, remote workers,
+// a factory) and runs load Actors against all ready domains of the
+// cluster. It reports invariant violations immediately as
+//
+//	soak VIOLATION kind=<kind> ...
+//
+// and periodic counters as "soak stat role=<role> ..." lines; the driver
+// parses both. All timing comes from configuration keys soak.* set by the
+// driver with --set.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// Wire types. Every domain runs the same image, so these structs cross
+// domains and peers.
+type helloReply struct {
+	Peer, PeerBoot, Boot string
+	Domain               int
+}
+
+// callReq carries the exact target instance the caller resolved: a request
+// that reaches another boot is an implicit replay or a misrouted PID.
+type callReq struct {
+	Stream               string
+	N                    int
+	Peer, PeerBoot, Boot string
+}
+type callRep struct {
+	Stream string
+	N      int
+}
+type seqMsg struct {
+	Stream string
+	N      int
+	Fin    bool
+	Ack    actor.PID
+}
+type seqAck struct {
+	Stream string
+	N      int
+}
+type childArg struct {
+	Key, Create string
+	Owner       actor.PID
+}
+type born struct {
+	Create string
+	PID    actor.PID
+}
+type stopLoad struct{}
+type drainTick struct{}
+type streamSeen struct {
+	N    int
+	Seen int64
+}
+
+type settings struct {
+	period, quiet         int64
+	callGap, sendGap      int
+	watchGap, createGap   int
+	resolveGap, slowSleep int
+	callers, senders      int
+	slow                  bool
+	statMs                int64
+}
+
+func intSetting(key string, def int) int {
+	v, ok := sys.Config(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func loadSettings() *settings {
+	s := &settings{}
+	s.period = int64(intSetting("soak.quiet_period_ms", 300000))
+	s.quiet = int64(intSetting("soak.quiet_ms", 20000))
+	s.callGap = intSetting("soak.call_gap_ms", 5)
+	s.sendGap = intSetting("soak.send_gap_ms", 2)
+	s.watchGap = intSetting("soak.watch_gap_ms", 50)
+	s.createGap = intSetting("soak.create_gap_ms", 100)
+	s.resolveGap = intSetting("soak.resolve_gap_ms", 100)
+	s.slowSleep = intSetting("soak.slow_sleep_ms", 3)
+	s.callers = intSetting("soak.callers", 2)
+	s.senders = intSetting("soak.senders", 2)
+	s.slow = intSetting("soak.slow", 0) != 0
+	s.statMs = int64(intSetting("soak.stat_ms", 10000))
+	return s
+}
+
+// quietLeft returns the milliseconds left in the current quiet window
+// (wall clock, shared by all processes of the host), or 0 outside it.
+// Operations already in flight finish during the window.
+func quietLeft(s *settings) int {
+	if s.period <= 0 || s.quiet <= 0 {
+		return 0
+	}
+	at := sys.Time() % s.period
+	if at < s.period-s.quiet {
+		return 0
+	}
+	return int(s.period - at)
+}
+
+func violation(kind, detail string) {
+	println("soak VIOLATION kind=" + kind + " " + detail)
+}
+
+type identity struct {
+	Peer, PeerBoot, Boot string
+	Domain               int
+}
+
+func self() identity {
+	id, _ := sys.Config("peer.id")
+	pboot, _ := sys.Config("peer.boot")
+	boot, _ := sys.Config("domain.boot")
+	d, _ := sys.Config("domain.id")
+	n, _ := strconv.Atoi(d)
+	return identity{Peer: id, PeerBoot: pboot, Boot: boot, Domain: n}
+}
+
+// worker is a remote target for monitors, links and Kill. It traps exits
+// so that the end of a linked watcher (including NoConnection when the
+// watcher's process dies) ends it normally rather than as a crash, and it
+// exits by itself when idle so lost watchers cannot leak it.
+func worker() {
+	actor.TrapExit(true)
+	for {
+		m, ok := actor.ReceiveTimeout(30000)
+		if !ok {
+			return
+		}
+		switch r := m.(type) {
+		case actor.Request:
+			actor.Reply(r, r.Body)
+		case actor.ExitMsg:
+			return
+		case string:
+			if r == "exit" {
+				return
+			}
+		}
+	}
+}
+
+// sink checks Send streams: per stream, N must grow by one. A smaller or
+// equal N is a duplicate or reordering (implicit replay); a larger one is
+// a gap, possible only when a session was fenced in between. It acks every
+// eighth message and the final one. In the slow domain it sleeps per
+// message, so its mailbox, the RX inbox and the senders' credit fill up.
+func sink(s *settings) {
+	streams := map[string]streamSeen{}
+	gaps, dups, total := 0, 0, 0
+	lastStat := actor.Now()
+	for {
+		m, ok := actor.ReceiveTimeout(1000)
+		now := actor.Now()
+		if now-lastStat >= s.statMs {
+			lastStat = now
+			// Forget streams idle for two minutes; senders abandon a stream
+			// after an ack timeout of a few seconds.
+			if len(streams) > 256 {
+				for k, v := range streams {
+					if now-v.Seen > 120000 {
+						delete(streams, k)
+					}
+				}
+			}
+			println("soak stat role=sink ops=" + strconv.Itoa(total) + " ok=" + strconv.Itoa(total) +
+				" gaps=" + strconv.Itoa(gaps) + " dups=" + strconv.Itoa(dups) + " streams=" + strconv.Itoa(len(streams)))
+		}
+		if !ok {
+			continue
+		}
+		msg, isSeq := m.(seqMsg)
+		if !isSeq {
+			continue
+		}
+		total++
+		if s.slow && s.slowSleep > 0 {
+			actor.Sleep(s.slowSleep)
+		}
+		prev, seen := streams[msg.Stream]
+		last := 0
+		if seen {
+			last = prev.N
+		}
+		if msg.N <= last {
+			dups++
+			violation("send-replay", "stream="+msg.Stream+" n="+strconv.Itoa(msg.N)+" last="+strconv.Itoa(last))
+			continue
+		}
+		if msg.N != last+1 {
+			gaps++
+			println("soak gap stream=" + msg.Stream + " n=" + strconv.Itoa(msg.N) + " last=" + strconv.Itoa(last))
+		}
+		streams[msg.Stream] = streamSeen{N: msg.N, Seen: now}
+		if msg.Fin || msg.N%8 == 0 {
+			actor.Send(msg.Ack, seqAck{Stream: msg.Stream, N: msg.N})
+		}
+	}
+}
+
+func soakChild(arg any) {
+	a := arg.(childArg)
+	actor.Send(a.Owner, born{Create: a.Create, PID: actor.Self()})
+	for {
+		m, ok := actor.ReceiveTimeout(30000)
+		if !ok {
+			return
+		}
+		if r, isReq := m.(actor.Request); isReq {
+			actor.Reply(r, a.Key)
+		}
+	}
+}
+
+func startFactory() actor.PID {
+	// Start in a temporary Actor: the factory outlives its caller.
+	p := actor.Spawn(func() {
+		r := actor.Receive().(actor.Request)
+		f, err := peer.StartFactory("soakf", []peer.FactoryEntry{{Name: "soak/child-v1", Run: soakChild}},
+			peer.FactoryOptions{Capacity: 64})
+		if err != nil {
+			violation("setup", "factory "+err.Error())
+		}
+		actor.Reply(r, f)
+	})
+	v, err := actor.Call(p, nil, 6000)
+	if err != nil {
+		violation("setup", "factory starter "+err.Error())
+		return actor.NoPID
+	}
+	return v.(actor.PID)
+}
+
+func main() {
+	s := loadSettings()
+	me := self()
+	sinkPID := actor.Spawn(func() { sink(s) })
+	if err := peer.Register("sink", sinkPID); err != nil {
+		violation("setup", "register sink "+err.Error())
+	}
+	startFactory()
+	watch, err := peer.WatchDrain(0)
+	if err != nil {
+		violation("setup", "watch drain "+err.Error())
+	}
+	stream := me.Peer[0:8] + "." + me.PeerBoot[0:8] + "." + strconv.Itoa(me.Domain) + "." + me.Boot
+	var loads []actor.PID
+	for i := 0; i < s.callers; i++ {
+		role := "call" + strconv.Itoa(i)
+		name := stream + "." + role
+		loads = append(loads, actor.Spawn(func() { caller(s, role, name) }))
+	}
+	for i := 0; i < s.senders; i++ {
+		role := "send" + strconv.Itoa(i)
+		name := stream + "." + role
+		loads = append(loads, actor.Spawn(func() { sender(s, role, name) }))
+	}
+	loads = append(loads, actor.Spawn(func() { watcher(s) }))
+	loads = append(loads, actor.Spawn(func() { creator(s, stream+".f") }))
+	loads = append(loads, actor.Spawn(func() { resolver(s) }))
+	if err := peer.SetReady(true); err != nil {
+		violation("setup", "ready "+err.Error())
+	}
+	println("soak ready peer=" + me.Peer + " boot=" + me.Boot)
+	streams := map[string]streamSeen{}
+	draining := false
+	served, refused, replays := 0, 0, 0
+	lastStat := actor.Now()
+	for {
+		m, ok := actor.ReceiveTimeout(1000)
+		now := actor.Now()
+		if now-lastStat >= s.statMs {
+			lastStat = now
+			if len(streams) > 512 {
+				for k, v := range streams {
+					if now-v.Seen > 120000 {
+						delete(streams, k)
+					}
+				}
+			}
+			println("soak stat role=serve ops=" + strconv.Itoa(served+refused) + " ok=" + strconv.Itoa(served) +
+				" refused=" + strconv.Itoa(refused) + " replays=" + strconv.Itoa(replays) + " streams=" + strconv.Itoa(len(streams)))
+		}
+		if !ok {
+			continue
+		}
+		switch r := m.(type) {
+		case peer.Drain:
+			if !draining {
+				draining = true
+				for _, p := range loads {
+					actor.Send(p, stopLoad{})
+				}
+				// Requests are answered synchronously, so nothing is in
+				// flight here; give the load Actors time to print totals.
+				actor.SendAfter(actor.Self(), drainTick{}, 300)
+				println("soak draining")
+			}
+		case drainTick:
+			if err := peer.DrainDone(watch); err != nil {
+				violation("drain", "ack "+err.Error())
+			}
+		case actor.Request:
+			switch b := r.Body.(type) {
+			case string:
+				if draining && b != "hello" {
+					actor.Reply(r, int(errors.Closed))
+				} else if b == "hello" {
+					actor.Reply(r, helloReply{Peer: me.Peer, PeerBoot: me.PeerBoot, Boot: me.Boot, Domain: me.Domain})
+				} else if b == "worker" {
+					actor.Reply(r, actor.Spawn(worker))
+				} else if b == "sink" {
+					actor.Reply(r, sinkPID)
+				} else {
+					actor.Reply(r, int(errors.BadArg))
+				}
+			case callReq:
+				if b.Peer != me.Peer || b.PeerBoot != me.PeerBoot || b.Boot != me.Boot {
+					violation("cross-boot", "stream="+b.Stream+" n="+strconv.Itoa(b.N)+" want="+b.PeerBoot+"/"+b.Boot+
+						" got="+me.PeerBoot+"/"+me.Boot)
+				}
+				prev, seen := streams[b.Stream]
+				if seen && b.N <= prev.N {
+					replays++
+					violation("call-replay", "stream="+b.Stream+" n="+strconv.Itoa(b.N)+" last="+strconv.Itoa(prev.N))
+				}
+				streams[b.Stream] = streamSeen{N: b.N, Seen: now}
+				if draining {
+					refused++
+					actor.Reply(r, int(errors.Closed))
+				} else {
+					served++
+					actor.Reply(r, callRep{Stream: b.Stream, N: b.N})
+				}
+			}
+		}
+	}
+}

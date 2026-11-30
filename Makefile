@@ -1294,6 +1294,22 @@ test-peer-server: peer-server peer-worker-images
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
 test-peer-server-tls: peer-server-tls peer-worker-images test-peer-discovery
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+# Long-running mixed-load stability harness (tools/peersoak; not part of
+# `make test`). `peer-soak` builds the driver, image and server into
+# $(BUILD); `test-peer-soak` runs a short foreground soak (SOAK_ARGS adds
+# driver flags). tools/peersoak/run.sh starts detached long runs.
+.PHONY: peer-soak peer-soak-san test-peer-soak test-peer-soak-san
+peer-soak: peer-server-tls gogo-cmd
+	$(BUILD)/gogo build -actor-identity wide tools/peersoak/app -o $(BUILD)/peersoak.ggb
+	go build -o $(BUILD)/peersoak ./tools/peersoak
+peer-soak-san:
+	$(MAKE) BUILD=build/peer-soak-san EXTRA_CFLAGS="$(SAN_FLAGS)" peer-soak
+test-peer-soak: peer-soak
+	$(BUILD)/peersoak -bin $(BUILD)/gogopeer-tls -image $(BUILD)/peersoak.ggb -duration 3m \
+		-quiet-period 60s -quiet 20s -fault-every 10s -warmup 1m $(SOAK_ARGS)
+test-peer-soak-san:
+	$(MAKE) BUILD=build/peer-soak-san EXTRA_CFLAGS="$(SAN_FLAGS)" SOAK_ARGS="-san $(SOAK_ARGS)" test-peer-soak
+
 .PHONY: test-peer-server-discovery
 test-peer-server-discovery: peer-server-tls peer-worker-images test-peer-discovery
 	GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=45s -run '^TestPeerWorkersDiscovery$$' ./tests/dist/

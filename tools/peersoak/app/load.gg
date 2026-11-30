@@ -1,0 +1,730 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/resolve"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// Load Actors. Each runs one operation at a time, records exactly one
+// outcome for it and checks the invariants it can see. Outcomes are
+// counted per role and printed every soak.stat_ms; the driver treats
+// "ops" as progress. A stopLoad message (sent by main when the domain
+// drains) ends the Actor after its current operation.
+
+const (
+	callTimeout  = 3000
+	lateSlack    = 2500  // a terminal outcome later than timeout+slack is a violation
+	watchTimeout = 25000 // Down/Exit must arrive within this (heartbeat timeout is 5 s)
+	window       = 24    // unacked Send stream messages; below the 64-item channel limit
+	streamLength = 120
+)
+
+type stats struct {
+	role   string
+	c      map[string]int
+	maxMs  int64
+	last   int64
+	statMs int64
+}
+
+func newStats(role string, s *settings) *stats {
+	return &stats{role: role, c: map[string]int{}, last: actor.Now(), statMs: s.statMs}
+}
+func (st *stats) add(key string) { st.c[key] = st.c[key] + 1 }
+func (st *stats) took(start int64, timeout int, what string) {
+	ms := actor.Now() - start
+	if ms > st.maxMs {
+		st.maxMs = ms
+	}
+	if ms > int64(timeout+lateSlack) {
+		violation("late-terminal", "role="+st.role+" op="+what+" ms="+strconv.Itoa(int(ms))+" timeout="+strconv.Itoa(timeout))
+	}
+}
+func (st *stats) outcome(err error) {
+	st.add("ops")
+	if err == nil {
+		st.add("ok")
+	} else if err == errors.Timeout {
+		st.add("timeout")
+	} else if err == errors.NoConnection {
+		st.add("noconn")
+	} else if err == errors.Closed {
+		st.add("closed")
+	} else if err == errors.Busy {
+		st.add("busy")
+	} else if err == errors.NotFound {
+		st.add("notfound")
+	} else {
+		st.add("other")
+	}
+}
+func (st *stats) print() {
+	line := "soak stat role=" + st.role
+	for k, v := range st.c {
+		line = line + " " + k + "=" + strconv.Itoa(v)
+	}
+	println(line + " maxms=" + strconv.Itoa(int(st.maxMs)))
+}
+func (st *stats) tick() {
+	if actor.Now()-st.last >= st.statMs {
+		st.last = actor.Now()
+		st.print()
+	}
+}
+
+// idle waits ms milliseconds, handing every message to handle.
+func idle(ms int, handle func(any)) {
+	until := actor.Now() + int64(ms)
+	for {
+		left := until - actor.Now()
+		if left < 0 {
+			left = 0
+		}
+		m, ok := actor.ReceiveTimeout(int(left))
+		if !ok {
+			return
+		}
+		handle(m)
+	}
+}
+
+// pauseQuiet sleeps through a quiet window; it returns true if it paused.
+func pauseQuiet(s *settings, handle func(any)) bool {
+	left := quietLeft(s)
+	if left == 0 {
+		return false
+	}
+	if left > 1000 {
+		left = 1000
+	}
+	idle(left, handle)
+	return true
+}
+
+func random(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return sys.Random() % n
+}
+
+// cached is a resolved door with the exact instance it answered for.
+type cached struct {
+	Door actor.PID
+	Info helloReply
+}
+
+// directory keeps a recent page of ready domains and their doors.
+type directory struct {
+	list  []peer.DomainStatus
+	at    int64
+	cache map[string]cached
+}
+
+func newDirectory() *directory { return &directory{cache: map[string]cached{}} }
+
+func (d *directory) refresh() {
+	if len(d.list) > 0 && actor.Now()-d.at < 2000 {
+		return
+	}
+	var list []peer.DomainStatus
+	cursor := 0
+	for cursor >= 0 {
+		page, next, err := peer.Domains(cursor, 64)
+		if err != nil {
+			break
+		}
+		for _, e := range page {
+			if e.Ready && e.Known {
+				list = append(list, e)
+			}
+		}
+		cursor = next
+	}
+	d.list = list
+	d.at = actor.Now()
+	if len(d.cache) > 128 {
+		d.cache = map[string]cached{}
+	}
+}
+
+// pick returns a random ready domain; domain > 0 prefers that domain ID.
+func (d *directory) pick(domain uint32) (peer.DomainStatus, bool) {
+	d.refresh()
+	if len(d.list) == 0 {
+		return peer.DomainStatus{}, false
+	}
+	if domain > 0 {
+		var some []peer.DomainStatus
+		for _, e := range d.list {
+			if e.Domain == domain {
+				some = append(some, e)
+			}
+		}
+		if len(some) > 0 {
+			return some[random(len(some))], true
+		}
+	}
+	return d.list[random(len(d.list))], true
+}
+
+func key(t peer.DomainStatus) string {
+	return t.PeerID + "/" + t.PeerBoot + "/" + strconv.Itoa(int(t.Domain)) + "/" + strconv.FormatUint(t.DomainBoot, 10)
+}
+
+func (d *directory) resolve(t peer.DomainStatus) (cached, error) {
+	k := key(t)
+	if c, ok := d.cache[k]; ok {
+		return c, nil
+	}
+	door, err := peer.Door(t.PeerID, int(t.Domain), 2000)
+	if err != nil {
+		d.at = 0
+		return cached{}, err
+	}
+	v, err := actor.Call(door, "hello", callTimeout)
+	if err != nil {
+		d.at = 0
+		return cached{}, err
+	}
+	info, ok := v.(helloReply)
+	if !ok {
+		d.at = 0
+		return cached{}, errors.Closed
+	}
+	c := cached{Door: door, Info: info}
+	d.cache[k] = c
+	return c, nil
+}
+
+func (d *directory) forget(t peer.DomainStatus) {
+	delete(d.cache, key(t))
+	d.at = 0
+}
+
+// caller issues sequenced Calls. The reply must echo the exact request;
+// stray replies after a timeout must never reach the mailbox.
+func caller(s *settings, role, stream string) {
+	st := newStats(role, s)
+	d := newDirectory()
+	stop := false
+	handle := func(m any) {
+		switch r := m.(type) {
+		case stopLoad:
+			stop = true
+		case callRep:
+			violation("stray-reply", "stream="+r.Stream+" n="+strconv.Itoa(r.N))
+		}
+	}
+	n := 0
+	for !stop {
+		st.tick()
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		t, ok := d.pick(0)
+		if !ok {
+			idle(200, handle)
+			continue
+		}
+		start := actor.Now()
+		c, err := d.resolve(t)
+		st.took(start, 2000+callTimeout, "resolve-door")
+		if err != nil {
+			st.add("door_" + errName(err))
+			idle(50, handle)
+			continue
+		}
+		n++
+		start = actor.Now()
+		v, err := actor.Call(c.Door, callReq{Stream: stream, N: n, Peer: c.Info.Peer, PeerBoot: c.Info.PeerBoot, Boot: c.Info.Boot}, callTimeout)
+		st.took(start, callTimeout, "call")
+		if err != nil {
+			st.outcome(err)
+			d.forget(t)
+		} else {
+			switch r := v.(type) {
+			case int:
+				st.outcome(errors.Code(r))
+				d.forget(t)
+			case callRep:
+				if r.Stream != stream || r.N != n {
+					violation("mismatched-reply", "stream="+stream+" n="+strconv.Itoa(n)+" got="+r.Stream+"/"+strconv.Itoa(r.N))
+				}
+				st.outcome(nil)
+			default:
+				violation("bad-reply", "stream="+stream)
+				st.outcome(errors.BadFormat)
+			}
+		}
+		idle(s.callGap, handle)
+	}
+	st.print()
+}
+
+func errName(err error) string {
+	if err == errors.Timeout {
+		return "timeout"
+	}
+	if err == errors.NoConnection {
+		return "noconn"
+	}
+	if err == errors.Closed {
+		return "closed"
+	}
+	if err == errors.Busy {
+		return "busy"
+	}
+	if err == errors.NotFound {
+		return "notfound"
+	}
+	return "other"
+}
+
+// sender runs windowed Send streams to sinks, preferring the slow domain
+// 3 so that its mailbox, RX inbox and the senders' credit fill. Every
+// stream starts with a burst of a full window.
+func sender(s *settings, role, prefix string) {
+	st := newStats(role, s)
+	d := newDirectory()
+	stop := false
+	epoch := 0
+	var stream string
+	var ref actor.Ref
+	acked, sent := 0, 0
+	down := false
+	handle := func(m any) {
+		switch r := m.(type) {
+		case stopLoad:
+			stop = true
+		case seqAck:
+			if r.Stream != stream {
+				st.add("late_ack")
+				return
+			}
+			if r.N <= acked || r.N > sent {
+				violation("ack-order", "stream="+stream+" n="+strconv.Itoa(r.N)+" acked="+strconv.Itoa(acked)+" sent="+strconv.Itoa(sent))
+				return
+			}
+			acked = r.N
+		case actor.DownMsg:
+			if r.Ref == ref {
+				down = true
+			}
+		}
+	}
+	for !stop {
+		st.tick()
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		want := uint32(0)
+		if random(2) == 0 {
+			want = 3
+		}
+		t, ok := d.pick(want)
+		if !ok {
+			idle(200, handle)
+			continue
+		}
+		c, err := d.resolve(t)
+		if err != nil {
+			st.add("door_" + errName(err))
+			idle(50, handle)
+			continue
+		}
+		v, err := actor.Call(c.Door, "sink", callTimeout)
+		p, isPID := v.(actor.PID)
+		if err != nil || !isPID {
+			st.add("sink_fail")
+			d.forget(t)
+			idle(50, handle)
+			continue
+		}
+		epoch++
+		stream = prefix + "." + strconv.Itoa(epoch)
+		ref = actor.Monitor(p)
+		acked, sent, down = 0, 0, false
+		self := actor.Self()
+		for acked < streamLength && !down && !stop {
+			for sent-acked < window && sent < streamLength {
+				sent++
+				actor.Send(p, seqMsg{Stream: stream, N: sent, Fin: sent == streamLength, Ack: self})
+			}
+			before := acked
+			start := actor.Now()
+			for acked == before && !down && !stop && actor.Now()-start < 8000 {
+				m, ok := actor.ReceiveTimeout(int(8000 - (actor.Now() - start)))
+				if ok {
+					handle(m)
+				}
+			}
+			if acked == before && !down && !stop {
+				st.add("ack_timeout")
+				break
+			}
+		}
+		actor.Demonitor(ref)
+		st.add("ops")
+		st.c["sent"] = st.c["sent"] + sent
+		if acked == streamLength {
+			st.add("ok")
+		} else if down {
+			st.add("down")
+			d.forget(t)
+		} else if stop {
+			st.add("stopped")
+		} else {
+			st.add("abandoned")
+			d.forget(t)
+		}
+		idle(s.sendGap, handle)
+	}
+	st.print()
+}
+
+type exitSeen struct {
+	From actor.PID
+	Code int
+	Dup  bool
+}
+
+// watcher monitors and links remote workers, then stops them (Kill or a
+// normal exit). Each monitor must produce exactly one Down and each link
+// exactly one Exit.
+func watcher(s *settings) {
+	st := newStats("watch", s)
+	d := newDirectory()
+	stop := false
+	var ref actor.Ref
+	var w actor.PID
+	down, exit := false, false
+	var recent []actor.Ref
+	handle := func(m any) {
+		switch r := m.(type) {
+		case stopLoad:
+			stop = true
+		case actor.DownMsg:
+			if r.Ref == ref && r.From == w {
+				if down {
+					violation("duplicate-down", "code="+strconv.Itoa(r.Reason.Code))
+				}
+				down = true
+				st.add("down_" + strconv.Itoa(r.Reason.Code))
+				return
+			}
+			for _, old := range recent {
+				if old == r.Ref {
+					violation("duplicate-down", "late code="+strconv.Itoa(r.Reason.Code))
+				}
+			}
+		case exitSeen:
+			if r.From != w {
+				if r.Dup {
+					violation("duplicate-exit", "late")
+				}
+				return
+			}
+			if r.Dup {
+				violation("duplicate-exit", "code="+strconv.Itoa(r.Code))
+			} else if r.Code < 0 {
+				violation("link-lost", "no Exit within "+strconv.Itoa(watchTimeout)+" ms")
+			}
+			exit = true
+		}
+	}
+	for !stop {
+		st.tick()
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		t, ok := d.pick(0)
+		if !ok {
+			idle(200, handle)
+			continue
+		}
+		c, err := d.resolve(t)
+		if err != nil {
+			st.add("door_" + errName(err))
+			idle(50, handle)
+			continue
+		}
+		v, err := actor.Call(c.Door, "worker", callTimeout)
+		p, isPID := v.(actor.PID)
+		if err != nil || !isPID {
+			st.add("worker_fail")
+			d.forget(t)
+			idle(50, handle)
+			continue
+		}
+		w = p
+		down, exit = false, false
+		ref = actor.Monitor(w)
+		parent := actor.Self()
+		target := w
+		actor.Spawn(func() { linkHelper(parent, target) })
+		start := actor.Now()
+		_, err = actor.Call(w, "ping", callTimeout)
+		st.took(start, callTimeout, "ping")
+		if err != nil {
+			st.add("ping_" + errName(err))
+		}
+		if random(2) == 0 {
+			actor.Kill(w, actor.Shutdown)
+		} else {
+			actor.Send(w, "exit")
+		}
+		start = actor.Now()
+		for (!down || !exit) && actor.Now()-start < watchTimeout+lateSlack {
+			m, ok := actor.ReceiveTimeout(int(watchTimeout + lateSlack - (actor.Now() - start)))
+			if ok {
+				handle(m)
+			}
+		}
+		st.add("ops")
+		if !down {
+			violation("watch-lost", "no Down within "+strconv.Itoa(watchTimeout+lateSlack)+" ms")
+			st.add("lost")
+		} else if exit {
+			st.add("ok")
+		}
+		recent = append(recent, ref)
+		if len(recent) > 32 {
+			recent = recent[1:]
+		}
+		idle(s.watchGap, handle)
+	}
+	st.print()
+}
+
+// linkHelper links to w with exits trapped and reports the first Exit
+// from w, or Code -1 if none arrives in time; a second Exit is reported
+// as a duplicate.
+func linkHelper(parent, w actor.PID) {
+	actor.TrapExit(true)
+	actor.Link(w)
+	seen := false
+	until := actor.Now() + watchTimeout
+	for {
+		wait := until - actor.Now()
+		if seen {
+			wait = 500
+		}
+		if wait < 0 {
+			wait = 0
+		}
+		m, ok := actor.ReceiveTimeout(int(wait))
+		if !ok {
+			if !seen {
+				actor.Send(parent, exitSeen{From: w, Code: -1})
+			}
+			return
+		}
+		if e, isExit := m.(actor.ExitMsg); isExit && e.From == w {
+			actor.Send(parent, exitSeen{From: w, Code: e.Reason.Code, Dup: seen})
+			if seen {
+				return
+			}
+			seen = true
+		}
+	}
+}
+
+// creation states of a create ID
+const (
+	createdOK        = 1
+	createdRefused   = 2
+	createdUncertain = 3
+)
+
+type creationRecord struct {
+	State int
+	PID   actor.PID
+	Born  int
+	At    int64
+}
+
+// creator places children with keyed factory selection. A child reports
+// "born" to its creator: two births for one create ID are a replayed
+// Create; a birth after an explicit (certain) refusal is a lie.
+func creator(s *settings, prefix string) {
+	st := newStats("create", s)
+	d := newDirectory()
+	stop := false
+	records := map[string]creationRecord{}
+	var ref actor.Ref
+	var child actor.PID
+	down := false
+	handle := func(m any) {
+		switch r := m.(type) {
+		case stopLoad:
+			stop = true
+		case born:
+			rec := records[r.Create]
+			rec.Born++
+			if rec.At == 0 {
+				rec.At = actor.Now()
+			}
+			if rec.Born > 1 {
+				violation("duplicate-create", "create="+r.Create)
+			}
+			if rec.State == createdOK && rec.PID != r.PID {
+				violation("create-pid", "create="+r.Create)
+			}
+			if rec.State == createdRefused {
+				violation("refused-created", "create="+r.Create)
+			}
+			if rec.State == createdUncertain {
+				st.add("uncertain_born")
+			}
+			records[r.Create] = rec
+		case actor.DownMsg:
+			if r.Ref == ref && r.From == child {
+				if down {
+					violation("duplicate-down", "child")
+				}
+				down = true
+			}
+		}
+	}
+	n := 0
+	for !stop {
+		st.tick()
+		if len(records) > 64 {
+			now := actor.Now()
+			for k, v := range records {
+				if now-v.At > 60000 {
+					delete(records, k)
+				}
+			}
+		}
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		d.refresh()
+		if len(d.list) == 0 {
+			idle(200, handle)
+			continue
+		}
+		var targets []peer.FactoryTarget
+		for i := 0; i < 6 && i < len(d.list); i++ {
+			e := d.list[random(len(d.list))]
+			dup := false
+			for _, t := range targets {
+				if t.PeerID == e.PeerID && t.Domain == e.Domain {
+					dup = true
+				}
+			}
+			if !dup {
+				targets = append(targets, peer.FactoryTarget{PeerID: e.PeerID, Domain: e.Domain})
+			}
+		}
+		n++
+		id := prefix + "." + strconv.Itoa(n)
+		k := "key/" + strconv.Itoa(n%97)
+		start := actor.Now()
+		choice, err := peer.ChooseFactory(targets, "soakf", "soak/child-v1",
+			peer.Placement{Key: k, RequireReady: true, ProbeTimeoutMs: 500}, callTimeout)
+		st.took(start, callTimeout, "choose")
+		if err != nil {
+			st.add("choose_" + errName(err))
+			d.at = 0
+			idle(50, handle)
+			continue
+		}
+		start = actor.Now()
+		created, err := peer.Create(choice, childArg{Key: k, Create: id, Owner: actor.Self()}, callTimeout)
+		st.took(start, callTimeout, "create")
+		rec := records[id]
+		rec.At = actor.Now()
+		if err == nil {
+			rec.State = createdOK
+			rec.PID = created.PID
+			if rec.Born > 0 && rec.PID != created.PID {
+				violation("create-pid", "create="+id)
+			}
+		} else if created.Uncertain {
+			rec.State = createdUncertain
+			st.add("uncertain")
+		} else {
+			rec.State = createdRefused
+			if rec.Born > 0 {
+				violation("refused-created", "create="+id)
+			}
+		}
+		records[id] = rec
+		st.outcome(err)
+		if err != nil {
+			idle(s.createGap, handle)
+			continue
+		}
+		child = created.PID
+		down = false
+		ref = actor.Monitor(child)
+		v, err := actor.Call(child, "key", callTimeout)
+		if err == nil {
+			got, isText := v.(string)
+			if !isText || got != k {
+				violation("child-argument", "create="+id)
+			}
+		} else {
+			st.add("child_" + errName(err))
+		}
+		actor.Kill(child, actor.Shutdown)
+		start = actor.Now()
+		for !down && actor.Now()-start < watchTimeout+lateSlack {
+			m, ok := actor.ReceiveTimeout(int(watchTimeout + lateSlack - (actor.Now() - start)))
+			if ok {
+				handle(m)
+			}
+		}
+		if !down {
+			violation("watch-lost", "child create="+id)
+		}
+		idle(s.createGap, handle)
+	}
+	st.print()
+}
+
+// resolver runs host lookups on the blocking pool.
+func resolver(s *settings) {
+	st := newStats("resolve", s)
+	stop := false
+	handle := func(m any) {
+		if _, ok := m.(stopLoad); ok {
+			stop = true
+		}
+	}
+	n := 0
+	for !stop {
+		st.tick()
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		n++
+		start := actor.Now()
+		if n%10 == 0 {
+			_, err := resolve.LookupAll("soak-missing.invalid", 2000)
+			st.took(start, 2000, "lookup-missing")
+			st.add("ops")
+			if err == nil {
+				violation("resolve", "missing name resolved")
+			} else {
+				st.add("missing_" + errName(err))
+			}
+		} else {
+			ip, err := resolve.Lookup("localhost", 2000)
+			st.took(start, 2000, "lookup")
+			st.outcome(err)
+			if err == nil && ip != 127<<24|1 {
+				violation("resolve", "localhost="+strconv.Itoa(ip))
+			}
+		}
+		idle(s.resolveGap, handle)
+	}
+	st.print()
+}
