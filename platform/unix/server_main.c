@@ -25,8 +25,8 @@ typedef struct Entry {
     size_t used[2];
 } Entry;
 typedef struct Output { pthread_mutex_t mu; Entry *entries; uint32_t count; } Output;
-static volatile sig_atomic_t interrupted;
-static void on_signal(int signal) { (void)signal; interrupted = 1; }
+static volatile sig_atomic_t interrupted, rebuild_requested;
+static void on_signal(int signal) { if (signal == SIGHUP) rebuild_requested = 1; else interrupted = 1; }
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
@@ -69,6 +69,10 @@ static void usage(FILE *out) {
     fputs("  --help                   Show this help\n"
           "One owner thread per domain; each image runs its own main.\n"
           "SIGINT/SIGTERM stops all domains.\n", out);
+#if GOGO_WIDE_IDENTITY
+    fputs("SIGINT/SIGTERM first drains applications (app-drain-ms), then the transport.\n"
+          "SIGHUP rebuilds running domains one at a time: drain, then restart with a new boot.\n", out);
+#endif
 }
 static bool number(const char *s, uint64_t max, uint64_t *value) {
     if (!*s || *s < '0' || *s > '9') return false;
@@ -169,10 +173,10 @@ static void report_budget(ServerRuntime *runtime) {
 #endif
 static void report(Output *o, const ServerDomainStats *s) {
     pthread_mutex_lock(&o->mu);
-    fprintf(stderr, "server domain=%u boot=%llu state=%s error=%d placement_errno=%d steps=%llu cpu_ns=%llu probe_ack=%llu mem_peak=%llu\n",
+    fprintf(stderr, "server domain=%u boot=%llu state=%s error=%d placement_errno=%d steps=%llu cpu_ns=%llu probe_ack=%llu mem_peak=%llu lifecycle=%s drain_timeout=%u drain_pending=%u\n",
         s->id, (unsigned long long)s->boot, server_domain_state_name(s->state), s->error, s->placement_errno,
         (unsigned long long)s->step_calls, (unsigned long long)s->cpu_ns, (unsigned long long)s->probe_ack,
-        (unsigned long long)s->mem_peak);
+        (unsigned long long)s->mem_peak, server_lifecycle_name(s->lifecycle), s->drain_timed_out, s->drain_pending);
     pthread_mutex_unlock(&o->mu);
 }
 
@@ -304,9 +308,15 @@ invalid:
      * unblocks them, so the signal flag has one reader/writer thread. */
     sigset_t signals, old;
     sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
+#if GOGO_WIDE_IDENTITY
+    sigaddset(&signals, SIGHUP);
+#endif
     if (pthread_sigmask(SIG_BLOCK, &signals, &old)) { pthread_mutex_destroy(&out.mu); result = 1; goto cleanup; }
     struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
+#if GOGO_WIDE_IDENTITY
+    sigaction(SIGHUP, &action, NULL);
+#endif
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.ctx = &out; config.write = output;
 #if GOGO_WIDE_IDENTITY
@@ -328,8 +338,36 @@ invalid:
     bool reported[MAX_DOMAINS] = {0};
     uint64_t next_stats = now_ms();
     result = 0;
+    /* SIGHUP rolling rebuild: one domain at a time, never during a stop. */
+    uint32_t rebuild = UINT32_MAX;
+#if GOGO_WIDE_IDENTITY
+    uint64_t rebuild_boot = 0;
+#endif
     for (;;) {
-        if (interrupted) server_runtime_stop(runtime);
+        if (interrupted) { server_runtime_stop(runtime); rebuild = UINT32_MAX; }
+#if GOGO_WIDE_IDENTITY
+        if (!interrupted && rebuild_requested && rebuild == UINT32_MAX) { rebuild_requested = 0; rebuild = 0; rebuild_boot = 0; }
+        while (rebuild < count) {
+            ServerDomainStats s; server_domain_stats(runtime, rebuild, &s);
+            if (!rebuild_boot) {
+                if (server_domain_terminal(s.state) || server_domain_drain(runtime, rebuild, s.boot, 0) != SERVER_OK) {
+                    rebuild++; continue; /* finished domains are not rebuilt */
+                }
+                rebuild_boot = s.boot; break;
+            }
+            if (!server_domain_terminal(s.state)) break;
+            report(&out, &s);
+            if (server_runtime_restart(runtime, rebuild) == SERVER_OK) {
+                reported[rebuild] = false;
+                pthread_mutex_lock(&out.mu);
+                fprintf(stderr, "server rebuild domain=%u old_boot=%llu boot=%llu\n", s.id,
+                    (unsigned long long)rebuild_boot, (unsigned long long)rebuild_boot + 1);
+                pthread_mutex_unlock(&out.mu);
+            }
+            rebuild++; rebuild_boot = 0;
+        }
+        if (rebuild >= count) rebuild = UINT32_MAX;
+#endif
         bool all = true, stats = stats_ms && now_ms() >= next_stats;
         for (uint32_t i = 0; i < count; i++) {
             ServerDomainStats s; server_domain_stats(runtime, i, &s);
@@ -399,17 +437,17 @@ invalid:
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;
         }
-        if (all) break;
+        if (all && rebuild == UINT32_MAX) break;
         struct timespec delay = { .tv_nsec = 10000000 }; nanosleep(&delay, NULL);
     }
     server_runtime_stop(runtime); server_runtime_join(runtime);
 #if GOGO_WIDE_IDENTITY
     ServerPeerDrainStats drain; ServerPeerNetworkStats peers;
     if (server_runtime_peer_drain_stats(runtime, &drain) && server_runtime_peer_stats(runtime, &peers))
-        fprintf(stderr, "server drain_done=%u drain_timeout=%u unflushed_frames=%zu unflushed_wire_bytes=%llu leave_sent=%llu leave_received=%llu leave_tombstones=%llu leave_unrecorded=%llu\n",
+        fprintf(stderr, "server drain_done=%u drain_timeout=%u unflushed_frames=%zu unflushed_wire_bytes=%llu leave_sent=%llu leave_received=%llu leave_tombstones=%llu leave_unrecorded=%llu app_drain=%u app_drain_timeout=%u app_drain_pending=%u\n",
             drain.done, drain.timed_out, drain.unflushed_frames, (unsigned long long)drain.unflushed_wire_bytes, (unsigned long long)peers.leave_sent,
             (unsigned long long)peers.leave_received, (unsigned long long)peers.leave_tombstones,
-            (unsigned long long)peers.leave_unrecorded);
+            (unsigned long long)peers.leave_unrecorded, drain.app_started, drain.app_timed_out, drain.app_pending);
 #endif
     server_runtime_free(runtime);
     for (uint32_t i = 0; i < count; i++) for (unsigned s = 0; s < 2; s++) if (entries[i].used[s])

@@ -103,6 +103,57 @@ func TestPeerWorkersStatus(t *testing.T) {
 }
 
 func runPeerWorkersPair(t *testing.T, clientApp, serverApp, pass string) {
+	forPeerModes(t, func(t *testing.T, mode, server, image string) {
+		nodes := startPeerWorkersPair(t, mode, server, image, clientApp, serverApp, "")
+		nodes[0].waitLine("[domain 1/1] " + pass)
+		for _, n := range nodes {
+			waitPeerConnections(t, n, 1)
+		}
+		for _, n := range nodes {
+			// One live TLS session is charged to the "tls" budget node.
+			waitBudget(t, n, func(b map[string]map[string]string) bool {
+				if mode == "tls" {
+					return b["tls"] != nil && b["tls"]["items"] == "1" && b["tls"]["parent"] == "process"
+				}
+				return b["process"] != nil && b["tls"] == nil
+			})
+		}
+		for i, n := range nodes {
+			if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			n.wait()
+			diagnostics := n.errs
+			if clientApp == "factory-client" && i == 1 {
+				// This scenario deliberately force-kills one factory and its
+				// four linked children. The CLI reports those exact five exits.
+				var kept []string
+				killed := 0
+				for _, line := range strings.Split(diagnostics, "\n") {
+					if strings.HasPrefix(line, "[domain 2/1] gogo: actor <pid ") && strings.HasSuffix(line, " crashed: killed") {
+						killed++
+					} else {
+						kept = append(kept, line)
+					}
+				}
+				if killed != 5 {
+					t.Fatalf("expected factory and four linked child exits, got %d\n%s", killed, diagnostics)
+				}
+				diagnostics = strings.Join(kept, "\n")
+			}
+			if n.err != nil || strings.Contains(diagnostics, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
+				t.Fatalf("peer pair shutdown: %v\n%s", n.err, n.errs)
+			}
+			checkPeerDrain(t, n)
+			if i == 0 {
+				waitPeerLeave(t, nodes[1], 1, 0)
+			}
+		}
+	})
+}
+
+// forPeerModes runs body for the HMAC and the mutual-TLS server builds.
+func forPeerModes(t *testing.T, body func(t *testing.T, mode, server, image string)) {
 	image := os.Getenv("GOGO_PEER_WORKER_IMAGE")
 	for _, mode := range []struct{ name, server string }{
 		{"hmac", os.Getenv("GOGO_PEER_SERVER")}, {"tls", os.Getenv("GOGO_PEER_TLS_SERVER")},
@@ -111,96 +162,60 @@ func runPeerWorkersPair(t *testing.T, clientApp, serverApp, pass string) {
 			if mode.server == "" || image == "" {
 				t.Skip("make test-peer-server[-tls]")
 			}
-			root := t.TempDir()
-			key := filepath.Join(root, "key")
-			if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2)}
-			ports := []int{freePort(t), freePort(t)}
-			var ca *peerTestCA
-			if mode.name == "tls" {
-				ca = newPeerTestCA(t, root)
-			}
-			nodes := make([]*node, 2)
-			for i := 1; i >= 0; i-- {
-				state := filepath.Join(root, fmt.Sprintf("state%d", i))
-				if err := os.Mkdir(state, 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(state, "peer.id"), []byte("gogo-peer-id-v1\n"+ids[i]+"\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				cluster := strings.Repeat("a1", 16)
-				config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\npeer=%s@127.0.0.1:%d\n", cluster, state, ports[i], ports[i], ids[1-i], ports[1-i])
-				name := "worker"
-				if i == 0 {
-					name = "client"
-				}
-				config += "peer-name=" + name + "\n"
-				if ca != nil {
-					config += ca.leaf(t, root, ids[i], cluster)
-				} else {
-					config += "security=experimental-hmac\npsk-file=" + key + "\n"
-				}
-				path := filepath.Join(root, fmt.Sprintf("peer%d.conf", i))
-				if err := os.WriteFile(path, []byte(config), 0600); err != nil {
-					t.Fatal(err)
-				}
-				app := serverApp
-				if i == 0 {
-					app = clientApp
-				}
-				nodes[i] = launch(t, fmt.Sprintf("credit peer%d", i), exec.Command(mode.server, "--peer-config", path,
-					"--domain", "1:"+image, "--domain", "2:"+image, "--stats-ms", "25",
-					"--set", "1:test.mode="+app, "--set", "1:test.target="+ids[1]))
-			}
-			nodes[0].waitLine("[domain 1/1] " + pass)
-			for _, n := range nodes {
-				waitPeerConnections(t, n, 1)
-			}
-			for _, n := range nodes {
-				// One live TLS session is charged to the "tls" budget node.
-				waitBudget(t, n, func(b map[string]map[string]string) bool {
-					if mode.name == "tls" {
-						return b["tls"] != nil && b["tls"]["items"] == "1" && b["tls"]["parent"] == "process"
-					}
-					return b["process"] != nil && b["tls"] == nil
-				})
-			}
-			for i, n := range nodes {
-				if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-					t.Fatal(err)
-				}
-				n.wait()
-				diagnostics := n.errs
-				if clientApp == "factory-client" && i == 1 {
-					// This scenario deliberately force-kills one factory and its
-					// four linked children. The CLI reports those exact five exits.
-					var kept []string
-					killed := 0
-					for _, line := range strings.Split(diagnostics, "\n") {
-						if strings.HasPrefix(line, "[domain 2/1] gogo: actor <pid ") && strings.HasSuffix(line, " crashed: killed") {
-							killed++
-						} else {
-							kept = append(kept, line)
-						}
-					}
-					if killed != 5 {
-						t.Fatalf("expected factory and four linked child exits, got %d\n%s", killed, diagnostics)
-					}
-					diagnostics = strings.Join(kept, "\n")
-				}
-				if n.err != nil || strings.Contains(diagnostics, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
-					t.Fatalf("peer pair shutdown: %v\n%s", n.err, n.errs)
-				}
-				checkPeerDrain(t, n)
-				if i == 0 {
-					waitPeerLeave(t, nodes[1], 1, 0)
-				}
-			}
+			body(t, mode.name, mode.server, image)
 		})
 	}
+}
+
+// startPeerWorkersPair starts the server (index 1, peer-name worker) and then
+// the client (index 0) with two domains each; domain 1 runs the given apps.
+// extra is appended to both peer configurations.
+func startPeerWorkersPair(t *testing.T, mode, server, image, clientApp, serverApp, extra string) []*node {
+	root := t.TempDir()
+	key := filepath.Join(root, "key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2)}
+	ports := []int{freePort(t), freePort(t)}
+	var ca *peerTestCA
+	if mode == "tls" {
+		ca = newPeerTestCA(t, root)
+	}
+	nodes := make([]*node, 2)
+	for i := 1; i >= 0; i-- {
+		state := filepath.Join(root, fmt.Sprintf("state%d", i))
+		if err := os.Mkdir(state, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(state, "peer.id"), []byte("gogo-peer-id-v1\n"+ids[i]+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cluster := strings.Repeat("a1", 16)
+		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\npeer=%s@127.0.0.1:%d\n", cluster, state, ports[i], ports[i], ids[1-i], ports[1-i])
+		name := "worker"
+		if i == 0 {
+			name = "client"
+		}
+		config += "peer-name=" + name + "\n" + extra
+		if ca != nil {
+			config += ca.leaf(t, root, ids[i], cluster)
+		} else {
+			config += "security=experimental-hmac\npsk-file=" + key + "\n"
+		}
+		path := filepath.Join(root, fmt.Sprintf("peer%d.conf", i))
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		app := serverApp
+		if i == 0 {
+			app = clientApp
+		}
+		nodes[i] = launch(t, fmt.Sprintf("pair peer%d", i), exec.Command(server, "--peer-config", path,
+			"--domain", "1:"+image, "--domain", "2:"+image, "--stats-ms", "25",
+			"--set", "1:test.mode="+app, "--set", "1:test.target="+ids[1]))
+	}
+	return nodes
 }
 
 func checkPeerDrain(t *testing.T, n *node) {
