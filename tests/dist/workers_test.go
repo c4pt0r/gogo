@@ -9,7 +9,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"gogotools/compiler"
 )
@@ -71,8 +70,9 @@ func TestServerWorkerTransport(t *testing.T) {
 			}
 		}
 	}
-	// Give the controller a stats interval with both carriers active.
-	time.Sleep(50 * time.Millisecond)
+	// Wait for a stats line with both carriers active (a fixed sleep missed
+	// it on a slow runner while domain 3 kept a core busy).
+	waitPeerConnections(t, n, 2)
 	peers[0].c.Close()
 	p := peers[1]
 	payload := tStr("neighbour survived")
