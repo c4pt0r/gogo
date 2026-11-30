@@ -33,6 +33,7 @@ type mhHost struct {
 	build  string // remote build directory
 	dir    string // working directory on that host
 	local  string // local staging directory (certificates)
+	netns  string // Linux network namespace for local processes (peer_netns_test.go)
 }
 
 type mhProc struct {
@@ -175,6 +176,9 @@ func (h *mhHost) start(t *testing.T, name string, tls bool, args ...string) *mhP
 	t.Helper()
 	argv := append([]string{h.binary(tls)}, args...)
 	if h.remote == "" {
+		if h.netns != "" {
+			argv = append([]string{"ip", "netns", "exec", h.netns}, argv...) // execs: same PID
+		}
 		return &mhProc{node: launch(t, name, exec.Command(argv[0], argv[1:]...)), host: h}
 	}
 	var tag [4]byte
@@ -189,6 +193,26 @@ func (h *mhHost) start(t *testing.T, name string, tls bool, args ...string) *mhP
 	return p
 }
 
+// signalName names sig for kill(1) on the remote host: signal numbers
+// differ between macOS and Linux (SIGUSR1 is 30 on macOS, SIGPWR on Linux).
+func signalName(sig syscall.Signal) string {
+	switch sig {
+	case syscall.SIGKILL:
+		return "KILL"
+	case syscall.SIGTERM:
+		return "TERM"
+	case syscall.SIGINT:
+		return "INT"
+	case syscall.SIGUSR1:
+		return "USR1"
+	case syscall.SIGSTOP:
+		return "STOP"
+	case syscall.SIGCONT:
+		return "CONT"
+	}
+	panic(fmt.Sprintf("unmapped signal %v", sig))
+}
+
 func (p *mhProc) signal(t *testing.T, sig syscall.Signal) {
 	t.Helper()
 	if p.host.remote == "" {
@@ -200,7 +224,7 @@ func (p *mhProc) signal(t *testing.T, sig syscall.Signal) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		out, err := exec.Command("ssh", "-o", "BatchMode=yes", p.host.remote,
-			fmt.Sprintf("kill -%d $(cat %s)", int(sig), p.pidfile)).CombinedOutput()
+			fmt.Sprintf("kill -%s $(cat %s)", signalName(sig), p.pidfile)).CombinedOutput()
 		if err == nil {
 			return
 		}
@@ -459,6 +483,93 @@ func runDiscovery(t *testing.T, hosts []*mhHost) {
 	stopClean(t, a, c)
 }
 
+// budgetIdle reports whether every traffic budget node is back to zero: only
+// live TLS sessions (charged to "tls" and therefore "process") may remain.
+func budgetIdle(b map[string]map[string]string) bool {
+	if b["process"] == nil {
+		return false
+	}
+	for name, fields := range b {
+		if name == "tls" || name == "process" {
+			continue
+		}
+		if fields["used"] != "0" || fields["items"] != "0" {
+			return false
+		}
+	}
+	tls := "0"
+	if b["tls"] != nil {
+		tls = b["tls"]["used"]
+	}
+	return b["process"]["used"] == tls
+}
+
+// waitPrefix waits until p printed a line starting with prefix.
+func waitPrefix(t *testing.T, p *mhProc, prefix string, limit time.Duration) string {
+	t.Helper()
+	deadline := time.After(limit)
+	for {
+		for _, l := range p.output() {
+			if strings.HasPrefix(l, prefix) {
+				return l
+			}
+		}
+		select {
+		case <-p.more:
+		case <-time.After(50 * time.Millisecond):
+		case <-p.done:
+			for _, l := range p.output() {
+				if strings.HasPrefix(l, prefix) {
+					return l
+				}
+			}
+			t.Fatalf("%s exited (%v) without %q", p.name, p.err, prefix)
+		case <-deadline:
+			t.Fatalf("%s: no %q within %v", p.name, prefix, limit)
+		}
+	}
+}
+
+// faultSummary parses the last "fault <tag>" line of the fault client.
+func faultSummary(p *mhProc, tag string) map[string]int {
+	var out map[string]int
+	for _, l := range p.output() {
+		rest, ok := strings.CutPrefix(l, "[domain 1/1] fault "+tag+" ")
+		if !ok {
+			continue
+		}
+		out = map[string]int{}
+		for _, f := range strings.Fields(rest) {
+			if k, v, ok := strings.Cut(f, "="); ok {
+				var n int
+				fmt.Sscan(v, &n)
+				out[k] = n
+			}
+		}
+	}
+	return out
+}
+
+// runTraffic: A sends ordered one-way messages and Calls with 1 KiB of
+// padding to B for a few seconds. Every Call succeeds, no session is
+// fenced, and all host buffers are released afterwards.
+func runTraffic(t *testing.T, hosts []*mhHost, tls bool) {
+	c := newCluster(t, hosts, tls, strings.Repeat("c5", 16), "")
+	b := c.start(t, 1)
+	a := c.start(t, 0, "--set", "1:test.mode=fault-client", "--set", "1:test.target="+c.ids[1],
+		"--set", "1:test.duration=4000", "--set", "1:test.pad=1024", "--set", "1:test.burst=4")
+	waitPrefix(t, a, "[domain 1/1] fault done ", 30*time.Second)
+	sum := faultSummary(a, "done")
+	if sum["ok"] < 10 || sum["noconn"] != 0 || sum["timeout"] != 0 || sum["other"] != 0 || sum["sessions"] != 1 {
+		t.Fatalf("traffic summary %v", sum)
+	}
+	t.Logf("traffic summary %v", sum)
+	for _, p := range []*mhProc{a, b} {
+		waitBudget(t, p.node, budgetIdle)
+	}
+	stopClean(t, a, b)
+}
+
 func TestPeerWorkersSemantics(t *testing.T) {
 	if os.Getenv("GOGO_PEER_SERVER") == "" || os.Getenv("GOGO_PEER_WORKER_IMAGE") == "" {
 		t.Skip("make test-peer-server")
@@ -508,6 +619,8 @@ func TestPeerMultiHost(t *testing.T) {
 		}
 		t.Run("semantics/"+mode+"/local-to-remote", func(t *testing.T) { runSemantics(t, []*mhHost{L, R}, sec) })
 		t.Run("semantics/"+mode+"/remote-to-local", func(t *testing.T) { runSemantics(t, []*mhHost{R, L}, sec) })
+		t.Run("traffic/"+mode+"/local-to-remote", func(t *testing.T) { runTraffic(t, []*mhHost{L, R}, sec) })
+		t.Run("traffic/"+mode+"/remote-to-local", func(t *testing.T) { runTraffic(t, []*mhHost{R, L}, sec) })
 		t.Run("domain-restart/"+mode+"/remote-restarts", func(t *testing.T) { runDomainRestart(t, []*mhHost{L, R}, sec) })
 		t.Run("domain-restart/"+mode+"/local-restarts", func(t *testing.T) { runDomainRestart(t, []*mhHost{R, L}, sec) })
 	}

@@ -12,7 +12,10 @@ import (
 // tests/dist/peer_netns_test.go). Servers obtain a faultWorker through the
 // "fault-worker" request of the main door.
 
-type faultSend struct{ Seq int }
+type faultSend struct {
+	Seq int
+	Pad string
+}
 type faultCall struct {
 	Seq, Delay int
 	Pad        string
@@ -59,6 +62,13 @@ func faultWorker() {
 				}
 				if b == "slow" {
 					slow = 20
+				}
+				if b == "oom" {
+					// Grow live heap until this VM's memory limit fails it.
+					var keep []string
+					for {
+						keep = append(keep, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"+strconv.Itoa(len(keep)))
+					}
 				}
 				if b == "last" {
 					actor.Reply(m, last)
@@ -208,7 +218,13 @@ func domainRestartClient(id string) {
 		_, err := actor.Call(p, "hold", 30000)
 		require(err == errors.NoConnection, "pending Call not fenced by domain restart")
 		localWatches(p, ref, actor.NoConnection)
-		roundtrip(stable) // the other domain kept its Actor and route
+		// The other domain kept its Actor and route.
+		self := actor.Self()
+		v, err := actor.Call(stable, self, 5000)
+		if err != nil {
+			println("stable domain call error", code(err))
+		}
+		require(err == nil && v.(actor.PID) == self, "other domain survives a domain restart")
 		var fresh actor.PID
 		for {
 			fresh = door(id, 1)
@@ -247,6 +263,10 @@ func faultClient(id string) {
 	timeout := configInt("test.call-ms", 2000)
 	delay := configInt("test.delay", 0)
 	padding := configInt("test.pad", 0)
+	burst := configInt("test.burst", 0)
+	slow := configInt("test.slow", 0)
+	domain := configInt("test.domain", 1)
+	oomAfter := configInt("test.oom-after", -1)
 	pad := ""
 	for len(pad) < padding {
 		pad = pad + "0123456789abcdef"
@@ -256,7 +276,11 @@ func faultClient(id string) {
 	next := start
 	seq := 0
 	for actor.Now()-start < int64(duration) {
-		d, err := peer.Door(id, 1, 2000)
+		if actor.Now() >= next {
+			faultReport("progress", ok, noconn, timeouts, other, downs, resolveErrors, sessions)
+			next = actor.Now() + 250
+		}
+		d, err := peer.Door(id, domain, 2000)
 		if err != nil {
 			resolveErrors++
 			actor.Sleep(20)
@@ -271,9 +295,16 @@ func faultClient(id string) {
 		w := v.(actor.PID)
 		ref := actor.Monitor(w)
 		sessions++
+		if slow > 0 {
+			actor.Call(w, "slow", timeout)
+		}
 		seen := 0
 		failed := false
 		for actor.Now()-start < int64(duration) && !failed {
+			for i := 0; i < burst; i++ {
+				seq++
+				actor.Send(w, faultSend{Seq: seq, Pad: pad})
+			}
 			seq++
 			actor.Send(w, faultSend{Seq: seq})
 			r, err := actor.Call(w, faultCall{Seq: seq, Delay: delay, Pad: pad}, timeout)
@@ -298,6 +329,19 @@ func faultClient(id string) {
 				require(isDown && down.Ref == ref, "stray message (late reply?)")
 				seen++
 				require(seen == 1, "second Down for one Monitor")
+				failed = true
+			}
+			if ok == oomAfter && seen == 0 && !failed {
+				// The remote worker exhausts its VM memory: its Monitor reports
+				// exactly one Down while the peer session stays up.
+				oomAfter = -1
+				actor.Call(w, "oom", 500)
+				m, got := actor.ReceiveTimeout(15000)
+				require(got, "Down missing after remote OOM")
+				down, isDown := m.(actor.DownMsg)
+				require(isDown && down.Ref == ref, "Down after remote OOM")
+				println("fault oom down", down.Reason.Code)
+				seen = 1
 				failed = true
 			}
 			if actor.Now() >= next {

@@ -1301,3 +1301,12 @@ test-peer-server-tls-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-server-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-server-tls
 test-peer-server-tls-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-server-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-server-tls
+
+# Two physical hosts (not in CI). The remote host needs the same tree built
+# with `make peer-server peer-server-tls peer-worker-images`; set
+# GOGO_PEER_REMOTE (ssh destination), GOGO_PEER_REMOTE_ADDR,
+# GOGO_PEER_REMOTE_BUILD (its build directory) and GOGO_PEER_LOCAL_ADDR.
+# Network-namespace fault injection (Linux, sudo): tools/peer-netns-faults.sh.
+.PHONY: test-peer-multihost
+test-peer-multihost: peer-server peer-server-tls peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -v -timeout=1800s -run '^TestPeerMultiHost$$' ./tests/dist/
