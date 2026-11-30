@@ -41,6 +41,7 @@ type peer struct {
 	buf      []byte
 	serial   uint64
 	calledBy uint32 // the PID term replies come to
+	readErr  error  // why the last readRaw returned nil
 }
 
 func mac(key []byte, parts ...[]byte) []byte {
@@ -67,6 +68,7 @@ func (p *peer) readRaw() []byte {
 		b := make([]byte, 4096)
 		k, err := p.c.Read(b)
 		if err != nil {
+			p.readErr = err
 			return nil
 		}
 		p.buf = append(p.buf, b[:k]...)
@@ -120,7 +122,7 @@ func dialBuffer(t *testing.T, port int, name, token string, rcvbuf int) (*peer, 
 	p := &peer{t: t, c: c}
 	ch := p.readRaw()
 	if len(ch) != 18 || ch[0] != 0x40 {
-		return nil, fmt.Errorf("challenge %x", ch)
+		return nil, fmt.Errorf("challenge %x (read: %v, %d bytes buffered)", ch, p.readErr, len(p.buf))
 	}
 	ns := ch[2:18]
 	nc := make([]byte, 16)
@@ -131,7 +133,7 @@ func dialBuffer(t *testing.T, port int, name, token string, rcvbuf int) (*peer, 
 	c.Write(append(le16(len(hello)), hello...))
 	w := p.readRaw()
 	if len(w) < 38 || w[0] != 0x42 {
-		return nil, fmt.Errorf("welcome %x", w)
+		return nil, fmt.Errorf("welcome %x (read: %v)", w, p.readErr)
 	}
 	server, self := binary.LittleEndian.Uint16(w[2:]), binary.LittleEndian.Uint16(w[4:])
 	sname := w[38:]
