@@ -47,3 +47,44 @@ Decisions:
 | `test_peer_dispatch` / `test_peer_signals` | Ref48, non-wide, Ref48-only, bad width routes refused (`PEER_PROFILE`), no frame sent; Ref64 serial beyond 2^48 travels untruncated |
 | `test_peer_value` | compact codec refuses bit 11 on encode and receive without mailbox mutation |
 | `test_peer_worker` | compact image refused by `server_runtime_new`; full peer worker suite still negotiates the wide profile |
+
+## Remote Actor/origin churn, counter boundaries and capacity
+
+New `runtime/dist/peer/test/test_peer_churn.c` (`make test-peer-churn`,
+`test-peer-churn-san`, in `make test` and CI). It is white-box: it includes
+`dispatch.c` to set route generations and read the private table sizes.
+`GOGO_PEER_CHURN_SCALE=N` lengthens the loops; the default is short.
+
+Groups:
+
+1. Compact tables at the real limits: the 3072-slot proxy table filled,
+   refused without eviction, churned through whole session generations and
+   finally retired at generation 4095; export IDs monotonic, never reused,
+   `UINT64_MAX-1` last then exhausted; 65535 append-only Ref origins
+   (real imports at scale ≥ 16, seeded otherwise) with session-down freeing none.
+2. Wide ActorIDs: real reuse of one slot (4096 × scale), strictly increasing
+   incarnations, stale IDs answered with GONE; incarnation `2^48-1` usable and
+   exported, then the slot retires; every free slot retired makes creation
+   fail with `SystemLimit` instead of wrapping.
+3. Wide counters: Ref64 `2^64-2`/`2^64-1` used by remote Monitors, then
+   `SystemLimit`; an existing Ref still travels; the last Link edge serial;
+   route token `UINT64_MAX`, slot retirement and `PEER_FULL`.
+4. Sustained churn over three wide VMs: per round an Actor is created on B,
+   its PID passes B→A→C, both send to it, C monitors it, it exits (DOWN), A's
+   stale send gets GONE. A↔B reconnect every 64 rounds; C restarts as a new
+   domain instance every 256 rounds. VM allocator and host bytes of A and B
+   must not exceed the warmup peak (they stay identical).
+5. Memory per entry, measured as allocator deltas (see the README table):
+   compact proxy 80 B, compact origin 48 B (never freed, 3,145,680 B at the
+   limit), compact export 16 B; wide: 0 B retained per remote Actor or
+   origin, 72 B per queued message carrying one remote PID, route 152 B,
+   pending Call 56 B, watch 72 B, 16 B per local Actor slot, base 960 B.
+
+Long run (macOS arm64, `GOGO_PEER_CHURN_SCALE=1000`): 41.0 s, 8.6 MB max
+RSS; 2,048,000 remote Actor lifecycles, 14,336,000 frames, 32,000 reconnects,
+8,000 domain restarts, memory flat at all 16,000 checkpoints; 4,096,000 slot
+reuses; 4,002 proxy-table generations; 65,535 real origin imports (2.2 s).
+
+These are in-process dispatcher/registry tests with an in-memory transport;
+socket throughput, multi-host behaviour and the 24-hour mixed load remain
+work package 11.

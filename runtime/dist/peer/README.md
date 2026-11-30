@@ -676,6 +676,58 @@ watch metadata. The release hook also handles direct destruction and marks
 the dying Actor exited before transport failure can wake it. No queued
 notification may put a soon-to-be-freed Actor back on the run queue.
 
+## Identity capacity and churn
+
+`test_peer_churn.c` (`make test-peer-churn`, `-san`) drives every identity
+table and counter to its documented limit and runs sustained churn.
+`GOGO_PEER_CHURN_SCALE=N` multiplies the long loops; CI uses 1.
+
+| Table / counter | Limit and behaviour at the limit (tested) |
+|---|---|
+| compact proxy table | 3072 slots with 1024 ports; 3073rd distinct import is `PEER_FULL` (no eviction); generations 1..4095 per slot, the last is usable once, then the slot retires; the whole table retired refuses forever and old terms stay `PEER_STALE` |
+| compact export IDs | monotonic from 1, never reused after forget; table full is `PEER_FULL`; `UINT64_MAX-1` is the last ID, then `PEER_EXHAUSTED` permanently |
+| compact Ref origins | 65535 handles, append-only for the VM lifetime (session down frees none); handle 65535 usable, next distinct origin `PEER_FULL` |
+| wide ActorID | `incarnation << 16 \| slot`; strictly increasing per slot across real reuse; incarnation `2^48-1` is usable and exported, then the slot retires and the old ID gets GONE; with every free slot retired creation fails with `SystemLimit` |
+| wide Ref64 serial | `2^64-2`, `2^64-1` usable for remote Monitor; then `SystemLimit` without wrapping; existing Refs still travel |
+| dispatcher Link edge serial | `UINT64_MAX` is the last edge; later Links are refused, no wrap |
+| dispatcher route generation | token `UINT64_MAX` valid; the slot then retires; all slots retired is `PEER_FULL` |
+
+Sustained churn uses three wide VMs (A, B, C) with real dispatchers. Each
+round B creates and publishes an Actor, its PID travels B→A→C, A and C send
+to it, C monitors it, it exits (DOWN to C), and A's stale send gets GONE.
+Every 64 rounds A↔B reconnect with a new session; every 256 rounds C is
+destroyed and restarted as a new domain instance (new origin for A and B).
+After a two-checkpoint warmup, A's and B's VM allocator use and host bytes
+must never exceed the warmup peak; they stay exactly flat.
+
+Measured memory per entry (macOS arm64; `sizeof` is the same on 64-bit Linux):
+
+| Entry | Bytes | Lifetime |
+|---|---:|---|
+| compact proxy (per simultaneously imported remote Actor) | 80 | preallocated, 3072 max |
+| compact Ref origin (per historical remote domain instance) | 48 | **never freed**; 65535 max = 3,145,680 B |
+| compact export | 16 | preallocated |
+| wide remote Actor / origin, outside live values | 0 | no proxy, origin or tombstone table |
+| wide PID or Ref value (from the [identity audit](../../../docs/plans/2026-11-29-peer-wide-identity-audit.md)) | 56 + 4 (array slot) | while the value is live in a heap |
+| wide queued message carrying one remote PID | 72 | until received |
+| dispatcher route slot | 152 | preallocated (`max_routes`) |
+| dispatcher pending Call | 56 + charged reply header | preallocated (`max_calls`) |
+| dispatcher watch (Monitor/Link edge) | 72 + charged notice | preallocated (`max_watches`) |
+| per local Actor slot (export word + 48-bit incarnation) | 16 | VM lifetime |
+| dispatcher base | 960 | VM lifetime |
+
+A longer macOS arm64 run (`GOGO_PEER_CHURN_SCALE=1000`, 41 s, 8.6 MB max RSS)
+completed 2,048,000 remote Actor lifecycles (14,336,000 frames, 32,000
+session reconnects, 8,000 domain restarts) with A/B memory identical to the
+warmup at all 16,000 checkpoints, 4,096,000 reuses of one Actor slot,
+4,002 full compact proxy-table generations and 65,535 real origin imports.
+The default CI scale takes well under a second.
+
+The dispatcher sizes are measured as allocator deltas over 1024 entries and
+equal `sizeof`. A wide server therefore has no count limit on remote Actors
+or historical origins beyond live values and its configured route/call/watch
+tables; compact mode keeps the 3072/65535 limits above.
+
 ## Verification
 
 ```sh

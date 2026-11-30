@@ -552,6 +552,13 @@ strongly kills and gracefully restarts a process using its persistent ID,
 and verifies Call/Monitor/Link cleanup, stale Actor/door rejection,
 unrelated-peer progress, one connection per peer and clean shutdown.
 
+Identity capacity: a wide domain keeps no per-remote-Actor or per-origin
+table; its fixed costs are 152 B per route slot, 56 B per pending Call,
+72 B per watch and 16 B per local Actor slot. ActorIDs, Ref64 serials, Link
+serials and route tokens retire at their limits instead of wrapping. See
+[identity capacity and churn](../dist/peer/README.md#identity-capacity-and-churn)
+(`make test-peer-churn`, `GOGO_PEER_CHURN_SCALE=N` for longer runs).
+
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
 Credit protects transport storage, not Actor mailbox capacity or successful
