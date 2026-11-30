@@ -68,7 +68,8 @@ book 18.7 lists).
 
 ## Evidence (macOS arm64 and Linux workstation, this branch)
 
-- `make test-server-blocking` (+ `-san`, `CC=clang ...-tsan`): 7 groups.
+- `make test-server-blocking` (+ `-san`, `CC=clang ...-tsan`): 7 groups
+  (9 after the review fixes below).
 - `make test-server-workers` (+ `test-workers-san`, `CC=clang
   test-workers-tsan`): 11 C groups including the 4 new resolve groups
   (blocked lookup isolation across and within domains, stale completion
@@ -84,8 +85,25 @@ book 18.7 lists).
 ## Not done
 
 - The pool is not yet charged to the unified budget (hook only).
-- One request per `resolve` port; IPv4 only; no per-domain thread share
-  (one domain can occupy all threads with hung lookups up to its 64-task
-  share, refused beyond it).
+- One request per `resolve` port; IPv4 only. A domain may hold all but
+  one pool thread (`client_threads`), so its hung lookups delay, but do
+  not block, other domains' lookups.
 - No file or extension operations yet; each new operation must keep the
   copy-in/copy-out rule and owner-side delivery.
+
+## Review fixes
+
+- Budget lifetime: `server_blocking_free` returns the charges of tasks
+  still stuck in detached threads on the caller's thread and forgets the
+  hooks; late paths never call `uncharge`, so the unified budget may free
+  its node right after the runtime. Test: the budget is freed (and
+  poisoned) after free while an operation is still blocked.
+- Thread share: a cancelled task that is still running keeps counting
+  against its client (`client_tasks`) and its domain (`client_threads`,
+  default threads - 1), across client close and restart (closed clients
+  linger until their last operation returns). Test: one domain cannot take
+  the last thread with running, cancelled or restarted work.
+- Creation caps: `max_input`/`max_output` at most 64 KiB (no cost
+  overflow); the runtime refuses caps below the resolve port's needs
+  (253 / 32).
+- One clock: the resolve source's drain re-reads `vm_now` like `pending`.

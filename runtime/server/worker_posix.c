@@ -426,7 +426,10 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
 #else
     if (c && !c->peer) return SERVER_INVALID;
 #endif
+    /* The resolve port needs a whole name in and 8 addresses out: smaller
+     * per-task caps would refuse every lookup, so refuse the config. */
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
+        c->blocking.max_input < SERVER_RESOLVE_NAME_MAX || c->blocking.max_output < SERVER_RESOLVE_ADDRESSES * 4u ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
     if (server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;

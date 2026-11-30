@@ -235,7 +235,8 @@ static ServerBlockingStats pool_stats(ServerRuntime *r) { ServerBlockingStats s;
 static ServerRuntime *create_resolving(Capture *capture_ctx, ServerDomainConfig *d, unsigned n, const ServerResolveHook *h) {
     ServerRuntimeConfig c; server_runtime_defaults(&c);
     c.reactor.max_connections = 16; c.write = capture; c.ctx = capture_ctx; c.resolve = h;
-    c.blocking.threads = 2; c.blocking_grace_ms = 2000;
+    /* Two lookups of one domain may run (boot 1 abandoned + boot 2). */
+    c.blocking.threads = 3; c.blocking.client_threads = 2; c.blocking_grace_ms = 2000;
     ServerRuntime *r; CHECK(server_runtime_new(&c, d, n, &r) == SERVER_OK); return r;
 }
 
@@ -325,6 +326,13 @@ static void host_resolver(Image image) {
     Capture c; capture_init(&c);
     ServerSetting local[] = {{"test.mode", "resolve"}, {"test.name", "localhost"}, {"test.timeout", "5000"}};
     ServerDomainConfig d; config(&d, image, 0, local, 3);
+    /* Per-task caps too small for a name or 8 addresses are refused. */
+    ServerRuntimeConfig small; server_runtime_defaults(&small); small.reactor.max_connections = 16;
+    ServerRuntime *none = NULL;
+    small.blocking.max_input = 252; CHECK(server_runtime_new(&small, &d, 1, &none) == SERVER_INVALID && !none);
+    small.blocking.max_input = 253; small.blocking.max_output = 31;
+    CHECK(server_runtime_new(&small, &d, 1, &none) == SERVER_INVALID && !none);
+    small.blocking.max_output = SIZE_MAX; CHECK(server_runtime_new(&small, &d, 1, &none) == SERVER_INVALID && !none);
     ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
     wait_terminal(r, 0, SERVER_DOMAIN_DONE);
     CHECK(contains(&c, 0, " 2130706433")); /* 127.0.0.1 */

@@ -664,7 +664,8 @@ Bounds and refusals (checked and charged before allocation):
 | `queue_capacity` (`--blocking-queue`) | 256 waiting tasks | `QUEUE` (`SERVER_FULL`) | `errors.Busy` |
 | `max_bytes` (queued + running + completed, header included) | 1 MiB | `BYTES` (`SERVER_FULL`) | `errors.Busy` |
 | `client_tasks` per domain incarnation | 64 | `CLIENT` (`SERVER_BUSY`) | `errors.Busy` |
-| `max_input` / `max_output` per task | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
+| `client_threads`: running tasks per domain (all incarnations, abandoned included) | threads − 1, at least 1 | waits in the queue | — (slower) |
+| `max_input` / `max_output` per task (pool caps both at 64 KiB; the runtime requires at least 253 / 32) | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
 | budget hook `charge` | none | `BUDGET` (`SERVER_FULL`) | `errors.Busy` |
 
 A resolve task holds at most about 420 bytes (header + name + 32 output
@@ -672,7 +673,10 @@ bytes).
 `ServerBlockingConfig.charge/uncharge` is the single hook where the unified
 process budget (work package 10 item 1) will charge each task: `charge`
 runs before allocation and may refuse; `uncharge` runs exactly once when
-the task memory is freed, whichever thread frees it.
+the task memory is freed, whichever thread frees it, and never after
+`server_blocking_free` returns: free settles the charges of operations
+still stuck in a detached thread on the caller's thread and forgets the
+hooks, so the budget may be freed right after the runtime.
 `server_runtime_blocking_stats` reports threads, busy threads, queued,
 running and completed-not-taken items, held/peak bytes, peak queue, and
 counters for submissions, every refusal reason, expiries, cancellations
@@ -688,7 +692,11 @@ Semantics:
 - **Cancellation**: a queued or completed task is freed at once. A running
   operation cannot be interrupted; it is flagged
   (`server_blocking_canceled`) and its late result is dropped and counted
-  when it returns. Closing a `resolve` port cancels its request.
+  when it returns. Until then it keeps its thread and still counts against
+  its client's `client_tasks` and its domain's `client_threads`, also
+  after the client closed and across a restart, so repeated timed-out
+  lookups of one domain cannot take every thread. Closing a `resolve` port
+  cancels its request.
 - **Deadline**: the program's timeout (1..60000 ms) is enforced by the
   owner, a scheduler event source with `next_deadline`: at the deadline
   the Actor gets `errors.Timeout` and the task is cancelled. The pool also
@@ -703,8 +711,9 @@ Semantics:
   `server_runtime_free` stops the pool (queued tasks of live clients would
   complete with `SERVER_CLOSED`), waits `blocking_grace_ms` (default 1000)
   for running operations, joins idle threads and **detaches** threads still
-  inside an operation. Threads are never cancelled; the last detached
-  thread frees the pool. Such a thread holds no VM or runtime pointer; a
+  inside an operation. Threads are never cancelled; their charges are
+  returned before free returns, and the last detached thread frees the
+  pool without calling any hook. Such a thread holds no VM or runtime pointer; a
   custom `ServerResolveHook` and its ctx must outlive it
   (`server_blocking_detached()` reaches 0).
 
@@ -719,9 +728,11 @@ make test-server-workers     # + test-workers-san, CC=clang test-workers-tsan
 make test-peer-worker
 ```
 
-The 7 pool unit groups cover results and copies, every refusal reason,
-cancellation in each state, deadlines and expiry purge, client generations,
-shutdown with detached in-flight operations, and concurrent owners. Worker
+The 9 pool unit groups cover results and copies, every refusal reason and
+creation cap, cancellation in each state, deadlines and expiry purge, client
+generations, shutdown with detached in-flight operations, concurrent owners,
+a budget freed right after free while an operation is still stuck, and the
+per-domain thread share with cancelled operations and a restart. Worker
 integration tests block a lookup inside the resolver while another domain's
 timers and the same domain's other Actor keep running and the owner keeps
 answering probes; stop and restart a domain with its lookup in flight and

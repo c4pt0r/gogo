@@ -11,12 +11,13 @@ enum { TASK_QUEUED, TASK_RUNNING, TASK_COMPLETED, TASK_TAKEN };
 
 struct ServerBlockingTask {
     ServerBlockingPool *pool;
-    ServerBlockingClient *client; /* NULL once taken or abandoned */
+    ServerBlockingClient *client; /* NULL once taken or dropped; kept while running */
     ServerBlockingTask *next, *prev;   /* pool queue or client completed list */
     ServerBlockingTask *cnext, *cprev; /* client outstanding list */
     uint64_t id, cookie, generation, deadline;
     uint32_t op, state, client_id;
     int abandoned; /* atomic: cancelled, client closed */
+    bool uncharged; /* the budget charge was returned early (pool free) */
     ServerResult result;
     int code;
     size_t input_length, output_capacity, output_length, cost;
@@ -27,12 +28,14 @@ typedef struct List { ServerBlockingTask *head, *tail; } List;
 
 struct ServerBlockingClient {
     ServerBlockingPool *pool;
-    uint32_t id;
+    ServerBlockingClient *pnext, *pprev; /* pool client list, open or closing */
+    uint32_t id, running; /* running: tasks on a thread, abandoned ones too */
+    bool closed; /* freed when closed and nothing runs for it */
     uint64_t generation, next_id;
     void (*wake)(void *);
     void *wake_ctx;
     ServerBlockingTask *outstanding; /* cnext/cprev */
-    size_t count;
+    size_t count; /* outstanding, including abandoned running tasks */
     List completed;
     size_t ready; /* atomic mirror of completed length */
 };
@@ -40,6 +43,7 @@ struct ServerBlockingClient {
 typedef struct Thread {
     ServerBlockingPool *pool;
     pthread_t thread;
+    ServerBlockingTask *task; /* while in_op */
     bool started, in_op, exited, detached;
 } Thread;
 
@@ -49,6 +53,7 @@ struct ServerBlockingPool {
     ServerBlockingConfig config;
     List queue;
     Thread threads[SERVER_BLOCKING_MAX_THREADS];
+    ServerBlockingClient *clients; /* open and closing */
     uint32_t refs; /* owner + live threads */
     size_t taken; /* taken, not yet released */
     int stopping;  /* atomic read by server_blocking_canceled */
@@ -74,19 +79,38 @@ static void list_remove(List *l, ServerBlockingTask *t) {
     if (t->next) t->next->prev = t->prev; else l->tail = t->prev;
     t->next = t->prev = NULL;
 }
-static void outstanding_remove(ServerBlockingClient *c, ServerBlockingTask *t) {
+static void outstanding_unlink(ServerBlockingClient *c, ServerBlockingTask *t) {
     if (t->cprev) t->cprev->cnext = t->cnext; else c->outstanding = t->cnext;
     if (t->cnext) t->cnext->cprev = t->cprev;
     t->cnext = t->cprev = NULL;
+}
+static void outstanding_remove(ServerBlockingClient *c, ServerBlockingTask *t) {
+    outstanding_unlink(c, t);
     c->count--;
     t->client = NULL;
+}
+/* Locked. A closed client lives on while abandoned tasks still run for it,
+ * so they keep counting against its domain's thread share. */
+static void client_release(ServerBlockingPool *p, ServerBlockingClient *c) {
+    if (!c->closed || c->running) return;
+    if (c->pprev) c->pprev->pnext = c->pnext; else p->clients = c->pnext;
+    if (c->pnext) c->pnext->pprev = c->pprev;
+    free(c);
+}
+/* Locked. Tasks running for any incarnation of domain id. */
+static uint32_t id_running(const ServerBlockingPool *p, uint32_t id) {
+    uint32_t n = 0;
+    for (const ServerBlockingClient *c = p->clients; c; c = c->pnext) if (c->id == id) n += c->running;
+    return n;
 }
 static void ready_store(ServerBlockingClient *c, size_t n) { __atomic_store_n(&c->ready, n, __ATOMIC_RELEASE); }
 
 /* Locked. Returns the task's charge and memory. */
 static void task_free(ServerBlockingPool *p, ServerBlockingTask *t) {
-    p->stats.held_bytes -= t->cost;
-    if (p->config.uncharge) p->config.uncharge(p->config.budget_ctx, t->client_id, t->cost);
+    if (!t->uncharged) {
+        p->stats.held_bytes -= t->cost;
+        if (p->config.uncharge) p->config.uncharge(p->config.budget_ctx, t->client_id, t->cost);
+    }
     free(t);
 }
 /* Locked. Moves a queued/running task of a live client to its completed list. */
@@ -103,7 +127,8 @@ static void task_complete(ServerBlockingPool *p, ServerBlockingTask *t, ServerRe
  * its thread when the operation returns. */
 static void task_drop(ServerBlockingPool *p, ServerBlockingTask *t, bool closing) {
     ServerBlockingClient *c = t->client;
-    outstanding_remove(c, t);
+    if (t->state == TASK_RUNNING) outstanding_unlink(c, t); /* still counted until it returns */
+    else outstanding_remove(c, t);
     switch (t->state) {
     case TASK_QUEUED:
         list_remove(&p->queue, t); p->stats.queued--;
@@ -131,14 +156,23 @@ static void *run(void *ctx) {
     ServerBlockingPool *p = th->pool;
     pthread_mutex_lock(&p->mu);
     for (;;) {
-        while (!p->queue.head && !p->stopping) pthread_cond_wait(&p->work, &p->mu);
-        ServerBlockingTask *t = p->queue.head;
+        /* The oldest task that is expired or whose domain is below its
+         * thread share; others wait until a running task returns. */
+        ServerBlockingTask *t;
+        for (;;) {
+            uint64_t now = server_blocking_now_ms();
+            for (t = p->queue.head; t; t = t->next)
+                if ((t->deadline && now >= t->deadline) || id_running(p, t->client_id) < p->config.client_threads) break;
+            if (t || (p->stopping && !p->queue.head)) break;
+            pthread_cond_wait(&p->work, &p->mu);
+        }
         if (!t) break; /* stopping with an empty queue */
         list_remove(&p->queue, t); p->stats.queued--;
         if (t->deadline && server_blocking_now_ms() >= t->deadline) {
             p->stats.expired++; task_complete(p, t, SERVER_TIMEOUT); continue;
         }
-        t->state = TASK_RUNNING; p->stats.running++; p->stats.busy_threads++; th->in_op = true;
+        t->state = TASK_RUNNING; p->stats.running++; p->stats.busy_threads++; th->in_op = true; th->task = t;
+        t->client->running++;
         const ServerBlockingOp op = p->config.ops[t->op];
         ServerBlockingWork work = { .input = t->data, .input_length = t->input_length,
             .output = t->data + t->input_length, .output_capacity = t->output_capacity,
@@ -147,13 +181,17 @@ static void *run(void *ctx) {
         size_t length = 0;
         int code = op.fn(op.ctx, &work, &length);
         pthread_mutex_lock(&p->mu);
-        th->in_op = false; p->stats.running--; p->stats.busy_threads--;
+        th->in_op = false; th->task = NULL; p->stats.running--; p->stats.busy_threads--;
+        ServerBlockingClient *c = t->client;
+        c->running--;
         if (__atomic_load_n(&t->abandoned, __ATOMIC_ACQUIRE)) {
-            p->stats.late_dropped++; task_free(p, t);
+            p->stats.late_dropped++; c->count--; t->client = NULL; task_free(p, t);
+            client_release(p, c);
         } else {
             t->code = code; t->output_length = length > t->output_capacity ? t->output_capacity : length;
             task_complete(p, t, SERVER_OK);
         }
+        pthread_cond_broadcast(&p->work); /* a domain may be below its share again */
         pthread_cond_broadcast(&p->idle);
     }
     th->exited = true;
@@ -173,6 +211,7 @@ void server_blocking_defaults(ServerBlockingConfig *c) {
     c->max_bytes = 1024u * 1024u;
     c->max_input = 1024;
     c->max_output = 1024;
+    c->client_threads = 0; /* automatic: threads - 1, at least 1 */
 }
 
 ServerResult server_blocking_new(const ServerBlockingConfig *c, ServerBlockingPool **out) {
@@ -180,7 +219,9 @@ ServerResult server_blocking_new(const ServerBlockingConfig *c, ServerBlockingPo
     *out = NULL;
     if (!c || !c->threads || c->threads > SERVER_BLOCKING_MAX_THREADS || !c->queue_capacity ||
         c->queue_capacity > 65536u || !c->client_tasks || c->client_tasks > c->queue_capacity + c->threads ||
-        !c->max_bytes || !c->max_input || !c->max_output || (!c->charge != !c->uncharge)) return SERVER_INVALID;
+        c->client_threads > c->threads || !c->max_bytes || !c->max_input || !c->max_output ||
+        c->max_input > SERVER_BLOCKING_MAX_IO || c->max_output > SERVER_BLOCKING_MAX_IO ||
+        (!c->charge != !c->uncharge)) return SERVER_INVALID;
     ServerBlockingPool *p = calloc(1, sizeof *p);
     if (!p) return SERVER_NOMEM;
     if (pthread_mutex_init(&p->mu, NULL)) { free(p); return SERVER_NOMEM; }
@@ -189,6 +230,7 @@ ServerResult server_blocking_new(const ServerBlockingConfig *c, ServerBlockingPo
         pthread_cond_destroy(&p->work); pthread_mutex_destroy(&p->mu); free(p); return SERVER_NOMEM;
     }
     p->config = *c;
+    if (!p->config.client_threads) p->config.client_threads = c->threads > 1 ? c->threads - 1 : 1;
     p->refs = 1;
     p->stats.threads = c->threads;
     pthread_mutex_lock(&p->mu);
@@ -239,7 +281,10 @@ uint32_t server_blocking_free(ServerBlockingPool *p, int grace_ms) {
         else if (!grace_ms || pthread_cond_timedwait(&p->idle, &p->mu, &until)) break;
     }
     /* Idle threads exit now (stopping, empty queue). Detach only those
-     * still inside an operation; they cannot pick up new work. */
+     * still inside an operation; they cannot pick up new work. Their
+     * tasks' charges are returned HERE, on the caller's thread, and the
+     * hooks are forgotten: after free returns no hook runs again, so the
+     * budget may be freed. The task memory stays private to its thread. */
     uint32_t detached = 0;
     bool join[SERVER_BLOCKING_MAX_THREADS] = {0};
     for (uint32_t i = 0; i < SERVER_BLOCKING_MAX_THREADS; i++) {
@@ -249,8 +294,13 @@ uint32_t server_blocking_free(ServerBlockingPool *p, int grace_ms) {
             th->detached = true; detached++; p->stats.detached_threads++;
             __atomic_add_fetch(&detached_live, 1, __ATOMIC_ACQ_REL);
             pthread_detach(th->thread);
+            ServerBlockingTask *t = th->task;
+            p->stats.held_bytes -= t->cost;
+            if (p->config.uncharge) p->config.uncharge(p->config.budget_ctx, t->client_id, t->cost);
+            t->uncharged = true;
         } else join[i] = true;
     }
+    p->config.charge = NULL; p->config.uncharge = NULL; p->config.budget_ctx = NULL;
     pthread_mutex_unlock(&p->mu);
     for (uint32_t i = 0; i < SERVER_BLOCKING_MAX_THREADS; i++)
         if (join[i]) pthread_join(p->threads[i].thread, NULL);
@@ -275,7 +325,10 @@ ServerResult server_blocking_client_new(ServerBlockingPool *p, uint32_t id, uint
     c->pool = p; c->id = id; c->generation = generation; c->wake = wake; c->wake_ctx = wake_ctx;
     pthread_mutex_lock(&p->mu);
     ServerResult r = p->stopping ? SERVER_CLOSED : SERVER_OK;
-    if (r == SERVER_OK) p->stats.clients++;
+    if (r == SERVER_OK) {
+        p->stats.clients++;
+        c->pnext = p->clients; if (p->clients) p->clients->pprev = c; p->clients = c;
+    }
     pthread_mutex_unlock(&p->mu);
     if (r != SERVER_OK) { free(c); return r; }
     *out = c;
@@ -288,8 +341,9 @@ void server_blocking_client_close(ServerBlockingClient *c) {
     pthread_mutex_lock(&p->mu);
     while (c->outstanding) task_drop(p, c->outstanding, true);
     p->stats.clients--;
+    c->closed = true; c->wake = NULL;
+    client_release(p, c); /* now, or when its last abandoned task returns */
     pthread_mutex_unlock(&p->mu);
-    free(c);
 }
 
 /* Locked: frees queued tasks whose deadline passed, making room. */
@@ -311,12 +365,13 @@ ServerResult server_blocking_submit(ServerBlockingClient *c, uint32_t op, const 
     if (!c || !id || (input_length && !input)) return SERVER_INVALID;
     ServerBlockingPool *p = c->pool;
     const ServerBlockingConfig *cfg = &p->config;
-    size_t cost = sizeof(ServerBlockingTask) + input_length + output_capacity;
+    size_t cost = 0; /* computed once both sizes are within the creation caps */
     ServerResult r = SERVER_OK;
     pthread_mutex_lock(&p->mu);
     uint64_t now = server_blocking_now_ms();
     if (op >= SERVER_BLOCKING_MAX_OPS || !cfg->ops[op].fn || input_length > cfg->max_input ||
         output_capacity > cfg->max_output) { r = SERVER_INVALID; *why = SERVER_BLOCKING_ARGUMENT; p->stats.refused_argument++; goto out; }
+    cost = sizeof(ServerBlockingTask) + input_length + output_capacity;
     if (p->stopping) { r = SERVER_CLOSED; *why = SERVER_BLOCKING_STOPPED; p->stats.refused_stopped++; goto out; }
     if (c->count >= cfg->client_tasks) { r = SERVER_BUSY; *why = SERVER_BLOCKING_CLIENT; p->stats.refused_client++; goto out; }
     if (p->stats.queued >= cfg->queue_capacity) purge_expired(p, now);

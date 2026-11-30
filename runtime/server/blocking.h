@@ -24,7 +24,10 @@
  * Cancellation and deadlines. Cancelling a queued or completed task frees
  * it at once. A running operation cannot be interrupted (getaddrinfo has
  * no cancel); it is flagged (server_blocking_canceled), the owner forgets
- * it, and its late result is dropped and counted when it returns. A task
+ * it, and its late result is dropped and counted when it returns. Until
+ * it returns it still counts against its client (client_tasks) and its
+ * domain (client_threads), even after the client closed, so one domain
+ * cannot pin every thread with cancelled lookups. A task
  * whose deadline passes before a thread starts it completes with
  * SERVER_TIMEOUT without running; once running, the operation's own
  * limits and the owner's cancel apply. Owners enforce their deadline by
@@ -34,8 +37,11 @@
  * stops), then server_blocking_free: admission stops, queued tasks are
  * dropped, running operations are flagged and get grace_ms to return.
  * Threads still inside an operation after that are detached, never
- * cancelled; the last one out frees the pool. Operation contexts must
- * stay valid until server_blocking_detached() reaches zero (static
+ * cancelled; the last one out frees the pool. Before free returns, the
+ * charges of those stuck tasks are returned on the caller's thread and
+ * the hooks are forgotten: no charge/uncharge runs after free, so the
+ * budget may be freed right after. Operation contexts (ops[].ctx) must
+ * still stay valid until server_blocking_detached() reaches zero (static
  * functions/contexts in a normal process).
  */
 #ifndef GOGO_SERVER_BLOCKING_H
@@ -70,20 +76,28 @@ typedef struct ServerBlockingOp {
 
 #define SERVER_BLOCKING_MAX_OPS 8u
 #define SERVER_BLOCKING_MAX_THREADS 64u
+#define SERVER_BLOCKING_MAX_IO (64u * 1024u) /* max_input, max_output cap */
 
 typedef struct ServerBlockingConfig {
     uint32_t threads;        /* 1..64 */
     uint32_t queue_capacity; /* tasks waiting for a thread, 1..65536 */
     uint32_t client_tasks;   /* outstanding tasks per client, 1..queue_capacity+threads */
+    /* Running tasks per domain id, summed over its open and closing
+     * clients (abandoned ones included), 1..threads. 0: threads - 1, at
+     * least 1, so one domain always leaves a thread for the others. */
+    uint32_t client_threads;
     size_t max_bytes;        /* bytes held by all outstanding tasks */
-    size_t max_input, max_output; /* per task */
+    size_t max_input, max_output; /* per task, 1..SERVER_BLOCKING_MAX_IO */
     ServerBlockingOp ops[SERVER_BLOCKING_MAX_OPS]; /* fn NULL = unused op */
     /* Unified budget hook (optional; NULL = none). charge runs before a
      * task is allocated, on the submitting owner thread; false refuses the
      * submit with SERVER_BLOCKING_BUDGET. uncharge runs exactly once per
      * successful charge, on whichever thread frees the task (an owner, a
      * pool thread or the pool's free), possibly concurrently. Both must be
-     * thread-safe, non-blocking and must not call back into the pool. */
+     * thread-safe, non-blocking and must not call back into the pool.
+     * Lifetime: budget_ctx must stay valid until server_blocking_free
+     * returns, and no longer: free settles every outstanding charge
+     * (detached threads included) before returning. */
     void *budget_ctx;
     bool (*charge)(void *ctx, uint32_t client, size_t bytes);
     void (*uncharge)(void *ctx, uint32_t client, size_t bytes);

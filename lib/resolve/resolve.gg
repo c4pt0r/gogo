@@ -2,7 +2,11 @@
 // (getaddrinfo: /etc/hosts, DNS, whatever the host is configured with).
 // It works on gogoserver and gogopeer, whose "resolve" port runs each
 // lookup on the bounded blocking pool so that a slow name server never
-// stalls the domain's other Actors, timers or I/O, nor any other domain.
+// stalls the domain's other Actors, timers or I/O, nor any other domain's.
+// Lookups themselves share the pool's threads: one domain may run at most
+// all but one of them at a time (a timed-out lookup keeps its thread until
+// the host resolver returns), so it can delay, but never block, another
+// domain's lookups.
 // Boards without the port (MCU firmware) answer errors.Unsupported; use
 // gogo/dns there.
 //

@@ -656,7 +656,9 @@ an old lookup's answer.
 
 The pool holds 4 threads, at most 256 waiting tasks, 1 MiB of task memory
 and 64 outstanding tasks per domain by default; a full pool or domain share
-answers `errors.Busy` at once rather than queuing without bound.
+answers `errors.Busy` at once rather than queuing without bound. One domain
+runs at most all but one thread at a time, counting lookups that already
+timed out but are still inside the resolver.
 `--stats-ms` prints `server blocking threads=... busy=... queued=...
 completed=... held_bytes=... peak_bytes=... submitted=... refused_queue=...
 refused_bytes=... refused_domain=... expired=... canceled=... late_dropped=...`.

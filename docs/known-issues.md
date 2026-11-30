@@ -855,8 +855,9 @@ rebuilt:
   the server's blocking pool (`--blocking-threads`, `--blocking-queue`) or
   a domain's 64-task share is full. `getaddrinfo` cannot be interrupted: a
   lookup past its deadline returns `errors.Timeout` at once but keeps its
-  pool thread until the host resolver gives up, so many hung lookups can
-  occupy every thread; threads still inside the resolver at shutdown are
+  pool thread until the host resolver gives up. One domain's lookups may
+  hold at most all but one thread (timed-out ones included), so another
+  domain's lookups are delayed, not blocked; threads still inside the resolver at shutdown are
   detached after 1 s, not cancelled. An answer that does not fit the
   owner's mailbox quota is dropped and reported as `errors.Timeout`.
   Boards have no `resolve` port (`errors.Unsupported`); use `gogo/dns`.

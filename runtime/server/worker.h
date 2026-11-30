@@ -27,7 +27,11 @@ typedef struct ServerRuntimeConfig {
     size_t max_image_bytes; /* sum of copied images */
     /* Bounded blocking pool shared by all domains (blocking.h). ops are
      * set by the runtime; threads/queue/bytes/budget hooks are the
-     * caller's. Each domain incarnation is one pool client. */
+     * caller's. Each domain incarnation is one pool client. new refuses
+     * (SERVER_INVALID) max_input < 253 or max_output < 32: the resolve
+     * port could never run. blocking.budget_ctx must stay valid until
+     * server_runtime_free returns; no hook runs after that, even for a
+     * lookup still stuck in the host resolver. */
     ServerBlockingConfig blocking;
     int blocking_grace_ms; /* free waits this long for running ops, then detaches */
     const ServerResolveHook *resolve; /* optional "resolve" port resolver; must outlive the pool */

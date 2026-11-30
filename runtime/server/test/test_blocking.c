@@ -100,6 +100,7 @@ static void uncharge(void *ctx, uint32_t client, size_t bytes) {
 static ServerBlockingConfig config(uint32_t threads, uint32_t queue) {
     ServerBlockingConfig c; server_blocking_defaults(&c);
     c.threads = threads; c.queue_capacity = queue; c.client_tasks = queue + threads;
+    c.client_threads = threads; /* share tests set their own */
     c.ops[0] = (ServerBlockingOp){ op_echo, NULL };
     c.ops[1] = (ServerBlockingOp){ op_block, NULL };
     c.ops[2] = (ServerBlockingOp){ op_block, (void *)1 };
@@ -176,6 +177,16 @@ static void bounds(void) {
     c = config(0, 1); CHECK(server_blocking_new(&c, &none) == SERVER_INVALID && !none);
     c = config(1, 1); c.client_tasks = 3; CHECK(server_blocking_new(&c, &none) == SERVER_INVALID);
     c = config(1, 1); c.charge = charge; CHECK(server_blocking_new(&c, &none) == SERVER_INVALID);
+    c = config(2, 1); c.client_threads = 3; CHECK(server_blocking_new(&c, &none) == SERVER_INVALID);
+    c = config(1, 1); c.max_input = SIZE_MAX; CHECK(server_blocking_new(&c, &none) == SERVER_INVALID);
+    c = config(1, 1); c.max_output = SERVER_BLOCKING_MAX_IO + 1; CHECK(server_blocking_new(&c, &none) == SERVER_INVALID);
+    c = config(1, 1); c.max_input = c.max_output = SERVER_BLOCKING_MAX_IO; CHECK(server_blocking_new(&c, &none) == SERVER_OK);
+    ServerBlockingClient *cl; uint64_t big;
+    CHECK(server_blocking_client_new(none, 0, 1, NULL, NULL, &cl) == SERVER_OK);
+    /* Sizes near SIZE_MAX are refused before any cost arithmetic. */
+    CHECK(server_blocking_submit(cl, 0, "x", SIZE_MAX, 1, 0, 0, &big, &why) == SERVER_INVALID && why == SERVER_BLOCKING_ARGUMENT);
+    CHECK(server_blocking_submit(cl, 0, NULL, 0, SIZE_MAX - 8, 0, 0, &big, &why) == SERVER_INVALID);
+    server_blocking_client_close(cl); CHECK(server_blocking_free(none, -1) == 0);
 }
 
 static void cancellation(void) {
@@ -344,8 +355,87 @@ static void concurrent(void) {
     CHECK(server_blocking_free(p, -1) == 0);
 }
 
+/* free settles every charge on the caller's thread; a thread still stuck
+ * in an operation never calls the hooks again, so the budget may be freed
+ * right after free returns (ASan reports any late access). */
+static bool budget_dead;
+static void uncharge_checked(void *ctx, uint32_t client, size_t bytes) {
+    CHECK(!__atomic_load_n(&budget_dead, __ATOMIC_ACQUIRE));
+    uncharge(ctx, client, bytes);
+}
+static void budget_after_free(void) {
+    gate_reset();
+    Budget *b = malloc(sizeof *b); CHECK(b);
+    *b = (Budget){ PTHREAD_MUTEX_INITIALIZER, 0, SIZE_MAX, 0, 0 };
+    ServerBlockingConfig c = config(1, 2);
+    c.budget_ctx = b; c.charge = charge; c.uncharge = uncharge_checked;
+    ServerBlockingPool *p; CHECK(server_blocking_new(&c, &p) == SERVER_OK);
+    ServerBlockingClient *cl; CHECK(server_blocking_client_new(p, 0, 1, NULL, NULL, &cl) == SERVER_OK);
+    uint64_t id; ServerBlockingRefusal why;
+    CHECK(server_blocking_submit(cl, 1, NULL, 0, 4, 0, 0, &id, &why) == SERVER_OK); /* ignores cancel */
+    CHECK(server_blocking_submit(cl, 1, NULL, 0, 4, 0, 0, &id, &why) == SERVER_OK); /* queued */
+    gate_wait_entered(1);
+    server_blocking_client_close(cl);
+    CHECK(server_blocking_free(p, 0) == 1);
+    pthread_mutex_lock(&b->mu);
+    CHECK(b->used == 0 && b->charges == 2 && b->uncharges == 2); /* settled before free returned */
+    pthread_mutex_unlock(&b->mu);
+    __atomic_store_n(&budget_dead, true, __ATOMIC_RELEASE);
+    free(b);
+    gate_open();
+    for (int i = 0; i < 5000 && server_blocking_detached(); i++) sleep_ms(1);
+    CHECK(server_blocking_detached() == 0);
+    __atomic_store_n(&budget_dead, false, __ATOMIC_RELEASE);
+}
+
+/* One domain cannot occupy every thread, not even with cancelled
+ * operations that keep running or with a restarted incarnation. */
+static void thread_share(void) {
+    gate_reset();
+    ServerBlockingConfig c = config(3, 8); c.client_threads = 0; /* automatic: 2 of 3 */
+    ServerBlockingPool *p; CHECK(server_blocking_new(&c, &p) == SERVER_OK);
+    Waker w; waker_init(&w);
+    ServerBlockingClient *a, *b;
+    CHECK(server_blocking_client_new(p, 0, 1, wake, &w, &a) == SERVER_OK);
+    CHECK(server_blocking_client_new(p, 1, 1, wake, &w, &b) == SERVER_OK);
+    uint64_t ids[3]; ServerBlockingRefusal why;
+    for (int i = 0; i < 3; i++) CHECK(server_blocking_submit(a, 1, NULL, 0, 4, 0, 0, &ids[i], &why) == SERVER_OK);
+    gate_wait_entered(2);
+    sleep_ms(20);
+    ServerBlockingStats s = stats(p); CHECK(s.running == 2 && s.queued == 1);
+    pthread_mutex_lock(&gate.mu); CHECK(gate.entered == 2); pthread_mutex_unlock(&gate.mu);
+    /* The other domain still gets the third thread. */
+    uint64_t id; CHECK(server_blocking_submit(b, 0, "b", 1, 1, 0, 0, &id, &why) == SERVER_OK);
+    ServerBlockingTask *t = take_wait(b, &w); CHECK(server_blocking_task_result(t) == SERVER_OK); server_blocking_release(t);
+    /* Cancelled running tasks keep their thread and keep counting. */
+    int cancelled = 0;
+    for (int i = 0; i < 3; i++) cancelled += server_blocking_cancel(a, ids[i]);
+    CHECK(cancelled == 3 && stats(p).canceled_running == 2 && stats(p).canceled_queued == 1);
+    CHECK(server_blocking_outstanding(a) == 2);
+    CHECK(server_blocking_submit(a, 1, NULL, 0, 4, 0, 0, &id, &why) == SERVER_OK);
+    sleep_ms(20);
+    CHECK(stats(p).running == 2 && stats(p).queued == 1);
+    /* A new incarnation of domain 0 inherits the share of the old one's
+     * abandoned operations; domain 1 still runs. */
+    server_blocking_client_close(a);
+    ServerBlockingClient *again; CHECK(server_blocking_client_new(p, 0, 2, wake, &w, &again) == SERVER_OK);
+    CHECK(server_blocking_submit(again, 0, "r", 1, 1, 0, 0, &id, &why) == SERVER_OK);
+    sleep_ms(20);
+    CHECK(stats(p).running == 2 && stats(p).queued == 1 && !server_blocking_ready(again));
+    CHECK(server_blocking_submit(b, 0, "b", 1, 1, 0, 0, &id, &why) == SERVER_OK);
+    t = take_wait(b, &w); server_blocking_release(t);
+    gate_open();
+    t = take_wait(again, &w); CHECK(server_blocking_task_result(t) == SERVER_OK); server_blocking_release(t);
+    for (int i = 0; i < 5000 && stats(p).late_dropped != 2; i++) sleep_ms(1);
+    s = stats(p); CHECK(s.late_dropped == 2 && s.held_bytes == 0 && s.running == 0);
+    server_blocking_client_close(again); server_blocking_client_close(b);
+    CHECK(server_blocking_free(p, -1) == 0);
+    waker_end(&w);
+}
+
 int main(void) {
     basic(); bounds(); cancellation(); deadlines(); generations(); shutdown_in_flight(); concurrent();
-    puts("server blocking pool: 7 passed, 0 failed");
+    budget_after_free(); thread_share();
+    puts("server blocking pool: 9 passed, 0 failed");
     return 0;
 }
