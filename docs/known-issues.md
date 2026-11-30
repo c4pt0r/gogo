@@ -937,6 +937,16 @@ rebuilt:
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it
   can be lost.
+- **No rolling upgrade of experimental `gogopeer` across the wide-profile
+  change.** `gogopeer` now offers and requires the wide identity profile
+  (peer capability 2048) and only loads `wide_identity` images. A
+  `gogopeer` built before this change and one built after it cannot form a
+  session: the old binary reports `PEER_CAPABILITY` (an unknown required
+  capability), the new one `PEER_PROFILE` (counted in `profile_rejected`
+  when it accepts). There is no compatibility mode or downgrade.
+  *Workaround:* upgrade every host of a cluster together, and rebuild
+  compact images with `gogo build -actor-identity wide`. See
+  [PEER_SERVER.md](../runtime/server/PEER_SERVER.md).
 
 ## Storage
 

@@ -409,7 +409,14 @@ wide side (an older peer reports an unknown required capability); the
 attempt is counted in the network `rejected` statistic, no session or Actor
 route is created, and nothing is downgraded. The accepting side, which reads
 the dialer's HELLO before sending its own, also counts it in
-`profile_rejected`; the dialer only observes the connection closing. See the
+`profile_rejected`; the dialer only observes the connection closing.
+
+**Upgrade note: no rolling upgrade.** A `gogopeer` built before the wide
+profile capability and one built after it never form a session (the old one
+reports `PEER_CAPABILITY`, the new one `PEER_PROFILE`). Stop and upgrade all
+hosts of a cluster together; there is no mixed-version mode. Compact images
+must be rebuilt with `-actor-identity wide`. See
+[known issues](../../docs/known-issues.md#distributed-actors-gogonode). See the
 [profile negotiation table](../dist/peer/README.md#identity-profile-negotiation).
 
 ## Communication between local domains
