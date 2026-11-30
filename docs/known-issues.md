@@ -939,11 +939,13 @@ rebuilt:
   and the other keeps being rejected with backoff. A rival is only seen by
   peers it dials (or through discovery metadata), an HMAC rival's boot is
   an unauthenticated HELLO claim, and mTLS rejects a rival before HELLO,
-  so its boot shows as zeros. `concurrent` needs a heartbeat round trip
-  after the rival appeared; without heartbeats a duplicate stays `suspect`.
-  The rival (16) and decision (32) tables keep the most recently seen
-  entries, so a flood of fake HELLOs can push older observations out
-  (counted in `conflicts_dropped`). Pages are not an atomic snapshot.
+  so its boot shows as zeros. With HMAC a real duplicate therefore reads
+  `unverified`, never `concurrent`: anyone in the allowed CIDRs who knows
+  the cluster ID can send such HELLOs. `concurrent` needs an mTLS rival
+  and a heartbeat round trip after it; without heartbeats a duplicate stays
+  `suspect`. Fake HELLOs are confined to half of the 16-entry rival table
+  (one-shot claims evicted first), but can still push out other HMAC
+  observations (`conflicts_dropped`). Pages are not an atomic snapshot.
 - **Remote link and monitor notes are made when they fire.** The VM
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it

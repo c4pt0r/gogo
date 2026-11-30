@@ -62,5 +62,20 @@ candidates to record deferrals instead of stopping at the budget.
   seed reports a live boot conflict, relays the second boot to an observer,
   and the observer's session and pinned owner record stay intact.
 
+## Review fixes
+
+- A rival seen while the lease is only CLAIMED records the claimant's HELLO
+  boot as first party and cannot be proven by a later PONG; a rival that
+  itself activates reads as `replaced`, never as its own duplicate. Test:
+  a genuine PSK holder completes HELLO/AUTH and freezes after the acceptor's
+  READY; the real peer's dial is the rival and later takes over.
+- HMAC rivals (unauthenticated HELLO) become `unverified`, not `concurrent`
+  (`conflicts_unverified`), use at most half of the rival table, never evict
+  authenticated entries, and evict one-shot claims first. A recurring rival
+  survives a 40-HELLO flood; mTLS rivals reach `concurrent`
+  (`test-peer-tls-network`).
+- The bridge builds the snapshot without its mutex (stage, network and name
+  table are I/O-thread-owned) and locks only to swap buffers.
+
 Not done: extended fault/stability, physical multi-host and performance
 validation remain under 08/11. There is no book chapter for peer status yet.

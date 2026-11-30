@@ -291,11 +291,17 @@ Conflict roles:
   unauthenticated HELLO claim (`verified=0`). mTLS authenticates the rival's
   PeerID (`verified=1`) but rejects before HELLO, so its boot is all zeros.
   States: `suspect` when first seen; `concurrent` once the active session
-  answers a heartbeat probe sent after the rival appeared (two live
-  processes share the identity); `ended` when the active session ends
-  without such proof; `replaced` when a different boot then becomes active
-  (a restart, including one behind a half-open connection); `same-boot` when
-  the rival claims the active boot (a reconnect from the same instance).
+  answers a heartbeat probe sent after an authenticated (mTLS) rival was
+  seen against it (two live processes share the identity); `unverified` for
+  the same evidence when the rival is only an HMAC HELLO claim, which anyone
+  inside the allowed CIDRs who knows the cluster ID can send; `ended` when
+  the active session ends without proof; `replaced` when a different boot,
+  possibly the rival itself, then becomes active (a restart, including one
+  behind a half-open connection); `same-boot` when the rival claims the
+  active boot (a reconnect from the same instance). While the lease is only
+  claimed by an authenticating connection, that claimant (its HELLO boot) is
+  the first party; such an observation never becomes `concurrent` or
+  `unverified`, and the rival activating later reads as `replaced`.
 - `boot`: two verified, live owner records of one PeerID in discovery
   metadata, for example a seed that authenticated both processes.
 - `name`: two authenticated sessions (or this process) announce one
@@ -306,9 +312,11 @@ so the old session ends before the new boot connects. A rival is only seen
 by a peer it connects to; an acceptor-only duplicate (higher PeerID than the
 observer) is visible through discovery metadata instead.
 
-`make test-peer-network` checks HMAC rivals (concurrent, then a restart that
-ends and replaces), 40-rival churn, a deferred dial and a pending handshake
-timeout; `TestPeerWorkersIdentity` (in `make test-peer-server[-tls]`) runs
+`make test-peer-network` checks HMAC rivals (unverified, then a restart that
+ends and replaces), a rival of a frozen claimed handshake that later takes
+over (replaced, never a duplicate), 40-rival churn, a deferred dial and a
+pending handshake timeout; `make test-peer-tls-network` checks an
+authenticated `concurrent` rival; `TestPeerWorkersIdentity` (in `make test-peer-server[-tls]`) runs
 duplicate-PeerID processes, a frozen half-open process replaced by a new
 boot, and a seed relaying a second boot without evicting the healthy session.
 
@@ -316,8 +324,8 @@ boot, and a seed relaying a second boot without evicting the healthy session.
 to print every entry:
 
 ```text
-server diag kind=conflict state=concurrent role=peer-id ... peer=...01 boot=4f1c... other_boot=9a07... other_addr=127.0.0.1:53110 verified=0 ... count=3 since_ms=812 age_ms=40
-server diag_summary candidates=1 pending=0 conflicts=1 dial_attempts=0 dial_deferred=0 dial_refused=0 accept_refused=0 pending_timeouts=0 identity_conflicts=3 concurrent=1 replaced=0 conflicts_dropped=0 authenticated=1 disconnected=0
+server diag kind=conflict state=unverified role=peer-id ... peer=...01 boot=4f1c... other_boot=9a07... other_addr=127.0.0.1:53110 verified=0 ... count=3 since_ms=812 age_ms=40
+server diag_summary candidates=1 pending=0 conflicts=1 dial_attempts=0 dial_deferred=0 dial_refused=0 accept_refused=0 pending_timeouts=0 identity_conflicts=3 concurrent=0 unverified=1 replaced=0 conflicts_dropped=0 authenticated=1 disconnected=0
 ```
 
 Each line has the same 24 `key=value` fields. Absent text is `-`, unknown
@@ -335,8 +343,13 @@ least once a second, so pages are recent observations, not an atomic view.
 Every table is fixed: one candidate per peer slot, configured seeds, the
 member table (at most min(2*max-peers+1, 512)), one pending entry per
 connection slot, 16 rival observations, 32 aggregated decisions and at most
-one name conflict per peer. A full rival or decision table replaces the
-least recently seen entry (`conflicts_dropped` counts rival evictions).
+one name conflict per peer. A full decision table replaces the least
+recently seen entry. Unauthenticated (HMAC) rivals may use only half of the
+rival table and never evict an authenticated one; among them one-shot
+claims are replaced first, so a flood of random boots cannot displace a
+rival that keeps reconnecting (`conflicts_dropped` counts evictions and
+refused observations). The I/O thread builds the snapshot outside the bridge
+mutex and holds it only to swap buffers.
 An entry is 208 bytes on 64-bit macOS/Linux; the two preallocated snapshot
 buffers hold 2*(3*max-peers + max-pending + seeds + 2*members + 48) entries:
 about 230 KiB with the discovery defaults (64 peers, 64 pending) and 0.86 MiB
