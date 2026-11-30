@@ -24,7 +24,7 @@ typedef struct Connection {
     /* All following fields are reactor-thread-owned. */
     int fd;
     ServerMessage *tx_head, *tx_tail, *rx, *seed;
-    size_t tx_offset, rx_offset, rx_size, seed_offset;
+    size_t tx_offset, tx_retry_size, rx_offset, rx_size, seed_offset;
     uint32_t header_size;
     uint8_t header[4];
     bool rx_blocked;
@@ -245,7 +245,7 @@ static void close_connection(ServerReactor *r, uint32_t slot) {
     }
     c->tx_tail = NULL;
     c->header_size = 0;
-    c->rx_size = c->rx_offset = c->tx_offset = 0;
+    c->rx_size = c->rx_offset = c->tx_offset = c->tx_retry_size = 0;
     c->rx_blocked = false;
     pthread_mutex_lock(&r->mu);
     if (c->pending_fd >= 0) { close(c->pending_fd); c->pending_fd = -1; }
@@ -400,13 +400,17 @@ static void write_ready(ServerReactor *r, uint32_t slot) {
     while (c->tx_head && budget && alive(r, slot, NULL)) {
         ServerMessage *m = c->tx_head;
         size_t left = server_message_length(m) - c->tx_offset;
-        size_t wanted = left < budget ? left : budget;
+        size_t wanted = c->tx_retry_size ? c->tx_retry_size : (left < budget ? left : budget);
         ssize_t n = r->config.socket_ops.write(r->config.socket_ops.ctx, c->fd,
             (const uint8_t *)server_message_data(m) + c->tx_offset, wanted);
         if (n < 0) {
+            /* SSL_write must retry the same bytes AND length after WANT.
+             * The previous pass may have had only part of its budget left. */
+            c->tx_retry_size = wanted;
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) fail(r, slot, SERVER_END_IO);
             return;
         }
+        c->tx_retry_size = 0;
         if (!n) { fail(r, slot, SERVER_END_IO); return; }
         assert((size_t)n <= wanted);
         if ((size_t)n < left) COUNT(r, partial_writes, 1);
@@ -438,8 +442,15 @@ static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent 
             read_ready(r, i);
             if (c->seed && !c->rx_blocked) server_inbox_wake(r->commands);
         }
+        if (resumed && !c->rx_blocked && r->config.pending && r->config.pending(r->config.socket_ops.ctx, c->fd)) {
+            read_ready(r, i);
+            /* A bounded read may leave decrypted bytes in the TLS engine.
+             * A socket readiness edge is not required to consume those. */
+            if (alive(r, i, NULL) && !c->rx_blocked && r->config.pending(r->config.socket_ops.ctx, c->fd)) timeout_ms = 0;
+        }
         if (!alive(r, i, &resumed)) continue;
         uint32_t interest = (resumed && !c->rx_blocked ? SERVER_READ : 0) | (c->tx_head ? SERVER_WRITE : 0);
+        if (r->config.map_events) interest = r->config.map_events(r->config.socket_ops.ctx, c->fd, interest);
         if (server_poller_set(r->poller, i + 1, c->fd, c->generation, interest) != SERVER_OK) fail(r, i, SERVER_END_IO);
     }
     pthread_mutex_lock(&r->mu);
@@ -467,8 +478,9 @@ static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent 
         bool current = c->generation == e.generation && c->state == CONN_LIVE;
         pthread_mutex_unlock(&r->mu);
         if (!current) continue;
-        if (e.events & SERVER_WRITE) write_ready(r, slot);
-        if (e.events & (SERVER_READ | SERVER_END)) read_ready(r, slot);
+        uint32_t ready = r->config.map_ready ? r->config.map_ready(r->config.socket_ops.ctx, c->fd, e.events) : e.events;
+        if (ready & SERVER_WRITE) write_ready(r, slot);
+        if (ready & (SERVER_READ | SERVER_END)) read_ready(r, slot);
         if ((e.events & SERVER_END) && alive(r, slot, NULL)) {
             int error = 0;
             socklen_t length = sizeof error;

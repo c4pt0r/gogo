@@ -27,6 +27,14 @@ typedef struct ServerReactorConfig {
     ServerPollBackend backend;
     const ServerAllocator *allocator;   /* optional TX buffer allocator, copied; thread-safe */
     ServerSocketOps socket_ops;         /* optional test/backend callbacks, reactor thread only */
+    /* Optional encrypted transport readiness, same owner/context as socket_ops.
+     * map_events translates desired application READ/WRITE into fd interests;
+     * map_ready translates observed fd events into retryable application ops.
+     * pending reports decoded application bytes available without fd readiness.
+     * Callbacks never access VM state. All three are NULL for plain sockets. */
+    uint32_t (*map_events)(void *ctx, int fd, uint32_t application_events);
+    uint32_t (*map_ready)(void *ctx, int fd, uint32_t fd_events);
+    bool (*pending)(void *ctx, int fd);
 } ServerReactorConfig;
 
 typedef struct ServerReactorStats {

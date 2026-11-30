@@ -751,3 +751,23 @@ route DOWN 先 fence 准入，再调用可靠 terminal 回调。旧 route 必须
 ### 07/09 固定 worker 与可运行入口里程碑
 
 实现、详细验收结果与剩余边界见 [peer server integration](2026-11-29-peer-server-integration.md)；运行方法见 [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md)。本轮完成同机三进程应用链路、单 domain/整进程重启、旧 PID 拒绝、Call/Monitor/Link 清理和队列饱和隔离。未把该功能性验收计作跨三台 Linux、高吞吐或 24 小时验收。
+
+### 08 mTLS 传输组件里程碑（server 接线待完成）
+
+新增独立 host OpenSSL 3 适配：TLS 1.3、双向证书、固定 ALPN、证书 URI SAN
+绑定 cluster/PeerID，禁用 session resumption/0-RTT。凭据在启动时有界读取并
+校验权限、链、用途、有效期和私钥；连接由同一 I/O owner 操作，无新增线程
+或 VM 访问。默认 v1/MCU 不链接 OpenSSL。
+
+reactor 增加可选 readiness 映射与 decrypted-pending 回调，并保留失败写入的
+原始长度，满足 TLS 在跨 pass 重试时的缓冲契约。无 fd 可读事件时仍能消费
+已解密字节，继续遵守收件配额；裸 TCP EOF 不能冒充 TLS close_notify。
+
+9 组真实 TLS/权限/身份/协议拒绝/短写/背压/并发 owner 测试通过，Linux
+ASan/UBSan/LSan、Clang 18 TSan 无报告；普通 inbox/reactor、heartbeat、mux、
+peer worker 和三进程 Actor 回归通过，adapter/reactor 无 mutable globals。
+详细契约、官方 API 依据及验证范围见 [peer-tls.md](2026-11-29-peer-tls.md)。
+
+这只完成 TLS transport 组件。配置及身份签发流程、TLS 到 HELLO/READY 的绑定、
+controller 握手/退休接线和 server 端到端测试仍必须完成；`gogopeer` 尚不能
+通过配置启用 mTLS。08/09 及后续工作包保持未完成，未降低原验收范围。

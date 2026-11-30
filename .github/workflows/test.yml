@@ -55,13 +55,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang shellcheck
+          sudo apt-get install -y --no-install-recommends clang shellcheck libssl-dev pkg-config
       # mdBook for make site-check (part of make test), which builds the
       # book as a website and checks its links; it is skipped without it.
       # Linux: the pinned release binary, checked against its SHA-256.
       - name: mdBook (macOS)
         if: runner.os == 'macOS'
-        run: brew install mdbook
+        run: |
+          brew install mdbook openssl@3 pkgconf
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: mdBook (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -95,6 +97,12 @@ jobs:
         run: make test-server-san test-hostnet-san
       - name: Server transport thread checks
         run: make CC=clang test-server-tsan test-hostnet-tsan
+      - name: Peer TLS adapter
+        run: |
+          make test-peer-tls test-peer-tls-san
+          GLOBALS_CFLAGS="-std=c99 $(pkg-config --cflags openssl)" tools/globals.sh --allow /dev/null runtime/server/peer_tls_openssl.c
+      - name: Peer TLS owner thread checks
+        run: make CC=clang test-peer-tls-tsan
       - name: Fixed domain workers
         run: make test-server-workers
       - name: Fixed domain memory checks

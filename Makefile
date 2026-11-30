@@ -777,6 +777,20 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
+# Optional host-only TLS adapter. Default/MCU builds do not acquire OpenSSL.
+PEER_TLS_CFLAGS ?= $(shell pkg-config --cflags openssl)
+PEER_TLS_LIBS ?= $(shell pkg-config --libs openssl)
+SERVER_PEER_TLS_SRCS = runtime/server/peer_tls_openssl.c runtime/server/peer_config_posix.c $(PEER_SRCS)
+.PHONY: test-peer-tls test-peer-tls-san test-peer-tls-tsan
+$(BUILD)/test_peer_tls: runtime/server/test/test_peer_tls.c runtime/server/test/peer_tls_fixture.h $(SERVER_PEER_TLS_SRCS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_tls.c $(SERVER_PEER_TLS_SRCS) $(SERVER_REACTOR_SRCS) $(PEER_TLS_LIBS)
+test-peer-tls: $(BUILD)/test_peer_tls
+	$(BUILD)/test_peer_tls
+test-peer-tls-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls
+test-peer-tls-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-tls
 SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c runtime/dist/peer/heartbeat.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
 .PHONY: test-peer-heartbeat test-peer-heartbeat-san test-peer-heartbeat-tsan
 test: test-peer-heartbeat

@@ -1,23 +1,27 @@
 # Server runtime primitives
 
+The optional [TLS transport adapter](../../docs/plans/2026-11-29-peer-tls.md)
+provides TLS 1.3, mutual certificates and PeerID/cluster SAN binding on the
+I/O owner. Its component tests pass; CLI/session/controller integration is
+still pending, and current peer deployment remains explicit HMAC mode.
+
 The server runtime uses fixed VM ownership: only a VM's worker accesses its
 Actors, allocator, mailbox, ports and codec. The code in this directory is
 host-only and is not linked into MCU firmware. The implementation roadmap
 is [peer-runtime-plan.md](../../docs/plans/2026-11-29-peer-runtime-plan.md).
 
-The fixed-worker server currently uses v1 networking. Experimental wide
-identity images and the C embedding pre-load configuration are described
-in [the peer runtime](../dist/peer/README.md); they do not yet enable a P2P
-dispatcher in this server. A `wide_identity` image is explicitly refused
-until the VM has the required profile.
+The default `gogoserver` uses v1 networking. The separate `gogopeer` entry
+runs wide identity images with fixed workers and the peer dispatcher;
+see [PEER_SERVER.md](PEER_SERVER.md). A `wide_identity` image requires the
+wide VM profile described in [the peer runtime](../dist/peer/README.md).
 
-## Peer host startup (implemented library; server wiring pending)
+## Peer host startup
 
 `peer_config.h` and `peer_host.h` provide process-level inputs for the peer
 controller. They have no VM dependency and are separate from the default
 v1 server build. `peer_network.h` now consumes this snapshot for real
-listening/static dialing, described below. Wiring the controller to VM
-workers and enabling peer mode in `gogoserver` remain unfinished.
+listening/static dialing, described below. `gogopeer` connects this controller
+to VM workers through the bounded owner bridge.
 
 The parser accepts at most 64 KiB, 2047 bytes per line, 256 static peers,
 and 1023 bytes per path. It returns an immutable configuration snapshot;
@@ -27,7 +31,7 @@ or addresses, self advertise addresses and malformed values fail. Errors
 contain only a static field label, line number and optional system errno.
 No key material or arbitrary configuration values appear in diagnostics.
 
-Example **library input**, not a current CLI option:
+Example configuration for `gogopeer --peer-config`:
 
 ```ini
 cluster=632bb7d20404a9f65d915cb10fef3892
