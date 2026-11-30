@@ -792,7 +792,7 @@ failed:
 }
 ServerResult server_peer_bridge_start(ServerPeerBridge *b) {
     if (b->started) return SERVER_BUSY;
-    if (pthread_create(&b->thread, NULL, run_io, b)) return SERVER_IO;
+    if (server_thread_create(&b->thread, run_io, b)) return SERVER_IO;
     b->started = true; pthread_mutex_lock(&b->mu);
     while (!b->initialized) pthread_cond_wait(&b->started_cv, &b->mu);
     ServerResult rc = b->startup; pthread_mutex_unlock(&b->mu); return rc;

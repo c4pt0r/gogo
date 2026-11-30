@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -558,4 +559,23 @@ ServerResult server_inbox_wait(ServerInbox *in, int timeout_ms) {
             timeout_ms = (int)(until - now);
         }
     }
+}
+
+int server_thread_create(pthread_t *thread, void *(*run)(void *), void *arg) {
+    sigset_t all, old;
+    sigfillset(&all);
+    static const int faults[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT,
+#ifdef SIGTRAP
+        SIGTRAP,
+#endif
+#ifdef SIGSYS
+        SIGSYS,
+#endif
+    };
+    for (unsigned i = 0; i < sizeof faults / sizeof *faults; i++) sigdelset(&all, faults[i]);
+    int err = pthread_sigmask(SIG_BLOCK, &all, &old);
+    if (err) return err;
+    err = pthread_create(thread, NULL, run, arg);
+    int restore = pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return err ? err : restore;
 }

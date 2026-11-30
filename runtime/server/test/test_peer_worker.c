@@ -8,6 +8,7 @@
 #include "opcodes.h"
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 
 typedef struct Capture {
@@ -735,6 +736,34 @@ static void lifecycle_deadline_test(const void *image, size_t bytes) {
     finish(nodes);
     puts("peer worker: drain deadline tears down stuck, trap-exit and busy Actors; Ready withdrawn before LEAVE PASS");
 }
+static volatile sig_atomic_t signal_hits;
+static pthread_t signal_thread;
+static void signal_hit(int sig) { (void)sig; signal_hits++; signal_thread = pthread_self(); }
+/* Runtime threads block asynchronous signals whatever the caller's mask,
+ * including workers created by a later rebuild: a process signal stays
+ * pending until the controller accepts it. */
+static void signal_mask_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    struct sigaction action = {0}, old; action.sa_handler = signal_hit; sigemptyset(&action.sa_mask);
+    CHECK(!sigaction(SIGUSR1, &action, &old));
+    sigset_t usr1; sigemptyset(&usr1); sigaddset(&usr1, SIGUSR1);
+    CHECK(!pthread_sigmask(SIG_UNBLOCK, &usr1, NULL)); /* like the CLI after start */
+    start(&nodes[0], image, bytes, "serve", &nodes[1].id);
+    wait_text(&nodes[0].capture, "serving"); probe(&nodes[0], 0);
+    CHECK(server_domain_drain(nodes[0].runtime, 0, 1, 1000) == SERVER_OK);
+    wait_terminal(&nodes[0], 0);
+    CHECK(server_runtime_restart(nodes[0].runtime, 0) == SERVER_OK);
+    probe(&nodes[0], 0); CHECK(stats(&nodes[0], 0).boot == 2);
+    CHECK(!pthread_sigmask(SIG_BLOCK, &usr1, NULL));
+    signal_hits = 0; CHECK(!kill(getpid(), SIGUSR1));
+    for (unsigned i = 0; i < 100; ++i) nap();
+    CHECK(signal_hits == 0); /* no worker or I/O thread accepted it */
+    CHECK(!pthread_sigmask(SIG_UNBLOCK, &usr1, NULL));
+    uint64_t until = now()+2000; while (!signal_hits) { CHECK(now() < until); nap(); }
+    CHECK(signal_hits == 1 && pthread_equal(signal_thread, pthread_self()));
+    CHECK(!sigaction(SIGUSR1, &old, NULL));
+    finish(nodes); puts("peer worker: runtime and rebuilt worker threads leave process signals to the controller PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -749,5 +778,6 @@ int main(void) {
     budget_ownership_test(image, (size_t)n); budget_pressure_test(image, (size_t)n);
     budget_inbound_test(image, (size_t)n); budget_validation_test();
     lifecycle_test(image, (size_t)n); lifecycle_deadline_test(image, (size_t)n);
+    signal_mask_test(image, (size_t)n);
     free(image); return 0;
 }

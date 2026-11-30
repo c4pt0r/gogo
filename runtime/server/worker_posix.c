@@ -572,7 +572,7 @@ fail:
 
 static void start_domain(Domain *d) {
     state(d, SERVER_DOMAIN_STARTING);
-    int err = pthread_create(&d->thread, NULL, run_domain, d);
+    int err = server_thread_create(&d->thread, run_domain, d);
     d->started = !err;
     if (err) {
         pthread_mutex_lock(&d->runtime->mu);

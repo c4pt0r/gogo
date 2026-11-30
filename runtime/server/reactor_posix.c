@@ -671,7 +671,7 @@ static ServerResult create(const ServerReactorConfig *config, uint32_t watches, 
     if (result != SERVER_OK) goto fail;
     r->stats.backend = server_poller_backend(r->poller);
     if (!owned) {
-        if (pthread_create(&r->thread, NULL, run, r) != 0) { result = SERVER_NOMEM; goto fail; }
+        if (server_thread_create(&r->thread, run, r) != 0) { result = SERVER_NOMEM; goto fail; }
         r->started = true;
     }
     *out = r;
