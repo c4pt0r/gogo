@@ -101,13 +101,42 @@ func client(id string) {
 	}
 	println("client pass")
 }
+// probe proves the path once, then keeps probing until the target leaves:
+// the test stops the peers one by one, so a later probe may find it gone.
 func probe(id string) {
+	roundtrip(getWorker(door(id, 2)))
+	println("probe ok")
 	for {
-		p := getWorker(door(id, 2))
-		roundtrip(p)
-		println("probe ok")
 		actor.Sleep(100)
+		if !probeAgain(id) {
+			println("probe target gone")
+			return
+		}
+		println("probe ok")
 	}
+}
+func probeAgain(id string) bool {
+	d, err := peer.Door(id, 2, 1000)
+	if err != nil {
+		return false
+	}
+	v, err := actor.Call(d, "worker", 5000)
+	if err != nil {
+		return false
+	}
+	p := v.(actor.PID)
+	self := actor.Self()
+	v, err = actor.Call(p, self, 5000)
+	if err != nil {
+		return false
+	}
+	require(v.(actor.PID) == self, "PID roundtrip")
+	v, err = actor.Call(p, 42, 5000)
+	if err != nil {
+		return false
+	}
+	require(v.(int) == 42, "integer roundtrip")
+	return true
 }
 func flood(id string) {
 	p := door(id, 1)

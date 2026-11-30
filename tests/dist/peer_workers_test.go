@@ -339,6 +339,11 @@ func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// C's direct path to A must have survived B's restarts; a gone target
+	// is tolerated only during the final shutdown below.
+	if strings.Contains(strings.Join(c.output(), "\n"), "probe target gone") {
+		t.Fatalf("A became unreachable from C while B restarted:\n%s", strings.Join(c.output(), "\n"))
+	}
 	// Runtime rejects a second process holding the same identity lock.
 	out, err := exec.Command(server, "--peer-config", configs[0], "--domain", "1:"+image).CombinedOutput()
 	if err == nil {
