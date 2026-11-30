@@ -902,6 +902,55 @@ resolver. The full contract is in
 [README.md](README.md#bounded-blocking-pool-implemented) and the
 [plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
 
+## Performance (measured, not guaranteed)
+
+`make peer-bench` builds the servers and a load fixture
+(`runtime/server/bench/peer`); `go run ./tools/peerbench -matrix full`
+runs the matrix (1/2/4/8/16 domains; same-VM, cross-domain in one process,
+loopback and LAN; HMAC and mTLS; closed-loop and fixed-arrival mixed load)
+and writes JSONL with per-thread CPU, peak RSS, budget peaks, failures and
+the host load. `-summary FILE` prints a table. Method, environment, profiles
+and the full tables are in the
+[performance record](../../docs/plans/2026-11-30-peer-performance.md).
+
+These are short runs on two shared development machines (Ryzen 9 9950X
+Linux, M3 Ultra macOS, Wi-Fi between them). They locate bottlenecks; they
+are not capacity or latency guarantees. On the Linux machine, 64-byte Calls;
+W is the number of domains (worker threads) per process, the cross-domain
+row uses W/2 client and W/2 server domains (first column W=2) and loopback
+runs W client domains against W server domains in a second process
+(median of two 3 s runs at host load 3-10; a re-run at load 10-22 is in the
+record):
+
+| path (Linux, closed loop) | W=1 | W=8 | W=16 |
+|---|--:|--:|--:|
+| CPU loop, independent domains (ops/s) | 33.2M | 249M (7.5x) | 416M (12.5x) |
+| same-VM Calls, 4 per domain | 470k | 3.54M (7.5x) | 6.08M (12.9x) |
+| cross-domain, 16 Actors per client domain | 154k | 141k | 102k |
+| loopback HMAC, 16 per client domain | 55k | 50k | 46k |
+| loopback mTLS, 16 per client domain | 76k | 77k | 58k |
+
+Independent per-domain work scales with workers. Anything that crosses
+domains or the network does not, for three measured reasons:
+
+- **Wire credit round trips.** A frame on an empty channel waits for
+  `CREDIT_REQUEST`/`CREDIT_GRANT`, so a Call with nothing else in flight
+  costs three network round trips and three frames per direction (loopback
+  p50 ~60-70 us; ~19 ms over 5 ms Wi-Fi).
+- **One I/O thread per process** carries all sockets, HMAC/TLS, framing and
+  credit work; loopback throughput is about the same with 1 or 16 domains.
+  The software SHA-256 of `experimental-hmac` is its largest single cost;
+  mTLS is cheaper per Call.
+- **One bridge mutex** guards route/flow state for every Send, Call and
+  drain; cross-domain throughput falls beyond 4-8 domains.
+
+The `--stats-ms` budget lines report peaks (`peak`, `peak_items`) that the
+benchmark records as queue watermarks. 16 domains with 16 remote Calls each
+filled the default 256-item `bridge.tx` queue exactly (a frame waiting for
+credit keeps its 4.2 KB reservation); more concurrent remote sends would be
+refused and fence the session, so raise `bridge-tx-items` accordingly.
+Same-process traffic does not use the I/O thread.
+
 ## Validation and limits
 
 ```sh

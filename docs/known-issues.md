@@ -997,6 +997,20 @@ rebuilt:
   remote domain, faster than the peer grants credit, fails that whole peer
   session with NoConnection (messages already accepted are not replayed).
   *Workaround:* pace streams, for example a Call every few dozen Sends.
+- **`gogopeer` communication does not scale with workers.** Domains that
+  only compute (or only message within their own VM) scale with workers,
+  but traffic between domains of one process is serialized by one bridge
+  lock and all network traffic by one I/O thread; a remote Call with
+  nothing else in flight also costs three round trips because of
+  demand-driven wire credit. Measured on two development machines:
+  cross-domain Call throughput falls beyond 4-8 domains, loopback stays at
+  about 45-75k Calls/s whatever the domain count. The default 256-item
+  process TX queue is filled by 16 domains x 16 concurrent remote Calls;
+  more concurrent senders fence the peer session (fail-close).
+  *Workaround:* keep chatty Actors in one domain, use mTLS rather than
+  `experimental-hmac` for throughput, and raise `bridge-tx-items` for many
+  concurrent remote sends. See the
+  [performance record](plans/2026-11-30-peer-performance.md).
 
 ## Storage
 
