@@ -6,6 +6,9 @@
 //	bench.role=client   Call workload against bench.target / bench.domains
 //	bench.role=cpu      independent CPU loops, no messages (scaling check)
 //	bench.role=idle     nothing (a domain that only exists)
+//	bench.role=hold     spawn bench.actors idle Actors (each blocked in
+//	                    Receive), print "BENCH-HOLD actors=N us=T" and keep
+//	                    them (actor capacity; tools/peer-capacity.sh)
 //
 // Latency is read with sys.Config("server.clock_us"), a synchronous host
 // clock of the peer server; its own cost is reported as clock_ns. A client
@@ -356,11 +359,29 @@ func coordinator(role string) {
 	println(line)
 }
 
+// hold spawns n idle Actors from a helper and reports how long that took;
+// the Actors stay blocked in Receive until the process stops.
+func hold(n int) {
+	root := actor.Self()
+	actor.Spawn(func() {
+		start := nowUs()
+		for i := 0; i < n; i++ {
+			actor.Spawn(func() { actor.Receive() })
+		}
+		actor.Send(root, nowUs()-start)
+	})
+	us := actor.Receive().(int64)
+	println("BENCH-HOLD actors=" + strconv.Itoa(n) + " us=" + strconv.Itoa(int(us)))
+}
+
 func main() {
 	role := cfg("bench.role", "server")
 	work := cfgInt("bench.work", 0)
 	if role == "client" || role == "cpu" {
 		actor.Spawn(func() { coordinator(role) })
+	}
+	if role == "hold" {
+		hold(cfgInt("bench.actors", 1000))
 	}
 	for {
 		if req, ok := actor.Receive().(actor.Request); ok {
