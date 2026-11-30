@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -90,7 +91,28 @@ func (p *peer) drain() {
 
 // dial completes a handshake as node name with token.
 func dial(t *testing.T, port int, name, token string) (*peer, error) {
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	return dialBuffer(t, port, name, token, 0)
+}
+
+// dialBuffer is dial with the socket's receive buffer set to rcvbuf bytes
+// (0: the system's) before it connects. Set later, a smaller buffer than
+// the window already offered makes the kernel drop in-window segments, and
+// with them the peer's window updates: both sides then wait on backed-off
+// retransmit and probe timers for tens of seconds.
+func dialBuffer(t *testing.T, port int, name, token string, rcvbuf int) (*peer, error) {
+	d := net.Dialer{}
+	if rcvbuf > 0 {
+		d.Control = func(network, address string, rc syscall.RawConn) error {
+			var serr error
+			if err := rc.Control(func(fd uintptr) {
+				serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, rcvbuf)
+			}); err != nil {
+				return err
+			}
+			return serr
+		}
+	}
+	c, err := d.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, err
 	}

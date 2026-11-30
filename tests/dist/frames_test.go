@@ -45,14 +45,13 @@ func TestReplayRefusedGapAccepted(t *testing.T) {
 // is closed, and the peer can connect again with a new session.
 func TestSlowReaderEndsLink(t *testing.T) {
 	srv, port := startServer(t)
-	p, err := dial(t, port, "slowreader", token)
+	// A small receive buffer, so the kernel cannot absorb the answers; set
+	// before connecting (dialBuffer).
+	p, err := dialBuffer(t, port, "slowreader", token, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
 	echo := p.whereis("echo")
-	if tc, ok := p.c.(*net.TCPConn); ok {
-		tc.SetReadBuffer(4096) // so the kernel cannot absorb the answers
-	}
 	// Socket buffers differ (Linux grows them to megabytes): send until
 	// the server gives up on the link, or 4000 requests (12 MB) at most.
 	big := tStr(strings.Repeat("x", 3000))
