@@ -50,8 +50,13 @@ func TestSlowReaderEndsLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo := p.whereis("echo")
+	if tc, ok := p.c.(*net.TCPConn); ok {
+		tc.SetReadBuffer(4096) // so the kernel cannot absorb the answers
+	}
+	// Socket buffers differ (Linux grows them to megabytes): send until
+	// the server gives up on the link, or 4000 requests (12 MB) at most.
 	big := tStr(strings.Repeat("x", 3000))
-	for i := 0; i < 400; i++ {
+	for i := 0; i < 4000 && !srv.saw("down slowreader"); i++ {
 		req, _ := p.request(big)
 		f := binary.LittleEndian.AppendUint32(hdr(fSend, p.server, p.self), echo)
 		p.send(append(f, req...))
@@ -71,6 +76,16 @@ func TestSlowReaderEndsLink(t *testing.T) {
 		t.Errorf("new session after the overflow: %x", got)
 	}
 	noCrash(t, srv)
+}
+
+// saw reports whether n has printed line so far, without waiting.
+func (n *node) saw(line string) bool {
+	for _, l := range n.output() {
+		if l == line {
+			return true
+		}
+	}
+	return false
 }
 
 func isTimeout(err error) bool {
