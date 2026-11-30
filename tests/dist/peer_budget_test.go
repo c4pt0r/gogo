@@ -137,9 +137,10 @@ func TestPeerWorkersLimits(t *testing.T) {
 	}
 }
 
-// A TLS session is charged at admission. When the process cap cannot hold
-// it, the attempt is refused (no session forms) and the refusal names the
-// process node and the control class; the process itself stays healthy.
+// A TLS session is charged at admission. Startup rejects a control reserve
+// that could not hold even one session. With room for exactly one, the
+// second peer's session is refused (named process/control) and redials,
+// while the first session stays up and the process stays healthy.
 func TestPeerWorkersTLSBudgetRefusal(t *testing.T) {
 	server, image := os.Getenv("GOGO_PEER_TLS_SERVER"), os.Getenv("GOGO_PEER_WORKER_IMAGE")
 	if server == "" || image == "" {
@@ -147,11 +148,11 @@ func TestPeerWorkersTLSBudgetRefusal(t *testing.T) {
 	}
 	root := t.TempDir()
 	ca := newPeerTestCA(t, root)
-	ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2)}
-	ports := []int{freePort(t), freePort(t)}
+	ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 3)}
+	ports := []int{freePort(t), freePort(t), freePort(t)}
 	cluster := strings.Repeat("a1", 16)
-	nodes := make([]*node, 2)
-	for i := range nodes {
+	paths := make([]string, 3)
+	for i := range paths {
 		state := filepath.Join(root, fmt.Sprintf("state%d", i))
 		if err := os.Mkdir(state, 0700); err != nil {
 			t.Fatal(err)
@@ -159,29 +160,46 @@ func TestPeerWorkersTLSBudgetRefusal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(state, "peer.id"), []byte("gogo-peer-id-v1\n"+ids[i]+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\npeer=%s@127.0.0.1:%d\n",
-			cluster, state, ports[i], ports[i], ids[1-i], ports[1-i]) + ca.leaf(t, root, ids[i], cluster)
-		path := filepath.Join(root, fmt.Sprintf("peer%d.conf", i))
-		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\n",
+			cluster, state, ports[i], ports[i]) + ca.leaf(t, root, ids[i], cluster)
+		for j := range ids {
+			if j != i && (i == 0 || j == 0) { // node 0 peers with both, the others only with node 0
+				config += fmt.Sprintf("peer=%s@127.0.0.1:%d\n", ids[j], ports[j])
+			}
+		}
+		paths[i] = filepath.Join(root, fmt.Sprintf("peer%d.conf", i))
+		if err := os.WriteFile(paths[i], []byte(config), 0600); err != nil {
 			t.Fatal(err)
 		}
-		nodes[i] = launch(t, fmt.Sprintf("tls budget peer%d", i), exec.Command(server, "--peer-config", path,
-			"--domain", "1:"+image, "--stats-ms", "25",
-			"--limit", "process-bytes=512k", "--limit", "tls-connection-bytes=1m"))
 	}
-	for _, n := range nodes {
-		waitBudget(t, n, func(b map[string]map[string]string) bool {
-			return b["process"] != nil && b["process"]["refused_control"] != "0" && b["tls"]["items"] == "0"
-		})
-		deadline := time.Now().Add(5 * time.Second)
-		for !strings.Contains(n.diagnostics(), "server budget_refusal node=process class=control bytes=1048576") {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: no actionable refusal\n%s", n.name, n.diagnostics())
-			}
-			time.Sleep(10 * time.Millisecond)
+	// 160 KiB leaves a 20 KiB reserve, below one 64 KiB session.
+	out, err := exec.Command(server, "--peer-config", paths[0], "--domain", "1:"+image,
+		"--limit", "process-bytes=160k").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "process-control-bytes") || !strings.Contains(string(out), "tls-connection-bytes") {
+		t.Fatalf("unadmittable TLS budget accepted: %v\n%s", err, out)
+	}
+	nodes := make([]*node, 3)
+	for i := range nodes {
+		args := []string{"--peer-config", paths[i], "--domain", "1:" + image, "--stats-ms", "25"}
+		if i == 0 { // control holds one 52 KiB session plus handshakes, not two
+			args = append(args, "--limit", "process-bytes=72k", "--limit", "process-control-bytes=64k",
+				"--limit", "tls-connection-bytes=52k")
 		}
-		waitPeerConnections(t, n, 0)
+		nodes[i] = launch(t, fmt.Sprintf("tls budget peer%d", i), exec.Command(server, args...))
 	}
+	n := nodes[0]
+	waitBudget(t, n, func(b map[string]map[string]string) bool {
+		return b["process"] != nil && b["process"]["refused_control"] != "0" && b["tls"]["items"] == "1" &&
+			b["process"]["refused_data"] == "0"
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(n.diagnostics(), "server budget_refusal node=process class=control bytes=53248") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no actionable refusal\n%s", n.diagnostics())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitPeerConnections(t, n, 1)
 	for _, n := range nodes {
 		if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
