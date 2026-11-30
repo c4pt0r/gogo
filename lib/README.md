@@ -53,7 +53,7 @@ A file of a library can carry the directive line `//gogo:ondemand`
 (no methods) are compiled into an image only when the program uses them,
 directly or through another such function. Everything else in a library
 is compiled in whole. The libraries keep every function that calls
-`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`,
+`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`, `gogo/resolve`,
 `gogo/dns`, `gogo/dhcp` and `gogo/sntp`; `http/client.gg`,
 `supervisor/module.gg`, `sound/record.gg`, `tui/open.gg`): those need
 image format 15.7, so a program that does not reach them keeps an older
@@ -122,5 +122,6 @@ declares `peer` (absence is returned by the API as Unsupported). Book chapter
 | `gogo/irproto` | library | bytes | none |
 | `gogo/node` | library | actor, bytes, net, peer, port, strconv, strings, sys | none (compact: v1 star; wide: peer service facade with explicit domain names; legacy drivers optional) |
 | `gogo/peer` | library | actor, errors, port, strconv, strings | none (optional peer host port; wide server service lookup, domain status, readiness and identity diagnostics; functions compiled on demand) |
+| `gogo/resolve` | library | actor, bytes, errors, port | none (opens the server's `resolve` port without requiring it: `//gogo:optional resolve`; host name resolution on the server's bounded blocking pool; functions compiled on demand) |
 | `gogo/tui` | library | actor, bytes, gpio, kbd, port, screen, strconv | `gpio`, `screen` (opens `kbd` without requiring it: `//gogo:optional kbd`) |
 | `gogo/ble` | library | actor, bytes, errors, port | `ble` (the Bluetooth LE peripheral port; its types are library types over the generic `port.Host` / `port.Post`, so no reserved type: `runtime/ble/ble.h` is the other half of its encoding) |

@@ -11,5 +11,9 @@ int server_inbox_fd(const ServerInbox *in);
  * reach only the controlling thread, and runtime threads never see EINTR
  * from them. Synchronous fault signals stay deliverable. */
 #include <pthread.h>
+#include <signal.h>
 int server_thread_create(pthread_t *thread, void *(*run)(void *), void *arg);
+/* Blocks the same set in the calling thread (old receives the previous
+ * mask), for components that create their own threads. */
+int server_thread_signals_block(sigset_t *old);
 #endif

@@ -150,7 +150,9 @@ static void test_concurrency(void) {
     Worker w[THREADS]; pthread_t t[THREADS], o;
     for (unsigned i = 0; i < THREADS; i++) {
         char name[16]; snprintf(name, sizeof name, "leaf.%u", i);
-        w[i] = (Worker){ node(i & 1 ? mid : root, name, 1200, 6, 0, 0), i+1, 0 };
+        /* 3 items < the 5 a hammer may hold: leaves refuse even when the
+         * threads run one after another (a 1-2 core CI runner). */
+        w[i] = (Worker){ node(i & 1 ? mid : root, name, 1200, 3, 0, 0), i+1, 0 };
     }
     CHECK(!pthread_create(&o, NULL, observe, root));
     for (unsigned i = 0; i < THREADS; i++) CHECK(!pthread_create(&t[i], NULL, hammer, &w[i]));

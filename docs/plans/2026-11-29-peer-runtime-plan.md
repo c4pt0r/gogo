@@ -129,8 +129,8 @@ flowchart TD
 - [x] 现有 native 保存者审计：module/Bytes/信号/timer/names/port/driver 的寿命约束；修复网络订阅和 worker main 判断的内部 PID 回绕，补齐 mic Chunk 的宽身份预算。硬件验证和新增 dispatcher 保存者另行验收。
 - [x] 将宽值贯通 Actor/port 查找、内建操作、信号、timer、names 和 embedding 边界；完成 `wide_identity` / 格式 15.9 / build CLI / C embedding 预加载配置契约，默认与 MCU 保持 compact。
 - [x] 对外本地 Actor/port 身份、Ref64 serial、导出 ID 有不回绕/耗尽策略；内部 private PID 仅在存活实体寿命内使用，需跨寿命保存的入口改用完整代次或实体内标记。
-- [ ] 与紧凑 profile 的显式能力协商和拒绝行为；MCU/v1 保留原表示和构建路径。
-- [ ] 大量远程 Actor、来源 churn、counter 边界和跨 VM/跨 peer 回归；验证容量和新增内存成本。
+- [x] 与紧凑 profile 的显式能力协商和拒绝行为；MCU/v1 保留原表示和构建路径。见 [宽 profile 协商](2026-11-30-peer-wide-negotiation.md)。
+- [x] 大量远程 Actor、来源 churn、counter 边界和跨 VM/跨 peer 回归；验证容量和新增内存成本（`test-peer-churn`，内存逐字节不变；单条目成本见 dist/peer README）。
 
 该项不能以当前紧凑表单测通过代替。07 可以先验证容量受控的协议垂直链路；宽身份完成前不能宣布目标 server 生产模式或 11 最终验收完成。
 
@@ -157,7 +157,7 @@ flowchart TD
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
 - [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
 - [x] owner LEAVE 广播与有界传输 shutdown drain：冻结源实例、关闭准入、排空已接受发送、按序 LEAVE、到期回收已接通；HMAC/mTLS 正常退出、动态 owner tombstone 和 credit 等待排空基本验证通过。业务停服和 native 回调强制终止不在此项承诺内。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。Actor 名称服务与实例事件已接通；完整候选/重复身份诊断仍待实现。
+- [x] owner revision、重复身份/名称冲突、候选地址与拨号额度。见 [身份诊断](2026-11-30-peer-identity-diagnostics.md)。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。Actor 名称服务与实例事件已接通；完整候选/重复身份诊断仍待实现。
 - [x] 携带完整实例/session 的 domain 事件订阅：固定 512 条进程 journal、VM owner 等待式交付、明确的 EventsLost 缺口和 node Up/Down 投影；本地/远端重启、Ready/目录变化与订阅清理基本测试通过。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
@@ -179,8 +179,8 @@ flowchart TD
 
 - [x] 保留 actor.Spawn 当前 domain 行为；factory 支持 key 哈希、VM run queue/子 Actor 占用和软/硬亲和性放置。目标本地 SpawnLink、有界容量、明确结果不明及旧实例隔离已接通；基本同 VM/跨 VM/跨进程验证通过。
 - [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。08 的 peer 事件及 node Subscribe 投影已接通。
-- [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
-- [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
+- [x] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。见 [统一预算](2026-11-30-peer-budget.md)。
+- [x] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM（主机名解析）。见 [blocking pool](2026-11-30-peer-blocking-pool.md)。
 - [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
 
 验收：示例程序能按业务 key 分布工作，观测到热点；所有内存与等待有界；业务能区分执行结果不明与确定成功。
@@ -1105,3 +1105,29 @@ factory 示例完成 8 个 key 的分布和 RPC，并正常退出。扩展异常
 [英文交接计划](2026-11-29-peer-runtime-handoff.md) 保留完整未完成范围：统一预算、
 blocking pool、应用生命周期、候选/重复身份诊断和 06-W/跨主机/多平台/兼容/性能/
 24h 稳定性验收。原总体目标未完成，不把本次里程碑当作整项验收。
+
+### 2026-11-30 接手：macOS 验证、统一预算、blocking pool、身份诊断与 06-W 收尾
+
+接手后先补 macOS：peer/server 全部目标（含 ASan/UBSan、Clang TSan；Apple ASan
+无 LeakSanitizer，Makefile 仅在 Linux 打开泄漏检查）在 macOS 15/kqueue 本地通过，
+04/05 的 kqueue 验证由此完成；同时修复了未随实现更新的书片段与 fail-closed 慢读者
+测试，以及几个慢 CI 机器上的计时型测试。
+
+随后并行完成四项，各自经独立 review 与修复后合并：
+
+- 统一预算（10）：进程 → domain RX、bridge TX、net RX/TX、TLS、discovery、blocking
+  的分层节点；先扣后分配、释放后归还；数据不得占用任何层的控制预留，入站帧按类型
+  计费；`gogopeer --limit`/`--print-limits`，拒绝原因可观察，默认值与原常量一致。
+- blocking pool（10）：主机名解析（`resolve` port、`gogo/resolve`），有界线程/队列/
+  字节、每 domain 线程份额，完成按 domain incarnation 与 port 代次校验；释放时结清
+  卡住任务的预算。
+- 身份诊断（08）：候选、种子、成员 owner revision、进行中握手、PeerID/boot/名称冲突、
+  拨号决定的有界分页诊断（`peer.Diagnostics`、`--peer-diag`）；未认证 HELLO 只记为
+  unverified，诊断不改变准入与会话。
+- 06-W：`PEER_CAP_WIDE` 显式协商与 `PEER_PROFILE` 拒绝，gogopeer 拒绝紧凑镜像；
+  churn/计数边界/容量测试。新旧 gogopeer 不能互连（无滚动升级）。
+
+验证：合并结果在 macOS 上 `make test` 与 CI 全部 29 步通过；Linux（workstation）
+`make test`、CI 步骤与 fuzz 通过，另有两项仅本机环境失败（无 mbedTLS 源码；内核
+ASLR 与 TSan 不兼容，合并前同样失败）。剩余：10 的应用生命周期（进行中），以及 11
+的兼容、性能、跨物理主机、故障与 24 小时稳定性验收。

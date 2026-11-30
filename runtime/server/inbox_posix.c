@@ -561,8 +561,8 @@ ServerResult server_inbox_wait(ServerInbox *in, int timeout_ms) {
     }
 }
 
-int server_thread_create(pthread_t *thread, void *(*run)(void *), void *arg) {
-    sigset_t all, old;
+int server_thread_signals_block(sigset_t *old) {
+    sigset_t all;
     sigfillset(&all);
     static const int faults[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT,
 #ifdef SIGTRAP
@@ -573,7 +573,11 @@ int server_thread_create(pthread_t *thread, void *(*run)(void *), void *arg) {
 #endif
     };
     for (unsigned i = 0; i < sizeof faults / sizeof *faults; i++) sigdelset(&all, faults[i]);
-    int err = pthread_sigmask(SIG_BLOCK, &all, &old);
+    return pthread_sigmask(SIG_BLOCK, &all, old);
+}
+int server_thread_create(pthread_t *thread, void *(*run)(void *), void *arg) {
+    sigset_t old;
+    int err = server_thread_signals_block(&old);
     if (err) return err;
     err = pthread_create(thread, NULL, run, arg);
     int restore = pthread_sigmask(SIG_SETMASK, &old, NULL);

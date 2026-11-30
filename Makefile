@@ -898,6 +898,20 @@ test-server-tsan:
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_inbox
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_reactor
 
+# Bounded blocking pool (runtime/server/blocking.h): host threads only.
+SERVER_BLOCKING_SRCS = runtime/server/blocking_posix.c
+.PHONY: test-server-blocking test-server-blocking-san test-server-blocking-tsan
+test: test-server-blocking
+$(BUILD)/test_server_blocking: runtime/server/test/test_blocking.c $(SERVER_BLOCKING_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_blocking.c $(SERVER_BLOCKING_SRCS)
+test-server-blocking: $(BUILD)/test_server_blocking
+	$(BUILD)/test_server_blocking
+test-server-blocking-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/server-blocking-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-blocking
+test-server-blocking-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/server-blocking-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-blocking
+
 test-hostnet: $(BUILD)/test_hostnet
 	$(BUILD)/test_hostnet
 
@@ -1100,8 +1114,9 @@ test-hostnet-tsan:
 
 HOSTNET_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_hostnet.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(SERVER_REACTOR_SRCS)
 
-SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
-SERVER_WORKER_FLAGS = -DGOGO_EMBED -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
+SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) $(SERVER_BLOCKING_SRCS) runtime/server/resolve_posix.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
+# Sources: hostnet, embed inbox, resolve, and with peers the dispatcher and bridge.
+SERVER_WORKER_FLAGS = -DGOGO_EMBED -DGOGO_MAX_SOURCES=5u -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
 
 $(BUILD)/gogoserver: platform/unix/server_main.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)

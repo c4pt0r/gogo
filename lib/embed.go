@@ -11,7 +11,7 @@ import "embed"
 // port/, bytes/, net/, gpio/, fs/, kbd/, power/, code/, imu/, ir/, audio/,
 // screen/, sys/, math/, maps/ and fmt/ are system packages, whose //gogo:builtin declarations
 // the compiler replaces with VM instructions; the others (errors/,
-// supervisor/, strings/, strconv/, dhcp/, dns/, http/, sntp/, kv/,
+// supervisor/, strings/, strconv/, dhcp/, dns/, resolve/, http/, sntp/, kv/,
 // ringlog/, imulog/, wav/, sound/, irproto/, tui/) are libraries written in the
 // gogo subset and compiled into every image that imports them. Libraries
 // may import the system packages and other libraries, without cycles.
