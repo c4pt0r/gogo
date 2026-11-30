@@ -370,6 +370,13 @@ static void wake_latch(void) {
     release_batch(server_inbox_take(in, 1, SIZE_MAX));
     server_inbox_ack(in);
     CHECK(server_inbox_wait(in, 0) == SERVER_TIMEOUT);
+    server_inbox_ack(in); /* acks without a latch: no byte to read */
+    server_inbox_ack(in);
+    CHECK(server_inbox_wait(in, 0) == SERVER_TIMEOUT);
+    server_inbox_wake(in);
+    CHECK(server_inbox_wait(in, 0) == SERVER_OK);
+    server_inbox_ack(in);
+    CHECK(server_inbox_wait(in, 0) == SERVER_TIMEOUT);
     CHECK(server_inbox_session_open(in, 0, 1) == SERVER_OK);
     CHECK(server_producer_terminal(p, 0, 1, 1) == SERVER_OK);
     server_inbox_ack(in);

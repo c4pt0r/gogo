@@ -527,11 +527,16 @@ void server_inbox_wake(ServerInbox *in) {
 
 void server_inbox_ack(ServerInbox *in) {
     pthread_mutex_lock(&in->mu);
-    char buf[64];
-    ssize_t n;
-    do { n = read(in->pipe[0], buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
-    if (n != -1 || errno != EAGAIN) abort();
-    in->latched = false;
+    /* Only wake_locked writes, one byte per latch: the pipe holds a byte
+     * exactly while latched. Skip the syscall otherwise, and stop at the
+     * first short read (owners ack on every pass, often with nothing). */
+    if (in->latched) {
+        char buf[64];
+        ssize_t n;
+        do { n = read(in->pipe[0], buf, sizeof buf); } while (n == (ssize_t)sizeof buf || (n < 0 && errno == EINTR));
+        if (!n || (n < 0 && errno != EAGAIN)) abort();
+        in->latched = false;
+    }
     if (in->stats.queued || in->stats.pending_terminals || in->stats.closed) wake_locked(in);
     pthread_mutex_unlock(&in->mu);
 }
