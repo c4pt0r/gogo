@@ -1,0 +1,224 @@
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+	"gogo/strconv"
+)
+
+// directoryRun is the public, read-only endpoint. Mutation commands use the
+// local host port; neither requests nor caller-supplied From fields authorize
+// remote registration. The native table survives this Actor's replacement.
+func directoryRun() {
+	init := actor.Receive().(actor.Request)
+	p, err := port.Open("peer", port.Host{})
+	if err != nil {
+		actor.Reply(init, result{Err: err})
+		return
+	}
+	// Send invokes the native command synchronously on this VM's owner. Its
+	// reply is enqueued before the owner can admit any newly published Calls.
+	actor.Send(p, "directory-bind")
+	code := actor.Receive().(int)
+	if code != 0 {
+		actor.Reply(init, result{Err: errors.Code(code)})
+		return
+	}
+	actor.Reply(init, result{PID: actor.Self()})
+	for {
+		r, ok := actor.Receive().(actor.Request)
+		if !ok {
+			continue
+		}
+		name, ok := r.Body.(string)
+		if !ok || len(name) < 1 || len(name) > 128 {
+			actor.Reply(r, int(errors.BadArg))
+			continue
+		}
+		v, err := hostQuery("service/"+name, 1000)
+		if err != nil {
+			actor.Reply(r, int(errors.NoProc))
+		} else {
+			// Normal Reply exports only the returned service PID. Private
+			// actor.Register names and the supervisor never enter this path.
+			actor.Reply(r, v)
+		}
+	}
+}
+
+func directorySupervisor() {
+	actor.TrapExit(true)
+	init := actor.Receive().(actor.Request)
+	first := true
+	for {
+		p := actor.SpawnOpt(directoryRun, actor.Options{MaxMemory: 256 * 1024})
+		ref := actor.Monitor(p)
+		actor.Link(p) // an aborted supervisor must not leave an unsupervised child
+		v, err := actor.Call(p, nil, 1000)
+		answer := result{Err: err}
+		if err == nil {
+			answer = v.(result)
+		}
+		if answer.Err != nil {
+			actor.Kill(p, actor.Shutdown)
+			if answer.Err == errors.Exists {
+				v, err = hostQuery("directory-local", 1000)
+				answer = result{Err: err}
+				if err == nil {
+					answer.PID = v.(actor.PID)
+					if answer.PID == actor.NoPID {
+						answer.Err = errors.NoProc
+					}
+				}
+			}
+			if first {
+				actor.Reply(init, answer)
+			}
+			return // another local supervisor won, or the domain cannot start it
+		}
+		if first {
+			actor.Reply(init, answer)
+			first = false
+		}
+		for {
+			down, ok := actor.Receive().(actor.DownMsg)
+			if ok && down.Ref == ref {
+				break
+			}
+		}
+		actor.Sleep(10)
+	}
+}
+
+func ensureDirectory() error {
+	v, err := hostQuery("directory-local", 1000)
+	if err != nil {
+		return err
+	}
+	if v.(actor.PID) != actor.NoPID {
+		return nil
+	}
+	p := actor.SpawnOpt(directorySupervisor, actor.Options{MaxMemory: 256 * 1024})
+	v, err = actor.Call(p, nil, 2500)
+	if err != nil {
+		actor.Kill(p, actor.Shutdown)
+		return err
+	}
+	return v.(result).Err
+}
+
+func serviceMutation(command any) error {
+	v, err := hostQuery(command, 1000)
+	if err != nil {
+		return err
+	}
+	code, ok := v.(int)
+	if !ok {
+		return errors.BadFormat
+	}
+	if code != 0 {
+		return errors.Code(code)
+	}
+	return nil
+}
+
+// Register publishes a live Actor from this VM under a 1..128-byte name.
+// Each VM has at most 256 names. Exists means a live name is already bound;
+// TooMany means the table is full. Dead bindings are reclaimed on access.
+// This public table is separate from private actor.Register names. It is
+// reset on domain restart. Registration does not imply application readiness.
+func Register(name string, p actor.PID) error {
+	if len(name) < 1 || len(name) > 128 || p == actor.NoPID {
+		return errors.BadArg
+	}
+	if err := ensureDirectory(); err != nil {
+		return err
+	}
+	// A reserved Request carries the PID without inventing a wire struct.
+	// From is data here, not the authority to mutate the local table.
+	return serviceMutation(actor.Request{From: p, Body: "register/" + name})
+}
+
+// Unregister removes discoverability. Any local Actor may remove a public
+// name; already returned PIDs remain valid until their Actor exits.
+func Unregister(name string) error {
+	if len(name) < 1 || len(name) > 128 {
+		return errors.BadArg
+	}
+	return serviceMutation("unregister/" + name)
+}
+
+func findService(command, name string, timeoutMs int) (actor.PID, error) {
+	if len(name) < 1 || len(name) > 128 || timeoutMs < 1 || timeoutMs > 60000 {
+		return actor.NoPID, errors.BadArg
+	}
+	until := actor.Now() + int64(timeoutMs)
+	last := errors.NoConnection
+	for {
+		left := int(until - actor.Now())
+		if left <= 0 {
+			return actor.NoPID, last
+		}
+		v, err := hostQuery(command, left)
+		if err != nil {
+			return actor.NoPID, err
+		}
+		if code, ok := v.(int); ok {
+			last = errors.Code(code)
+			if last != errors.NoConnection && last != errors.NotFound {
+				return actor.NoPID, last
+			}
+		} else {
+			left = int(until - actor.Now())
+			if left <= 0 {
+				return actor.NoPID, errors.Timeout
+			}
+			v, err = actor.Call(v.(actor.PID), name, left)
+			if err == nil {
+				if code, ok := v.(int); ok {
+					return actor.NoPID, errors.Code(code)
+				}
+				p, ok := v.(actor.PID)
+				if !ok {
+					return actor.NoPID, errors.BadFormat
+				}
+				if p == actor.NoPID {
+					return actor.NoPID, errors.NotFound
+				}
+				return p, nil
+			}
+			// Only read-only name lookup is retried if its directory Actor
+			// was replaced. Business Calls and accepted Sends are never replayed.
+			if err != errors.NoProc {
+				return actor.NoPID, err
+			}
+			last = errors.NotFound
+		}
+		left = int(until - actor.Now())
+		if left > 10 {
+			left = 10
+		}
+		if left > 0 {
+			actor.Sleep(left)
+		}
+	}
+}
+
+// Whereis looks up a public service by exact PeerID and explicit DomainID.
+// The entire directory resolution and Call share one 1..60000 ms deadline.
+func Whereis(peerID string, domain uint32, name string, timeoutMs int) (actor.PID, error) {
+	if !validID(peerID) {
+		return actor.NoPID, errors.BadArg
+	}
+	return findService("directory/"+peerID+"/"+strconv.FormatUint(uint64(domain), 10), name, timeoutMs)
+}
+
+// WhereisName uses a configured peer name. Ambiguous names return Exists;
+// readiness is independent. The returned PID pins the exact Actor instance.
+func WhereisName(peerName string, domain uint32, name string, timeoutMs int) (actor.PID, error) {
+	if !validName(peerName) {
+		return actor.NoPID, errors.BadArg
+	}
+	return findService("directory-name/"+peerName+"/"+strconv.FormatUint(uint64(domain), 10), name, timeoutMs)
+}

@@ -32,7 +32,7 @@ type hostAnswer struct {
 	Err   error
 }
 
-func hostQuery(command string, timeoutMs int) (any, error) {
+func hostQuery(command any, timeoutMs int) (any, error) {
 	helper := actor.Spawn(func() {
 		req := actor.Receive().(actor.Request)
 		p, err := port.Open("peer", port.Host{})

@@ -5,6 +5,7 @@
 #include "inbox_posix.h"
 #include "../dist/peer/dispatch.h"
 #include "../vm/heap.h"
+#include "../vm/alloc.h"
 #include "../vm/msg.h"
 #include "../vm/port_names.h"
 #include <assert.h>
@@ -19,7 +20,8 @@
  * charged. Reliable terminal flags have no queue allocation dependency. */
 enum { QUEUE_ITEMS = 256, QUEUE_BYTES = 2*1024*1024, DRAIN_ITEMS = 64,
     CHANNEL_ITEMS = 64, CHANNEL_BYTES = 256*1024, CREDIT_WINDOW = 16,
-    CREDIT_REQUEST = 1, CREDIT_GRANT = 2 };
+    CREDIT_REQUEST = 1, CREDIT_GRANT = 2, SERVICE_CAPACITY = 256, SERVICE_NAME_BYTES = 128 };
+typedef struct ServiceEntry { uint64_t actor; uint16_t length; uint8_t name[SERVICE_NAME_BYTES]; } ServiceEntry;
 typedef struct Record {
     ServerPeerRouteToken token;
     uint32_t reserved_slot; /* sender TX charge; UINT32_MAX for network RX */
@@ -65,12 +67,15 @@ typedef struct Endpoint {
     /* Shared under bridge.mu. */
     bool online, attached, dirty, business_ready;
     uint64_t boot, drain_boot;
+    uint64_t directory;
     uint64_t *cleaned;
     size_t *pending;
     /* Only the VM owner accesses these. */
     Vm *vm;
     PeerDispatch *dispatch;
     OwnerRoute *routes;
+    Port *directory_port;
+    ServiceEntry *services; /* VM-charged, VM-owner-only fixed table, allocated on first registration */
 } Endpoint;
 struct ServerPeerBridge {
     pthread_mutex_t mu;
@@ -234,9 +239,11 @@ static void mux_status(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *val
     SharedRoute *s = &b->routes[value->token.slot];
     if (s->active && token_equal(&s->value.token, &value->token)) {
         s->value = *value;
-        NamedPeer *n = &b->names[value->connection.token.peer];
-        n->peer = value->connection.peer; n->boot = value->connection.boot;
-        memcpy(n->name, value->name, sizeof n->name); n->known = true;
+        if (value->status_known) {
+            NamedPeer *n = &b->names[value->connection.token.peer];
+            n->peer = value->connection.peer; n->boot = value->connection.boot;
+            memcpy(n->name, value->name, sizeof n->name); n->known = true;
+        }
     }
     pthread_mutex_unlock(&b->mu);
 }
@@ -428,6 +435,7 @@ static void announcements(ServerPeerBridge *b) {
         pthread_mutex_lock(&b->mu); uint64_t boot = b->draining ? b->endpoints[i].drain_boot :
             b->endpoints[i].online ? b->endpoints[i].boot : 0;
         bool ready = !b->draining && b->endpoints[i].business_ready;
+        uint64_t directory = b->endpoints[i].directory;
         pthread_mutex_unlock(&b->mu);
         if (b->announced[i] != boot) {
             if (b->announced[i]) (void)server_peer_mux_local_down(b->mux, b->endpoints[i].id, b->announced[i]);
@@ -436,6 +444,7 @@ static void announcements(ServerPeerBridge *b) {
         }
         if (boot) (void)server_peer_mux_local_status(b->mux, b->endpoints[i].id, boot,
             server_peer_host_config(b->host)->peer_name, ready);
+        if (boot) (void)server_peer_mux_local_directory(b->mux, b->endpoints[i].id, boot, directory);
     }
 }
 static void terminals(ServerPeerBridge *b) {
@@ -628,8 +637,8 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->names = calloc(b->peer_capacity ? b->peer_capacity : 1, sizeof *b->names);
     if (!b->names) { rc = SERVER_NOMEM; goto failed; }
     b->config.network.capabilities &= ~PEER_CAP_REF48;
-    b->config.network.capabilities |= PEER_CAP_CREDIT | PEER_CAP_DOMAIN_STATUS;
-    b->config.network.required |= PEER_CAP_REF64 | PEER_CAP_CREDIT | PEER_CAP_LEAVE | PEER_CAP_DOMAIN_STATUS;
+    b->config.network.capabilities |= PEER_CAP_CREDIT | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
+    b->config.network.required |= PEER_CAP_REF64 | PEER_CAP_CREDIT | PEER_CAP_LEAVE | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
 #if GOGO_FLOAT
     b->config.network.capabilities |= PEER_CAP_FLOAT;
 #endif
@@ -718,6 +727,7 @@ static bool domain_info(ServerPeerBridge *b, uint32_t slot, ServerPeerDomainInfo
         server_peer_bridge_identity(b, slot, e->boot, &value.identity);
         memcpy(value.name, server_peer_host_config(b->host)->peer_name, sizeof value.name);
         value.local = value.status_known = true; value.business_ready = e->business_ready;
+        value.directory = e->directory;
     } else {
         slot -= b->count; if (slot >= b->network_capacity) return false;
         SharedRoute *s = &b->routes[slot]; if (!current(b, &s->value.token)) return false;
@@ -726,6 +736,7 @@ static bool domain_info(ServerPeerBridge *b, uint32_t slot, ServerPeerDomainInfo
         value.identity.domain_id = d->domain; value.identity.domain_boot = d->generation;
         memcpy(value.name, s->value.name, sizeof value.name);
         value.status_known = s->value.status_known; value.business_ready = s->value.business_ready;
+        value.directory = s->value.directory;
     }
     *out = value; return true;
 }
@@ -873,7 +884,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     if (released) server_inbox_wake(b->commands); /* retry pending grants after RX credit returns */
 }
 void server_peer_bridge_detach(ServerPeerBridge *b, uint32_t index) {
-    Endpoint *e = &b->endpoints[index]; pthread_mutex_lock(&b->mu); e->online = false; pthread_mutex_unlock(&b->mu);
+    Endpoint *e = &b->endpoints[index]; pthread_mutex_lock(&b->mu); e->online = false; e->directory = 0; pthread_mutex_unlock(&b->mu);
     if (e->dispatch) peer_dispatch_stop(e->dispatch);
     ServerMessage *m;
     while ((m = server_inbox_take(e->rx, DRAIN_ITEMS, QUEUE_BYTES))) while (m) {
@@ -886,6 +897,8 @@ void server_peer_bridge_detach(ServerPeerBridge *b, uint32_t index) {
         }
         pthread_mutex_unlock(&b->mu); m = next;
     }
+    if (e->services) va_free(e->vm, e->services, SERVICE_CAPACITY*sizeof *e->services);
+    e->services = NULL; e->directory_port = NULL;
     e->dispatch = NULL; e->vm = NULL;
     pthread_mutex_lock(&b->mu); e->attached = false; pthread_mutex_unlock(&b->mu);
     server_inbox_wake(b->commands);
@@ -927,6 +940,92 @@ static void port_pid(Vm *vm, Port *p, const PeerActor *address) {
         (void)peer_actor_write(address, (uint8_t *)(m->data+1), PEER_IDENTITY_BYTES); }
     port_answer(vm, p, m);
 }
+/* Service names never enter the private actor.Register table. Only the VM
+ * owning this port can mutate them; remote directory requests are read-only.
+ * Full incarnations prevent a dead name from following a recycled PID slot. */
+static PeerActor service_address(Endpoint *e, uint64_t actor) {
+    return (PeerActor){.domain = {*server_peer_host_id(e->bridge->host),
+        *server_peer_host_boot(e->bridge->host), e->id, e->boot}, .actor = actor};
+}
+static Actor *service_actor(Endpoint *e, uint64_t actor) {
+    PeerActor a = service_address(e, actor); uint8_t id[WIDE_ID_BYTES];
+    (void)peer_actor_write(&a, id, sizeof id); return wide_actor_lookup(e->vm, id);
+}
+static void port_no_pid(Vm *vm, Port *p) {
+    Msg *m = msg_new(vm, 0); if (m) m->root = T_ZEROPID; port_answer(vm, p, m);
+}
+static bool service_command(Endpoint *e, Vm *vm, Port *p, const Actor *from, term request) {
+    const uint32_t *o = obj_of(vm, from, request); Actor *target = NULL; bool registration = false;
+    if (o && hdr_kind(o[0]) == K_STRUCT && hdr_words(o[0]) == 5 && o[1] == TYPE_REQUEST) {
+        registration = true; target = wide_actor_value(vm, from, o[2]); o = obj_of(vm, from, o[4]);
+    }
+    if (!o || hdr_kind(o[0]) != K_STRING) return false;
+    const uint8_t *data = (const uint8_t *)(o+2); size_t n = o[1], prefix = 0; int operation = 0;
+    if (registration && n >= 9 && !memcmp(data, "register/", 9)) { prefix = 9; operation = 1; }
+    else if (!registration && n >= 11 && !memcmp(data, "unregister/", 11)) { prefix = 11; operation = 2; }
+    else if (!registration && n >= 8 && !memcmp(data, "service/", 8)) { prefix = 8; operation = 3; }
+    else return false;
+    if (n <= prefix || n-prefix > SERVICE_NAME_BYTES || (registration && !target)) {
+        port_code(vm, p, GOGO_E_BADARG); return true;
+    }
+    pthread_mutex_lock(&e->bridge->mu);
+    bool active = e->online && !e->bridge->stopping && !e->bridge->draining;
+    pthread_mutex_unlock(&e->bridge->mu);
+    if (!active) { port_code(vm, p, GOGO_E_CLOSED); return true; }
+    if (registration && !e->services) {
+        e->services = va_alloc(vm, SERVICE_CAPACITY*sizeof *e->services);
+        if (!e->services) { port_code(vm, p, GOGO_E_NOMEMORY); return true; }
+        memset(e->services, 0, SERVICE_CAPACITY*sizeof *e->services);
+    }
+    ServiceEntry *found = NULL, *free_slot = NULL;
+    for (uint32_t i = 0; e->services && i < SERVICE_CAPACITY; ++i) {
+        ServiceEntry *entry = &e->services[i];
+        if (entry->length && !service_actor(e, entry->actor)) entry->length = 0;
+        if (!entry->length) { if (!free_slot) free_slot = entry; }
+        else if (entry->length == n-prefix && !memcmp(entry->name, data+prefix, n-prefix)) found = entry;
+    }
+    if (operation == 1) {
+        if (found) port_code(vm, p, GOGO_E_EXISTS);
+        else if (!free_slot) port_code(vm, p, GOGO_E_TOOMANY);
+        else {
+            uint8_t id[WIDE_ID_BYTES]; PeerActor address;
+            if (!wide_actor_address(vm, target, id) || peer_actor_read(id, sizeof id, &address) != PEER_OK) {
+                port_code(vm, p, GOGO_E_BADARG); return true;
+            }
+            free_slot->actor = address.actor; free_slot->length = (uint16_t)(n-prefix);
+            memcpy(free_slot->name, data+prefix, n-prefix); port_code(vm, p, GOGO_E_OK);
+        }
+    } else if (operation == 2) {
+        if (found) found->length = 0;
+        port_code(vm, p, found ? GOGO_E_OK : GOGO_E_NOTFOUND);
+    } else if (found) {
+        PeerActor address = service_address(e, found->actor); port_pid(vm, p, &address);
+    } else port_no_pid(vm, p);
+    return true;
+}
+static void directory_close(Vm *vm, Port *p) {
+    Endpoint *e = endpoint(vm);
+    if (!e || e->vm != vm || e->directory_port != p) return;
+    e->directory_port = NULL;
+    pthread_mutex_lock(&e->bridge->mu); e->directory = 0;
+    pthread_mutex_unlock(&e->bridge->mu); server_inbox_wake(e->bridge->commands);
+}
+static void directory_bind(Endpoint *e, Vm *vm, Port *p) {
+    Actor *owner = port_owner(vm, p); uint8_t id[WIDE_ID_BYTES]; PeerActor address;
+    if (!owner || !wide_actor_address(vm, owner, id) || peer_actor_read(id, sizeof id, &address) != PEER_OK || !address.actor) {
+        port_code(vm, p, GOGO_E_BADARG); return;
+    }
+    pthread_mutex_lock(&e->bridge->mu);
+    bool active = e->online && !e->bridge->stopping && !e->bridge->draining;
+    uint64_t old = e->directory; pthread_mutex_unlock(&e->bridge->mu);
+    if (!active) { port_code(vm, p, GOGO_E_CLOSED); return; }
+    if (old && service_actor(e, old)) { port_code(vm, p, GOGO_E_EXISTS); return; }
+    if (peer_dispatch_publish_actor(e->dispatch, owner) != PEER_OK) { port_code(vm, p, GOGO_E_CLOSED); return; }
+    e->directory_port = p;
+    pthread_mutex_lock(&e->bridge->mu); e->directory = address.actor;
+    pthread_mutex_unlock(&e->bridge->mu); server_inbox_wake(e->bridge->commands);
+    port_code(vm, p, GOGO_E_OK);
+}
 static bool number32(const char *text, uint32_t *out) {
     uint64_t value = 0; if (!*text) return false;
     for (const char *p = text; *p; ++p) {
@@ -963,6 +1062,13 @@ static void info_text(const ServerPeerDomainInfo *d, char text[192]) {
         (unsigned long long)d->identity.domain_boot, d->name, d->business_ready, d->local, d->status_known);
 }
 static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
+    if (!strcmp(text, "directory-bind")) { directory_bind(e, vm, p); return true; }
+    if (!strcmp(text, "directory-local")) {
+        pthread_mutex_lock(&e->bridge->mu); uint64_t actor = e->directory; pthread_mutex_unlock(&e->bridge->mu);
+        if (actor && service_actor(e, actor)) { PeerActor address = service_address(e, actor); port_pid(vm, p, &address); }
+        else port_no_pid(vm, p);
+        return true;
+    }
     if (!strcmp(text, "ready/0") || !strcmp(text, "ready/1")) {
         ServerPeerBridge *b = e->bridge; pthread_mutex_lock(&b->mu);
         bool active = e->online && !b->stopping && !b->draining;
@@ -984,10 +1090,12 @@ static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
         else { char info[192], result[208]; info_text(&d, info); snprintf(result, sizeof result, "%u|%s", cursor, info); port_text(vm, p, result); }
         return true;
     }
-    char *query; bool by_name = false, need_ready = false, status = false;
+    char *query; bool by_name = false, need_ready = false, status = false, directory = false;
     if (!strncmp(text, "resolve/", 8)) { query = text+8; by_name = true; }
     else if (!strncmp(text, "resolve-ready/", 14)) { query = text+14; by_name = need_ready = true; }
     else if (!strncmp(text, "ready-door/", 11)) { query = text+11; need_ready = true; }
+    else if (!strncmp(text, "directory/", 10)) { query = text+10; directory = true; }
+    else if (!strncmp(text, "directory-name/", 15)) { query = text+15; by_name = directory = true; }
     else if (!strncmp(text, "status/", 7)) { query = text+7; status = true; }
     else return false;
     char *slash = strchr(query, '/'); uint32_t domain; ServerPeerDomainInfo d;
@@ -1002,15 +1110,17 @@ static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
     if (code) port_code(vm, p, code);
     else if (status) { char info[192]; info_text(&d, info); port_text(vm, p, info); }
     else { PeerActor address;
-        if (info_door(e, &d, &address)) port_pid(vm, p, &address);
+        if (directory && !d.directory) port_code(vm, p, GOGO_E_NOTFOUND);
+        else if (info_door(e, &d, &address)) { if (directory) address.actor = d.directory; port_pid(vm, p, &address); }
         else port_code(vm, p, GOGO_E_NOCONNECTION);
     }
     return true;
 }
 static void door_command(Vm *vm, const Actor *from, Port *port, term request) {
     Endpoint *e = endpoint(vm); if (!e || from->id != port->owner) return;
+    if (service_command(e, vm, port, from, request)) return;
     const uint32_t *obj = obj_of(vm, from, request);
-    if (!obj || hdr_kind(obj[0]) != K_STRING || obj[1] > 96) return;
+    if (!obj || hdr_kind(obj[0]) != K_STRING || obj[1] > 96) { port_code(vm, port, GOGO_E_BADARG); return; }
     char command[97]; memcpy(command, obj+2, obj[1]); command[obj[1]] = 0;
     if (memchr(command, 0, obj[1])) { port_code(vm, port, GOGO_E_BADARG); return; }
     if (status_command(e, vm, port, command)) return;
@@ -1047,5 +1157,6 @@ static void door_command(Vm *vm, const Actor *from, Port *port, term request) {
         msg_free(vm, m); if (owner) actor_mark_exit(vm, owner, R_OUT_OF_MEMORY, T_EMPTYSTR);
     }
 }
-const PortDriver server_peer_driver = {.name = PORT_NAME_PEER, .cfg_type = TYPE_HOST, .open_term = door_open, .command_term = door_command};
+const PortDriver server_peer_driver = {.name = PORT_NAME_PEER, .cfg_type = TYPE_HOST, .open_term = door_open, .command_term = door_command,
+    .close = directory_close, .handoff = directory_close};
 #endif

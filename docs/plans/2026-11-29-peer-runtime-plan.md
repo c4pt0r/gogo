@@ -177,7 +177,7 @@ flowchart TD
 ### 10 — 放置、配额与服务生命周期
 
 - [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
-- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。已接通 peer.Resolve/ResolveReady、SetReady、Peers/Domains；Actor 服务名 Register/Whereis 及 node 适配继续实现。
+- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。已接通 peer.Resolve/ResolveReady、SetReady、Peers/Domains；peer.Register/Unregister/Whereis/WhereisName 服务目录已接通；node wide 适配继续实现。
 - [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
 - [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
 - [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
@@ -211,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready 和分页状态；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开与名称冲突/Ready 均通过基本验证；Actor 名称目录、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready、分页状态和 Actor 服务目录；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready 和服务目录均通过基本验证；node wide 适配、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -1007,3 +1007,29 @@ Ready、domain 重启重置，以及分页查询。
 详细契约见 [domain 状态设计记录](2026-11-29-peer-domain-status.md)。此项不替代
 Actor 服务名目录：`gogo/node` 的 wide 适配、Register/Whereis、factory、统一预算
 和 blocking pool 仍继续实现；08 的完整候选/重复身份诊断及 11 扩展验收保留。
+
+
+### 10 Actor 服务目录里程碑（2026-11-29）
+
+`peer.Register/Unregister/Whereis/WhereisName` 已接通。每 VM 使用独立、VM 计费的
+256 项固定表，保存完整 ActorID，名称上限 128 字节；死亡绑定在表操作时回收。
+私有 actor.Register 表不公开。注册/注销只接受本地 host port 命令，远端通过独立
+查询 Actor 获取 PID，Reply 继续走既有 codec/export 规则；应用 main door 不被替换。
+注册不设置 Ready，注销不撤销已经发出的 PID。
+
+私有 supervisor 使用 Monitor/Link 管理查询 Actor，目录重建保留名称，domain
+重启清空。新增必需能力 DIRECTORY=1024 和固定 20-byte 控制帧，仅发布精确 domain
+实例的目录 ActorID；服务名称不进入 gossip。同进程查询走现有内存通道，远端查询
+走普通 Actor Call；名称解析和查询共享总期限，只有只读查询可重查已退出的目录。
+详见[服务目录设计记录](2026-11-29-peer-services.md)。
+
+基本验证（`GOTOOLCHAIN=go1.27.1`）：worker 11、mux 31、协议 9 组通过；
+普通/TLS 进程目标分别 6/9 个执行的顶层测试，seed TLS 2 组通过；compact/v1 worker
+7 组和 CLI/进程 2 项通过。最终 supervisor 关联退出及并发首次注册调整后，重新
+通过 worker 11 组与 Services 的 HMAC/mTLS 两个真实进程子场景。新增覆盖查名后
+Call、私有名称隔离、只读查询、冲突、Ready 独立、注销后旧 PID 可用、目标退出清理、
+目录重建、VM 重启、主 Actor 注册、有界容量以及含 NUL 的完整长度名称。
+
+此次完成服务目录切片。node wide 适配、factory 放置、统一预算、blocking pool 和
+应用生命周期仍继续开发；完整工作包未标为完成。扩展异常、长稳、性能和跨物理主机
+验收按要求后补。本轮日志：`/tmp/gogo-peer-services-{basic,feature,process,final,process-final}.log`。

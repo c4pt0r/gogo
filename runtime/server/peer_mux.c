@@ -9,6 +9,7 @@ typedef struct DomainEntry {
     bool used, active;
     char name[32];
     bool status_known, business_ready;
+    uint64_t directory;
 } DomainEntry;
 typedef struct RouteEntry { ServerPeerRoute value; bool used, active; } RouteEntry;
 typedef struct MuxPeer {
@@ -88,6 +89,13 @@ static PeerResult announce_status(ServerPeerMux *m, const ServerPeerToken *t, co
     PeerFrame f = {.type=PEER_DOMAIN_STATUS, .payload=payload, .payload_bytes=sizeof payload};
     return server_peer_network_send(m->network, t, &f);
 }
+static PeerResult announce_directory(ServerPeerMux *m, const ServerPeerToken *t, const DomainEntry *d) {
+    if (!(m->peers[t->peer].info.negotiated.capabilities & PEER_CAP_DIRECTORY)) return PEER_OK;
+    uint8_t payload[SERVER_PEER_DIRECTORY_BYTES];
+    write_le(payload, d->id, 4); write_le(payload+4, d->boot, 8); write_le(payload+12, d->directory, 8);
+    PeerFrame f = {.type=PEER_DIRECTORY, .payload=payload, .payload_bytes=sizeof payload};
+    return server_peer_network_send(m->network, t, &f);
+}
 static PeerResult network_up(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info) {
     ServerPeerMux *m = ctx; (void)net;
     MuxPeer *p = &m->peers[info->token.peer];
@@ -99,6 +107,7 @@ static PeerResult network_up(void *ctx, ServerPeerNetwork *net, const ServerPeer
         PeerResult r = announce(m, &info->token, PEER_DOMAIN_UP, &m->local[i]);
         if (r != PEER_OK) return r;
         r = announce_status(m, &info->token, &m->local[i]); if (r != PEER_OK) return r;
+        r = announce_directory(m, &info->token, &m->local[i]); if (r != PEER_OK) return r;
     }
     return PEER_OK;
 }
@@ -162,10 +171,23 @@ static PeerResult domain_status(ServerPeerMux *m, const ServerPeerInfo *info, co
     if (m->callbacks.status) { ServerPeerRoute copy = *r; m->callbacks.status(m->callbacks.ctx, m, &copy); }
     return PEER_OK;
 }
+static PeerResult directory_event(ServerPeerMux *m, const ServerPeerInfo *info, const PeerFrame *f) {
+    if (!(info->negotiated.capabilities & PEER_CAP_DIRECTORY)) return PEER_CAPABILITY;
+    if (f->payload_bytes != SERVER_PEER_DIRECTORY_BYTES || !f->payload ||
+        f->source || f->source_boot || f->target || f->target_boot) return PEER_INVALID;
+    uint32_t id = (uint32_t)read_le(f->payload, 4); uint64_t boot = read_le(f->payload+4, 8);
+    if (!boot) return PEER_INVALID;
+    DomainEntry *d = remote_find(m, info->token.peer, id, false);
+    if (!d || !d->active || d->boot != boot) return PEER_STALE;
+    ServerPeerRoute *r = &m->routes[d->route].value; r->directory = read_le(f->payload+12, 8);
+    if (m->callbacks.status) { ServerPeerRoute copy = *r; m->callbacks.status(m->callbacks.ctx, m, &copy); }
+    return PEER_OK;
+}
 static PeerResult network_frame(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, const PeerFrame *f) {
     ServerPeerMux *m = ctx; (void)net; PeerResult result;
     if (f->type == PEER_DOMAIN_UP || f->type == PEER_DOMAIN_DOWN) result = domain_event(m, info, f);
     else if (f->type == PEER_DOMAIN_STATUS) result = domain_status(m, info, f);
+    else if (f->type == PEER_DIRECTORY) result = directory_event(m, info, f);
     else if ((f->type >= PEER_SEND && f->type <= PEER_KILL) || f->type == PEER_CREDIT) {
         DomainEntry *s = remote_find(m, info->token.peer, f->source, false);
         DomainEntry *t = domain_find(m->local, m->config.max_local_domains, f->target, false);
@@ -222,6 +244,7 @@ PeerResult server_peer_mux_local_up(ServerPeerMux *m, uint32_t id, uint64_t boot
     if (d->active) return d->boot == boot ? PEER_OK : PEER_CONFLICT;
     if (d->boot == boot) return PEER_STALE;
     d->boot = boot; d->active = true; d->status_known = d->business_ready = false; m->stats.local_domains++;
+    d->directory = 0;
     for (uint32_t i = 0; i < m->peer_count; i++) if (m->peers[i].active)
         (void)announce(m, &m->peers[i].info.token, PEER_DOMAIN_UP, d);
     return PEER_OK;
@@ -254,6 +277,17 @@ PeerResult server_peer_mux_local_status(ServerPeerMux *m, uint32_t id, uint64_t 
     d->business_ready = business_ready; d->status_known = true;
     for (uint32_t i = 0; i < m->peer_count; ++i) if (m->peers[i].active)
         (void)announce_status(m, &m->peers[i].info.token, d);
+    return PEER_OK;
+}
+PeerResult server_peer_mux_local_directory(ServerPeerMux *m, uint32_t id, uint64_t boot, uint64_t actor) {
+    if (!m || !boot) return PEER_INVALID;
+    if (m->stopped) return PEER_CLOSED;
+    DomainEntry *d = domain_find(m->local, m->config.max_local_domains, id, false);
+    if (!d || !d->active || d->boot != boot) return PEER_STALE;
+    if (d->directory == actor) return PEER_OK;
+    d->directory = actor;
+    for (uint32_t i = 0; i < m->peer_count; ++i) if (m->peers[i].active)
+        (void)announce_directory(m, &m->peers[i].info.token, d);
     return PEER_OK;
 }
 bool server_peer_mux_find(ServerPeerMux *m, const Peer128 *peer, uint32_t domain, ServerPeerRoute *out) {

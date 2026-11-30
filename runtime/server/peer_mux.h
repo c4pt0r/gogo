@@ -15,6 +15,7 @@ typedef struct ServerPeerRoute {
     PeerDomain remote;
     char name[32]; /* authenticated peer name, not an Actor service name */
     bool status_known, business_ready;
+    uint64_t directory; /* published lookup Actor, zero when absent */
 } ServerPeerRoute;
 typedef struct ServerPeerMuxCallbacks {
     void *ctx;
@@ -31,7 +32,9 @@ typedef struct ServerPeerMuxCallbacks {
     /* Optional CREDIT handler. Header domain instances are validated just
      * like Actor frames; the route identifies the remote source. */
     PeerResult (*credit)(void *ctx, ServerPeerMux *, const ServerPeerRoute *, const PeerFrame *);
-    void (*status)(void *ctx, ServerPeerMux *, const ServerPeerRoute *); /* optional metadata update */
+    /* Optional metadata update: DOMAIN_STATUS or DIRECTORY. A directory
+     * announcement need not imply status_known or business_ready. */
+    void (*status)(void *ctx, ServerPeerMux *, const ServerPeerRoute *);
 } ServerPeerMuxCallbacks;
 typedef struct ServerPeerMuxConfig {
     ServerPeerNetworkConfig network;
@@ -50,6 +53,9 @@ typedef struct ServerPeerMuxStats {
  * the authenticated session, never accepted from an announcement payload. */
 #define SERVER_PEER_DOMAIN_BYTES 12u
 #define SERVER_PEER_STATUS_BYTES 48u
+/* DIRECTORY: domain:u32 LE, boot:u64 LE, directory ActorID:u64 LE.
+ * ActorID zero withdraws the directory; the main door remains unchanged. */
+#define SERVER_PEER_DIRECTORY_BYTES 20u
 void server_peer_mux_defaults(ServerPeerMuxConfig *config);
 /* Binds a real listener; borrows host and callback context until free.
  * DOMAIN_MUX must be present in both offered and required capabilities. */
@@ -68,6 +74,8 @@ PeerResult server_peer_mux_local_down(ServerPeerMux *mux, uint32_t domain, uint6
  * name is immutable for the process; empty means unnamed. Ready is advisory. */
 PeerResult server_peer_mux_local_status(ServerPeerMux *, uint32_t domain, uint64_t boot,
                                         const char name[32], bool business_ready);
+/* Announce an explicitly exported query Actor, or zero to withdraw it. */
+PeerResult server_peer_mux_local_directory(ServerPeerMux *, uint32_t domain, uint64_t boot, uint64_t actor);
 bool server_peer_mux_find(ServerPeerMux *mux, const Peer128 *peer, uint32_t domain, ServerPeerRoute *out);
 /* Retains the authenticated name while the peer session is active, even if
  * all of its domains have gone down. Never returns relayed membership names. */

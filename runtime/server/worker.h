@@ -89,6 +89,7 @@ typedef struct ServerPeerDomainInfo {
     gogo_wide_identity identity;
     char name[32];
     bool local, status_known, business_ready;
+    uint64_t directory; /* query ActorID in identity, zero when absent */
 } ServerPeerDomainInfo;
 typedef struct ServerPeerNameInfo {
     char peer_id[33], peer_boot[33], name[32];

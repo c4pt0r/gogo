@@ -81,6 +81,12 @@ bool peer_dispatch_exported(const PeerDispatch *d, uint64_t actor) {
     return slot < d->vm->table_cap && d->exports[slot] == actor;
 }
 uint32_t peer_dispatch_pending(const PeerDispatch *d) { return d ? d->pending : 0; }
+PeerResult peer_dispatch_publish_actor(PeerDispatch *d, Actor *a) {
+    uint8_t address[PEER_IDENTITY_BYTES];
+    if (!d || !d->accepting || !a || actor_lookup_live(d->vm, a->id) != a || !wide_actor_address(d->vm, a, address)) return PEER_STALE;
+    uint64_t id = read64(address+44); if (id) d->exports[(uint16_t)id] = id;
+    return PEER_OK;
+}
 uint32_t peer_dispatch_watches(const PeerDispatch *d) { return d ? d->watching : 0; }
 static PeerResult stage(Admission *a, uint64_t actor) {
     if (!actor || peer_dispatch_exported(a->dispatch, actor)) return PEER_OK;

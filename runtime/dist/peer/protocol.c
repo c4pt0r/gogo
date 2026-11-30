@@ -134,7 +134,7 @@ static bool frame_valid(const PeerFrame *f) {
     if (!f || (f->payload_bytes && !f->payload)) return false;
     if ((f->type >= PEER_SEND && f->type <= PEER_KILL) || f->type == PEER_CREDIT)
         return f->source_boot && f->target_boot;
-    return ((f->type >= PEER_READY && f->type <= PEER_LEAVE) || f->type == PEER_DOMAIN_STATUS) &&
+    return ((f->type >= PEER_READY && f->type <= PEER_LEAVE) || f->type == PEER_DOMAIN_STATUS || f->type == PEER_DIRECTORY) &&
         !f->source && !f->target && !f->source_boot && !f->target_boot;
 }
 PeerResult peer_wire_init(PeerWire *w, const PeerNegotiated *n, bool dialer, const HmacKey *key) {

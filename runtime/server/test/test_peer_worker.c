@@ -257,6 +257,23 @@ static void drain_test(const void *image, size_t bytes, bool timeout) {
     puts(timeout ? "peer worker: absolute transport drain deadline and buffer reclamation PASS" :
         "peer worker: accepted credit-waiting sends drain after worker stop, then owner LEAVE PASS");
 }
+static void services_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
+    start(&nodes[1], image, bytes, "services-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "services-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "services pass");
+    ServerPeerDomainInfo d;
+    CHECK(server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) == GOGO_E_OK && d.directory);
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[1], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    do { CHECK(now() < until); nap(); }
+    while (server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) != GOGO_E_OK || d.identity.domain_boot != 2);
+    CHECK(!d.directory); /* no names or directory survive a VM restart */
+    finish(nodes); puts("peer worker: public service directory, local/remote lookup, bounded names and lifecycle PASS");
+}
 static void status_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes);
     strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
@@ -328,6 +345,6 @@ int main(void) {
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
-    status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
+    services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     free(image); return 0;
 }

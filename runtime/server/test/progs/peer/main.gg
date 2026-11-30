@@ -4,6 +4,8 @@ import (
 	"gogo/actor"
 	"gogo/errors"
 	"gogo/peer"
+	"gogo/port"
+	"gogo/strconv"
 	"gogo/sys"
 )
 
@@ -299,6 +301,117 @@ func conflictClient(id string) {
 	roundtrip(getWorker(door(id, 1)))
 	println("conflict pass")
 }
+func serviceDirectory() actor.PID {
+	helper := actor.Spawn(func() {
+		r := actor.Receive().(actor.Request)
+		p, err := port.Open("peer", port.Host{})
+		require(err == nil, "directory host port")
+		actor.Send(p, "directory-local")
+		actor.Reply(r, actor.Receive())
+	})
+	v, err := actor.Call(helper, nil, 1000)
+	require(err == nil, "directory host query")
+	return v.(actor.PID)
+}
+func serviceCall(p actor.PID, command string) any {
+	v, err := actor.Call(p, command, 5000)
+	require(err == nil, "service control")
+	return v
+}
+func serviceChecks(id, peerName string, domain uint32) {
+	d := door(id, int(domain))
+	serviceCall(d, "service-start")
+	p, err := peer.Whereis(id, domain, "echo", 5000)
+	require(err == nil, "service lookup by ID")
+	q, err := peer.WhereisName(peerName, domain, "echo", 5000)
+	require(err == nil && q == p, "service lookup by peer name")
+	roundtrip(p)
+	_, err = peer.Whereis(id, domain, "hidden-service", 1000)
+	require(err == errors.NotFound, "private Actor name leaked")
+	require(serviceCall(d, "service-duplicate").(int) == int(errors.Exists), "duplicate service")
+	status, err := peer.Status(id, domain)
+	require(err == nil && !status.Ready, "registration changed readiness")
+	directory := serviceCall(d, "service-directory").(actor.PID)
+	v, err := actor.Call(directory, actor.Request{From: p, Body: "register/injected"}, 1000)
+	require(err == nil && v.(int) == int(errors.BadArg), "directory accepts only queries")
+	_, err = peer.Whereis(id, domain, "injected", 1000)
+	require(err == errors.NotFound, "remote registration")
+	ref := actor.Monitor(directory)
+	actor.Kill(directory, actor.Shutdown)
+	msg, ok := actor.ReceiveTimeout(1000)
+	require(ok && msg.(actor.DownMsg).Ref == ref, "directory exit")
+	q, err = peer.Whereis(id, domain, "echo", 5000)
+	require(err == nil && q == p, "directory restart preserves service")
+	require(serviceCall(d, "service-directory").(actor.PID) != directory, "directory incarnation")
+	serviceCall(d, "service-unregister")
+	_, err = peer.Whereis(id, domain, "echo", 1000)
+	require(err == errors.NotFound, "unregister visibility")
+	roundtrip(p)
+	serviceCall(d, "service-register")
+	q, err = peer.Whereis(id, domain, "echo", 1000)
+	require(err == nil && q != p, "new service incarnation")
+	ref = actor.Monitor(q)
+	actor.Kill(q, actor.Shutdown)
+	msg, ok = actor.ReceiveTimeout(1000)
+	require(ok && msg.(actor.DownMsg).Ref == ref, "service exit")
+	_, err = peer.Whereis(id, domain, "echo", 1000)
+	require(err == errors.NotFound, "dead service cleanup")
+	serviceCall(d, "service-register")
+	q, err = peer.Whereis(id, domain, "echo", 1000)
+	require(err == nil && q != p, "reuse name after exit")
+	roundtrip(q)
+	require(peer.Register("foreign", q) == errors.BadArg, "cross-domain registration rejected")
+}
+func serviceLimits() {
+	self, _ := sys.Config("peer.id")
+	main := door(self, 1)
+	require(peer.Register("main", main) == nil, "main Actor registration")
+	entry, e := peer.Whereis(self, 1, "main", 1000)
+	require(e == nil && entry == main, "canonical main Actor service")
+	require(peer.Unregister("main") == nil, "main service cleanup")
+	p := actor.Spawn(worker)
+	name := ""
+	for i := 0; i < 127; i++ {
+		name += "x"
+	}
+	name += "\x00"
+	require(peer.Register(name, p) == nil, "128 byte service name")
+	q, err := peer.Whereis(self, 1, name, 1000)
+	require(err == nil && q == p, "binary service name lookup")
+	require(peer.Unregister(name) == nil, "binary service name removal")
+	for i := 0; i < 256; i++ {
+		require(peer.Register("slot/"+strconv.Itoa(i), p) == nil, "service table fill")
+	}
+	require(peer.Register("full", p) == errors.TooMany, "bounded service table")
+	require(peer.Unregister("slot/0") == nil && peer.Register("reused", p) == nil, "service slot reuse")
+	ref := actor.Monitor(p)
+	actor.Kill(p, actor.Shutdown)
+	msg, ok := actor.ReceiveTimeout(1000)
+	require(ok && msg.(actor.DownMsg).Ref == ref, "table owner exit")
+	p = actor.Spawn(worker)
+	require(peer.Register("fresh", p) == nil, "reclaim dead service slots")
+	require(peer.Unregister("fresh") == nil, "table final cleanup")
+	actor.Kill(p, actor.Shutdown)
+}
+func services(id string) {
+	parent := actor.Self()
+	actor.Spawn(func() {
+		actor.Send(parent, peer.Register("race-a", parent) == nil)
+	})
+	actor.Spawn(func() {
+		actor.Send(parent, peer.Register("race-b", parent) == nil)
+	})
+	for i := 0; i < 2; i++ {
+		v, ok := actor.ReceiveTimeout(5000)
+		require(ok && v.(bool), "concurrent directory startup")
+	}
+	require(peer.Unregister("race-a") == nil && peer.Unregister("race-b") == nil, "startup names cleanup")
+	serviceChecks(id, "worker", 1)
+	self, _ := sys.Config("peer.id")
+	serviceChecks(self, "client", 2)
+	serviceLimits()
+	println("services pass")
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
@@ -328,6 +441,9 @@ func main() {
 	if mode == "drain-client" {
 		actor.Spawn(func() { drainClient(target) })
 	}
+	if mode == "services-client" {
+		actor.Spawn(func() { services(target) })
+	}
 	if mode == "status-client" {
 		actor.Spawn(func() { statusClient(target) })
 	}
@@ -342,6 +458,7 @@ func main() {
 	}
 	println("serving")
 	count := 0
+	var service actor.PID
 	for {
 		switch req := actor.Receive().(type) {
 		case int:
@@ -350,6 +467,25 @@ func main() {
 				count++
 			}
 		case actor.Request:
+			if req.Body.(string) == "service-start" {
+				require(actor.Register("hidden-service", actor.Spawn(worker)) == nil, "private name setup")
+			}
+			if req.Body.(string) == "service-start" || req.Body.(string) == "service-register" {
+				service = actor.Spawn(worker)
+				require(peer.Register("echo", service) == nil, "service registration")
+				actor.Reply(req, true)
+			}
+			if req.Body.(string) == "service-duplicate" {
+				err := peer.Register("echo", service)
+				actor.Reply(req, int(err.(errors.Code)))
+			}
+			if req.Body.(string) == "service-directory" {
+				actor.Reply(req, serviceDirectory())
+			}
+			if req.Body.(string) == "service-unregister" {
+				require(peer.Unregister("echo") == nil, "service unregistration")
+				actor.Reply(req, true)
+			}
 			if req.Body.(string) == "ready" || req.Body.(string) == "unready" {
 				require(peer.SetReady(req.Body.(string) == "ready") == nil, "application ready update")
 				actor.Reply(req, true)

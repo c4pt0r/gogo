@@ -1,6 +1,6 @@
-// Package peer locates local or remote domain entry Actors in gogopeer.
-// It requires a wide identity image. The main Actor is its domain's door;
-// applications can use Call to obtain service PIDs from that Actor.
+// Package peer locates local or remote domains and public Actor services
+// in gogopeer. It requires a wide identity image. The main Actor remains
+// its domain's door; Register and Whereis use a separate query directory.
 package peer
 
 import (

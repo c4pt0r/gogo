@@ -80,6 +80,9 @@ uint32_t peer_dispatch_watches(const PeerDispatch *dispatch);
  * pending Calls live only for one route incarnation. Door ID 0 is public.
  * No implicit trust is conferred by merely seeing raw local PID bytes. */
 bool peer_dispatch_exported(const PeerDispatch *dispatch, uint64_t actor);
+/* Trusted VM-owner bootstrap publisher. Checks a live local Actor and grants
+ * the normal transferable export capability until that incarnation exits. */
+PeerResult peer_dispatch_publish_actor(PeerDispatch *, Actor *);
 
 #define PEER_SEND_PREFIX 28u /* mode:u8, zero[3], from:u64, to:u64, serial:u64 */
 #define PEER_REPLY_PREFIX 16u /* caller:u64, serial:u64 */

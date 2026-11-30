@@ -66,7 +66,8 @@ alone cannot admit traffic.
 
 Capabilities currently assign bits 0–7 to full identities, Ref48, Ref64,
 domain multiplexing, float values, transport heartbeat, membership exchange
-and channel credit. The worker server requires channel credit; older peers
+and channel credit; bits 8–10 add owner LEAVE, domain status and service
+directory publication. The worker server requires these four capabilities; older peers
 without this capability are rejected during negotiation. Unknown optional bits are ignored;
 unknown required bits fail negotiation. Both sides must offer full
 identities and at least one shared Ref width. Negotiation intersects known
@@ -134,6 +135,14 @@ zero-padded 32-byte peer name. It updates an already announced exact domain,
 never creates a route, and cannot rename a peer during its process boot.
 The worker server requires the capability. Readiness is an application claim
 independent of transport availability; see the [status contract](../../../docs/plans/2026-11-29-peer-domain-status.md).
+
+Type 25 is DIRECTORY (capability 1024), handled by the mux. Header domain
+fields are zero. Its 20-byte payload is DomainID:u32 LE, DomainBoot:u64 LE
+and query ActorID:u64 LE (zero withdraws the directory). It only updates an
+already announced exact domain. Reconnect republishes the current directory;
+domain restart resets it. The worker server requires this capability. Service
+names themselves are queried with ordinary Actor Calls, never gossiped. See
+the [service directory contract](../../../docs/plans/2026-11-29-peer-services.md).
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
 starting at 1; reception must be contiguous. It refuses `UINT64_MAX` rather

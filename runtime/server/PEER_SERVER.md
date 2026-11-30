@@ -233,8 +233,8 @@ case also checks that a bootstrap node with no configured seeds completes
 learned-peer anti-entropy and exchanges DELTAs. Broader discovery fault and
 stability testing is deferred. Normal seed departure also checks exact-owner
 LEAVE/tombstones while retaining the other peers' direct connection.
-Actor service-name lookup remains follow-up work; domain name resolution
-and readiness are available as described below.
+Actor service-name lookup, domain name resolution and readiness are available
+as described below. Service names are queried directly, never gossiped.
 
 ## Domain names and application readiness
 
@@ -266,8 +266,36 @@ New lookup APIs use uint32 domains and preserve uint64 DomainBoot values.
 
 Worker peers now require DOMAIN_STATUS capability 512; old versions fail
 negotiation explicitly. See the [wire, ownership and validation record](../../docs/plans/2026-11-29-peer-domain-status.md).
-The legacy `gogo/node` registration API has not yet gained peer support;
-applications currently obtain service PIDs through their domain door protocol.
+
+## Public Actor services
+
+```go
+err := peer.Register("echo", actor.Self())
+p, err := peer.Whereis(remotePeerID, 2, "echo", 1000)
+p, err = peer.WhereisName("worker-a", 2, "echo", 1000)
+err = peer.Unregister("echo")
+```
+
+Register accepts a live Actor from the current VM under a 1..128-byte name.
+Each VM has at most 256 public names; duplicate live names return Exists,
+capacity exhaustion returns TooMany. Dead targets are reclaimed on access.
+Private `actor.Register` names remain private. Any local Actor may unregister
+a public name; already issued PIDs remain valid until the target exits.
+Registration does not set application Ready.
+
+The library starts a separate public query Actor and a private supervisor.
+The main Actor remains the application door. Directory Actor replacement
+preserves names in the VM; domain restart clears them. Only local host-port
+commands mutate the table; the remote directory only answers name queries.
+Lookups share one 1..60000 ms deadline across resolution and Call. Missing
+names return NotFound; peer name ambiguity returns Exists. Only read-only
+lookup may retry a replaced directory, never business operations.
+
+Worker peers require DIRECTORY capability 1024. Names occupy a fixed,
+VM-charged table allocated on first registration (36 KiB on 64-bit Linux).
+The table currently uses a bounded linear scan and the directory serializes
+queries. See the [ownership, protocol and lifecycle contract](../../docs/plans/2026-11-29-peer-services.md).
+The `gogo/node` wide adapter remains follow-up work; use `gogo/peer` for now.
 
 ## Application entry
 
