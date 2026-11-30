@@ -184,11 +184,16 @@ const ServerPeerSeed *server_peer_host_find(const ServerPeerHost *h, const Peer1
 }
 PeerResult server_peer_host_session_init(const ServerPeerHost *h, PeerSessionLease *l,
                                         uint64_t caps, uint64_t now, PeerSession *out) {
+    return server_peer_host_session_init_required(h, l, caps, PEER_CAP_IDENTITY, now, out);
+}
+PeerResult server_peer_host_session_init_required(const ServerPeerHost *h, PeerSessionLease *l,
+                                        uint64_t caps, uint64_t required, uint64_t now, PeerSession *out) {
     if (!h || !l || !out || (caps & ~PEER_CAP_KNOWN) ||
+        !(required & PEER_CAP_IDENTITY) || (required & ~caps) ||
         (caps & (PEER_CAP_IDENTITY | PEER_CAP_REF64)) != (PEER_CAP_IDENTITY | PEER_CAP_REF64)) return PEER_INVALID;
     if (!server_peer_host_find(h, &l->peer)) return PEER_UNKNOWN_ROUTE;
     PeerHello hello = {.role = peer128_compare(&h->id, &l->peer) < 0 ? PEER_DIALER : PEER_ACCEPTOR,
-        .auth = PEER_HMAC, .capabilities = caps, .required = PEER_CAP_IDENTITY,
+        .auth = PEER_HMAC, .capabilities = caps, .required = required,
         .max_frame = PEER_FRAME_MAX, .cluster = h->config.cluster, .peer = h->id, .boot = h->boot};
     if (!entropy(hello.nonce, sizeof hello.nonce)) return PEER_AUTH;
     return peer_session_init(out, l, &hello, h->psk, now, h->config.handshake_ms);

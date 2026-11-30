@@ -28,4 +28,8 @@ const ServerPeerSeed *server_peer_host_find(const ServerPeerHost *host, const Pe
  * returned session still needs real HELLO/AUTH/READY and cleanup fencing. */
 PeerResult server_peer_host_session_init(const ServerPeerHost *host, PeerSessionLease *lease,
                                         uint64_t capabilities, uint64_t now, PeerSession *out);
+/* Additional mandatory capabilities are authenticated in HELLO, before
+ * READY. required must include IDENTITY and be a subset of capabilities. */
+PeerResult server_peer_host_session_init_required(const ServerPeerHost *host, PeerSessionLease *lease,
+                                        uint64_t capabilities, uint64_t required, uint64_t now, PeerSession *out);
 #endif

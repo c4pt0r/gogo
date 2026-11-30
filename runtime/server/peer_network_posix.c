@@ -77,6 +77,7 @@ void server_peer_network_defaults(ServerPeerNetworkConfig *c) {
     c->reactor.prefix_bytes = 4; c->reactor.max_frame_bytes = c->reactor.max_write_bytes = PEER_FRAME_MAX;
     c->rx_items = 4096; c->rx_bytes = 16u*1024u*1024u;
     c->capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64;
+    c->required = PEER_CAP_IDENTITY;
     c->command_fd = -1;
 }
 static void retry(ServerPeerNetwork *n, uint32_t peer) {
@@ -156,7 +157,8 @@ fail:
 static void connected(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
     PeerEnd *e = &n->ends[slot]; int fd = e->fd;
     (void)server_reactor_watch(n->reactor, slot+1, fd, e->generation, 0); e->fd = -1;
-    PeerResult result = server_peer_host_session_init(n->host, &n->remote[e->peer].lease, n->config.capabilities, now, &e->session);
+    PeerResult result = server_peer_host_session_init_required(n->host, &n->remote[e->peer].lease,
+        n->config.capabilities, n->config.required, now, &e->session);
     if (result != PEER_OK) { close(fd); end_fail(n, slot, result); return; }
     e->initialized = true; e->state = END_HANDSHAKE; e->deadline = e->session.deadline;
     (void)attach(n, slot, fd);
@@ -239,7 +241,8 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
         PeerSessionLease *lease = &n->remote[peer].lease;
         if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) { end_fail(n, slot, PEER_CONFLICT); return; }
         e->peer = peer;
-        r = server_peer_host_session_init(n->host, lease, n->config.capabilities, monotonic_ms(), &e->session);
+        r = server_peer_host_session_init_required(n->host, lease, n->config.capabilities,
+            n->config.required, monotonic_ms(), &e->session);
         if (r != PEER_OK) { end_fail(n, slot, r); return; }
         /* Accept deadline covers the initial untrusted HELLO too. */
         e->session.deadline = e->deadline; e->initialized = true; e->state = END_HANDSHAKE;
@@ -381,6 +384,7 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     *out = NULL;
     if (!h || !c || !cb || !cb->up || !cb->frame || !cb->down || c->command_fd < -1 ||
         (c->capabilities & ~PEER_CAP_KNOWN) ||
+        !(c->required & PEER_CAP_IDENTITY) || (c->required & ~c->capabilities) ||
         (c->capabilities & (PEER_CAP_IDENTITY | PEER_CAP_REF64)) != (PEER_CAP_IDENTITY | PEER_CAP_REF64) ||
         c->rx_bytes < server_message_cost(PEER_FRAME_MAX) ||
         c->reactor.prefix_bytes != 4 || c->reactor.max_frame_bytes != PEER_FRAME_MAX || c->reactor.max_write_bytes < PEER_FRAME_MAX)

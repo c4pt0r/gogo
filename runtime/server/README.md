@@ -142,8 +142,8 @@ into the existing bounded TX queue, or fences that exact connection; it
 does not ACK delivery or replay after reconnect. An optional borrowed
 `command_fd` integrates the future worker/control inbox into the same poller.
 The caller drains and acknowledges that inbox; the network does not consume
-its commands. Frame routing, announced domain instances, export permission
-and Actor value decoding belong to the remaining worker adapter.
+its commands. The domain mux below checks frame routes and announced
+instances; export permission and Actor decoding belong to the VM adapter.
 
 A public token contains the configured peer index, nonwrapping lease
 generation and SessionID. A failing announced session closes admission
@@ -179,6 +179,69 @@ The reconstruction test is in one test process, not a multi-process server
 deployment test. Memory/thread targets are `test-peer-network-san` and
 `test-peer-network-tsan`. Existing inbox/reactor, fixed-worker and v1
 reactor distribution regressions also run after the shared-engine change.
+
+## Peer domain routing (implemented I/O-owner library)
+
+`peer_mux.h` wraps the static network controller with a bounded domain
+catalog and exact route tokens. One peer connection carries every domain;
+the mux creates no threads and never accesses a VM. `DOMAIN_MUX` is offered
+and **required in the authenticated HELLO**, so an incompatible peer fails
+before READY. The network configuration now exposes `required`; its default
+remains `IDENTITY` for existing transport users.
+
+After a local domain can receive, the owner calls `local_up(id, boot)`. All
+current peers receive DOMAIN_UP, and each new connection receives the current
+local catalog. Both DOMAIN_UP and DOMAIN_DOWN have a **12-byte payload**:
+u32 DomainID then u64 DomainBoot, little endian. Their four header domain
+fields are zero, as required by the v2 wire format. PeerID/PeerBoot come from
+the authenticated connection, never from a claimed payload. Domain zero is
+valid; boot zero is invalid. An exact repeated UP is idempotent. Replacing a
+live instance without DOWN conflicts; a late DOWN cannot remove a different
+boot. Boots are opaque and must not be reused during the owner's PeerBoot.
+
+The three callbacks (`up/frame/down`) receive borrowed host data on the I/O
+owner. A worker adapter copies immutable frames into its bounded inbox and
+publishes preallocated terminal state. Every Actor frame must match both an
+announced remote source instance and a live local target instance. Outbound
+frames additionally require an exact active route token. The VM dispatcher
+still performs Actor/export/codec checks. Missing or obsolete domain routes
+discard late traffic; malformed announcements, catalog exhaustion and callback
+failure fence the offending peer connection.
+
+DOWN fences the route before calling the consumer. `cleaned(token)` must wait
+for **all** workers to release that route's old queued/reserved/in-flight
+buffers and clean pending calls/watches. Slots remain charged while retiring;
+slot generations never wrap, and tokens also include SessionID. A new domain
+instance can occupy another slot while the old instance retires: worker
+adapters must process old terminals before new route/data events. A peer's
+reconnect lease is ACKed only after its last retiring route is ACKed. Other
+domains remain usable during a domain restart; other peers remain usable
+during a connection failure. `stop/free` publish final terminals, and callback
+contexts must survive through free.
+
+Capacity is explicit: at most 256 local IDs per PeerBoot, 256 distinct domain
+IDs per remote session, and 65,536 total active/retiring route instances
+(default 4,096). IDs stay in the catalog after DOWN, preventing unbounded
+domain-ID churn. A reconnect resets the remote catalog after cleanup. Route
+lookup currently scans bounded arrays; this is not a throughput claim.
+Per-channel credits, fairness, in-memory delivery and the VM worker/CLI
+adapter remain separate work. These tests exchange authenticated host frames,
+not language Actor values.
+
+```sh
+GOTOOLCHAIN=go1.27.1 make BUILD=build/peer-mux test-peer-mux
+GOTOOLCHAIN=go1.27.1 make test-peer-mux-san
+GOTOOLCHAIN=go1.27.1 make CC=clang-18 test-peer-mux-tsan
+```
+
+27 groups pass on Linux using both epoll and poll, with three independent
+host/I/O-owner threads and fragmented real TCP. Coverage includes two domains
+per peer, exact boot routing, domain restart while cleanup is delayed, shared
+connection isolation, peer reconstruction with a fresh boot, all-route cleanup
+gating, stale tokens, malformed controls, capability rejection, catalog/route
+limits, callback failure and announcement OOM followed by recovery. ASan,
+UBSan, LSan and Clang 18 TSan pass. macOS and separate-process Actor deployment
+are not established by this test.
 
 ## Bounded inbox (implemented)
 

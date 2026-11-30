@@ -778,6 +778,18 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
 SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
+SERVER_PEER_MUX_SRCS = runtime/server/peer_mux.c $(SERVER_PEER_NETWORK_SRCS)
+.PHONY: test-peer-mux test-peer-mux-san test-peer-mux-tsan
+test: test-peer-mux
+$(BUILD)/test_peer_mux: runtime/server/test/test_peer_mux.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_MUX_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_mux.c $(SERVER_PEER_MUX_SRCS)
+test-peer-mux: $(BUILD)/test_peer_mux
+	$(BUILD)/test_peer_mux
+test-peer-mux-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-mux-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-mux
+test-peer-mux-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-mux-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-mux
 .PHONY: test-peer-network test-peer-network-san test-peer-network-tsan
 test: test-peer-network
 $(BUILD)/test_peer_network: runtime/server/test/test_peer_network.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_NETWORK_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)

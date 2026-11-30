@@ -101,9 +101,12 @@ PING, PONG, MEMBERS, DOMAIN_UP, DOMAIN_DOWN and LEAVE; all four domain fields
 must be zero, with any described domain in the control payload. Unknown
 types/flags/reserved bits fail. `dispatch.c` implements all ten Actor signal
 types and exact domain/session/export admission, including door Link/Kill
-rejection. DOMAIN_UP and other membership/readiness controls still need
-their handlers. A valid header
-is not authority to deliver a payload.
+rejection. `runtime/server/peer_mux.c` handles DOMAIN_UP/DOWN with an exact
+12-byte payload (DomainID:u32 LE, DomainBoot:u64 LE). The authenticated
+session supplies PeerID/PeerBoot; all four header domain fields remain zero.
+DOMAIN_MUX is a mandatory negotiated capability for that controller.
+Membership/heartbeat/leave handlers remain unfinished. A valid header is not
+authority to deliver a payload.
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
 starting at 1; reception must be contiguous. It refuses `UINT64_MAX` rather

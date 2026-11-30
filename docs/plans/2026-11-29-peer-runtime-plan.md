@@ -139,7 +139,7 @@ flowchart TD
 先在单 VM host 上完成三节点真实直连，再接入异步后端。
 
 - [x] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。host 配置、持久身份与实际 listener/static-dial controller 已实现并验证。
-- [ ] 将 controller 的 domain 宣告、上下文和宿主收发队列接入固定 VM workers、宽 profile 与 `gogoserver` 配置入口；完成真实多进程部署验收。
+- [ ] 将 controller 的 domain 宣告、上下文和宿主收发队列接入固定 VM workers、宽 profile 与 `gogoserver` 配置入口；完成真实多进程部署验收。I/O-owner domain mux/精确路由/清理 ACK 汇总已验证，worker/入口接线仍待完成。
 - [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；实际 controller 已接入。三 VM Actor 消息仍通过原有测试 adapter 验证，server worker 接线未完成。
 - [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
 - [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。
@@ -162,7 +162,7 @@ flowchart TD
 
 ### 09 — domain 复用与进程内 transport
 
-- [ ] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。
+- [ ] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。I/O mux 已通过每 peer 两个 domain 的三节点真实 TCP 测试，跨 worker Actor 接线未完成。
 - [ ] 同进程跨 VM 用内存 transport，复用可序列化值规则，不走 loopback TCP。
 - [ ] 每 channel 的 credit、预算、公平出队与有序 Actor 信号。
 - [ ] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。
@@ -206,7 +206,7 @@ flowchart TD
 | 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
-| 07 | 进行中：会话、消息、Actor 信号、host 启动已提交；实际静态网络 controller 已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP 2 组；host 8+2；controller 9、reactor 15、inbox 10；sanitizer/TSan 与 v1 reactor 回归；domain/worker 和 server 入口接线未完成 |
+| 07 | 进行中：会话、消息、Actor 信号、host 启动、静态 controller 已提交；domain mux 已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP 2 组；host 8+2；controller 9、mux 27、reactor 15、inbox 10；sanitizer/TSan 与 v1 reactor 回归；worker 和 server 入口接线未完成 |
 | 08–11 | 进行中：HMAC 会话与 host CSPRNG/持久身份已有基础 | mTLS/证书绑定、发现恢复、domain 消息复用和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
@@ -706,3 +706,24 @@ endpoint 总槽位为 peer_count + max_pending，unready 尝试受 max_pending �
 日志：`/tmp/gogo-peer-network-{native,final-native,san,final-san,tsan,final-tsan,compat,globals,actor-regression}.log`。新增 target 加入 `make test` 和 CI。此次验证的是认证 transport record，未把任意字节帧当作已完成 Actor 编解码。host 重建测试在同一进程中进行，不能代替真实多进程部署与 PID 重启验收。
 
 下一步完成 DOMAIN_UP/DOWN、worker inbox/发送准入、真实宽 VM 的 route/dispatcher adapter，以及独立 peer server 配置入口。现有 `gogoserver` 仍是 v1。多 domain channel credit、公平预算、in-memory transport、mTLS、发现/心跳、24h 稳定性、性能回归与 macOS/设备验证保持原范围。
+
+### 07/09 domain mux 与精确路由里程碑
+
+新增 `runtime/server/peer_mux.{h,c}`，由同一 I/O owner 驱动静态 controller。多个 domain 共用一个认证 peer 连接；local-up 在 VM 可接收后发布，重新连接重发当前本地 catalog。DOMAIN_UP/DOWN 的四个 header domain 字段保持 v2 既有约束（全零），payload 严格为 12 字节 DomainID:u32/DomainBoot:u64 LE，完整 peer 身份来自已认证 session。新增网络 `required` 配置和 host session 工厂扩展，DOMAIN_MUX 在 HELLO 中成为必需能力，在 READY 前拒绝不兼容端点。
+
+路由核对精确 source/target domain boot；旧实例的 DOWN、数据和 token 不得影响新实例。boot 作为不透明值处理，不按数值大小选择更新者。相同 UP 幂等，未 DOWN 就替换 live instance 冲突；已结束实例不能通过重复 UP 复活。local ID 和每 session 的 remote ID 均有固定上限，退出后保留 ID 槽位；active 与 retiring route 共用显式总预算，route slot generation 不回绕并绑定 SessionID。
+
+route DOWN 先 fence 准入，再调用可靠 terminal 回调。旧 route 必须等所有消费者完成 VM 关系清理并归还宿主缓冲后 ACK，才允许复用槽位。新 domain 可以使用另一个槽位推进，worker adapter 必须先处理旧 terminal 再安装新 route。整个 peer 失败时，mux 汇总所有 route ACK，最后一个 ACK 才释放 controller 的清理 gate；域重启不清掉兄弟域，连接失败不清掉其他 peer。所有回调仍仅处理宿主数据，VM worker 队列/codec 接入不在此轮已完成声明中。
+
+| 检查 | 结果 |
+|---|---|
+| `test-peer-mux` | 27 组通过；3 host / 3 I/O-owner 线程、每 peer 2 domain、真实 TCP 7-byte 短写，epoll/poll 两后端 |
+| 隔离/恢复 | domain 重启时延迟旧 route ACK；兄弟域继续发送；B host 重建新 boot，A-C 继续；所有旧 route ACK 完成前不恢复 A-B；新实例、复用槽位与新 session 的旧 token 不生效 |
+| 准入/故障 | 错 source/target boot、未知域、迟到 DOWN、重复/冲突 UP、boot 零、截断/加长控制 payload、能力不匹配、catalog/route 满额、up/frame 回调失败、宣布新域时 OOM 后重连恢复 |
+| ASan/UBSan/LSan / Clang 18 TSan | 同一 27 组全部通过，无报告 |
+| 已有启动/网络回归 | host 8+2、static network 9 组通过 |
+| globals / diff | mux、network、host 无 mutable global/weak symbol；diff 检查通过 |
+
+复查修正了新 route 发布回调返回 STALE 时的错误分类：它必须终止会话并清理已部分发布的 route，不能沿用普通迟到 frame 的无害丢弃规则；回归同时覆盖 NOMEM 与 STALE 的 up 失败。
+
+日志：`/tmp/gogo-peer-mux-{native,san,tsan,compat,globals}.log`。target 已加入 `make test` 与 Linux/macOS CI；实际执行为 Linux，本轮没有 macOS、真实多进程 Actor、跨机器或硬件验收。当前仍须完成 VM owner adapter、语言可用的 domain door 寻址与 server 入口；channel credits、公平性、同进程传输、mTLS、发现/心跳、性能与 24h 验证继续保留。

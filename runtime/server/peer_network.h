@@ -31,6 +31,7 @@ typedef struct ServerPeerNetworkConfig {
     uint64_t capabilities; /* actual host codec, mandatory identity + Ref64 */
     int command_fd; /* optional borrowed controller inbox fd, -1 if absent;
                      * readiness wakes step, caller drains/acks its own inbox */
+    uint64_t required; /* authenticated mandatory capabilities; includes IDENTITY */
 } ServerPeerNetworkConfig;
 typedef struct ServerPeerNetworkStats {
     uint64_t dial_attempts, accepted, rejected, authenticated, disconnected, rx_frames, tx_frames;
