@@ -43,28 +43,53 @@ func writeIdentityPeer(t *testing.T, root, name, id, credentials, extra string) 
 // waitDiag waits for a complete stderr line containing every fragment.
 func waitDiag(t *testing.T, n *node, fragments ...string) string {
 	t.Helper()
+	return waitDiagLine(t, n, fmt.Sprintf("%q", fragments), func(line string) bool {
+		for _, f := range fragments {
+			if !strings.Contains(line, f) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// waitSummary waits for a diag_summary line whose counter key is not zero.
+// Conflict lines are printed before the summary of their stats block, and
+// that summary's counters may be sampled just before the conflict changed
+// state, so the summary reflecting a conflict can come one block later.
+func waitSummary(t *testing.T, n *node, key string) string {
+	t.Helper()
+	return waitDiagLine(t, n, "diag_summary "+key+">0", func(line string) bool {
+		if !strings.HasPrefix(line, "server diag_summary ") {
+			return false
+		}
+		for _, f := range strings.Fields(line) {
+			if k, v, ok := strings.Cut(f, "="); ok && k == key {
+				return v != "0"
+			}
+		}
+		return false
+	})
+}
+
+// waitDiagLine waits for a complete stderr line accepted by match.
+func waitDiagLine(t *testing.T, n *node, what string, match func(string) bool) string {
+	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		lines := strings.Split(n.diagnostics(), "\n")
 		for i := len(lines) - 2; i >= 0; i-- {
-			matched := true
-			for _, f := range fragments {
-				if !strings.Contains(lines[i], f) {
-					matched = false
-					break
-				}
-			}
-			if matched {
+			if match(lines[i]) {
 				return lines[i]
 			}
 		}
 		select {
 		case <-n.done:
-			t.Fatalf("%s exited before %q: %v\n%s", n.name, fragments, n.err, n.errs)
+			t.Fatalf("%s exited before %s: %v\n%s", n.name, what, n.err, n.errs)
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: no diagnostic %q\n%s", n.name, fragments, n.diagnostics())
+			t.Fatalf("%s: no diagnostic %s\n%s", n.name, what, n.diagnostics())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -187,9 +212,9 @@ func runDuplicatePeerID(t *testing.T, server, image string, tls bool) {
 	} else if rival == active || rival == strings.Repeat("0", 32) || diagField(t, line, "verified") != "0" {
 		t.Fatalf("HMAC rival boot is an unauthenticated HELLO claim: %s", line)
 	}
-	summary := lastSummary(t, na)
+	summary := waitSummary(t, na, counter)
 	if diagField(t, summary, "authenticated") != "1" || diagField(t, summary, "disconnected") != "0" ||
-		diagField(t, summary, counter) == "0" || diagField(t, summary, other) != "0" {
+		diagField(t, summary, other) != "0" {
 		t.Fatalf("duplicate evicted or misclassified the healthy session: %s", summary)
 	}
 	waitPeerConnections(t, na, 1)
@@ -203,6 +228,10 @@ func runHalfOpenRestart(t *testing.T, server, image string, tls bool) {
 	a, b1, b2 := identityPair(t, tls, "heartbeat-ms=100\nheartbeat-timeout-ms=600\n")
 	na := startIdentity(t, server, image, "A", a)
 	nb1 := startIdentity(t, server, image, "B1", b1)
+	// One connection is not yet a session: B1 frozen inside its handshake
+	// leaves A no active lease to see a rival against, and B2 then simply
+	// connects. Wait until A has authenticated B1.
+	waitSummary(t, na, "authenticated")
 	waitPeerConnections(t, na, 1)
 	if err := nb1.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
