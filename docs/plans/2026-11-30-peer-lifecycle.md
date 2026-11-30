@@ -177,6 +177,30 @@ on Linux: `make test`, `test-peer-worker` (26 groups) / `-san` / `-tsan`,
 `taskset -c 0,1 make test-peer-worker` and `taskset -c 0,1 make
 test-peer-server test-peer-server-tls` passed.
 
+## CI fix: final report lost on stop (2026-11-30)
+
+macOS CI `TestPeerWorkersNode/tls` (and one earlier local
+`TestPeerWorkersProcesses` run): a server exited 0 but its stderr ended in
+the middle of a stats block, with no stopped domain lines or drain line.
+Cause: the CLI's SIGINT/SIGTERM/SIGHUP handler was installed without
+`SA_RESTART`. With a slow log reader the controller blocks writing stats to
+a full stderr pipe; the stop signal makes that `write` fail with EINTR, and
+stdio keeps the stream's error flag. macOS libc then fails every later
+`fprintf(stderr)` without writing (a standalone C/Go reproduction confirms
+it); glibc keeps writing, which is why Linux never showed it. Fix: install
+the handler with `SA_RESTART` and `clearerr` stdio before each report. The
+regression test `TestPeerWorkersStopWhileStderrBlocked` (part of
+`test-peer-server`) stops a server with `--stats-ms 1` while its stderr pipe
+is unread; on macOS it fails without the fix (exit 0, report missing) and
+passes with it. Verified on macOS and Linux: `make test`,
+`test-peer-server`, `test-peer-server-tls` / `-san` / `-tsan`,
+`test-peer-tls-network`, `test-server-workers`, `test-workers-san` /
+`-tsan`; Linux also `taskset -c 0,1 make test-peer-server
+test-peer-server-tls` three times. Parallel stress copies on macOS showed no
+missing report; their only failures were listener port collisions between
+copies (`runtime setup failed`), a harness artifact of running copies in
+parallel.
+
 ## Not done / limits
 
 - No wire flag for draining: remote peers see Ready=false only.
