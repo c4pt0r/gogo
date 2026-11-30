@@ -181,7 +181,7 @@ flowchart TD
 - [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。08 的 peer 事件及 node Subscribe 投影已接通。
 - [x] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。见 [统一预算](2026-11-30-peer-budget.md)。
 - [x] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM（主机名解析）。见 [blocking pool](2026-11-30-peer-blocking-pool.md)。
-- [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
+- [x] drain/shutdown/受控重建与应用级幂等恢复说明。见 [应用生命周期](2026-11-30-peer-lifecycle.md)。
 
 验收：示例程序能按业务 key 分布工作，观测到热点；所有内存与等待有界；业务能区分执行结果不明与确定成功。
 
@@ -1131,3 +1131,15 @@ blocking pool、应用生命周期、候选/重复身份诊断和 06-W/跨主机
 `make test`、CI 步骤与 fuzz 通过，另有两项仅本机环境失败（无 mbedTLS 源码；内核
 ASLR 与 TSan 不兼容，合并前同样失败）。剩余：10 的应用生命周期（进行中），以及 11
 的兼容、性能、跨物理主机、故障与 24 小时稳定性验收。
+
+### 2026-11-30 应用生命周期（10 完成）
+
+domain 状态 running → draining → flushing/quiesced → stopped：撤回并广播 Ready、
+factory 拒绝新 Create（Closed，Uncertain=false），应用通过 `peer.WatchDrain`/
+`peer.DrainDone` 分阶段参与，factory 以 `FactoryOptions{Drain: true}` 显式加入；
+`app-drain-ms` 截止后拆除 VM（含 trap exit 与 CPU 忙 Actor）。进程停止时 domain 先
+quiesce、传输保持打开，再走原 freeze → VM stop → transport drain/LEAVE。单 domain
+`server_domain_drain` + `server_runtime_restart`，SIGHUP 滚动重建（等待新 boot Ready，
+失败则停止并以非零退出）；旧 PID 失败，不重放。运行时线程一律屏蔽异步信号。经独立
+review 修复后合并；macOS CI 全部步骤通过，Linux 通过（`make test` 一次偶发失败、重跑
+通过，归入 11 的偶发测试排查）。工作包 10 全部完成，剩余 11 的验收。
