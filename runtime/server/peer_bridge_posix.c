@@ -1024,7 +1024,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     Endpoint *e = &b->endpoints[index]; if (!e->dispatch) return;
     server_inbox_ack(e->rx); sync_routes(e);
     ServerMessage *m = server_inbox_take(e->rx, DRAIN_ITEMS, b->budget.domain_rx_bytes);
-    bool released = m != NULL;
+    bool released = m != NULL, retired_charge = false;
     uint64_t late = peer_dispatch_late_replies(e->dispatch);
     while (m) {
         ServerMessage *next = server_message_next(m); Record record; memcpy(&record, server_message_data(m), sizeof record);
@@ -1044,11 +1044,15 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
         server_message_release(m); pthread_mutex_lock(&b->mu); assert(e->pending[record.token.slot]);
         e->pending[record.token.slot]--;
         if (record.reserved_slot != UINT32_MAX) {
-            assert(b->routes[record.reserved_slot].local && b->routes[record.reserved_slot].pending);
-            b->routes[record.reserved_slot].pending--;
+            SharedRoute *sender = &b->routes[record.reserved_slot];
+            assert(sender->local && sender->pending);
+            /* The I/O owner retires a local pair once its sender charge is
+             * gone: tell it now rather than at its next timed pass. */
+            if (!--sender->pending && sender->retiring) retired_charge = true;
         }
         pthread_mutex_unlock(&b->mu); m = next;
     }
+    if (retired_charge) server_inbox_wake(b->commands);
     late = peer_dispatch_late_replies(e->dispatch) - late;
     sync_routes(e); pthread_mutex_lock(&b->mu);
     b->late_replies += late;
