@@ -555,7 +555,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         for (size_t j = 0; j < d->setting_count; j++) {
             const ServerSetting *s = &d->settings[j];
             if (!s->key || !s->value || !*s->key || strlen(s->key) > 128 || strlen(s->value) > 4096 ||
-                !strcmp(s->key, "domain.id") || !strcmp(s->key, "domain.boot") ||
+                !strcmp(s->key, "domain.id") || !strcmp(s->key, "domain.boot") || !strcmp(s->key, "server.clock_us") ||
                 (c->peer && (!strcmp(s->key, "peer.id") || !strcmp(s->key, "peer.boot")))) return SERVER_INVALID;
             for (size_t k = 0; k < j; k++) if (!strcmp(d->settings[k].key, s->key)) return SERVER_INVALID;
         }
