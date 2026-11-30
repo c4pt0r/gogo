@@ -108,7 +108,8 @@ PeerResult peer_hello_read(const uint8_t *data, size_t size, PeerHello *out) {
     memcpy(h.cluster.bytes, data+32, 16); memcpy(h.peer.bytes, data+48, 16);
     memcpy(h.boot.bytes, data+64, 16); memcpy(h.nonce, data+80, 32);
     if (!hello_valid(&h)) return PEER_INVALID;
-    if (!profile_valid(&h)) return PEER_PROFILE;
+    /* Profile consistency is checked by negotiation, after the caller's
+     * cluster/known-peer/PeerID checks and negotiation's own identity checks. */
     *out = h; return PEER_OK;
 }
 PeerResult peer_negotiate(const PeerHello *a, const PeerHello *b, PeerNegotiated *out) {

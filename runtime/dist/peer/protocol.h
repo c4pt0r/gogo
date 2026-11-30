@@ -85,9 +85,12 @@ typedef struct PeerNegotiated {
  * caller must authenticate BOTH complete hellos before using negotiation
  * to activate a session. Unknown optional capabilities are ignored; unknown
  * required ones fail. CSPRNG, certificates and READY belong to the host.
- * Write/read/negotiate return PEER_PROFILE for a wide HELLO that does not
- * require both PEER_CAP_WIDE and PEER_CAP_REF64; negotiation returns it
- * when exactly one side is wide (checked before generic capabilities). */
+ * Write and negotiate return PEER_PROFILE for a wide HELLO that does not
+ * require both PEER_CAP_WIDE and PEER_CAP_REF64, and negotiation returns it
+ * when exactly one side is wide. Read accepts a structurally valid HELLO
+ * regardless of profile so that cluster, PeerID, role and auth-mode errors
+ * keep priority; negotiation checks the profile after those and before
+ * generic capabilities. */
 PeerResult peer_hello_write(const PeerHello *hello, uint8_t *out, size_t size);
 PeerResult peer_hello_read(const uint8_t *data, size_t size, PeerHello *out);
 PeerResult peer_negotiate(const PeerHello *local, const PeerHello *remote, PeerNegotiated *out);

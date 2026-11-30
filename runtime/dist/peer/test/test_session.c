@@ -267,6 +267,17 @@ static void profiles(void) {
             CHECK(!p.la.dial); /* the dialer's attempt reservation is released */
         }
     }
+    /* A received inconsistent wide claim (bit 11 offered, not required): the
+     * PeerID check wins; from the expected peer it is PEER_PROFILE. */
+    for (unsigned wrong = 0; wrong < 2; wrong++) {
+        SessionPair p; session_pair(&p); PeerFrame f; bool has;
+        PeerHello h = session_hello(2, 1, 0); if (wrong) h.peer = sid(3);
+        uint8_t data[PEER_HELLO_BYTES]; CHECK(peer_hello_write(&h, data, sizeof data) == PEER_OK);
+        data[13] |= (uint8_t)(PEER_CAP_WIDE >> 8);
+        CHECK(peer_session_receive(&p.a, data, sizeof data, &f, &has) == (wrong ? PEER_AUTH : PEER_PROFILE));
+        CHECK(p.a.error == (wrong ? PEER_AUTH : PEER_PROFILE) && p.la.state == PEER_LEASE_FREE);
+        peer_session_fail(&p.b, PEER_CLOSED);
+    }
     /* An inconsistent local wide claim is refused before any connection state. */
     PeerHello h = session_hello(1, 2, 0); PeerSession s; PeerSessionLease lease; Peer128 remote = sid(2);
     uint8_t key[32]; memset(key, 0x42, sizeof key); CHECK(peer_lease_init(&lease, &remote) == PEER_OK);

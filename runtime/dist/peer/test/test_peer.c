@@ -129,10 +129,19 @@ static void profiles(void) {
         CHECK(peer_negotiate(&bad[i], &d, &n) == PEER_PROFILE);
     }
     CHECK(peer_hello_write(&a, data, sizeof data) == PEER_OK);
+    /* An inconsistent wide claim on the wire parses (read reports structure
+     * only); negotiation refuses it, after cluster/PeerID/auth mismatches. */
     data[20] &= (uint8_t)~PEER_CAP_REF64; /* required Ref64 bit cleared on the wire */
-    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_PROFILE);
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_OK);
+    CHECK(peer_negotiate(&read, &b, &n) == PEER_PROFILE && peer_negotiate(&b, &read, &n) == PEER_PROFILE);
+    PeerHello other = b; other.cluster = id(98);
+    CHECK(peer_negotiate(&read, &other, &n) == PEER_CLUSTER);
+    other = b; other.peer = read.peer; CHECK(peer_negotiate(&read, &other, &n) == PEER_CONFLICT);
+    other = b; other.auth = PEER_TLS; CHECK(peer_negotiate(&read, &other, &n) == PEER_AUTH);
     data[20] |= PEER_CAP_REF64; data[21] &= (uint8_t)~(PEER_CAP_WIDE >> 8);
-    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_PROFILE);
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_OK);
+    CHECK(peer_negotiate(&b, &read, &n) == PEER_PROFILE);
+    other = b; other.cluster = id(98); CHECK(peer_negotiate(&other, &read, &n) == PEER_CLUSTER);
     data[13] &= (uint8_t)~(PEER_CAP_WIDE >> 8); /* now an ordinary compact HELLO */
     CHECK(peer_hello_read(data, sizeof data, &read) == PEER_OK && !(read.capabilities & PEER_CAP_WIDE));
     /* Wrong version/magic is checked before any profile rule. */

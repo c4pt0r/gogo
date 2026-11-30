@@ -88,7 +88,7 @@ wire. The two never share a session:
 
 | Case | Result |
 |---|---|
-| wide HELLO without bit 11 in *required*, or without Ref64 offered **and** required | `PEER_PROFILE` from write/read/negotiate and `peer_session_init*` |
+| wide HELLO without bit 11 in *required*, or without Ref64 offered **and** required | `PEER_PROFILE` from write, negotiate and `peer_session_init*`; read accepts it structurally so the receiver's cluster, known-peer and PeerID checks report first |
 | exactly one side wide (either role, either argument order), including a compact side that offers or requires Ref64 | `PEER_PROFILE` on both ends, before AUTH/READY, no lease claim |
 | both wide | Ref64; negotiated capabilities include bit 11 |
 | both compact | unchanged: Ref64 if shared, otherwise Ref48 |
