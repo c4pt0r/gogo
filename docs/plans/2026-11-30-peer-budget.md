@@ -39,8 +39,9 @@ Tree in the peer runtime:
 process            cap = process-bytes (default unlimited), control = process-control-bytes
 ├── domain.<id>.rx DATA     worker RX inbox, incl. receiver credit reservations
 ├── bridge.tx      DATA     process TX inbox (worker -> I/O owner)
-├── net.rx         CONTROL  network RX inbox; frames are copied out promptly and
-│                           bounded by credit and the control protocol
+├── net.rx         per frame: Actor frames (SEND..KILL) DATA, others CONTROL,
+│                           classified by the type byte before reservation;
+│                           1/8 of net.rx is control headroom
 ├── net.tx         DATA for Actor frames (reserve_data), CONTROL for the rest
 ├── tls            CONTROL  tls-connection-bytes per session, admission to free
 ├── discovery      CONTROL  member storage per discovery exchange
@@ -59,8 +60,8 @@ Actor signals (Monitor/Link/Exit/Down) are DATA: they share the per-channel
 FIFO with messages and cannot be prioritized without reordering. Control
 progress under data pressure relies on: preallocated terminal flags (no
 budget), transport control headroom (`net.tx` 1/8, per connection 1/8, process
-`process-control-bytes`), CONTROL-class network RX, and credit grants that are
-retried rather than failing.
+`process-control-bytes`), per-frame network RX classes, and credit grants
+that are retried rather than failing.
 
 Codec: Actor encoding reserves a full frame (header + max capacity) before
 encoding, so codec scratch is charged; decoding reads the charged RX buffer.
@@ -107,6 +108,29 @@ APIs: `server_runtime_budget_next`, `server_runtime_budget_refusal`,
   clean shutdown. `TestPeerWorkersTLSBudgetRefusal`: TLS admission refused by
   the cap reports `budget_refusal node=process class=control`; the pair runs
   check one session charged to `tls` (TLS) or no `tls` node (HMAC).
+
+## Review fixes (2026-11-30)
+
+1. net.rx was CONTROL as a whole, so an inbound Actor flood could take the
+   process control reserve; a refused CONTROL write (PONG, session output)
+   then ended that connection with `SERVER_END_FULL` and new TLS sessions got
+   `PEER_FULL`. The reactor now optionally reads one body byte before
+   reserving (`ServerReactorConfig.rx_data`) and reserves with
+   `server_message_reserve_class`; net.rx is DATA by default with 1/8
+   control headroom. Tests: reactor `rx_classes`, peer worker
+   `budget_inbound_test` (inbound flood into a blocked domain plus an
+   outbound flood under `process-bytes=160k`: no control refusal, no
+   heartbeat timeout, an unrelated peer keeps completing RPCs).
+2. With TLS and a finite cap, startup requires the control reserve to hold
+   one `tls-connection-bytes` session plus two frames (field names both keys).
+   Go `TestPeerWorkersTLSBudgetRefusal` checks the startup error and, with room
+   for exactly one session, that a second peer's session is refused as
+   `process/control` while the first stays up.
+3. `total-bytes` rejects domains with `mem_limit == 0` (no VM cap).
+4. `max-calls`/`max-watches` tables (`peer_dispatch_table_bytes`) must fit in
+   half of each domain's memory; documented as VM tables, not host buffers.
+5. `fenced_full` counts only routes actually fenced; allocation failures are
+   `fenced_nomem`.
 
 ## Not done / limits
 

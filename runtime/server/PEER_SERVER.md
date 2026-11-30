@@ -536,7 +536,7 @@ node of one budget tree before allocation and released after it is freed:
 | `process` | everything below | unlimited (`process-bytes`) |
 | `domain.<id>.rx` | one worker's RX inbox, incl. reserved credit buffers | 256 items, 2 MiB |
 | `bridge.tx` | process TX inbox from workers to the I/O owner | 256 items, 2 MiB |
-| `net.rx` | network RX inbox (framed bytes from sockets) | 4096 items, 16 MiB |
+| `net.rx` | network RX inbox (framed bytes from sockets); 1/8 kept for control | 4096 items, 16 MiB |
 | `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
 | `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
 | `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
@@ -546,15 +546,17 @@ reserved, queued, detached for decoding/writing or waiting for credit.
 Actor encoding reserves a full frame before encoding, so codec scratch space
 is charged; decoding reads the charged RX buffer on the target worker. VM
 heap memory (mailboxes, the 1024 pending Calls and 4096 watches per domain)
-stays under `--memory-mb`.
+stays under `--memory-mb`; `max-calls`/`max-watches` size those VM tables and
+are not host-buffer budgets.
 
 Each queue keeps its own limit, and the process node bounds their sum.
 Traffic is *data* (Actor messages and signals, which share one FIFO per
 channel) or *control* (transport handshakes, heartbeats, credit grants,
-LEAVE, TLS/discovery admission and the network RX queue). Data may not use
-the control headroom of any node: one eighth of `net.tx` and of each
-connection, and `process-control-bytes` (default one eighth of
-`process-bytes`). Peer terminal state, domain stop and probes use
+LEAVE, membership and TLS/discovery admission). Inbound frames are classified
+by their type byte, read before the RX buffer is reserved, so an inbound
+Actor flood is data too. Data may not use the control headroom of any node:
+one eighth of `net.tx`, `net.rx` and of each connection, and
+`process-control-bytes` (default one eighth of `process-bytes`). Peer terminal state, domain stop and probes use
 preallocated flags and need no budget at all. A per-peer limit is each
 connection's TX (`connection-tx-bytes`); Actor traffic is domain × peer, so a
 peer has no node of its own.
@@ -585,8 +587,13 @@ domain's `--memory-mb`), `domain-rx-items`, `domain-rx-bytes`,
 `net-tx-bytes`, `connection-tx-bytes` (256 KiB plus header),
 `tls-connection-bytes` and the per-domain VM tables `max-calls`/`max-watches`.
 Startup rejects inconsistent values and names the key: every queue must
-hold one maximum frame (about 4.2 KiB), a channel may not exceed its
-queues, and a connection may not exceed `net-tx-bytes`.
+hold one maximum frame (about 4.2 KiB) outside its control headroom, a
+channel may not exceed its queues, and a connection may not exceed
+`net-tx-bytes`. With mutual TLS and a finite `process-bytes`, the control
+reserve must hold one `tls-connection-bytes` session plus two frames, or no
+session could ever be admitted. `max-calls`/`max-watches` tables must fit
+in half of each domain's `--memory-mb`. `total-bytes` requires a finite
+`process-bytes` and a memory limit on every domain.
 
 `--stats-ms` prints one line per node:
 
@@ -598,7 +605,8 @@ server budget_refusal node=process class=data bytes=4312 refusals=3
 A refusal is counted on exactly one node: the queue whose own limit refused,
 or the ancestor that did. `budget_refusal` is the most recent one.
 The queue line adds `queue_rejected`, `budget_rejected` (refused by the
-process cap) and `fenced_full` (sessions/pairs ended by a full queue); the
+process cap), `fenced_full` and `fenced_nomem` (sessions/pairs actually
+ended by a full queue or a failed allocation, not refused attempts); the
 I/O line adds `tx_held_bytes`, `tx_connection_peak`, `tx_refused_connection`
 and `tx_refused_shared`. Embedders use `server_runtime_budget_next`,
 `server_runtime_budget_refusal` and `server_runtime_budget` (the process

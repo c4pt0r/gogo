@@ -435,6 +435,11 @@ until the last inbox reference, so detached buffers that outlive
 refusals. A reactor with `budget_name` creates a node from its TX limits and
 control headroom: `reserve_data` charges DATA, the other writes CONTROL.
 Without a name nothing changes; v1 `gogoserver` and `gogovm` pass none.
+`budget_control_bytes/items` give an inbox node its own control headroom,
+and `server_message_reserve_class` overrides the class per message. A
+reactor with `rx_data` reads the first body byte before reserving each RX
+frame and charges it DATA or CONTROL accordingly (the peer network marks
+Actor frames DATA), so an inbound data flood cannot take control headroom.
 
 `ServerBudgetConfig` holds the peer runtime's capacities with
 `server_budget_config_set/format/check` for `KEY=VALUE` text; its defaults
