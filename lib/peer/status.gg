@@ -289,7 +289,9 @@ func Peers(cursor, limit int) (entries []PeerStatus, next int, err error) {
 //   - "pending": an unauthenticated connection with State (connecting, tls,
 //     hello, handshake, discovery), Role and DueMs until its deadline.
 //   - "conflict": Role "peer-id" (a rival connection for an active PeerID;
-//     State suspect, concurrent, replaced, ended or same-boot), "boot" (two
+//     State suspect, concurrent (authenticated rival, active proven alive),
+//     unverified (the same for an HMAC HELLO claim), replaced, ended or
+//     same-boot), "boot" (two
 //     verified live boots of one PeerID) or "name" (two instances announcing
 //     one name). PeerID/PeerBoot/Name are the first party, Other* the second.
 //   - "decision": an aggregated dial/admission Decision (allowed, deferred,

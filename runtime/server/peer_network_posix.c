@@ -63,8 +63,10 @@ typedef struct Rival {
     Peer128 peer, active, rival; /* rival boot zero when rejected before HELLO */
     ServerPeerAddress address;
     uint64_t first, last, count;
+    uint64_t proven_from; /* first observation against an ACTIVE first party */
     uint8_t state;
     bool authenticated; /* PeerID proven by the channel certificate */
+    bool claimed; /* first party was an authenticating claimant, not active */
 } Rival;
 typedef struct Decision {
     Peer128 peer;
@@ -162,49 +164,89 @@ static bool rival_match(const Rival *r, const Peer128 *peer, const Peer128 *acti
 /* A connection claiming a PeerID whose lease is active or claimed. The
  * caller rejects it exactly as before; this records both instances. A rival
  * boot is known only after HELLO (HMAC, unauthenticated claim); mutual TLS
- * authenticates the PeerID but rejects before HELLO, so its boot is zero. */
+ * authenticates the PeerID but rejects before HELLO, so its boot is zero.
+ * While the lease is only claimed, the first party is the authenticating
+ * claimant; such an observation never proves concurrency by itself.
+ * Unauthenticated (HMAC) rivals use at most half of the table and never
+ * evict an authenticated entry; when that half is full they replace the
+ * least recently seen unauthenticated entry, preferring one-shot claims. */
 static void rival_seen(ServerPeerNetwork *n, uint32_t peer, const Peer128 *boot, bool authenticated,
                        const ServerPeerAddress *a, uint64_t now) {
-    Remote *p = &n->remote[peer]; Peer128 active = {{0}}, rival = {{0}};
-    if (p->active != UINT32_MAX) active = n->ends[p->active].info.boot;
+    Remote *p = &n->remote[peer]; Peer128 active = {{0}}, rival = {{0}}; bool claimed = p->active == UINT32_MAX;
+    if (!claimed) active = n->ends[p->active].info.boot;
+    else for (uint32_t i = 0; i < n->capacity; ++i) {
+        PeerEnd *e = &n->ends[i];
+        if (e->peer == peer && e->state == END_HANDSHAKE && e->initialized && e->session.generation &&
+            e->session.generation == p->lease.generation && peer128_valid(&e->session.remote.boot)) {
+            active = e->session.remote.boot; break;
+        }
+    }
     if (boot) rival = *boot;
-    Rival *slot = NULL, *victim = NULL;
+    n->stats.identity_conflicts++;
+    Rival *slot = NULL, *empty = NULL, *old_single = NULL, *old_unverified = NULL, *old_verified = NULL;
+    unsigned unverified = 0;
     for (unsigned i = 0; i < SERVER_PEER_RIVALS && !slot; ++i) {
         Rival *r = &n->rivals[i];
-        if (rival_match(r, &p->lease.peer, &active, &rival, a)) slot = r;
-        else if (!victim || (victim->count && (!r->count || r->last < victim->last))) victim = r;
+        if (rival_match(r, &p->lease.peer, &active, &rival, a) && r->authenticated == authenticated) { slot = r; break; }
+        if (!r->count) { if (!empty) empty = r; continue; }
+        Rival **oldest = r->authenticated ? &old_verified : &old_unverified;
+        if (!*oldest || r->last < (*oldest)->last) *oldest = r;
+        if (!r->authenticated && r->count == 1 && (!old_single || r->last < old_single->last)) old_single = r;
+        unverified += !r->authenticated;
     }
     if (!slot) {
-        if (victim->count) n->stats.conflicts_dropped++;
-        slot = victim;
-        *slot = (Rival){.peer=p->lease.peer, .active=active, .rival=rival, .first=now,
+        /* One-shot unverified claims go first, so a flood of random boots
+         * cannot displace a rival that keeps reconnecting. */
+        Rival *unverified_victim = old_single ? old_single : old_unverified;
+        if (authenticated) slot = empty ? empty : unverified_victim ? unverified_victim : old_verified;
+        else slot = unverified >= SERVER_PEER_RIVALS/2 || !empty ? unverified_victim : empty;
+        if (!slot) { n->stats.conflicts_dropped++; diag_changed(n); return; } /* never evict a verified entry */
+        if (slot->count) n->stats.conflicts_dropped++;
+        *slot = (Rival){.peer=p->lease.peer, .active=active, .rival=rival, .first=now, .claimed=claimed,
+            .authenticated=authenticated,
             .state = peer128_valid(&rival) && peer128_equal(&rival, &active) ? SERVER_PEER_CONFLICT_SAME_BOOT : SERVER_PEER_CONFLICT_SUSPECT};
     }
-    slot->address = *a; slot->last = now; slot->authenticated |= authenticated;
+    /* Only an observation against an ACTIVE first party can start a proof. */
+    if (!claimed && !slot->proven_from) slot->proven_from = now;
+    slot->address = *a; slot->last = now;
     if (slot->count < UINT64_MAX) slot->count++;
-    n->stats.identity_conflicts++; diag_changed(n);
+    diag_changed(n);
 }
-/* Called on an exact matching PONG: the probe left after the rival appeared,
- * so the active instance was alive concurrently with that rival. */
+/* Called on an exact matching PONG: the probe left after the rival was seen
+ * against this active session, so both were alive at once. A rival whose
+ * claimed identity is only an unauthenticated HELLO is marked UNVERIFIED,
+ * never CONCURRENT, and a rival with the active boot is not a duplicate. */
 static void rival_alive(ServerPeerNetwork *n, const ServerPeerInfo *info, uint64_t probe_sent) {
     for (unsigned i = 0; i < SERVER_PEER_RIVALS; ++i) {
         Rival *r = &n->rivals[i];
-        if (!r->count || r->state != SERVER_PEER_CONFLICT_SUSPECT || probe_sent < r->first ||
-            !peer128_equal(&r->peer, &info->peer) || !peer128_equal(&r->active, &info->boot)) continue;
-        r->state = SERVER_PEER_CONFLICT_CONCURRENT; n->stats.conflicts_concurrent++; diag_changed(n);
+        if (!r->count || r->state != SERVER_PEER_CONFLICT_SUSPECT || !r->proven_from || probe_sent < r->proven_from ||
+            !peer128_equal(&r->peer, &info->peer) || !peer128_equal(&r->active, &info->boot) ||
+            (peer128_valid(&r->rival) && peer128_equal(&r->rival, &r->active))) continue;
+        if (r->authenticated) { r->state = SERVER_PEER_CONFLICT_CONCURRENT; n->stats.conflicts_concurrent++; }
+        else { r->state = SERVER_PEER_CONFLICT_UNVERIFIED; n->stats.conflicts_unverified++; }
+        diag_changed(n);
     }
 }
 static void rival_session(ServerPeerNetwork *n, const ServerPeerInfo *info, bool up) {
     for (unsigned i = 0; i < SERVER_PEER_RIVALS; ++i) {
         Rival *r = &n->rivals[i];
         if (!r->count || !peer128_equal(&r->peer, &info->peer)) continue;
-        /* A rival of a claimed (still authenticating) lease has no active
-         * boot yet; the claimant that becomes active is that first party. */
-        if (up && !peer128_valid(&r->active)) { r->active = info->boot; diag_changed(n); continue; }
-        bool same = peer128_equal(&r->active, &info->boot);
-        if (!up && same && r->state == SERVER_PEER_CONFLICT_SUSPECT) r->state = SERVER_PEER_CONFLICT_ENDED;
-        else if (up && !same && (r->state == SERVER_PEER_CONFLICT_SUSPECT || r->state == SERVER_PEER_CONFLICT_ENDED)) {
+        bool suspect = r->state == SERVER_PEER_CONFLICT_SUSPECT || r->state == SERVER_PEER_CONFLICT_ENDED;
+        if (!up) {
+            if (r->state != SERVER_PEER_CONFLICT_SUSPECT || !peer128_equal(&r->active, &info->boot)) continue;
+            r->state = SERVER_PEER_CONFLICT_ENDED;
+        } else if (peer128_valid(&r->rival) && peer128_equal(&r->rival, &info->boot)) {
+            /* The rival instance itself became active: a restart/takeover,
+             * never a concurrent duplicate of itself. */
+            r->claimed = false;
+            if (!suspect) continue;
             r->state = SERVER_PEER_CONFLICT_REPLACED; n->stats.conflicts_replaced++;
+        } else if (r->claimed && (!peer128_valid(&r->active) || peer128_equal(&r->active, &info->boot))) {
+            /* The claimant activated. The rival was never seen against an
+             * active session, so a later PONG proves nothing about it. */
+            r->active = info->boot; r->claimed = false;
+        } else if (!peer128_equal(&r->active, &info->boot) && suspect) {
+            r->claimed = false; r->state = SERVER_PEER_CONFLICT_REPLACED; n->stats.conflicts_replaced++;
         } else continue;
         diag_changed(n);
     }
@@ -1302,7 +1344,8 @@ void server_peer_diag_format(const ServerPeerDiag *d, uint64_t now, char *out, s
     static const char *const pending[] = {NULL, "connecting", "tls", "hello", "handshake", "discovery"};
     static const char *const roles[] = {NULL, "dial", "accept", "seed"};
     static const char *const conflicts[] = {NULL, "peer-id", "boot", "name"};
-    static const char *const conflict[] = {NULL, "suspect", "concurrent", "replaced", "ended", "same-boot", "live"};
+    static const char *const conflict[] = {NULL, "suspect", "concurrent", "replaced", "ended", "same-boot", "live",
+        "unverified"};
     static const char *const decisions[] = {NULL, "allowed", "deferred", "refused", "failed"};
     static const char *const reasons[] = {"none", "backoff", "pass-limit", "pending-full", "slots-full", "cleanup",
         "discovery-full", "pacing", "peer-slots", "address", "result"};

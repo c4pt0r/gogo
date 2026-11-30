@@ -160,7 +160,9 @@ func startIdentity(t *testing.T, server, image, name string, p identityPeer, arg
 }
 
 // Both processes stay up. The rival keeps being rejected while the original
-// session keeps answering heartbeats, which classifies a concurrent duplicate.
+// session keeps answering heartbeats. With mTLS the rival's PeerID is
+// certificate-authenticated: a concurrent duplicate. An HMAC HELLO proves
+// nothing, so the same evidence reads as unverified, never concurrent.
 func runDuplicatePeerID(t *testing.T, server, image string, tls bool) {
 	a, b1, b2 := identityPair(t, tls, "heartbeat-ms=50\nheartbeat-timeout-ms=2000\n")
 	na := startIdentity(t, server, image, "A", a, "--set", "1:test.mode=probe", "--set", "1:test.target="+b1.id)
@@ -168,7 +170,11 @@ func runDuplicatePeerID(t *testing.T, server, image string, tls bool) {
 	na.waitLine("[domain 1/1] probe ok")
 	waitPeerConnections(t, na, 1)
 	nb2 := startIdentity(t, server, image, "B2", b2)
-	line := waitDiag(t, na, "server diag kind=conflict state=concurrent role=peer-id ", "peer="+b1.id)
+	state, counter, other := "concurrent", "concurrent", "unverified"
+	if !tls {
+		state, counter, other = "unverified", "unverified", "concurrent"
+	}
+	line := waitDiag(t, na, "server diag kind=conflict state="+state+" role=peer-id ", "peer="+b1.id)
 	active, rival := diagField(t, line, "boot"), diagField(t, line, "other_boot")
 	if active == strings.Repeat("0", 32) {
 		t.Fatalf("active instance unknown: %s", line)
@@ -183,7 +189,7 @@ func runDuplicatePeerID(t *testing.T, server, image string, tls bool) {
 	}
 	summary := lastSummary(t, na)
 	if diagField(t, summary, "authenticated") != "1" || diagField(t, summary, "disconnected") != "0" ||
-		diagField(t, summary, "concurrent") == "0" {
+		diagField(t, summary, counter) == "0" || diagField(t, summary, other) != "0" {
 		t.Fatalf("duplicate evicted or misclassified the healthy session: %s", summary)
 	}
 	waitPeerConnections(t, na, 1)

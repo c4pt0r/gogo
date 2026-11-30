@@ -48,7 +48,7 @@ typedef struct ServerPeerNetworkStats {
     uint64_t leave_sent, leave_received, leave_tombstones, leave_unrecorded;
     /* Identity/candidate diagnostics; see server_peer_network_diag_next. */
     uint64_t dial_deferred, dial_refused, accept_refused, pending_timeouts;
-    uint64_t identity_conflicts, conflicts_concurrent, conflicts_replaced, conflicts_dropped;
+    uint64_t identity_conflicts, conflicts_concurrent, conflicts_replaced, conflicts_dropped, conflicts_unverified;
 } ServerPeerNetworkStats;
 
 /* Bounded owner-local identity and candidate diagnostics. These are
@@ -74,11 +74,15 @@ enum { SERVER_PEER_ROLE_DIAL = 1, SERVER_PEER_ROLE_ACCEPT, SERVER_PEER_ROLE_SEED
  * already has an active/claimed session; BOOT: two verified, live owner
  * instances of one PeerID in metadata; NAME: two instances announce one name
  * (reported by the worker bridge). CONCURRENT means the active session proved
- * liveness after the rival appeared; REPLACED means a different boot later
- * became active (typical restart); ENDED means the active session ended. */
+ * liveness after an authenticated rival appeared; UNVERIFIED is the same
+ * evidence for a rival known only from an unauthenticated HMAC HELLO;
+ * REPLACED means a different boot (possibly the rival itself) later became
+ * active, as in a restart; ENDED means the active session ended. A rival seen
+ * while the lease was only claimed is never proven by a later PONG. */
 enum { SERVER_PEER_CONFLICT_PEER = 1, SERVER_PEER_CONFLICT_BOOT, SERVER_PEER_CONFLICT_NAME };
 enum { SERVER_PEER_CONFLICT_SUSPECT = 1, SERVER_PEER_CONFLICT_CONCURRENT, SERVER_PEER_CONFLICT_REPLACED,
-       SERVER_PEER_CONFLICT_ENDED, SERVER_PEER_CONFLICT_SAME_BOOT, SERVER_PEER_CONFLICT_LIVE };
+       SERVER_PEER_CONFLICT_ENDED, SERVER_PEER_CONFLICT_SAME_BOOT, SERVER_PEER_CONFLICT_LIVE,
+       SERVER_PEER_CONFLICT_UNVERIFIED };
 enum { SERVER_PEER_DECISION_ALLOWED = 1, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_DECISION_REFUSED,
        SERVER_PEER_DECISION_FAILED };
 enum { SERVER_PEER_REASON_NONE, SERVER_PEER_REASON_BACKOFF, SERVER_PEER_REASON_PASS_LIMIT,

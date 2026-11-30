@@ -310,11 +310,12 @@ invalid:
                     if (!peer_diag_all && d.kind != SERVER_PEER_DIAG_CONFLICT) continue;
                     server_peer_diag_format(&d, now, line, sizeof line); fprintf(stderr, "server diag %s\n", line);
                 }
-                fprintf(stderr, "server diag_summary candidates=%u pending=%u conflicts=%u dial_attempts=%llu dial_deferred=%llu dial_refused=%llu accept_refused=%llu pending_timeouts=%llu identity_conflicts=%llu concurrent=%llu replaced=%llu conflicts_dropped=%llu authenticated=%llu disconnected=%llu\n",
+                fprintf(stderr, "server diag_summary candidates=%u pending=%u conflicts=%u dial_attempts=%llu dial_deferred=%llu dial_refused=%llu accept_refused=%llu pending_timeouts=%llu identity_conflicts=%llu concurrent=%llu unverified=%llu replaced=%llu conflicts_dropped=%llu authenticated=%llu disconnected=%llu\n",
                     candidates, pending, conflicts, (unsigned long long)peers.dial_attempts,
                     (unsigned long long)peers.dial_deferred, (unsigned long long)peers.dial_refused,
                     (unsigned long long)peers.accept_refused, (unsigned long long)peers.pending_timeouts,
                     (unsigned long long)peers.identity_conflicts, (unsigned long long)peers.conflicts_concurrent,
+                    (unsigned long long)peers.conflicts_unverified,
                     (unsigned long long)peers.conflicts_replaced, (unsigned long long)peers.conflicts_dropped,
                     (unsigned long long)peers.authenticated, (unsigned long long)peers.disconnected);
             }
