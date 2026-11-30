@@ -47,6 +47,12 @@ struct ServerReactor {
     ServerReactorStats stats;  /* counters atomic, active/peak under mu, backend immutable */
     size_t tx_items, tx_bytes; /* reservations included; protected by mu */
     ServerBudget *budget;      /* optional; mirrors tx_items/tx_bytes */
+    /* Occupied (PENDING/LIVE/CLOSING) slots, dense, under mu; position+1
+     * per slot (0: absent). Each pass copies it to the reactor-owned scan
+     * array, so per-pass work and locking follow open connections, not
+     * max_connections. */
+    uint32_t *active, *active_pos, active_count;
+    uint32_t *scan, scan_count;
 };
 
 #define COUNT(r, key, n) ((void)__atomic_fetch_add(&(r)->stats.key, (uint64_t)(n), __ATOMIC_RELAXED))
@@ -111,6 +117,9 @@ ServerResult server_reactor_attach(ServerReactor *r, int fd, ServerProducer *eve
         c->resumed = false;
         c->resume_requested = false;
         c->state = CONN_PENDING;
+        assert(!r->active_pos[i]);
+        r->active[r->active_count++] = i;
+        r->active_pos[i] = r->active_count;
         r->stats.active++;
         *out = (ServerConnection){ i, generation };
         COUNT(r, accepted, 1);
@@ -335,6 +344,11 @@ static void close_connection(ServerReactor *r, uint32_t slot) {
     ServerMessage *pending_seed = c->pending_seed;
     c->pending_seed = NULL;
     c->state = CONN_CLOSED;
+    assert(r->active_pos[slot] && r->active_count);
+    uint32_t at = r->active_pos[slot] - 1, last = r->active[--r->active_count];
+    r->active[at] = last;
+    r->active_pos[last] = at + 1;
+    r->active_pos[slot] = 0;
     assert(r->stats.active);
     r->stats.active--;
     pthread_mutex_unlock(&r->mu);
@@ -343,10 +357,17 @@ static void close_connection(ServerReactor *r, uint32_t slot) {
     COUNT(r, closed, 1);
 }
 
+/* Snapshots the occupied slots for this pass. A slot attached later wakes
+ * the commands latch, so the next pass visits it. */
 static void controls(ServerReactor *r) {
     ServerTerminal terminal;
     while (server_inbox_terminal_take(r->commands, &terminal)) {} /* already reflected in connection state */
-    for (uint32_t i = 0; i < r->config.max_connections; i++) {
+    pthread_mutex_lock(&r->mu);
+    memcpy(r->scan, r->active, (size_t)r->active_count * sizeof *r->scan);
+    r->scan_count = r->active_count;
+    pthread_mutex_unlock(&r->mu);
+    for (uint32_t k = 0; k < r->scan_count; k++) {
+        uint32_t i = r->scan[k];
         Connection *c = &r->connections[i];
         pthread_mutex_lock(&r->mu);
         if (c->state == CONN_PENDING) {
@@ -531,7 +552,8 @@ static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent 
     server_inbox_ack(r->commands);
     controls(r);
     take_tx(r);
-    for (uint32_t i = 0; i < r->config.max_connections; i++) {
+    for (uint32_t k = 0; k < r->scan_count; k++) {
+        uint32_t i = r->scan[k];
         Connection *c = &r->connections[i];
         bool resumed;
         if (!alive(r, i, &resumed)) continue;
@@ -658,7 +680,10 @@ static ServerResult create(const ServerReactorConfig *config, uint32_t watches, 
     }
     r->connections = calloc(config->max_connections, sizeof *r->connections);
     r->ready = calloc((size_t)config->max_connections + 1 + watches, sizeof *r->ready);
-    if (!r->connections || !r->ready) goto fail;
+    r->active = calloc(config->max_connections, sizeof *r->active);
+    r->active_pos = calloc(config->max_connections, sizeof *r->active_pos);
+    r->scan = calloc(config->max_connections, sizeof *r->scan);
+    if (!r->connections || !r->ready || !r->active || !r->active_pos || !r->scan) goto fail;
     for (uint32_t i = 0; i < config->max_connections; i++) r->connections[i].fd = r->connections[i].pending_fd = -1;
     ServerInboxLimits l = { .generation = 1, .max_items = config->tx_items, .max_bytes = config->tx_bytes,
         .max_payload = config->max_write_bytes > config->max_frame_bytes ? config->max_write_bytes : config->max_frame_bytes,
@@ -682,7 +707,7 @@ fail:
     server_poller_free(r->poller);
     server_producer_free(r->submit);
     server_inbox_free(r->commands);
-    free(r->connections); free(r->ready);
+    free(r->connections); free(r->ready); free(r->active); free(r->active_pos); free(r->scan);
     server_budget_free(r->budget);
     pthread_mutex_destroy(&r->mu);
     free(r);
@@ -714,8 +739,7 @@ void server_reactor_stats(ServerReactor *r, ServerReactorStats *out) {
     out->backend = r->stats.backend;
     out->probe_ack = r->stats.probe_ack;
     out->tx_connection_peak = r->stats.tx_connection_peak;
-    out->tx_held_bytes = 0;
-    for (uint32_t i = 0; i < r->config.max_connections; i++) out->tx_held_bytes += r->connections[i].tx_charge;
+    out->tx_held_bytes = r->tx_bytes; /* the sum of every connection's tx_charge */
     pthread_mutex_unlock(&r->mu);
 }
 
@@ -743,7 +767,7 @@ void server_reactor_free(ServerReactor *r) {
     server_poller_free(r->poller);
     server_producer_free(r->submit);
     server_inbox_free(r->commands);
-    free(r->connections); free(r->ready);
+    free(r->connections); free(r->ready); free(r->active); free(r->active_pos); free(r->scan);
     server_budget_free(r->budget); /* every TX charge was consumed before free */
     pthread_mutex_destroy(&r->mu);
     free(r);

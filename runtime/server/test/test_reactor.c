@@ -575,6 +575,48 @@ static void rx_classes(void) {
     server_budget_free(root);
 }
 
+/* The reactor visits only occupied slots: closing a middle slot must not
+ * drop or duplicate the others, and a reused slot joins the next pass. */
+static void echo_check(Fixture *f, ServerConnection c, int peer, char tag) {
+    const uint8_t frame[] = {1, 0, (uint8_t)tag};
+    write_all(peer, frame, sizeof frame);
+    ServerMessage *m = message(f);
+    CHECK(server_message_length(m) == sizeof frame && ((const uint8_t *)server_message_data(m))[2] == (uint8_t)tag);
+    server_message_release(m);
+    CHECK(server_reactor_write(f->r, c, frame, sizeof frame) == SERVER_OK);
+    uint8_t got[sizeof frame]; read_exact(peer, got, sizeof got);
+    CHECK(!memcmp(got, frame, sizeof frame));
+}
+static void sparse_slots(void) {
+    Fixture f = fixture(SERVER_POLL_AUTO, 16, NULL, 0);
+    int fd[4][2]; ServerConnection c[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        pair(fd[i]); c[i] = attach(&f, fd[i][0], i, 10 + i); server_reactor_resume(f.r, c[i]);
+    }
+    int extra[2]; pair(extra);
+    ServerConnection refused;
+    CHECK(server_reactor_attach(f.r, extra[0], NULL, NULL, &refused) == SERVER_INVALID);
+    for (uint32_t i = 0; i < 4; i++) echo_check(&f, c[i], fd[i][1], (char)('a' + i));
+    server_reactor_close(f.r, c[1]);
+    CHECK(terminal(&f).session_generation == 11);
+    uint64_t until = now_ms() + 3000;
+    while (rstats(&f).active != 3) { CHECK(now_ms() < until); pause_short(); }
+    for (uint32_t i = 0; i < 4; i += i == 0 ? 2 : 1) echo_check(&f, c[i], fd[i][1], (char)('e' + i));
+    close(fd[1][1]);
+    pair(fd[1]); c[1] = attach(&f, fd[1][0], 1, 21); server_reactor_resume(f.r, c[1]);
+    CHECK(c[1].slot == 1);
+    for (uint32_t i = 0; i < 4; i++) echo_check(&f, c[i], fd[i][1], (char)('i' + i));
+    server_reactor_close(f.r, c[0]); server_reactor_close(f.r, c[3]);
+    (void)terminal(&f); (void)terminal(&f);
+    until = now_ms() + 3000;
+    while (rstats(&f).active != 2) { CHECK(now_ms() < until); pause_short(); }
+    echo_check(&f, c[1], fd[1][1], 'x'); echo_check(&f, c[2], fd[2][1], 'y');
+    CHECK(rstats(&f).tx_held_bytes == 0);
+    finish(&f);
+    for (uint32_t i = 0; i < 4; i++) close(fd[i][1]);
+    close(extra[0]); close(extra[1]);
+}
+
 int main(void) {
     poller_test(SERVER_POLL_PORTABLE);
     poller_test(SERVER_POLL_AUTO);
@@ -592,6 +634,7 @@ int main(void) {
     owned_reactor(SERVER_POLL_PORTABLE); owned_reactor(SERVER_POLL_AUTO);
     process_budget();
     rx_classes();
-    puts("server reactor: 17 passed, 0 failed");
+    sparse_slots();
+    puts("server reactor: 18 passed, 0 failed");
     return 0;
 }
