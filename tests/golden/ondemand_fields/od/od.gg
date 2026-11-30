@@ -1,0 +1,31 @@
+//gogo:ondemand
+
+// Package od's inner struct types reach main only as field types of
+// others: embedded (Report embeds Stats) and nested (Deep holds Mid holds
+// In). main never names Stats or In; nothing else here uses them.
+package od
+
+type Stats struct {
+	N int
+	M int
+}
+
+type Report struct {
+	Stats
+	Name string
+}
+
+type In struct {
+	A int
+	B int
+}
+
+type Mid struct {
+	I In
+	X int
+}
+
+type Deep struct {
+	M Mid
+	C int
+}

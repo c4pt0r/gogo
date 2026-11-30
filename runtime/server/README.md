@@ -599,6 +599,14 @@ Runtime lifecycle and observability:
   failed and leaves other owners running. A normal main return permits its
   remaining Actors to finish. The CLI reports each terminal domain and exits
   nonzero if any domain failed, once all domains stop.
+- A `gogoserver` domain is done exactly when `gogovm` would end: no Actor
+  can run again (no runnable Actor, no pending timer, no port that can still
+  produce an event). The server never posts to a domain, so it closes posts
+  (`gogo_close_posts`) after start: a registered name does not keep a
+  domain alive, as it does in a libgogo host with open posts. A v1 board
+  domain whose node link ended therefore finishes, as under `gogovm`.
+  `gogopeer` domains keep the embedding rule (registered services wait for
+  peer calls).
   The entry marker lives on that Actor and is not inherited by Spawn;
   recycling its compact PID cannot turn a later child's crash into a main
   failure. The current host still adapts the VM's textual crash report.
@@ -611,6 +619,23 @@ Runtime lifecycle and observability:
   inbox. A borrowed reactor survives an individual owner's exit. Whole
   shutdown joins all owners before joining/freeing the reactor. There is no
   forced thread cancellation.
+
+### v1 compatibility and the single-worker fallback
+
+A v1 program runs unchanged as the one domain of a one-worker `gogoserver`
+(`--workers 1 --domain 1:IMAGE --config 1:FILE`; the node config keys as in
+`GOGO_CONFIG`). `make test-dist-server1` runs the whole `tests/dist` v1
+suite that way: every node `gogovm --host-net` would run (no VM flags, no
+program arguments) runs as a `gogoserver` domain, the line prefix
+`[domain 1/1] ` aside; boards on `gogovm_mcu` stay as they are. `gogopeer`
+runs only wide images and refuses a v1 image at startup with
+`domain N image does not require wide_identity`, with one worker or many.
+
+`make test-dist-compat` checks the v1 star wire protocol across releases:
+nodes of `COMPAT_REV` (default `e3c625a6`, before the peer runtime; its
+gogovm, gogovm_mcu and CLI) and of the current tree in one star, each side
+as the server. See
+[the compatibility record](../../docs/plans/2026-11-30-peer-compat.md).
 
 This mode still uses v1 connections. Peer v2 identities, one inter-peer
 connection multiplexing domains, in-process cross-domain Actor delivery and

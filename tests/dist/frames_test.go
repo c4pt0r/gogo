@@ -45,14 +45,13 @@ func TestReplayRefusedGapAccepted(t *testing.T) {
 // is closed, and the peer can connect again with a new session.
 func TestSlowReaderEndsLink(t *testing.T) {
 	srv, port := startServer(t)
-	p, err := dial(t, port, "slowreader", token)
+	// A small receive buffer, so the kernel cannot absorb the answers; set
+	// before connecting (dialBuffer).
+	p, err := dialBuffer(t, port, "slowreader", token, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
 	echo := p.whereis("echo")
-	if tc, ok := p.c.(*net.TCPConn); ok {
-		tc.SetReadBuffer(4096) // so the kernel cannot absorb the answers
-	}
 	// Socket buffers differ (Linux grows them to megabytes): send until
 	// the server gives up on the link, or 4000 requests (12 MB) at most.
 	big := tStr(strings.Repeat("x", 3000))
@@ -260,5 +259,24 @@ func TestLastFrameNumberEndsLink(t *testing.T) {
 	body := binary.LittleEndian.AppendUint32(hdr(fSend, p.server, p.self), 0)
 	p.sendNum(0xFFFFFFFF, append(body, tNil))
 	srv.waitLine("down spent")
+	noCrash(t, srv)
+}
+
+// A struct from another node that holds a struct of a type the receiver
+// never names itself (declared in a //gogo:ondemand file, only as a field
+// type): the receiver's image has a row for it, so the message decodes
+// instead of being dropped as an unknown type.
+func TestNestedOnDemandStruct(t *testing.T) {
+	port := freePort(t)
+	srv := start(t, "odrx", fmt.Sprintf("test.port=%d", port))
+	srv.waitLine("listening")
+	p, err := dial(t, port, "sender", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := own("odrx/od.Report", tStr("weekly"), own("odrx/od.Stats", tInt32(3), tInt32(4)))
+	if got := p.call(p.whereis("rx"), report, 3000); string(got) != string(tStr("weekly")) {
+		t.Errorf("Report with a nested Stats: got %x", got)
+	}
 	noCrash(t, srv)
 }

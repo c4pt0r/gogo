@@ -870,6 +870,28 @@ test-peer-host-tsan:
 
 test-dist-reactor: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
 	GOGO_DIST_REACTOR=1 GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
+
+# v1 wire compatibility across releases: the star with nodes of an older
+# build (COMPAT_REV, default e3c625a6: the last commit before the peer
+# runtime; its gogovm, gogovm_mcu and gogo CLI, built from `git archive` in
+# $(BUILD)/compat) and of this one (tests/dist/compat_test.go). Needs the
+# revision in the local clone (a shallow CI checkout lacks it).
+COMPAT_REV ?= e3c625a6
+.PHONY: test-dist-compat
+test-dist-compat: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
+	rm -rf $(BUILD)/compat && mkdir -p $(BUILD)/compat
+	git archive $(COMPAT_REV) | tar -x -C $(BUILD)/compat
+	$(MAKE) -C $(BUILD)/compat vm build/gogovm_mcu gogo-cmd
+	GOGO_VM_OLD=$(CURDIR)/$(BUILD)/compat/build/gogovm GOGO_VM_MCU_OLD=$(CURDIR)/$(BUILD)/compat/build/gogovm_mcu \
+	GOGO_CLI_OLD=$(CURDIR)/$(BUILD)/compat/build/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu \
+	go test -count=1 -run '^TestCrossVersion' -v ./tests/dist/
+
+# The host single-worker fallback: every tests/dist v1 node that runs on a
+# plain gogovm (no VM flags or program arguments) runs instead as the one
+# domain of a one-worker gogoserver; boards on gogovm_mcu stay as they are.
+.PHONY: test-dist-server1
+test-dist-server1: $(BUILD)/gogoserver $(BUILD)/gogovm $(BUILD)/gogovm_mcu
+	GOGO_DIST_SERVER=$(CURDIR)/$(BUILD)/gogoserver GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
 test: test-server
 
 test-server: $(BUILD)/test_server_budget $(BUILD)/test_server_inbox $(BUILD)/test_server_reactor

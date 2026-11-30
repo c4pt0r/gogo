@@ -175,7 +175,7 @@ func (f *fn) rebuild(n ast.Node, path []fieldStep, src, dst uint8, fill func(dst
 	if nf > maxRegs {
 		f.fail(n, "struct %s has too many fields", step.st.Obj().Name())
 	}
-	idx, ok := f.g.typeIdx[step.st.Obj()]
+	idx, ok := f.g.typeIndex(step.st) // its row, if collectTypes gave it none
 	if !ok {
 		f.fail(n, "internal error: struct type %s has no index", step.st.Obj().Name())
 	}

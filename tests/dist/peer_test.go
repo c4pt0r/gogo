@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -40,6 +41,7 @@ type peer struct {
 	buf      []byte
 	serial   uint64
 	calledBy uint32 // the PID term replies come to
+	readErr  error  // why the last readRaw returned nil
 }
 
 func mac(key []byte, parts ...[]byte) []byte {
@@ -66,6 +68,7 @@ func (p *peer) readRaw() []byte {
 		b := make([]byte, 4096)
 		k, err := p.c.Read(b)
 		if err != nil {
+			p.readErr = err
 			return nil
 		}
 		p.buf = append(p.buf, b[:k]...)
@@ -90,7 +93,28 @@ func (p *peer) drain() {
 
 // dial completes a handshake as node name with token.
 func dial(t *testing.T, port int, name, token string) (*peer, error) {
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	return dialBuffer(t, port, name, token, 0)
+}
+
+// dialBuffer is dial with the socket's receive buffer set to rcvbuf bytes
+// (0: the system's) before it connects. Set later, a smaller buffer than
+// the window already offered makes the kernel drop in-window segments, and
+// with them the peer's window updates: both sides then wait on backed-off
+// retransmit and probe timers for tens of seconds.
+func dialBuffer(t *testing.T, port int, name, token string, rcvbuf int) (*peer, error) {
+	d := net.Dialer{}
+	if rcvbuf > 0 {
+		d.Control = func(network, address string, rc syscall.RawConn) error {
+			var serr error
+			if err := rc.Control(func(fd uintptr) {
+				serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, rcvbuf)
+			}); err != nil {
+				return err
+			}
+			return serr
+		}
+	}
+	c, err := d.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +122,7 @@ func dial(t *testing.T, port int, name, token string) (*peer, error) {
 	p := &peer{t: t, c: c}
 	ch := p.readRaw()
 	if len(ch) != 18 || ch[0] != 0x40 {
-		return nil, fmt.Errorf("challenge %x", ch)
+		return nil, fmt.Errorf("challenge %x (read: %v, %d bytes buffered)", ch, p.readErr, len(p.buf))
 	}
 	ns := ch[2:18]
 	nc := make([]byte, 16)
@@ -109,7 +133,7 @@ func dial(t *testing.T, port int, name, token string) (*peer, error) {
 	c.Write(append(le16(len(hello)), hello...))
 	w := p.readRaw()
 	if len(w) < 38 || w[0] != 0x42 {
-		return nil, fmt.Errorf("welcome %x", w)
+		return nil, fmt.Errorf("welcome %x (read: %v)", w, p.readErr)
 	}
 	server, self := binary.LittleEndian.Uint16(w[2:]), binary.LittleEndian.Uint16(w[4:])
 	sname := w[38:]

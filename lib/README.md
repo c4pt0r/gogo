@@ -57,12 +57,20 @@ is compiled in whole. The libraries keep every function that calls
 `gogo/dns`, `gogo/dhcp` and `gogo/sntp`; `http/client.gg`,
 `supervisor/module.gg`, `sound/record.gg`, `tui/open.gg`): those need
 image format 15.7, so a program that does not reach them keeps an older
-minor.
+minor. A struct type declared in such a file gets a row in the image's
+type table only when code the image keeps uses it (outside such files, or
+in an on-demand function the program reaches) or a kept struct holds it in
+a field (embedded or not, also as an array, slice, map or pointer element:
+field paths rebuild it, and another node's message is decoded by its row),
+so a library's unused
+on-demand code, such as `gogo/node`'s adapter to `gogo/peer` in a compact
+image, adds nothing to the image.
 
 `sys.WideIdentity()` is the image's compile-time profile: true for
 `-actor-identity wide`, false otherwise. A direct `if sys.WideIdentity()`
 (or `if !sys.WideIdentity()`) emits only its selected branch, including
-transitive on-demand functions and driver requirements. Both branches are
+transitive on-demand functions, their types and driver requirements; when
+that branch ends in a return, so does the code (no unreachable tail). Both branches are
 type-checked and an if initializer still executes. The intrinsic also works
 as an ordinary boolean expression; it needs no new opcode or compact image
 minor. It describes identity semantics, not network availability.

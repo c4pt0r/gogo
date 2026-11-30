@@ -101,9 +101,9 @@ func startOn(t *testing.T, env, prog string, flags, args []string, cfg ...string
 	if vm == "" {
 		t.Fatal("GOGO_VM is not set: run `make test-go`, or build the VM with `make vm` and set GOGO_VM=$PWD/build/gogovm")
 	}
-	conf := filepath.Join(t.TempDir(), "config")
-	if err := os.WriteFile(conf, []byte(strings.Join(append(cfg, "node.token="+token), "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	conf := writeConfig(t, cfg)
+	if server := os.Getenv("GOGO_DIST_SERVER"); server != "" && env == "GOGO_VM" && len(flags) == 0 && len(args) == 0 {
+		return startServerDomain(t, server, prog, build(t, prog), conf)
 	}
 	argv := append(append([]string{"--host-net"}, flags...), build(t, prog))
 	if os.Getenv("GOGO_DIST_REACTOR") == "1" {
@@ -117,7 +117,36 @@ func startOn(t *testing.T, env, prog string, flags, args []string, cfg ...string
 	return launch(t, filepath.Base(prog), cmd)
 }
 
+// writeConfig writes the config lines cfg (node.token is added unless cfg
+// sets it) to a file of the test's and returns its path.
+func writeConfig(t *testing.T, cfg []string) string {
+	t.Helper()
+	conf := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(conf, []byte(strings.Join(append(cfg, "node.token="+token), "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return conf
+}
+
+// startServerDomain runs image as the one domain of a one-worker gogoserver
+// (GOGO_DIST_SERVER, make test-dist-server1): the host single-worker
+// fallback, which must behave as gogovm for v1 programs and protocols.
+// The server prefixes each line of the domain with "[domain 1/1] "; the
+// node sees the lines without it, as gogovm prints them.
+func startServerDomain(t *testing.T, server, prog, image, conf string) *node {
+	t.Helper()
+	cmd := exec.Command(server, "--workers", "1", "--domain", "1:"+image, "--config", "1:"+conf)
+	return launchPrefixed(t, filepath.Base(prog), cmd, "[domain 1/1] ")
+}
+
 func launch(t *testing.T, name string, cmd *exec.Cmd) *node {
+	t.Helper()
+	return launchPrefixed(t, name, cmd, "")
+}
+
+// launchPrefixed is launch for a process that puts prefix before each line
+// of the program's output: the lines are kept without it.
+func launchPrefixed(t *testing.T, name string, cmd *exec.Cmd, prefix string) *node {
 	t.Helper()
 	n := &node{t: t, name: name, cmd: cmd, more: make(chan struct{}, 1), done: make(chan struct{})}
 	out, err := n.cmd.StdoutPipe()
@@ -132,7 +161,7 @@ func launch(t *testing.T, name string, cmd *exec.Cmd) *node {
 		sc := bufio.NewScanner(out)
 		for sc.Scan() {
 			n.mu.Lock()
-			n.lines = append(n.lines, sc.Text())
+			n.lines = append(n.lines, strings.TrimPrefix(sc.Text(), prefix))
 			n.mu.Unlock()
 			select {
 			case n.more <- struct{}{}:
@@ -253,16 +282,24 @@ var (
 // slice, Monitor and Link with the remote exit code, a value that may not
 // leave its node, the relay between boards, a refused token, and a lost
 // board.
-func TestStar(t *testing.T) {
+func TestStar(t *testing.T) { star(t, start, start) }
+
+// starter starts prog as a node with the config lines cfg: start, or a
+// node of another VM build (compat_test.go).
+type starter func(t *testing.T, prog string, cfg ...string) *node
+
+// star is TestStar with the server started by srvStart, the boards by
+// boardStart.
+func star(t *testing.T, srvStart, boardStart starter) {
 	port := freePort(t)
 	addr := fmt.Sprintf("test.server=127.0.0.1:%d", port)
-	srv := start(t, "server", fmt.Sprintf("test.port=%d", port))
+	srv := srvStart(t, "server", fmt.Sprintf("test.port=%d", port))
 	srv.waitLine("listening")
-	b := start(t, "board_b", addr)
+	b := boardStart(t, "board_b", addr)
 	b.waitLine("b ready")
-	c := start(t, "board_c", addr)
+	c := boardStart(t, "board_c", addr)
 	c.finish("connect refused true\nwhereis closed true\nself true\n")
-	a := start(t, "board_a", addr)
+	a := boardStart(t, "board_a", addr)
 	a.waitLine("a waiting")
 	b.kill()
 	a.finish(`connect true a
@@ -300,11 +337,15 @@ done
 
 // A board loses the server: its monitor and link of a server actor fire
 // with NoConnection, and node.Down names the server; it can connect again.
-func TestServerLost(t *testing.T) {
+func TestServerLost(t *testing.T) { serverLost(t, start, start) }
+
+// serverLost is TestServerLost with the server started by srvStart, the
+// watching board by boardStart.
+func serverLost(t *testing.T, srvStart, boardStart starter) {
 	port := freePort(t)
-	srv := start(t, "server", fmt.Sprintf("test.port=%d", port))
+	srv := srvStart(t, "server", fmt.Sprintf("test.port=%d", port))
 	srv.waitLine("listening")
-	w := start(t, "watcher", fmt.Sprintf("test.server=127.0.0.1:%d", port))
+	w := boardStart(t, "watcher", fmt.Sprintf("test.server=127.0.0.1:%d", port))
 	w.waitLine("w ready")
 	srv.kill()
 	w.wait()

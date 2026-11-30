@@ -1,0 +1,40 @@
+// A node that answers a Call with an od.Report by the report's name: it
+// uses Report's Name only, never od.Stats (see od/od.gg).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/node"
+	"gogo/strconv"
+	"gogo/sys"
+
+	"odrx/od"
+)
+
+func rx() {
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			switch r := m.Body.(type) {
+			case od.Report:
+				actor.Reply(m, r.Name)
+			default:
+				actor.Reply(m, "other")
+			}
+		}
+	}
+}
+
+func main() {
+	p, _ := sys.Config("test.port")
+	port, _ := strconv.Atoi(p)
+	if node.Listen(port, "server") != nil {
+		println("listen failed")
+		return
+	}
+	node.Register("rx", actor.Spawn(rx))
+	println("listening")
+	for {
+		actor.Receive()
+	}
+}

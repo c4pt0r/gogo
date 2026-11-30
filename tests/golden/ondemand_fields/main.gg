@@ -1,0 +1,30 @@
+// Field paths through struct types declared in a //gogo:ondemand file that
+// main never names: a promoted field set through a type switch and a
+// nested field path. Each rebuilds the inner struct, which needs its type
+// row (the compiler keeps the rows of a kept struct's field types).
+package main
+
+import "ondemand_fields/od"
+
+func report(x any) {
+	switch r := x.(type) {
+	case od.Report:
+		r.N = 1
+		r.M = r.N + 1
+		println(r.Name, r.N, r.M)
+	}
+}
+
+func main() {
+	report(od.Report{Name: "weekly"})
+	var d od.Deep
+	d.M.I.A = 5
+	d.M.X = 6
+	d.C = d.M.I.A + d.M.X
+	println(d.M.I.A, d.M.X, d.C)
+	var x any = d.M
+	switch m := x.(type) {
+	case od.Mid:
+		println("mid", m.I.A)
+	}
+}

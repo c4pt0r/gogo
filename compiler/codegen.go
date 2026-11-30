@@ -435,8 +435,9 @@ func (g *gen) collectTypes() error {
 		}
 		g.typeIdx[tn] = idx
 	}
+	needed, onDemand := g.onDemandTypes()
 	add := func(t types.Type) {
-		if n := structType(t); n != nil {
+		if n := structType(t); n != nil && (!onDemand[n.Obj()] || needed[n.Obj()]) {
 			g.typeIndex(n)
 		}
 	}
@@ -461,6 +462,116 @@ func (g *gen) collectTypes() error {
 		}
 	}
 	return nil
+}
+
+// onDemandTypes splits off the struct types declared in //gogo:ondemand
+// files (onDemand) and, of those, the ones the image keeps a use of
+// (needed): a use outside such files, or in an on-demand function the
+// program uses (onDemandUsed), following only the image profile's branch of
+// a profile if. collectTypes gives the others no row: a library's unused
+// on-demand code, such as gogo/node's adapter to gogo/peer in a compact
+// image, does not grow the image. A type codegen still meets gets its row
+// then (typeIndex), so this only drops rows nothing refers to.
+func (g *gen) onDemandTypes() (needed, onDemand map[*types.TypeName]bool) {
+	used := onDemandUsed(g.p, g.wideIdentity)
+	needed, onDemand = map[*types.TypeName]bool{}, map[*types.TypeName]bool{}
+	note := func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if tn, ok := g.p.Info.Uses[id].(*types.TypeName); ok {
+				needed[tn] = true
+			}
+		}
+		if e, ok := n.(ast.Expr); ok {
+			if tv, ok := g.p.Info.Types[e]; ok {
+				if s := structType(tv.Type); s != nil {
+					needed[s.Obj()] = true
+				}
+			}
+		}
+		return true
+	}
+	for _, pkg := range g.p.packages() {
+		if g.p.system[pkg.Pkg] {
+			continue
+		}
+		for _, f := range pkg.Files {
+			if !isOnDemand(f) {
+				inspectProfile(g.p, f, g.wideIdentity, note)
+				continue
+			}
+			for _, d := range f.Decls {
+				switch d := d.(type) {
+				case *ast.FuncDecl:
+					if fn, _ := g.p.Info.Defs[d.Name].(*types.Func); used[fn] {
+						inspectProfile(g.p, d, g.wideIdentity, note)
+					}
+				case *ast.GenDecl:
+					if d.Tok != token.TYPE {
+						inspectProfile(g.p, d, g.wideIdentity, note)
+						continue
+					}
+					for _, s := range d.Specs {
+						if tn, ok := g.p.Info.Defs[s.(*ast.TypeSpec).Name].(*types.TypeName); ok {
+							onDemand[tn] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	// A needed struct needs the structs its fields hold (embedded or not,
+	// in arrays, slices, maps and pointers too): a field path rebuilds
+	// them (rebuild), and a node decodes a nested struct by its type row.
+	var work []*types.TypeName
+	for tn := range needed {
+		work = append(work, tn)
+	}
+	for len(work) > 0 {
+		tn := work[len(work)-1]
+		work = work[:len(work)-1]
+		st, ok := tn.Type().Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			for _, n := range fieldStructs(st.Field(i).Type(), nil) {
+				if !needed[n.Obj()] {
+					needed[n.Obj()] = true
+					work = append(work, n.Obj())
+				}
+			}
+		}
+	}
+	return needed, onDemand
+}
+
+// fieldStructs appends to out the named struct types a field of type t holds
+// directly or as array, slice, map or pointer elements; an interface field
+// holds none statically (what it holds is named where it is built).
+func fieldStructs(t types.Type, out []*types.Named) []*types.Named {
+	switch u := types.Unalias(t).(type) {
+	case *types.Named:
+		if n := structType(u); n != nil {
+			return append(out, n)
+		}
+		if _, ok := u.Underlying().(*types.Struct); ok {
+			return out // PID, Ref, Bytes, Buffer: not rows
+		}
+		return fieldStructs(u.Underlying(), out)
+	case *types.Array:
+		return fieldStructs(u.Elem(), out)
+	case *types.Slice:
+		return fieldStructs(u.Elem(), out)
+	case *types.Pointer:
+		return fieldStructs(u.Elem(), out)
+	case *types.Map:
+		return fieldStructs(u.Elem(), fieldStructs(u.Key(), out))
+	case *types.Struct: // an anonymous struct field: its fields
+		for i := 0; i < u.NumFields(); i++ {
+			out = fieldStructs(u.Field(i).Type(), out)
+		}
+	}
+	return out
 }
 
 // typeIndex returns the image type index of named struct type n, giving
@@ -701,7 +812,7 @@ func (g *gen) compileFunc(info *funcInfo, params []*types.Var, ncaps int, result
 	}
 	f.setupDefers(body)
 	f.stmts(body.List)
-	if n := len(body.List); n == 0 || !isReturn(body.List[n-1]) {
+	if !f.endsInReturn(body.List) {
 		if len(f.results) == 0 { // else the end is unreachable
 			f.runDefers()
 		}
@@ -716,9 +827,32 @@ func (g *gen) compileFunc(info *funcInfo, params []*types.Var, ncaps int, result
 	return nil
 }
 
-func isReturn(s ast.Stmt) bool {
-	_, ok := s.(*ast.ReturnStmt)
-	return ok
+// endsInReturn reports whether the statements end in a return: a return
+// statement, or a profile if (ifStmt compiles only the image profile's
+// branch) whose compiled branch ends in one.
+func (f *fn) endsInReturn(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	switch s := list[len(list)-1].(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.IfStmt:
+		value, known := profileBool(f.g.p, s.Cond, f.g.wideIdentity)
+		switch {
+		case !known:
+			return false
+		case value:
+			return f.endsInReturn(s.Body.List)
+		case s.Else == nil:
+			return false
+		}
+		if b, ok := s.Else.(*ast.BlockStmt); ok {
+			return f.endsInReturn(b.List)
+		}
+		return f.endsInReturn([]ast.Stmt{s.Else}) // else if
+	}
+	return false
 }
 
 func (f *fn) fail(n ast.Node, format string, args ...any) {

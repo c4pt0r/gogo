@@ -1,0 +1,17 @@
+//gogo:ondemand
+
+// Package od declares a message type whose nested struct type only its
+// field names: the receiver (odrx) never names Stats, yet must decode a
+// Report that holds one (compiler onDemandTypes: a kept struct keeps the
+// rows of its fields' structs).
+package od
+
+type Stats struct {
+	N int
+	M int
+}
+
+type Report struct {
+	Name string
+	S    Stats
+}
