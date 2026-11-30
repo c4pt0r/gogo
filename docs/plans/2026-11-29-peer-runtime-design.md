@@ -175,7 +175,7 @@ SessionID        = 本次双向认证握手产生的新会话标识
 
 持久化文件需原子创建、明确权限，克隆服务器模板时必须重建 PeerID。生产模式建议把 PeerID 绑定到证书身份；共享 token 模式只表示同一信任域，不能防止持有 token 的节点冒充其他成员。
 
-host 启动库现已实现这一部分的本地文件契约：预置的 0700 私有 state-dir，整个 host 生命周期持有 `peer.lock` 的独占锁；`peer.id` 先写入 0600 临时文件并 fsync，再以不覆盖目标的 linkat 发布并 fsync 目录。已有损坏身份拒绝启动，不自动换 ID。每次 host 启动生成新的 PeerBoot，每次握手尝试重新从系统 CSPRNG 取得 nonce；随机源失败拒绝操作。配置解析是有界、无副作用的独立步骤，密钥文件单独读取并校验权限。详见 [host 启动接口](../../runtime/server/README.md#peer-host-startup-implemented-library-server-wiring-pending)。当前是可测试的启动库；listener/static dial、server 接线与证书绑定仍须完成。
+host 启动库现已实现这一部分的本地文件契约：预置的 0700 私有 state-dir，整个 host 生命周期持有 `peer.lock` 的独占锁；`peer.id` 先写入 0600 临时文件并 fsync，再以不覆盖目标的 linkat 发布并 fsync 目录。已有损坏身份拒绝启动，不自动换 ID。每次 host 启动生成新的 PeerBoot，每次握手尝试重新从系统 CSPRNG 取得 nonce；随机源失败拒绝操作。配置解析是有界、无副作用的独立步骤，密钥文件单独读取并校验权限。详见 [host 启动接口](../../runtime/server/README.md#peer-host-startup-implemented-library-server-wiring-pending)。实际 listener/static-dial controller 已使用这个启动库；domain/worker、server 入口接线与证书绑定仍须完成。
 
 `ActorID` 不直接复用当前 32 位 Actor term。export 表建立 `ActorID -> local term` 映射，退出时删除正反向映射，ID 不复用，计数耗尽前拒绝新导出并受控重建 domain。这避免线上 Actor 身份随本地 slot 的 12 位 generation 回绕而重用。ActorID 0 保留给 domain 的 door，继续禁止对 door 执行 Link/Kill；普通 ActorID 从 1 开始。
 

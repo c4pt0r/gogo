@@ -777,6 +777,18 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
+SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
+.PHONY: test-peer-network test-peer-network-san test-peer-network-tsan
+test: test-peer-network
+$(BUILD)/test_peer_network: runtime/server/test/test_peer_network.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_NETWORK_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_network.c $(SERVER_PEER_NETWORK_SRCS)
+test-peer-network: $(BUILD)/test_peer_network
+	$(BUILD)/test_peer_network
+test-peer-network-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-network
+test-peer-network-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-network-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-network
 .PHONY: test-peer-host test-peer-host-san test-peer-host-tsan
 test: test-peer-host
 $(BUILD)/test_peer_host: runtime/server/test/test_peer_host.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_HOST_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)

@@ -33,7 +33,8 @@ typedef struct Connection {
 struct ServerReactor {
     pthread_mutex_t mu;
     pthread_t thread;
-    bool started, stopping;
+    bool started, stopping, owned;
+    uint32_t watches;
     uint64_t probe_request;
     ServerReactorConfig config;
     Connection *connections;
@@ -421,54 +422,66 @@ static void write_ready(ServerReactor *r, uint32_t slot) {
     }
 }
 
-static void *run(void *ctx) {
-    ServerReactor *r = ctx;
-    for (;;) {
-        /* Consume the external-work latch BEFORE checking control state.
-         * A resume/attach/credit wake after this point survives until poll. */
-        server_inbox_ack(r->commands);
-        controls(r);
-        take_tx(r);
-        for (uint32_t i = 0; i < r->config.max_connections; i++) {
-            Connection *c = &r->connections[i];
-            bool resumed;
-            if (!alive(r, i, &resumed)) continue;
-            if (c->rx_blocked) (void)reserve_rx(r, i);
-            if (c->seed && resumed && !c->rx_blocked) {
-                read_ready(r, i);
-                if (c->seed && !c->rx_blocked) server_inbox_wake(r->commands);
-            }
-            if (!alive(r, i, &resumed)) continue;
-            uint32_t interest = (resumed && !c->rx_blocked ? SERVER_READ : 0) | (c->tx_head ? SERVER_WRITE : 0);
-            if (server_poller_set(r->poller, i + 1, c->fd, c->generation, interest) != SERVER_OK) fail(r, i, SERVER_END_IO);
+static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent *events, uint32_t *count) {
+    *count = 0;
+    /* Consume the external-work latch BEFORE checking control state.
+     * A resume/attach/credit wake after this point survives until poll. */
+    server_inbox_ack(r->commands);
+    controls(r);
+    take_tx(r);
+    for (uint32_t i = 0; i < r->config.max_connections; i++) {
+        Connection *c = &r->connections[i];
+        bool resumed;
+        if (!alive(r, i, &resumed)) continue;
+        if (c->rx_blocked) (void)reserve_rx(r, i);
+        if (c->seed && resumed && !c->rx_blocked) {
+            read_ready(r, i);
+            if (c->seed && !c->rx_blocked) server_inbox_wake(r->commands);
         }
+        if (!alive(r, i, &resumed)) continue;
+        uint32_t interest = (resumed && !c->rx_blocked ? SERVER_READ : 0) | (c->tx_head ? SERVER_WRITE : 0);
+        if (server_poller_set(r->poller, i + 1, c->fd, c->generation, interest) != SERVER_OK) fail(r, i, SERVER_END_IO);
+    }
+    pthread_mutex_lock(&r->mu);
+    bool stopping = r->stopping;
+    pthread_mutex_unlock(&r->mu);
+    if (stopping) return SERVER_CLOSED;
+    int n = server_poller_wait(r->poller, r->ready, r->config.max_connections + 1 + r->watches, timeout_ms);
+    if (n < 0) { server_reactor_stop(r); return SERVER_IO; }
+    for (int i = 0; i < n; i++) {
+        ServerPollEvent e = r->ready[i];
+        if (!e.slot) continue; /* commands are drained at the next loop */
+        if (e.slot > r->config.max_connections) {
+            e.slot -= r->config.max_connections + 1;
+            /* kqueue can return separate READ and WRITE filters for one
+             * watch. Coalesce before writing the caller's watch-sized array. */
+            uint32_t j;
+            for (j = 0; j < *count; j++) if (events[j].slot == e.slot && events[j].generation == e.generation) break;
+            if (j < *count) events[j].events |= e.events;
+            else events[(*count)++] = e;
+            continue;
+        }
+        uint32_t slot = e.slot - 1;
+        Connection *c = &r->connections[slot];
         pthread_mutex_lock(&r->mu);
-        bool stopping = r->stopping;
+        bool current = c->generation == e.generation && c->state == CONN_LIVE;
         pthread_mutex_unlock(&r->mu);
-        if (stopping) break;
-        int n = server_poller_wait(r->poller, r->ready, r->config.max_connections + 1, -1);
-        if (n < 0) { server_reactor_stop(r); continue; }
-        for (int i = 0; i < n; i++) {
-            ServerPollEvent e = r->ready[i];
-            if (!e.slot) continue; /* commands are drained at the next loop */
-            uint32_t slot = e.slot - 1;
-            Connection *c = &r->connections[slot];
-            pthread_mutex_lock(&r->mu);
-            bool current = c->generation == e.generation && c->state == CONN_LIVE;
-            pthread_mutex_unlock(&r->mu);
-            if (!current) continue;
-            if (e.events & SERVER_WRITE) write_ready(r, slot);
-            if (e.events & (SERVER_READ | SERVER_END)) read_ready(r, slot);
-            if ((e.events & SERVER_END) && alive(r, slot, NULL)) {
-                int error = 0;
-                socklen_t length = sizeof error;
-                if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error)
-                    fail(r, slot, SERVER_END_IO);
-                /* HUP can accompany more than one read budget of bytes.
-                 * Keep draining on later passes until recv returns EOF. */
-            }
+        if (!current) continue;
+        if (e.events & SERVER_WRITE) write_ready(r, slot);
+        if (e.events & (SERVER_READ | SERVER_END)) read_ready(r, slot);
+        if ((e.events & SERVER_END) && alive(r, slot, NULL)) {
+            int error = 0;
+            socklen_t length = sizeof error;
+            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error)
+                fail(r, slot, SERVER_END_IO);
+            /* HUP can accompany more than one read budget of bytes.
+             * Keep draining on later passes until recv returns EOF. */
         }
     }
+    return SERVER_OK;
+}
+
+static void finish(ServerReactor *r) {
     /* stop closes admission before join. All sockets/pending transfers and
      * already published TX buffers are reclaimed on their owning thread. */
     controls(r);
@@ -478,13 +491,38 @@ static void *run(void *ctx) {
         if (!s.queued) break;
         take_tx(r);
     }
+}
+
+static void *run(void *ctx) {
+    ServerReactor *r = ctx;
+    uint32_t count;
+    while (poll_once(r, -1, NULL, &count) == SERVER_OK) {}
+    finish(r);
     return NULL;
 }
 
-ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor **out) {
+ServerResult server_reactor_watch(ServerReactor *r, uint32_t slot, int fd, uint64_t generation, uint32_t events) {
+    if (!r || !r->owned || slot >= r->watches) return SERVER_INVALID;
+    return server_poller_set(r->poller, r->config.max_connections + 1 + slot, fd, generation, events);
+}
+ServerResult server_reactor_poll(ServerReactor *r, int timeout_ms, ServerPollEvent *events, uint32_t capacity, uint32_t *count) {
+    if (!r || !r->owned || !count || capacity < r->watches || (r->watches && !events)) return SERVER_INVALID;
+    ServerResult result = poll_once(r, timeout_ms, events, count);
+    if (result != SERVER_OK) finish(r);
+    return result;
+}
+bool server_reactor_retired(ServerReactor *r, ServerConnection id) {
+    pthread_mutex_lock(&r->mu);
+    Connection *c = lookup(r, id);
+    bool retired = !c || ((c->state == CONN_CLOSED || c->state == CONN_UNUSED) && !c->tx_charge);
+    pthread_mutex_unlock(&r->mu);
+    return retired;
+}
+
+static ServerResult create(const ServerReactorConfig *config, uint32_t watches, bool owned, ServerReactor **out) {
     if (!out) return SERVER_INVALID;
     *out = NULL;
-    if (!config || !config->max_connections || config->max_connections >= INT_MAX ||
+    if (!config || !config->max_connections || config->max_connections >= INT_MAX || watches >= (uint32_t)INT_MAX - config->max_connections ||
         (config->prefix_bytes != 2 && config->prefix_bytes != 4) ||
         config->max_frame_bytes <= config->prefix_bytes || !config->io_bytes_per_pass ||
         !config->max_write_bytes || config->per_connection_tx_bytes < server_message_cost(1) ||
@@ -492,13 +530,14 @@ ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor
     ServerReactor *r = calloc(1, sizeof *r);
     if (!r) return SERVER_NOMEM;
     r->config = *config;
+    r->owned = owned; r->watches = watches;
     r->config.allocator = NULL; /* inbox_new copies the allocator */
     if (!r->config.socket_ops.read) r->config.socket_ops.read = socket_read;
     if (!r->config.socket_ops.write) r->config.socket_ops.write = socket_write;
     if (pthread_mutex_init(&r->mu, NULL) != 0) { free(r); return SERVER_NOMEM; }
     ServerResult result = SERVER_NOMEM;
     r->connections = calloc(config->max_connections, sizeof *r->connections);
-    r->ready = calloc((size_t)config->max_connections + 1, sizeof *r->ready);
+    r->ready = calloc((size_t)config->max_connections + 1 + watches, sizeof *r->ready);
     if (!r->connections || !r->ready) goto fail;
     for (uint32_t i = 0; i < config->max_connections; i++) r->connections[i].fd = r->connections[i].pending_fd = -1;
     ServerInboxLimits l = { .generation = 1, .max_items = config->tx_items, .max_bytes = config->tx_bytes,
@@ -508,13 +547,15 @@ ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor
     if (result != SERVER_OK) goto fail;
     result = server_producer_new(r->commands, 1, &r->submit);
     if (result != SERVER_OK) goto fail;
-    result = server_poller_new(config->max_connections + 1, config->backend, &r->poller);
+    result = server_poller_new(config->max_connections + 1 + watches, config->backend, &r->poller);
     if (result != SERVER_OK) goto fail;
     result = server_poller_set(r->poller, 0, server_inbox_fd(r->commands), 1, SERVER_READ);
     if (result != SERVER_OK) goto fail;
     r->stats.backend = server_poller_backend(r->poller);
-    if (pthread_create(&r->thread, NULL, run, r) != 0) { result = SERVER_NOMEM; goto fail; }
-    r->started = true;
+    if (!owned) {
+        if (pthread_create(&r->thread, NULL, run, r) != 0) { result = SERVER_NOMEM; goto fail; }
+        r->started = true;
+    }
     *out = r;
     return SERVER_OK;
 fail:
@@ -525,6 +566,11 @@ fail:
     pthread_mutex_destroy(&r->mu);
     free(r);
     return result;
+}
+
+ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor **out) { return create(config, 0, false, out); }
+ServerResult server_reactor_new_owned(const ServerReactorConfig *config, uint32_t watches, ServerReactor **out) {
+    return create(config, watches, true, out);
 }
 
 void server_reactor_stop(ServerReactor *r) {
@@ -571,6 +617,7 @@ void server_reactor_free(ServerReactor *r) {
     if (!r) return;
     server_reactor_stop(r);
     if (r->started) pthread_join(r->thread, NULL);
+    else finish(r);
     server_poller_free(r->poller);
     server_producer_free(r->submit);
     server_inbox_free(r->commands);

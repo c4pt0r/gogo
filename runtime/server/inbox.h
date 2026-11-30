@@ -71,6 +71,8 @@ void server_producer_free(ServerProducer *producer);
  * the payload is immutable. A producer handle must not be freed while a
  * call using that handle is in progress. */
 size_t server_message_cost(size_t payload); /* SIZE_MAX on overflow */
+/* Payload storage is a byte buffer, not guaranteed aligned for arbitrary
+ * host structs. Decode bytewise or memcpy into an aligned local object. */
 ServerResult server_message_reserve(ServerProducer *producer, const ServerTag *tag,
                                     size_t length, ServerMessage **out);
 void *server_message_buffer(ServerMessage *message);

@@ -9,8 +9,10 @@ native-wide messaging and remote Actor signal hooks with explicit route/export/p
 Three real VMs run compiled Actor programs over TCP in the integration test.
 The [host startup library](../../server/README.md#peer-host-startup-implemented-library-server-wiring-pending)
 now parses static peer configuration and owns persistent identity/OS entropy.
-Configured peer listening/dialing and server integration remain unfinished.
-The current `gogoserver` uses v1.
+The [static network controller](../../server/README.md#static-peer-network-controller-implemented-library)
+performs real listening/dialing and authentication on one process I/O owner.
+Its domain/worker adapter and server entry remain unfinished; `gogoserver`
+still uses v1.
 
 ## Identities
 
@@ -142,7 +144,7 @@ integrity and proof of shared-key possession, with no encryption or forward
 secrecy; a key holder can impersonate another member. TLS configuration is
 rejected by this backend. The host startup library now loads strict PSK
 files and supplies persistent identity and fresh OS entropy. Production
-mTLS and listener/dial controller wiring remain work packages 07/08. Every
+mTLS and the controller's domain/worker wiring remain work packages 07/08. Every
 caller must supply a fresh CSPRNG nonce for each attempt; the low-level
 protocol tests use fixed public vectors, while host tests use OS entropy.
 
@@ -192,9 +194,10 @@ boundaries, duplicate attempts and delayed cleanup. Real loopback TCP tests
 use the existing reactor with 7-byte writes and 17-byte I/O budgets on epoll
 and poll. Three peers exchange direct frames; losing/rebooting B leaves A-C
 operational, and B's replacement waits for cleanup. These are transport
-frames, not yet remote Actor Send/Call/Reply. The test owner currently runs
-the session controller outside the I/O thread; final reactor-side security
-and domain dispatch integration remain pending.
+frames, not remote Actor Send/Call/Reply. This original test keeps its session
+controller outside the I/O thread. The newer `server/peer_network` library
+combines session security and socket framing on one I/O owner; its domain/
+worker dispatch adapter remains pending.
 
 ```sh
 make test-peer-session
@@ -489,7 +492,7 @@ old pending Calls are never restored. A new peer/domain boot cannot resolve
 the old PID. Compact proxy invalidation continues to use its separate rules.
 Remote Monitor/Link/Unlink/Demonitor/Kill/GONE use the same exact route
 incarnation and the control rules below. Multiple workers sharing a peer
-connection still need the production controller and channel-credit layer.
+connection still need the controller's domain/worker adapter and channel-credit layer.
 
 ### Remote Actor signals
 

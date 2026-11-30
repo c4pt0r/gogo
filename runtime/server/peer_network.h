@@ -1,0 +1,67 @@
+/* Process-level static peer transport. Drive on ONE I/O owner, separately
+ * from VM workers. Callbacks may publish host buffers/control state only;
+ * they must never access a VM, Actor, term, heap or language codec. */
+#ifndef GOGO_SERVER_PEER_NETWORK_H
+#define GOGO_SERVER_PEER_NETWORK_H
+#include "peer_host.h"
+#include "reactor.h"
+typedef struct ServerPeerNetwork ServerPeerNetwork;
+typedef struct ServerPeerToken { uint32_t peer; uint64_t generation; Peer128 session; } ServerPeerToken;
+typedef struct ServerPeerInfo {
+    ServerPeerToken token;
+    Peer128 peer, boot;
+    PeerNegotiated negotiated;
+} ServerPeerInfo;
+typedef struct ServerPeerCallbacks {
+    void *ctx;
+    /* Borrowed for this call; immutable bytes must be copied before return.
+     * Non-OK up/frame result fences the exact connection (frame STALE is a
+     * harmless discard). up may partially
+     * publish routes: down still follows exactly once on any failure. */
+    PeerResult (*up)(void *ctx, ServerPeerNetwork *, const ServerPeerInfo *);
+    PeerResult (*frame)(void *ctx, ServerPeerNetwork *, const ServerPeerInfo *, const PeerFrame *);
+    /* Reliable, nonallocating terminal publication to affected consumers.
+     * After ALL old worker routes/queues/pending/watches are cleaned, the
+     * I/O owner must receive their acknowledgments and call cleaned(). */
+    void (*down)(void *ctx, ServerPeerNetwork *, const ServerPeerInfo *, PeerResult);
+} ServerPeerCallbacks;
+typedef struct ServerPeerNetworkConfig {
+    ServerReactorConfig reactor;
+    size_t rx_items, rx_bytes;
+    uint64_t capabilities; /* actual host codec, mandatory identity + Ref64 */
+    int command_fd; /* optional borrowed controller inbox fd, -1 if absent;
+                     * readiness wakes step, caller drains/acks its own inbox */
+} ServerPeerNetworkConfig;
+typedef struct ServerPeerNetworkStats {
+    uint64_t dial_attempts, accepted, rejected, authenticated, disconnected, rx_frames, tx_frames;
+    uint32_t active, pending, cleanup_waiting;
+    int listener_errno;
+    ServerReactorStats io;
+} ServerPeerNetworkStats;
+void server_peer_network_defaults(ServerPeerNetworkConfig *config);
+/* Binds/listens synchronously, or rolls back all network setup. Borrows
+ * host (must outlive network) and callback context. No thread is created:
+ * runtime assigns one process I/O owner, with this SAME reactor for socket
+ * framing and handshake/session security. All APIs below are owner-only.
+ * Configuration is immutable; there is one lease per static peer. */
+ServerResult server_peer_network_new(const ServerPeerHost *host, const ServerPeerNetworkConfig *config,
+                                     const ServerPeerCallbacks *callbacks, ServerPeerNetwork **out);
+/* Bounded I/O/control pass. timeout_ms<0 waits until next internal deadline
+ * or readiness. Returns CLOSED after stop; IO on fatal poller/listener error.
+ * up/frame/down may send, fail or acknowledge; cannot step/stop/free again. */
+ServerResult server_peer_network_step(ServerPeerNetwork *network, int timeout_ms);
+bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerPeerInfo *out);
+/* Accept complete frame into bounded transport or close this connection.
+ * Acceptance is not delivery/ACK; never retry an accepted frame on reconnect.
+ * Domain/Actor permissions and codec validation remain the worker adapter's
+ * responsibility; this layer authenticates the full frame and peer session. */
+PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeerToken *token, const PeerFrame *frame);
+PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
+PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);
+void server_peer_network_stats(ServerPeerNetwork *network, ServerPeerNetworkStats *out);
+void server_peer_network_stop(ServerPeerNetwork *network);
+/* Callback contexts/inboxes remain alive through free. Stops transports and
+ * publishes down for every announced session; does not wait for worker ACKs.
+ * No subsequent API calls permitted, including callbacks after return. */
+void server_peer_network_free(ServerPeerNetwork *network);
+#endif

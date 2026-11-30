@@ -424,6 +424,37 @@ static void attach_refusal_keeps_ownership(void) {
     for (unsigned i = 0; i < 4; i++) close(peers[i]);
 }
 
+static void owned_reactor(ServerPollBackend backend) {
+    ServerInboxLimits limits = {.generation = 7, .max_items = 8, .max_bytes = 65536,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8};
+    Fixture f; CHECK(server_inbox_new(&limits, NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig config; server_reactor_defaults(&config); config.max_connections = 2; config.backend = backend;
+    CHECK(server_reactor_new_owned(&config, 1, &f.r) == SERVER_OK);
+    int data[2], watch[2]; pair(data); pair(watch);
+    ServerConnection connection = attach(&f, data[0], 0, 1); server_reactor_resume(f.r, connection);
+    uint64_t generation = UINT64_C(1) << 52; uint32_t count; ServerPollEvent events[1];
+    CHECK(server_reactor_watch(f.r, 0, watch[0], generation, SERVER_READ | SERVER_WRITE) == SERVER_OK);
+    CHECK(server_reactor_poll(f.r, 0, events, 0, &count) == SERVER_INVALID);
+    write_all(watch[1], "x", 1); write_all(data[1], "\003\000abc", 5);
+    CHECK(server_reactor_write(f.r, connection, "\003\000xyz", 5) == SERVER_OK);
+    bool seen = false; ServerMessage *m = NULL; uint64_t until = now_ms()+3000;
+    while (!seen || !m) {
+        CHECK(now_ms() < until && server_reactor_poll(f.r, 10, events, 1, &count) == SERVER_OK);
+        for (uint32_t i = 0; i < count; i++) { CHECK(!events[i].slot && events[i].generation == generation); seen = true; }
+        if (!m) m = server_inbox_take(f.in, 1, SIZE_MAX);
+    }
+    CHECK(!memcmp(server_message_data(m), "\003\000abc", 5)); server_message_release(m);
+    char reply[5]; read_exact(data[1], reply, sizeof reply); CHECK(!memcmp(reply, "\003\000xyz", 5));
+    CHECK(!server_reactor_retired(f.r, connection)); server_reactor_close(f.r, connection);
+    CHECK(server_reactor_poll(f.r, 0, events, 1, &count) == SERVER_OK && server_reactor_retired(f.r, connection));
+    CHECK(server_reactor_watch(f.r, 0, watch[0], generation, 0) == SERVER_OK);
+    CHECK(server_reactor_watch(f.r, 0, watch[0], generation+1, SERVER_READ) == SERVER_OK);
+    CHECK(server_reactor_poll(f.r, 0, events, 1, &count) == SERVER_OK && count == 1 && events[0].generation == generation+1);
+    server_reactor_stop(f.r); CHECK(server_reactor_poll(f.r, 0, events, 1, &count) == SERVER_CLOSED);
+    server_reactor_free(f.r); CHECK(fcntl(watch[0], F_GETFD) >= 0); /* borrowed watch */
+    server_inbox_free(f.in); close(data[1]); close(watch[0]); close(watch[1]);
+}
+
 int main(void) {
     poller_test(SERVER_POLL_PORTABLE);
     poller_test(SERVER_POLL_AUTO);
@@ -438,6 +469,7 @@ int main(void) {
     partial_write_error();
     close_during_submission();
     attach_refusal_keeps_ownership();
-    puts("server reactor: 13 passed, 0 failed");
+    owned_reactor(SERVER_POLL_PORTABLE); owned_reactor(SERVER_POLL_AUTO);
+    puts("server reactor: 15 passed, 0 failed");
     return 0;
 }

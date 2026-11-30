@@ -40,6 +40,23 @@ typedef struct ServerReactorStats {
 void server_reactor_defaults(ServerReactorConfig *config);
 ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor **out);
 
+/* Same transport engine, driven by an external I/O owner instead of a new
+ * thread. watch/poll are owner-only; ordinary submit/control APIs retain
+ * their thread-safe contracts. Watches borrow descriptors (listener,
+ * connecting sockets, controller inbox); caller removes before closing.
+ * poll services framed sockets and returns readiness for external watches.
+ * Returned watch slots are in 0..watch_capacity-1 with the supplied full
+ * generation. Caller revalidates before using an event. At least
+ * watch_capacity event entries are required; no readiness is truncated. */
+ServerResult server_reactor_new_owned(const ServerReactorConfig *config, uint32_t watch_capacity, ServerReactor **out);
+ServerResult server_reactor_watch(ServerReactor *reactor, uint32_t slot, int fd, uint64_t generation, uint32_t events);
+ServerResult server_reactor_poll(ServerReactor *reactor, int timeout_ms,
+                                 ServerPollEvent *events, uint32_t capacity, uint32_t *count);
+/* True once the exact connection no longer owns a socket or reactor-owned
+ * TX/RX buffers, including when its slot has since been reused. Published
+ * consumer buffers and worker cleanup must still be checked separately. */
+bool server_reactor_retired(ServerReactor *reactor, ServerConnection connection);
+
 /* On success transfers fd AND events producer to the reactor. On failure
  * transfers neither. Caller has already opened tag's session on its inbox.
  * Sockets are connected, not listeners; accepted ownership is asynchronous.

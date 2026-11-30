@@ -138,8 +138,9 @@ flowchart TD
 
 先在单 VM host 上完成三节点真实直连，再接入异步后端。
 
-- [ ] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。配置解析、持久身份和 host 会话初始化已实现；listener/static dial 与 server 接线待完成。
-- [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；真实 TCP/reactor 与三 VM 消息已验证。尚待接入生产 server 控制器。
+- [x] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。host 配置、持久身份与实际 listener/static-dial controller 已实现并验证。
+- [ ] 将 controller 的 domain 宣告、上下文和宿主收发队列接入固定 VM workers、宽 profile 与 `gogoserver` 配置入口；完成真实多进程部署验收。
+- [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；实际 controller 已接入。三 VM Actor 消息仍通过原有测试 adapter 验证，server worker 接线未完成。
 - [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
 - [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。
 - [x] 原生宽 Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限；真实编译程序/TCP 已验证，生产 server 接线待配置入口。
@@ -155,7 +156,7 @@ flowchart TD
 - [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
 - [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
-- [ ] transport 心跳、退避+jitter、domain 探针；旧 session 清理确认后才给新流量 credit。
+- [ ] transport 心跳、退避+jitter、domain 探针；旧 session 清理确认后才给新流量 credit。静态 controller 已有有界退避/phase jitter 和清理 ACK gate，heartbeat、worker ACK 汇总和 channel credit 未完成。
 
 验收：冷启动、seed 全断、黑洞、分区恢复、误报、错证书/cluster、重连风暴与过载；任何状态都不暗示业务共识。
 
@@ -205,7 +206,7 @@ flowchart TD
 | 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
-| 07 | 进行中：会话、消息、Actor 信号已提交；host 配置/身份启动库已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP epoll/poll 2 组；host 启动 8+2 组；ASan/UBSan/LSan/TSan；监听/静态拨号与 server 接线未完成 |
+| 07 | 进行中：会话、消息、Actor 信号、host 启动已提交；实际静态网络 controller 已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP 2 组；host 8+2；controller 9、reactor 15、inbox 10；sanitizer/TSan 与 v1 reactor 回归；domain/worker 和 server 入口接线未完成 |
 | 08–11 | 进行中：HMAC 会话与 host CSPRNG/持久身份已有基础 | mTLS/证书绑定、发现恢复、domain 消息复用和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
@@ -679,3 +680,29 @@ host 会话工厂核对静态允许列表与真实 capabilities，从 PeerID 推
 日志：`/tmp/gogo-peer-host-{native,san,tsan,globals,legacy-build}.log`。`make test-peer-host` 已加入 `make test`，两个 sanitizer 目标纳入 Linux/macOS CI；本机执行是 Linux，macOS 结果仍待 CI。此轮没有重新宣称此前的全量 VM/Go/MCU 检查。
 
 该里程碑完成启动库，不代表完整 peer server 可用：配置中的 listen/connect/pending 参数目前仅校验，真实 socket/controller 的额度和生命周期接线仍须实现；`gogoserver` 仍为 v1。下一步是有界 listener/static-dial 状态机、认证后 domain 宣告与 worker adapter；随后完成 mTLS、发现恢复、进程连接复用和既定验收。
+
+### 07 实际静态网络 controller 里程碑
+
+在 `df8b2d4` 的配置/身份基础上新增 `peer_network.{h,c}`。实际 bind/listen、非阻塞 connect/SO_ERROR、canonical dialer、accept HELLO 准入、HMAC/双向 READY、精确会话发送/断开/清理和有限退避均由进程 I/O owner 驱动。它直接消费真实 host 身份和系统 nonce；无需外部测试先建 TCP pair 或预设 remote boot。构造失败撤销整个网络 setup，后续可重新创建。
+
+为保持 socket 与安全处理同一线程，将现有 reactor 的循环提取为共享 engine，增加 `new_owned/watch/poll/retired`。owned 模式不创建额外线程，复用原有帧缓冲、预算、partial write、可靠 terminal 与 epoll/poll/kqueue；legacy threaded 构造器继续使用同一个 engine。额外 fd watch 带完整 generation，供 listener、connect 和 controller inbox 使用，caller 保留 fd 所有权。kqueue 可能分别返回同一 watch 的 READ/WRITE，返回前合并，避免写超过按 watch 数量分配的数组；macOS 仍等待实际 CI 执行。
+
+endpoint 总槽位为 peer_count + max_pending，unready 尝试受 max_pending 限制。每 pass 最多启动 8 个拨号和接受 16 个 socket，拨号轮转；未知/半帧握手也计入 timeout。connect 与握手分别限时，失败 socket 不复用；重试有 250 ms 至 30 s 的指数 cap 与 boot/peer 派生的 phase jitter，该调度 hash 不用于安全字段。fd/内存压力暂时撤下 listener readiness，避免持久在线程忙转。
+
+`up/frame/down` 回调只处理宿主 buffer/control，禁止访问 VM。完整帧只在 mutual READY 后交付；提交失败会 fence 精确连接。公开 token 包含 peer 索引、非回绕 lease generation 与完整 SessionID。down 先关闭准入再可靠通知；调用方完成所有旧 worker 关系清理后回 ACK，controller 还需等待 raw inbox 缓冲归还和 reactor fd/TX/RX 退休，才能释放 lease。新 incoming socket 可在旧 lease fenced 时完成认证，但没有 READY/业务流量；迟到 fail/send/ACK 不能操作新会话。
+
+| 检查 | 结果 |
+|---|---|
+| `test-peer-network` | 9 组：真实监听/非阻塞拨号；同一测试进程内 3 个独立 host、3 个 I/O owner 线程组成 TCP mesh；双方 cleanup gate、host 重建新 boot、stale token、unknown/duplicate/wrong-key、慢/半帧握手、pending cap、connect refusal、bind 回滚及发送 OOM；A-C 不受 B 故障影响 |
+| 普通 inbox/reactor | 10/15 组；新增 owned engine 的真实收发、借用 watch、完整 generation、retired 和停止；保留 threaded 模式全部故障回归 |
+| ASan/UBSan/LSan / Clang 18 TSan | network 9、inbox 10、reactor 15 组通过，无报告 |
+| 固定 workers | 独立 build 下 7 组 C 与既有 Go server integration 通过 |
+| Actor 回归 | `test-peer-dispatch`：消息 5、信号 10、真实 compiled Actor TCP/reactor 2 组通过；覆盖共享 engine 的 threaded v2 路径 |
+| v1 reactor 分布式回归 | `GOGO_DIST_REACTOR=1`、host/MCU 配置 VM，`go test -count=1 ./tests/dist/` 通过，43.062 秒；未启用可选 scale/TLS 依赖 |
+| globals / diff | 新 controller 与共享 reactor 无 mutable global/weak symbol；diff 检查通过 |
+
+第一轮 UBSan 指出测试 harness 将 inbox 字节缓冲直接强转为含 u64 的 Command，违反其对齐要求。已改成 memcpy 到对齐的局部结构，并补明 inbox payload 的字节存储契约；随后全部内存检查通过。没有压制 sanitizer 报告。
+
+日志：`/tmp/gogo-peer-network-{native,final-native,san,final-san,tsan,final-tsan,compat,globals,actor-regression}.log`。新增 target 加入 `make test` 和 CI。此次验证的是认证 transport record，未把任意字节帧当作已完成 Actor 编解码。host 重建测试在同一进程中进行，不能代替真实多进程部署与 PID 重启验收。
+
+下一步完成 DOMAIN_UP/DOWN、worker inbox/发送准入、真实宽 VM 的 route/dispatcher adapter，以及独立 peer server 配置入口。现有 `gogoserver` 仍是 v1。多 domain channel credit、公平预算、in-memory transport、mTLS、发现/心跳、24h 稳定性、性能回归与 macOS/设备验证保持原范围。

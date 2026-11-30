@@ -15,9 +15,9 @@ until the VM has the required profile.
 
 `peer_config.h` and `peer_host.h` provide process-level inputs for the peer
 controller. They have no VM dependency and are separate from the default
-v1 server build. They do not yet open sockets or enable peer mode in
-`gogoserver`. The listener/static-dial controller and worker integration
-remain the next step.
+v1 server build. `peer_network.h` now consumes this snapshot for real
+listening/static dialing, described below. Wiring the controller to VM
+workers and enabling peer mode in `gogoserver` remain unfinished.
 
 The parser accepts at most 64 KiB, 2047 bytes per line, 256 static peers,
 and 1023 bytes per path. It returns an immutable configuration snapshot;
@@ -46,9 +46,8 @@ The first six fields are required, even for an isolated bootstrap with no
 `peer` lines. IDs are 32 hexadecimal digits and nonzero. Addresses are
 numeric IPv4 with a port in 1..65535; wildcard is permitted only for listen.
 DNS/IPv6 are not supported by this initial adapter. `max-pending` is 1..256;
-both timeouts are 1..60000 ms. These values are validated here; enforcing
-pending/connect budgets belongs to the controller. The session constructor
-already uses `handshake-ms`. Paths are absolute, without empty, dot or
+both timeouts are 1..60000 ms. These values are validated here and enforced
+by the static network controller. Paths are absolute, without empty, dot or
 dot-dot components. File loading rejects a symlink final component,
 nonregular files, owners other than effective uid/root, and group/world
 writable configuration files. Path ancestors must be trusted.
@@ -103,6 +102,83 @@ handshakes, entropy failure, partial writes and each injected publication
 failure. `test-peer-host-san` and `test-peer-host-tsan` run the same cases.
 Linux has been exercised locally; macOS execution is delegated to CI and
 is not claimed as locally verified.
+
+## Static peer network controller (implemented library)
+
+`peer_network.h` owns one listener, bounded connecting/accepted endpoints,
+and one retained session lease per static PeerID. It uses the same reactor
+engine as v1 through `server_reactor_new_owned`: the process I/O owner calls
+`server_peer_network_step`, which handles listener/connect readiness,
+framing, HMAC/sequence checks and session state on that one thread. It
+creates no extra thread and has no VM dependency. The runtime must assign
+it an I/O owner; it must not be driven on an Actor worker. The default
+`gogoserver` entry still uses v1.
+
+Startup binds the configured IPv4 listener or releases partial setup on
+failure. The lower PeerID initiates each persistent connection; every
+accepted HELLO must name an allowlisted peer in the expected direction
+and cluster. HELLO is only a claim: `up` occurs after actual HMAC proof and
+mutually submitted/verified READY. Unknown peers, wrong keys and duplicate
+healthy sessions cannot replace the existing lease. Connect completes via
+nonblocking readiness and `SO_ERROR`, with a configured deadline; an error
+discards that socket. See [connect completion](https://man7.org/linux/man-pages/man2/connect.2.html).
+
+There are at most `peer_count + max_pending` endpoint slots and at most
+`max_pending` unready attempts. At most eight dials and sixteen accepts
+start per pass, with rotating dial priority. The accepted socket deadline
+includes the initial HELLO and incomplete length prefixes. Outbound connect
+and handshake deadlines are separate. Failures use capped exponential
+backoff (250 ms through 30 s caps), with half-to-full-cap phase jitter derived
+from the random process boot and peer ID. This scheduling hash is separate
+from security entropy. Resource errors temporarily disarm the listener;
+pending connections do not grow an unbounded fd list. Nonblocking accept
+and its error behavior follow the [socket contract](https://man7.org/linux/man-pages/man2/accept.2.html).
+
+All APIs and callbacks are I/O-owner-only. `up`, `frame` and `down` callbacks
+publish independent host buffers/control state, never access a VM or invoke
+language codecs. Incoming payloads are immutable and borrowed only until
+the callback returns. `send` accepts a complete authenticated-session frame
+into the existing bounded TX queue, or fences that exact connection; it
+does not ACK delivery or replay after reconnect. An optional borrowed
+`command_fd` integrates the future worker/control inbox into the same poller.
+The caller drains and acknowledges that inbox; the network does not consume
+its commands. Frame routing, announced domain instances, export permission
+and Actor value decoding belong to the remaining worker adapter.
+
+A public token contains the configured peer index, nonwrapping lease
+generation and SessionID. A failing announced session closes admission
+before exactly one `down` callback. `down` must reliably signal every affected
+consumer, including during OOM. The owner calls `cleaned(token)` only after
+all worker queues/routes/pending/watches for that exact session are cleared.
+The controller also waits for old raw inbox buffers and reactor-owned socket/
+TX/RX state to retire. Only then is its lease reusable. New sockets may
+authenticate while fenced, but cannot send READY. Late send/fail/cleanup
+tokens return Stale and cannot act on a replacement. Shutdown closes all
+transports and delivers terminal callbacks without waiting for worker ACKs;
+callback contexts must remain alive through network destruction.
+
+RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
+limits. The minimum RX budget can hold one maximum-size frame. Full RX
+storage pauses socket reads; complete-frame release permits progress.
+Current failure scope is a whole peer connection. Per-domain credit,
+fairness, heartbeat/blackhole detection, dynamic discovery and mTLS remain
+later work; this static HMAC library does not claim those features.
+
+`make test-peer-network` covers nine groups on Linux epoll/poll: three
+independent host instances and I/O-owner threads on real loopback TCP,
+canonical full mesh, 7-byte writes/17-byte I/O budgets, wrong/duplicate
+peers, old-cleanup gating, B host reconstruction with a new boot, stale
+tokens, A-C survival, allocation failure, slow/incomplete handshakes,
+pending caps, refused connects, wrong-key recovery and bind rollback. Both
+dialer-side and acceptor-side cleanup gates are exercised; a new incoming
+connection may authenticate while the acceptor's old workers remain unacked,
+but it cannot publish a route or deliver application frames until cleanup.
+These are authenticated transport records; the compiled Actor tests remain
+in `test-peer-dispatch` and have not yet been joined to this controller.
+The reconstruction test is in one test process, not a multi-process server
+deployment test. Memory/thread targets are `test-peer-network-san` and
+`test-peer-network-tsan`. Existing inbox/reactor, fixed-worker and v1
+reactor distribution regressions also run after the shared-engine change.
 
 ## Bounded inbox (implemented)
 
@@ -194,6 +270,15 @@ buffer lifetimes, six concurrent producers with FIFO checks, wake races,
 and concurrent publication versus shutdown.
 
 ## Connected-socket reactor (implemented, opt-in)
+
+`server_reactor_new_owned` exposes the same engine without creating a thread.
+Its sole I/O owner registers borrowed listener/connecting/controller fds
+with generation-bearing watches and drives bounded `server_reactor_poll`
+passes. Kqueue's separate read/write readiness is coalesced per external
+watch before returning a watch-sized event array. `server_reactor_retired`
+reports physical transport reclamation; consumer-buffer release and VM
+cleanup remain separate conditions. The default threaded constructor and
+its cross-thread submit/control contracts are preserved.
 
 `reactor.h` provides an independently owned I/O thread, a bounded outgoing
 inbox, per-connection byte limits, and complete length-prefixed incoming
