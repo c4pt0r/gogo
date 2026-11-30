@@ -14,6 +14,10 @@ func worker() {
 	for {
 		switch m := actor.Receive().(type) {
 		case actor.Request:
+			if s, ok := m.Body.(string); ok && s == "stop" {
+				actor.Reply(m, "stopping")
+				return
+			}
 			actor.Reply(m, m.Body)
 		case Packet:
 			actor.Send(m.To, m.Body)
@@ -21,7 +25,97 @@ func worker() {
 	}
 }
 
+func remoteWorker(target actor.PID) actor.PID {
+	reply, err := actor.Call(target, "worker", 5000)
+	if err != nil {
+		panic("get remote worker")
+	}
+	return reply.(actor.PID)
+}
+
+func watchResult(target actor.PID, ref actor.Ref, code int) {
+	down, exit := false, false
+	for i := 0; i < 2; i++ {
+		msg, ok := actor.ReceiveTimeout(5000)
+		if !ok {
+			panic("watch notification timeout")
+		}
+		switch m := msg.(type) {
+		case actor.DownMsg:
+			if down || m.From != target || m.Ref != ref || m.Reason.Code != code || m.Reason.Func != "" {
+				panic("wrong Down")
+			}
+			down = true
+		case actor.ExitMsg:
+			if exit || m.From != target || m.Reason.Code != code || m.Reason.Func != "" {
+				panic("wrong Exit")
+			}
+			exit = true
+		default:
+			panic("unexpected watch message")
+		}
+	}
+	if !down || !exit {
+		panic("missing watch notification")
+	}
+}
+
+func signals(target actor.PID, disconnect bool) {
+	actor.TrapExit(true)
+	echo := remoteWorker(target)
+	ref := actor.Monitor(echo)
+	actor.Link(echo)
+	actor.Link(echo)
+	if disconnect {
+		if _, err := actor.Call(echo, "barrier", 5000); err != nil {
+			panic("watch barrier")
+		}
+		println("watch waiting")
+		watchResult(echo, ref, actor.NoConnection)
+		println("watch disconnect ok")
+		return
+	}
+	actor.Kill(echo, actor.Shutdown)
+	watchResult(echo, ref, actor.Shutdown)
+	dead := echo
+	echo = remoteWorker(target)
+	ref = actor.Monitor(echo)
+	actor.Link(echo)
+	actor.Demonitor(ref)
+	actor.Unlink(echo)
+	if _, err := actor.Call(echo, "stop", 5000); err != nil {
+		panic("stop after cancel")
+	}
+	if _, ok := actor.ReceiveTimeout(5); ok {
+		panic("cancelled or duplicate notice")
+	}
+	ref = actor.Monitor(dead)
+	actor.Link(dead)
+	watchResult(dead, ref, actor.NoProc)
+	if _, err := actor.Call(dead, "gone", 5000); err != errors.NoConnection {
+		panic("gone call")
+	}
+	actor.Link(target)
+	msg := actor.Receive().(actor.ExitMsg)
+	if msg.From != target || msg.Reason.Code != actor.NoProc {
+		panic("door Link")
+	}
+	actor.Kill(target, actor.Shutdown)
+	echo = remoteWorker(target) // Kill must leave the door alive.
+	actor.TrapExit(false)
+	actor.Link(echo)
+	if _, err := actor.Call(echo, "stop", 5000); err != nil {
+		panic("normal link exit")
+	}
+	actor.Sleep(5) // a Normal linked exit must not terminate this actor.
+	println("signals ok")
+}
+
 func client(target actor.PID, mode int) {
+	if mode == 5 || mode == 6 {
+		signals(target, mode == 6)
+		return
+	}
 	if mode == 1 {
 		_, err := actor.Call(target, "hold", 60000)
 		if err != errors.NoConnection {

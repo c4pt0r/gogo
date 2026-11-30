@@ -13,18 +13,28 @@ typedef struct Route {
 typedef struct Pending {
     Actor *caller; /* owner-local; released hook clears before actor_free */
     Msg *failure;
-    uint64_t actor, serial, generation;
+    uint64_t actor, serial, generation, target;
     uint32_t route;
 } Pending;
+enum { WATCH_FREE, MON_OUT, MON_IN, LINK_OUT, LINK_IN };
+typedef struct Watch {
+    Actor *local; /* released/exited hooks clear before this Actor is freed */
+    Msg *notice;
+    uint64_t actor, remote, serial, generation;
+    uint32_t route, prev, next, charge;
+    uint8_t kind;
+} Watch;
 struct PeerDispatch {
     WideDispatch hooks; /* VmWide.dispatch points here for the VM lifetime */
     Vm *vm;
     PeerDomain self;
     PeerTransport transport;
-    uint32_t nroutes, ncalls, pending;
+    uint32_t nroutes, ncalls, pending, nwatches, watching, watch_head;
+    uint64_t next_link;
     bool accepting;
     Route *routes;
     Pending *calls;
+    Watch *watches;
     uint64_t *exports; /* full incarnation indexed by native actor slot */
 };
 typedef struct Admission {
@@ -38,6 +48,12 @@ static uint64_t read64(const uint8_t *p) {
     uint64_t n = 0;
     for (unsigned i = 8; i; i--) n = n << 8 | p[i-1];
     return n;
+}
+static uint32_t read32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static void write32(uint8_t *p, uint32_t n) {
+    for (unsigned i = 0; i < 4; i++) { p[i] = (uint8_t)n; n >>= 8; }
 }
 static void write64(uint8_t *p, uint64_t n) {
     for (unsigned i = 0; i < 8; i++) { p[i] = (uint8_t)n; n >>= 8; }
@@ -65,6 +81,7 @@ bool peer_dispatch_exported(const PeerDispatch *d, uint64_t actor) {
     return slot < d->vm->table_cap && d->exports[slot] == actor;
 }
 uint32_t peer_dispatch_pending(const PeerDispatch *d) { return d ? d->pending : 0; }
+uint32_t peer_dispatch_watches(const PeerDispatch *d) { return d ? d->watching : 0; }
 static PeerResult stage(Admission *a, uint64_t actor) {
     if (!actor || peer_dispatch_exported(a->dispatch, actor)) return PEER_OK;
     for (uint32_t i = 0; i < a->count; i++) if (a->exports[i] == actor) return PEER_OK;
@@ -112,7 +129,7 @@ static void forget(PeerDispatch *d, Pending *p, bool failed) {
         (void)msg_enqueue(d->vm, a, message, false);
     } else msg_free(d->vm, message);
 }
-static PeerResult remember(PeerDispatch *d, Route *r, Actor *caller, uint64_t actor, uint64_t serial, Pending **out) {
+static PeerResult remember(PeerDispatch *d, Route *r, Actor *caller, uint64_t actor, uint64_t serial, uint64_t target, Pending **out) {
     Pending *slot = NULL;
     for (uint32_t i = 0; i < d->ncalls; i++) {
         Pending *p = &d->calls[i];
@@ -124,7 +141,8 @@ static PeerResult remember(PeerDispatch *d, Route *r, Actor *caller, uint64_t ac
     Msg *failure = msg_new(d->vm, MSG_REPLY_HDR);
     if (!failure) return PEER_NOMEM;
     if (!actor_charge(d->vm, caller, call_words())) { msg_free(d->vm, failure); return PEER_NOMEM; }
-    *slot = (Pending){caller, failure, actor, serial, r->generation, (uint32_t)(r-d->routes)};
+    *slot = (Pending){ .caller = caller, .failure = failure, .actor = actor, .serial = serial,
+        .generation = r->generation, .target = target, .route = (uint32_t)(r-d->routes) };
     d->pending++; *out = slot; return PEER_OK;
 }
 static void call_done(Vm *vm, Actor *caller, uint64_t serial) {
@@ -132,8 +150,194 @@ static void call_done(Vm *vm, Actor *caller, uint64_t serial) {
     for (uint32_t i = 0; i < d->ncalls; i++)
         if (d->calls[i].caller == caller && d->calls[i].serial == serial) forget(d, &d->calls[i], false);
 }
+/* Critical controls either enter the ordered transport queue in full or
+ * terminate the exact session. Continuing after losing Down/Unlink would
+ * leave an unbounded wait or a relationship present on only one endpoint. */
+static void connection_fail(PeerDispatch *d, Route *r, PeerResult reason) {
+    PeerRouteSpec failed = r->spec;
+    d->transport.fail(d->transport.ctx, &failed, reason);
+    for (uint32_t i = 0; i < d->nroutes; i++) {
+        Route *other = &d->routes[i];
+        if (other->active && other->spec.connection == failed.connection &&
+            peer128_equal(&other->spec.session, &failed.session) &&
+            peer128_equal(&other->spec.remote.peer, &failed.remote.peer) &&
+            peer128_equal(&other->spec.remote.boot, &failed.remote.boot))
+            (void)peer_dispatch_route_down(d, (PeerRouteToken){i, other->generation});
+    }
+}
+static PeerResult control_send(PeerDispatch *d, Route *r, uint8_t type, const uint8_t *data, uint32_t bytes) {
+    if (!r->active) return PEER_CLOSED;
+    PeerResult result = PEER_CLOSED;
+    if (!ready(d, r)) goto fail;
+    PeerReservation reservation = {0};
+    result = d->transport.reserve(d->transport.ctx, &r->spec, bytes, &reservation);
+    if (result != PEER_OK) goto fail;
+    if (!reservation.data || reservation.capacity < bytes || !ready(d, r)) {
+        d->transport.cancel(d->transport.ctx, &reservation); result = PEER_CLOSED; goto fail;
+    }
+    memcpy(reservation.data, data, bytes);
+    PeerFrame frame = { .type = type, .source = d->self.domain, .target = r->spec.remote.domain,
+        .source_boot = d->self.generation, .target_boot = r->spec.remote.generation,
+        .payload = reservation.data, .payload_bytes = bytes };
+    result = d->transport.publish(d->transport.ctx, &r->spec, &reservation, &frame);
+    if (result == PEER_OK) return result;
+fail:
+    connection_fail(d, r, result); return result;
+}
+static PeerResult control(PeerDispatch *d, Route *r, uint8_t type, uint64_t from, uint64_t to,
+                           uint64_t serial, uint32_t code, bool source_origin) {
+    uint8_t payload[PEER_CONTROL_BYTES] = {0};
+    write64(payload, from); write64(payload+8, to); write64(payload+16, serial);
+    write32(payload+24, code); payload[28] = source_origin;
+    return control_send(d, r, type, payload, sizeof payload);
+}
+static bool is_link(const Watch *w) { return w->kind == LINK_OUT || w->kind == LINK_IN; }
+static uint64_t local_id(PeerDispatch *d, Actor *a) {
+    uint8_t id[52]; bool ok = wide_actor_address(d->vm, a, id); GOGO_ASSERT(ok); (void)ok;
+    return read64(id+44);
+}
+static void publish_actor(PeerDispatch *d, uint64_t id) { if (id) d->exports[(uint16_t)id] = id; }
+static Watch *watch_find(PeerDispatch *d, Route *r, uint8_t kind, uint64_t actor, uint64_t remote, uint64_t serial) {
+    for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next) {
+        Watch *w = &d->watches[i];
+        if (w->kind == kind && w->route == (uint32_t)(r-d->routes) && w->generation == r->generation &&
+            w->actor == actor && w->remote == remote && w->serial == serial) return w;
+    }
+    return NULL;
+}
+static bool same_pair(const Watch *w, const Watch *other) {
+    return w->local == other->local && w->remote == other->remote &&
+        w->route == other->route && w->generation == other->generation;
+}
+static void watch_erase(PeerDispatch *d, Watch *w) {
+    if (w->prev == UINT32_MAX) d->watch_head = w->next;
+    else d->watches[w->prev].next = w->next;
+    if (w->next != UINT32_MAX) d->watches[w->next].prev = w->prev;
+    actor_uncharge(w->local, w->charge);
+    w->kind = WATCH_FREE; d->watching--;
+}
+static void watch_drop(PeerDispatch *d, Watch *w, bool notify, uint32_t code) {
+    Watch copy = *w; watch_erase(d, w);
+    /* Crossed Link calls create two independently identified edges, but
+     * one remote Actor death/disconnect delivers only one ExitMsg. */
+    if (notify && is_link(&copy)) {
+        for (uint32_t i = 0; i < d->nwatches; i++) {
+            Watch *other = &d->watches[i];
+            if (is_link(other) && same_pair(other, &copy)) {
+                watch_erase(d, other); msg_free(d->vm, other->notice);
+            }
+        }
+    }
+    if (!copy.notice) return;
+    if (notify) {
+        uint8_t address[52]; memcpy(address, d->routes[copy.route].domain, PEER_DOMAIN_BYTES);
+        write64(address+44, copy.remote);
+        sig_wide_notice_send(d->vm, copy.local, copy.notice, address, code, false);
+    } else msg_free(d->vm, copy.notice);
+}
+static PeerResult watch_new(PeerDispatch *d, Route *r, uint8_t kind, Actor *actor, uint64_t remote, uint64_t serial) {
+    Watch *w = NULL;
+    for (uint32_t i = 0; i < d->nwatches; i++) if (!d->watches[i].kind) { w = &d->watches[i]; break; }
+    if (!w) return PEER_FULL;
+    Msg *notice = kind == MON_IN ? NULL : sig_wide_notice_new(d->vm, kind == MON_OUT ? serial : 0);
+    if (kind != MON_IN && !notice) return PEER_NOMEM;
+    uint32_t charge = (uint32_t)((sizeof(Watch)+3)/4) + (notice ? msg_footprint_words(notice->words) : 0);
+    if (!actor_fits(actor, charge) || !actor_charge(d->vm, actor, charge)) {
+        if (notice) msg_free(d->vm, notice);
+        return PEER_QUOTA;
+    }
+    *w = (Watch){ .local = actor, .notice = notice, .actor = local_id(d, actor), .remote = remote,
+        .serial = serial, .generation = r->generation, .route = (uint32_t)(r-d->routes),
+        .prev = UINT32_MAX, .next = d->watch_head, .charge = charge, .kind = kind };
+    uint32_t index = (uint32_t)(w-d->watches);
+    if (d->watch_head != UINT32_MAX) d->watches[d->watch_head].prev = index;
+    d->watch_head = index; d->watching++; return PEER_OK;
+}
+static bool immediate(PeerDispatch *d, Actor *a, const uint8_t target[52], uint64_t serial, uint32_t code) {
+    Msg *m = sig_wide_notice_new(d->vm, serial); if (!m) return false;
+    if (!actor_fits(a, msg_footprint_words(m->words))) { msg_free(d->vm, m); return false; }
+    sig_wide_notice_send(d->vm, a, m, target, code, false); return true;
+}
+static uint32_t monitor(Vm *vm, Actor *a, const uint8_t to[52], uint64_t serial) {
+    PeerDispatch *d = state(vm); Route *r = route_of(d, to);
+    if (!r) return immediate(d, a, to, serial, R_NO_CONNECTION) ? R_NORMAL : R_OUT_OF_MEMORY;
+    if (r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return R_SYSTEM_LIMIT;
+    uint64_t self = local_id(d, a), remote = read64(to+44);
+    PeerResult result = watch_new(d, r, MON_OUT, a, remote, serial);
+    if (result != PEER_OK) return R_OUT_OF_MEMORY;
+    if (control(d, r, PEER_MONITOR, self, remote, serial, 0, true) == PEER_OK) publish_actor(d, self);
+    /* Failed critical submit fences the route and delivers the reserved Down. */
+    return R_NORMAL;
+}
+static void demonitor(Vm *vm, Actor *a, uint64_t serial) {
+    PeerDispatch *d = state(vm);
+    for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next) {
+        Watch *w = &d->watches[i];
+        if (w->kind == MON_OUT && w->local == a && w->serial == serial) {
+            Watch copy = *w; watch_drop(d, w, false, 0);
+            (void)control(d, &d->routes[copy.route], PEER_DEMONITOR, copy.actor, copy.remote, serial, 0, true);
+            return;
+        }
+    }
+}
+static bool link_actor(Vm *vm, Actor *a, const uint8_t to[52], bool on) {
+    PeerDispatch *d = state(vm); Route *r = route_of(d, to); uint64_t remote = read64(to+44);
+    /* Unlink is local cancellation even after the transport stops being
+     * ready, before its terminal event is consumed. Its failed control
+     * submission then fences all remaining state on that connection. */
+    if (!r && !on) for (uint32_t i = 0; i < d->nroutes; i++)
+        if (d->routes[i].active && !memcmp(d->routes[i].domain, to, PEER_DOMAIN_BYTES)) { r = &d->routes[i]; break; }
+    if (!r) return !on || immediate(d, a, to, 0, R_NO_CONNECTION);
+    if (on && !remote) return immediate(d, a, to, 0, R_NO_PROC); /* door cannot be linked */
+    bool found;
+    do {
+        found = false;
+        for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next) {
+            Watch *w = &d->watches[i];
+            if (is_link(w) && w->local == a && w->remote == remote &&
+                w->route == (uint32_t)(r-d->routes) && w->generation == r->generation) {
+                if (on) return true;
+                Watch copy = *w; watch_drop(d, w, false, 0);
+                (void)control(d, r, PEER_UNLINK, copy.actor, remote, copy.serial, 0, copy.kind == LINK_OUT);
+                found = true; break; /* control failure may have cleaned other entries */
+            }
+        }
+    } while (found);
+    if (!on) return true;
+    if (!d->next_link) return false;
+    uint64_t self = local_id(d, a), serial = d->next_link;
+    if (watch_new(d, r, LINK_OUT, a, remote, serial) != PEER_OK) return false;
+    d->next_link++;
+    if (control(d, r, PEER_LINK, self, remote, serial, 0, true) == PEER_OK) publish_actor(d, self);
+    return true;
+}
+static bool kill_actor(Vm *vm, Actor *a, const uint8_t to[52], uint32_t code) {
+    PeerDispatch *d = state(vm); Route *r = route_of(d, to); uint64_t remote = read64(to+44);
+    if (r && remote) {
+        uint64_t self = local_id(d, a);
+        if (control(d, r, PEER_KILL, self, remote, 0, code, false) == PEER_OK) publish_actor(d, self);
+    }
+    return true;
+}
+static void exited(Vm *vm, Actor *actor, uint32_t code) {
+    PeerDispatch *d = state(vm);
+    for (;;) {
+        Watch *w = NULL;
+        for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next)
+            if (d->watches[i].local == actor) { w = &d->watches[i]; break; }
+        if (!w) break;
+        Watch copy = *w; watch_drop(d, w, false, 0);
+        uint8_t type = copy.kind == MON_IN ? PEER_DOWN : copy.kind == MON_OUT ? PEER_DEMONITOR : PEER_EXIT;
+        (void)control(d, &d->routes[copy.route], type, copy.actor, copy.remote, copy.serial,
+                      type == PEER_DEMONITOR ? 0 : code, copy.kind == MON_OUT || copy.kind == LINK_OUT);
+    }
+}
 static void released(Vm *vm, Actor *actor, uint64_t id) {
     PeerDispatch *d = state(vm);
+    /* Direct destruction must not enqueue this Actor while a failed exit
+     * control fences its other relationships. It is about to be freed. */
+    actor->state = A_EXITED;
+    exited(vm, actor, R_NO_PROC); /* direct actor_free without actor_exit also cannot leave watches */
     for (uint32_t i = 0; i < d->ncalls; i++)
         if (d->calls[i].caller == actor) forget(d, &d->calls[i], false);
     if (id && (uint16_t)id < vm->table_cap && d->exports[(uint16_t)id] == id) d->exports[(uint16_t)id] = 0;
@@ -173,7 +377,7 @@ static int message(Vm *vm, Actor *from, const uint8_t to[52], uint64_t serial, t
     PeerValuePolicy policy = { &admission, begin, identity, finish };
     PeerCodec c = codec(d, r, prefix, &policy);
     if (kind == WIDE_CALL) {
-        result = remember(d, r, from, read64(caller+44), serial, &pending);
+        result = remember(d, r, from, read64(caller+44), serial, read64(to+44), &pending);
         if (result != PEER_OK) goto abort;
         result = stage(&admission, read64(caller+44));
         if (result != PEER_OK) goto abort;
@@ -211,19 +415,22 @@ static const PortSource source = {.pending = source_pending, .drain = source_dra
 PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *c, PeerDispatch **out) {
     VmWide *w = wide_state(vm);
     if (!w || !c || !out || !c->max_routes || !c->max_calls || !c->transport.ready ||
-        !c->transport.reserve || !c->transport.publish || !c->transport.cancel) return PEER_INVALID;
+        !c->transport.reserve || !c->transport.publish || !c->transport.cancel || !c->transport.fail) return PEER_INVALID;
     if (w->dispatch || vm->live || vm->run_state || vm->dist) return PEER_BUSY;
     uint64_t bytes = sizeof(PeerDispatch) + (uint64_t)c->max_routes*sizeof(Route) +
-        (uint64_t)c->max_calls*sizeof(Pending) + (uint64_t)vm->table_cap*sizeof(uint64_t);
+        (uint64_t)c->max_calls*sizeof(Pending) + (uint64_t)c->max_watches*sizeof(Watch) +
+        (uint64_t)vm->table_cap*sizeof(uint64_t);
     if (bytes > SIZE_MAX || bytes > UINT32_MAX) return PEER_SIZE;
     PeerDispatch *d = va_alloc(vm, (size_t)bytes);
     if (!d) return PEER_NOMEM;
     memset(d, 0, (size_t)bytes);
-    d->hooks = (WideDispatch){message, call_done, released}; d->vm = vm;
+    d->hooks = (WideDispatch){message, call_done, released, monitor, link_actor, demonitor, kill_actor, exited}; d->vm = vm;
     (void)peer_domain_read(w->domain, PEER_DOMAIN_BYTES, &d->self);
     d->transport = c->transport; d->nroutes = c->max_routes; d->ncalls = c->max_calls;
     d->routes = (Route *)(d+1); d->calls = (Pending *)(d->routes+d->nroutes);
-    d->exports = (uint64_t *)(d->calls+d->ncalls);
+    d->nwatches = c->max_watches; d->watch_head = UINT32_MAX; d->next_link = 1;
+    d->watches = (Watch *)(d->calls+d->ncalls);
+    d->exports = (uint64_t *)(d->watches+d->nwatches);
     if (!port_add_source(vm, &source, d)) { va_free(vm, d, (size_t)bytes); return PEER_FULL; }
     d->accepting = true;
     w->dispatch = &d->hooks; *out = d; return PEER_OK;
@@ -255,6 +462,13 @@ PeerResult peer_dispatch_route_down(PeerDispatch *d, PeerRouteToken token) {
         Pending *p = &d->calls[i];
         if (p->caller && p->route == token.slot && p->generation == token.generation) forget(d, p, true);
     }
+    for (;;) {
+        Watch *w = NULL;
+        for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next)
+            if (d->watches[i].route == token.slot && d->watches[i].generation == token.generation) { w = &d->watches[i]; break; }
+        if (!w) break;
+        watch_drop(d, w, true, R_NO_CONNECTION);
+    }
     return PEER_OK;
 }
 void peer_dispatch_stop(PeerDispatch *d) {
@@ -263,15 +477,86 @@ void peer_dispatch_stop(PeerDispatch *d) {
     for (uint32_t i = 0; i < d->nroutes; i++)
         if (d->routes[i].active) (void)peer_dispatch_route_down(d, (PeerRouteToken){i, d->routes[i].generation});
 }
+static PeerResult receive_control(PeerDispatch *d, Route *r, const PeerFrame *f) {
+    const uint8_t *p = f->payload;
+    if (f->type == PEER_GONE) {
+        if (f->payload_bytes != 8) return PEER_SIZE;
+        uint64_t gone = read64(p); uint32_t route = (uint32_t)(r-d->routes);
+        for (uint32_t i = 0; i < d->ncalls; i++) {
+            Pending *call = &d->calls[i];
+            if (call->caller && call->route == route && call->generation == r->generation && call->target == gone)
+                forget(d, call, true);
+        }
+        for (;;) {
+            Watch *w = NULL;
+            for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next)
+                if (d->watches[i].route == route && d->watches[i].generation == r->generation &&
+                    d->watches[i].remote == gone) { w = &d->watches[i]; break; }
+            if (!w) break;
+            watch_drop(d, w, true, R_NO_PROC);
+        }
+        return PEER_OK; /* no historical tombstone table; future sends recheck the owner */
+    }
+    if (f->type < PEER_LINK || f->type > PEER_KILL || f->payload_bytes != PEER_CONTROL_BYTES) return PEER_INVALID;
+    if (p[28] > 1 || p[29] || p[30] || p[31]) return PEER_BAD_VALUE;
+    uint64_t from = read64(p), to = read64(p+8), serial = read64(p+16);
+    uint32_t code = read32(p+24); bool origin = p[28] != 0;
+    bool mon = f->type == PEER_MONITOR || f->type == PEER_DEMONITOR || f->type == PEER_DOWN;
+    if (f->type == PEER_KILL ? (serial || origin) : !serial) return PEER_BAD_VALUE;
+    if (f->type != PEER_KILL && f->type != PEER_DOWN && f->type != PEER_EXIT && code) return PEER_BAD_VALUE;
+    if (((f->type == PEER_MONITOR || f->type == PEER_DEMONITOR || f->type == PEER_LINK) && !origin) ||
+        (f->type == PEER_DOWN && origin)) return PEER_BAD_VALUE;
+    if (mon && r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return PEER_CAPABILITY;
+    uint8_t address[52]; memcpy(address, wide_state(d->vm)->domain, PEER_DOMAIN_BYTES); write64(address+44, to);
+    Actor *a = wide_actor_lookup(d->vm, address);
+    if (f->type == PEER_MONITOR || f->type == PEER_LINK) {
+        bool link = f->type == PEER_LINK;
+        uint8_t response = link ? PEER_EXIT : PEER_DOWN, kind = link ? LINK_IN : MON_IN;
+        if (!a || (link && !to)) return control(d, r, response, to, from, serial, R_NO_PROC, false);
+        if (!peer_dispatch_exported(d, to)) return PEER_FORGED;
+        if (watch_find(d, r, kind, to, from, serial)) return PEER_OK;
+        /* Only one edge initiated at the remote end can name this pair.
+         * Ordered Unlink precedes its replacement Link. A second token
+         * without that cancellation is not an independent relationship. */
+        if (link) {
+            for (uint32_t i = d->watch_head; i != UINT32_MAX; i = d->watches[i].next) {
+                Watch *w = &d->watches[i];
+                if (w->kind == LINK_IN && w->local == a && w->remote == from &&
+                    w->route == (uint32_t)(r-d->routes) && w->generation == r->generation) return PEER_CONFLICT;
+            }
+        }
+        PeerResult result = watch_new(d, r, kind, a, from, serial);
+        return result == PEER_OK ? PEER_OK : control(d, r, response, to, from, serial, R_NO_CONNECTION, false);
+    }
+    if (f->type == PEER_KILL) {
+        if (!to) return PEER_FORGED;
+        if (!a) return PEER_STALE;
+        if (!peer_dispatch_exported(d, to)) return PEER_FORGED;
+        if (code == R_NORMAL && !(a->flags & AF_TRAP_EXIT)) return PEER_OK;
+        if (code == R_KILLED || !(a->flags & AF_TRAP_EXIT)) {
+            actor_mark_exit(d->vm, a, code, T_EMPTYSTR); return PEER_OK;
+        }
+        Msg *notice = sig_wide_notice_new(d->vm, 0);
+        if (!notice) { connection_fail(d, r, PEER_NOMEM); return PEER_NOMEM; }
+        memcpy(address, r->domain, PEER_DOMAIN_BYTES); write64(address+44, from);
+        sig_wide_notice_send(d->vm, a, notice, address, code, true); return PEER_OK;
+    }
+    uint8_t kind = f->type == PEER_DOWN ? MON_OUT : f->type == PEER_DEMONITOR ? MON_IN : origin ? LINK_IN : LINK_OUT;
+    Watch *w = watch_find(d, r, kind, to, from, serial);
+    if (!w) return PEER_STALE; /* cancelled edge, stale Down/Exit: never touch its replacement */
+    watch_drop(d, w, f->type == PEER_DOWN || f->type == PEER_EXIT, code);
+    return PEER_OK;
+}
 PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const PeerFrame *f) {
     Route *r = route_token(d, token); if (!r) return PEER_STALE;
     if (!ready(d, r)) return PEER_CLOSED;
     if (!f || !f->payload || f->source != r->spec.remote.domain || f->source_boot != r->spec.remote.generation ||
         f->target != d->self.domain || f->target_boot != d->self.generation) return PEER_FORGED;
+    if (f->type != PEER_SEND && f->type != PEER_REPLY) return receive_control(d, r, f);
     uint32_t prefix;
     if (f->type == PEER_SEND) prefix = PEER_SEND_PREFIX;
     else if (f->type == PEER_REPLY) prefix = PEER_REPLY_PREFIX;
-    else return PEER_INVALID; /* watches/control have their own later handlers */
+    else return PEER_INVALID;
     if (f->payload_bytes <= prefix || f->payload_bytes > r->spec.max_frame-PEER_FRAME_HEADER-PEER_MAC_BYTES)
         return PEER_SIZE;
     const uint8_t *data = f->payload;
@@ -286,7 +571,11 @@ PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const Pe
     if (r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return PEER_CAPABILITY;
     uint8_t address[52]; memcpy(address, wide_state(d->vm)->domain, PEER_DOMAIN_BYTES); write64(address+44, actor);
     Actor *to = wide_actor_lookup(d->vm, address);
-    if (!to) return PEER_STALE;
+    if (!to) {
+        uint8_t gone[8]; write64(gone, actor);
+        (void)control_send(d, r, PEER_GONE, gone, sizeof gone);
+        return PEER_STALE;
+    }
     Pending *pending = NULL;
     if (f->type == PEER_REPLY) {
         for (uint32_t i = 0; i < d->ncalls; i++) {

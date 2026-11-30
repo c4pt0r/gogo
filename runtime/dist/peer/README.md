@@ -5,10 +5,10 @@ and the session/messaging core of 07 in the [development plan](../../../docs/pla
 They are deliberately in a subdirectory: existing v1/MCU source wildcards
 do not link them. They now encode/decode real VM values and deliver mailbox
 blocks, authenticate experimental HMAC sessions with mutual READY, and install
-native-wide Send/Call/Reply hooks with explicit route/export/pending admission.
+native-wide messaging and remote Actor signal hooks with explicit route/export/pending admission.
 Three real VMs run compiled Actor programs over TCP in the integration test.
-Configured peer listening/dialing, remote watches/control and production
-server integration remain unfinished. The current `gogoserver` uses v1.
+Configured peer listening/dialing and production server integration remain
+unfinished. The current `gogoserver` uses v1.
 
 ## Identities
 
@@ -93,9 +93,10 @@ Types 1–10 are SEND, REPLY, LINK, UNLINK, EXIT, MONITOR, DEMONITOR, DOWN,
 GONE and KILL; both domain boots must be nonzero. Types 16–22 are READY,
 PING, PONG, MEMBERS, DOMAIN_UP, DOMAIN_DOWN and LEAVE; all four domain fields
 must be zero, with any described domain in the control payload. Unknown
-types/flags/reserved bits fail. `dispatch.c` implements SEND/REPLY schemas and
-exact domain/session/export admission. Other Actor signals, door Link/Kill
-rejection and DOMAIN_UP readiness still need their handlers. A valid header
+types/flags/reserved bits fail. `dispatch.c` implements all ten Actor signal
+types and exact domain/session/export admission, including door Link/Kill
+rejection. DOMAIN_UP and other membership/readiness controls still need
+their handlers. A valid header
 is not authority to deliver a payload.
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
@@ -420,11 +421,12 @@ not yet installed by a peer-enabled `gogoserver` network dispatcher.
 ## Native-wide Actor dispatcher
 
 `peer_dispatch_install` runs once after wide identity configuration/loading,
-before Actor creation/start. Its bounded route table, pending table and
+before Actor creation/start. Its bounded route, pending and watch tables and
 per-slot full-incarnation export table belong to the VM allocator. A source
 keeps a live VM waiting for external peer traffic; `peer_dispatch_stop`
 fences every route, wakes outstanding calls and releases that keepalive.
-Stopping is terminal. It never resets local identities or Ref counters.
+Stopping is terminal. The host closes/fences the transports before stopping
+the dispatcher. It never resets local identities or Ref counters.
 
 The host supplies an owner-local `PeerTransport`. `ready` must verify the
 exact authenticated peer, peer boot, session, connection incarnation and
@@ -480,8 +482,78 @@ Native PID values contain domain/Actor identities, not a session ID. Reconnect
 to the **same still-running domain instance** can route those identities again;
 old pending Calls are never restored. A new peer/domain boot cannot resolve
 the old PID. Compact proxy invalidation continues to use its separate rules.
-Remote Monitor/Link/Unlink/Demonitor/Kill/GONE and final control ordering are
-not yet implemented by this dispatcher.
+Remote Monitor/Link/Unlink/Demonitor/Kill/GONE use the same exact route
+incarnation and the control rules below. Multiple workers sharing a peer
+connection still need the production controller and channel-credit layer.
+
+### Remote Actor signals
+
+`max_watches` bounds incoming/outgoing monitors and link edges together.
+Every retained entry is charged to its local Actor. Outgoing monitors and
+both directions of a link reserve a full wide DownMsg/ExitMsg at admission,
+including the local monitor Ref and complete remote From. Inbound monitors
+need only metadata: the remote watcher already holds its local failure
+notice. A refused inbound watch gets Down/Exit NoConnection; it does not
+terminate its target. Local watch-admission failure reports OutOfMemory.
+
+LINK/UNLINK/EXIT/MONITOR/DEMONITOR/DOWN/KILL use a 32-byte payload:
+
+| Offset | Bytes | Field |
+|---|---:|---|
+| 0 | 8 | source ActorID |
+| 8 | 8 | target ActorID |
+| 16 | 8 | relationship serial; zero for KILL |
+| 24 | 4 | reason code; zero except EXIT/DOWN/KILL |
+| 28 | 1 | serial origin: 1=source domain, 0=target domain |
+| 29 | 3 | zero reserved bytes |
+
+MONITOR/DEMONITOR use the watcher's Ref serial and origin=1; DOWN uses the
+same serial and origin=0. Ref48 negotiation is enforced without truncation.
+DOWN is authorized by the exact local watcher incarnation, remote target,
+serial and route generation. Demonitor removes local state before sending
+its cancellation; a delayed DOWN is ignored and cannot recreate the watch.
+Already enqueued DownMsg remains in the mailbox. Target exit sends newer
+monitors first within its ordered route; there is no total order across
+independent domains. Watcher exit cancels the remote inbound entry.
+
+Each newly initiated LINK gets a separate non-reused u64 edge serial (it is
+not a language Ref). Serial exhaustion refuses new links. LINK has origin=1;
+UNLINK and EXIT identify which endpoint initiated the edge. Repeated Link
+is idempotent. Crossed Link calls can temporarily retain one edge initiated
+at each endpoint; Unlink cancels all locally known edges and terminal receipt
+delivers one ExitMsg for the pair. Matching an old edge is required before
+an EXIT has any effect, so Unlink/relink in the same session cannot be hit
+by the previous edge's delayed EXIT. Concurrent operations at different
+endpoints do not imply a global ordering guarantee.
+
+A linked Normal exit is ignored by a non-trapping Actor and delivered to a
+trapping one. Linked Killed remains trappable; a direct Kill(Killed) bypasses
+TrapExit. All 32 reason bits are preserved; remote Reason.Func is empty.
+KILL uses serial/origin zero and requires an exported non-door target.
+LINK to the door produces NoProc and KILL cannot affect it. Monitoring the
+door is allowed. These protections do not stop the door voluntarily initiating
+its own outgoing relationships.
+
+GONE contains only an 8-byte ActorID, asserted by that Actor's exact domain
+instance/session. Sending to a dead target returns GONE to the sender. It
+terminates matching Calls with NoConnection and watch/link relationships
+with NoProc; it cannot affect another peer/domain or replacement incarnation.
+No unbounded dead-remote-Actor tombstone table is retained: later sends still
+let the owner check liveness. Refuse forged/unexported live targets separately.
+
+Critical control frames must enter the ordered transport in full. On reserve,
+readiness or publish failure, the mandatory transport `fail` callback fences
+the exact connection. The dispatcher immediately clears all its routes for
+that peer boot/session/connection, completing preallocated notices and Calls
+without allocation. Other peers remain unaffected. The controller must also
+deliver terminal events to other VMs sharing that connection. Failed sockets
+cannot stay healthy while losing DOWN, EXIT, DEMONITOR or UNLINK. This path
+never replays a signal on a new session.
+
+The Actor exit hook sends its terminal/cancel controls before freeing its
+watch metadata. The release hook also handles direct destruction and marks
+the dying Actor exited before transport failure can wake it. No queued
+notification may put a soon-to-be-freed Actor back on the run queue.
 
 ## Verification
 
@@ -553,3 +625,14 @@ Calls, returned PID equality, structured Send, positive/zero timeouts,
 NoConnection after B disconnects, surviving A-C traffic and stopped dispatchers.
 Normal, ASan/UBSan/LSan and Clang 18 TSan runs pass. This is not production
 listener/domain-mux integration, automatic reconnect, mTLS or a load benchmark.
+
+Ten additional remote signal groups cover monitor lifetime/order/cancellation,
+full Ref64 and Ref48 refusal, inbound quota/OOM, bounded watch capacity,
+allocation-free disconnect, crossed links, same-session Unlink/relink races,
+late-session controls, unready Unlink, direct-destruction cleanup, boxed reason
+codes, TrapExit/Killed semantics, export/door protection, GONE and critical
+control failure across multiple domains sharing a connection. The compiled
+three-VM TCP tests now also exercise Monitor/Link/Kill, ordered cancellations,
+NoProc/GONE, normal linked exit and bilateral disconnect behavior. The test
+expects exactly one non-trapping linked worker on B to exit with NoConnection
+when B is deliberately disconnected; unexpected crash reports still fail.

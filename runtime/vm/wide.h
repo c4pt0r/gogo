@@ -26,6 +26,11 @@ typedef struct WideDispatch {
                    uint64_t serial, term body, unsigned kind);
     void (*call_done)(Vm *vm, Actor *caller, uint64_t serial);
     void (*released)(Vm *vm, Actor *actor, uint64_t id);
+    uint32_t (*monitor)(Vm *vm, Actor *actor, const uint8_t to[WIDE_ID_BYTES], uint64_t serial);
+    bool (*link)(Vm *vm, Actor *actor, const uint8_t to[WIDE_ID_BYTES], bool on);
+    void (*demonitor)(Vm *vm, Actor *actor, uint64_t serial);
+    bool (*kill)(Vm *vm, Actor *actor, const uint8_t to[WIDE_ID_BYTES], uint32_t code);
+    void (*exited)(Vm *vm, Actor *actor, uint32_t code);
 } WideDispatch;
 #endif
 

@@ -862,17 +862,21 @@ test-wide-codec-san:
 
 .PHONY: test-peer-dispatch test-peer-dispatch-san test-peer-dispatch-tsan peer-dispatch-image
 test: test-peer-dispatch
-$(BUILD)/test_peer_dispatch: runtime/dist/peer/test/test_dispatch.c runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+$(BUILD)/test_peer_dispatch: runtime/dist/peer/test/test_dispatch.c runtime/dist/peer/test/dispatch_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_dispatch.c $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+$(BUILD)/test_peer_signals: runtime/dist/peer/test/test_peer_signals.c runtime/dist/peer/test/dispatch_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_peer_signals.c $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
 $(BUILD)/test_peer_dispatch_net: runtime/dist/peer/test/test_dispatch_net.c runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SESSION_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_dispatch_net.c $(PEER_DISPATCH_SRCS) runtime/dist/peer/session.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(SERVER_REACTOR_SRCS)
 peer-dispatch-image: gogo-cmd
 	@mkdir -p $(BUILD)/peer
 	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/dispatch -o $(BUILD)/peer/dispatch.ggb
-test-peer-dispatch: $(BUILD)/test_peer_dispatch $(BUILD)/test_peer_dispatch_net peer-value-image peer-dispatch-image
+test-peer-dispatch: $(BUILD)/test_peer_dispatch $(BUILD)/test_peer_signals $(BUILD)/test_peer_dispatch_net peer-value-image peer-dispatch-image
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_dispatch
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_signals
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/dispatch.ggb $(BUILD)/test_peer_dispatch_net
 test-peer-dispatch-san:
 	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-dispatch-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-dispatch

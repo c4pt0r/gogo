@@ -261,6 +261,26 @@ static void down_set_ref(Vm *vm, Msg *m, uint64_t serial) {
     m->data[12] = (uint32_t)serial;
     m->data[13] = (uint32_t)(serial >> 32);
 }
+#if GOGO_WIDE_IDENTITY
+Msg *sig_wide_notice_new(Vm *vm, uint64_t serial) {
+    if (!wide_state(vm)) return NULL;
+    Msg *m = note_new(vm, serial ? AT_DOWN : AT_EXIT);
+    if (m && serial) down_set_ref(vm, m, serial);
+    return m;
+}
+void sig_wide_notice_send(Vm *vm, Actor *to, Msg *m, const uint8_t from[52], uint32_t code, bool kill) {
+    if (to->state == A_EXITED || (to->flags & AF_EXIT_PENDING)) { msg_free(vm, m); return; }
+    bool down = m->data[1] == TYPE_DOWNMSG;
+    if (down || ((to->flags & AF_TRAP_EXIT) && !(kill && code == R_KILLED))) {
+        uint32_t object[WIDE_ID_WORDS]; object[0] = hdr_make(WIDE_ID_WORDS, K_PID);
+        memcpy(object+1, from, WIDE_ID_BYTES);
+        note_send(vm, to, m, down ? AT_DOWN : AT_EXIT, T_ZEROPID, object, code, T_EMPTYSTR, kill);
+    } else {
+        msg_free(vm, m);
+        if (code != R_NORMAL) actor_mark_exit(vm, to, code, T_EMPTYSTR);
+    }
+}
+#endif
 
 /* ---- charges ---- */
 
@@ -434,6 +454,8 @@ bool sig_link_value(Vm *vm, Actor *a, term pid) {
     if (!wide_state(vm)) return sig_link(vm, a, pid);
     uint32_t object[WIDE_ID_WORDS];
     bool has = wide_pid_snapshot(vm, a, pid, object);
+    const WideDispatch *d = wide_state(vm)->dispatch;
+    if (has && d && pid_is_remote(vm, a, pid)) return d->link(vm, a, (const uint8_t *)(object+1), true);
     return link_to(vm, a, pid_native(vm, a, pid), has ? object : NULL,
                    pid_is_remote(vm, a, pid) ? R_NO_CONNECTION : R_NO_PROC);
 }
@@ -479,14 +501,42 @@ term sig_monitor_value(Vm *vm, Actor *a, term pid, uint32_t *why) {
     if (!wide_state(vm)) return sig_monitor(vm, a, pid, why);
     uint32_t object[WIDE_ID_WORDS];
     bool has = wide_pid_snapshot(vm, a, pid, object);
+    const WideDispatch *d = wide_state(vm)->dispatch;
+    if (has && d && pid_is_remote(vm, a, pid)) {
+        uint64_t serial = vm->next_ref;
+        term ref = heap_new_ref(vm, a, why);
+        if (ref == T_NIL) return T_NIL;
+        uint32_t result = d->monitor(vm, a, (const uint8_t *)(object+1), serial);
+        if (result) { if (why) *why = result; return T_NIL; }
+        return ref;
+    }
     /* Snapshot and resolve before monitor_to's Ref allocation can GC. */
     return monitor_to(vm, a, pid_native(vm, a, pid), has ? object : NULL,
                       pid_is_remote(vm, a, pid) ? R_NO_CONNECTION : R_NO_PROC, why);
+}
+void sig_unlink_value(Vm *vm, Actor *a, term pid) {
+    const VmWide *w = wide_state(vm);
+    if (w && w->dispatch && pid_is_remote(vm, a, pid)) {
+        uint32_t object[WIDE_ID_WORDS];
+        if (wide_pid_snapshot(vm, a, pid, object)) (void)w->dispatch->link(vm, a, (const uint8_t *)(object+1), false);
+    } else sig_unlink(vm, a, pid_native(vm, a, pid));
+}
+bool sig_kill_value(Vm *vm, Actor *a, term pid, uint32_t code) {
+    const VmWide *w = wide_state(vm);
+    if (w && w->dispatch && pid_is_remote(vm, a, pid)) {
+        uint32_t object[WIDE_ID_WORDS];
+        return wide_pid_snapshot(vm, a, pid, object) && w->dispatch->kill(vm, a, (const uint8_t *)(object+1), code);
+    }
+    return sig_kill(vm, a, pid_native(vm, a, pid), code);
 }
 #endif
 
 void sig_demonitor(Vm *vm, Actor *a, uint64_t serial) {
     if (vm->dist) vm->dist->demonitor(vm, a, serial);
+#if GOGO_WIDE_IDENTITY
+    const VmWide *w = wide_state(vm);
+    if (w && w->dispatch) w->dispatch->demonitor(vm, a, serial);
+#endif
     Link **pl = node_slot(a, L_WATCHING, 0, serial);
     if (!pl) return;
     Link *l = *pl;            /* the peer's list is another: pl stays good */
@@ -547,6 +597,10 @@ void actor_exit(Vm *vm, Actor *a, uint32_t code, term func_name) {
     port_close_owned(vm, a->id);       /* before any notification goes out */
     unwind(vm, a, code, func_name, true);
     if (vm->dist) vm->dist->exited(vm, a, code);   /* its remote links and monitors */
+#if GOGO_WIDE_IDENTITY
+    const VmWide *w = wide_state(vm);
+    if (w && w->dispatch) w->dispatch->exited(vm, a, code);
+#endif
     names_drop_actor(vm, a->id);       /* frees only; cannot fail */
     timer_cancel_actor(vm, a);         /* its wakeup and SendAfters to it */
     actor_free(vm, a);                 /* mailbox, extra, block, slot */

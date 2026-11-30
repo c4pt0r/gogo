@@ -113,9 +113,21 @@ term sig_monitor(Vm *vm, Actor *a, term pid, uint32_t *why);
 #if GOGO_WIDE_IDENTITY
 bool sig_link_value(Vm *vm, Actor *a, term pid);
 term sig_monitor_value(Vm *vm, Actor *a, term pid, uint32_t *why);
+void sig_unlink_value(Vm *vm, Actor *a, term pid);
+bool sig_kill_value(Vm *vm, Actor *a, term pid, uint32_t code);
+/* Peer dispatcher notices: allocate while admitting a relationship. The
+ * admitted actor_charge also ensures exit state, so later linked delivery
+ * needs no allocation; an immediate signal to an uncharged Actor retains
+ * actor_mark_exit's emergency-reserve behavior. serial=0 is ExitMsg, otherwise a local-origin
+ * DownMsg Ref. send takes ownership; kill makes Killed untrappable, while
+ * linked Killed is trappable as with local link notifications. */
+Msg *sig_wide_notice_new(Vm *vm, uint64_t serial);
+void sig_wide_notice_send(Vm *vm, Actor *to, Msg *notice, const uint8_t from[52], uint32_t code, bool kill);
 #else
 #define sig_link_value sig_link
 #define sig_monitor_value sig_monitor
+#define sig_unlink_value sig_unlink
+#define sig_kill_value sig_kill
 #endif
 
 /* Drops the monitor whose Ref has this serial, frees its preallocated

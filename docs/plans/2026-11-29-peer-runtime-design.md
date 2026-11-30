@@ -297,6 +297,10 @@ payload
 
 消息族复用 SEND、REPLY、LINK、UNLINK、MONITOR、DEMONITOR、DOWN、EXIT、KILL、GONE 的概念，但 Actor 字段改为导出 ActorID，补齐实例与 session 检查；新增 HELLO/READY、PING/PONG、MEMBERS、DOMAIN_UP/DOWN、LEAVE。不能把现有 reserved struct 字段原地加长，需新增类型与能力位。
 
+原生宽分发的每次新 Link 还具有不复用的 u64 edge serial，并标明 serial 属于 source 还是 target domain。这与 language Ref 分开计数；Unlink/Exit 必须匹配完整端点、session 与具体 edge，防止同 session 内 Unlink 后重新 Link 被旧 Exit 命中。双方同时 Link 可各保留一条已发起的 edge，退出/断链只对 Actor pair 交付一次 Exit。Monitor 使用原生 Ref serial；Demonitor 先取消本地状态，迟到 Down 不能重新建立它。
+
+watch 数量有界，metadata 与预留的宽 Down/Exit 通知计入本地 Actor 配额。关键控制帧无法完整提交时必须终止准确的物理连接，并清理该连接承载的相关 domain 状态；不能丢弃 DOWN/EXIT/UNLINK/DEMONITOR 后继续把会话视为健康。已预分配的终止通知与 Call 失败结果不依赖断链时再分配 VM 内存。真实 frame schema 见 [peer README](../../runtime/dist/peer/README.md#remote-actor-signals)。
+
 初始默认仍是 4 KiB 最大帧；u32 length 是格式预留，不授权无界分配。只允许经双方协商和本地上限批准的尺寸，先检查长度再分配。更大 frame、分片和压缩应在小消息基线完成后单独测量。
 
 64 位序号在连接交给 reactor 发送时分配，接收要求严格递增并按 v2 规则连续。接近耗尽时主动结束会话；绝不在同一会话内重置。

@@ -32,6 +32,8 @@ typedef struct Node {
     unsigned id, attempt;
     char output[4096]; size_t output_n;
     bool reserved;
+    bool allow_disconnect_crash;
+    unsigned disconnect_crashes;
     uint8_t payload[PEER_FRAME_MAX];
 } Node;
 static uint64_t now_ms(void) {
@@ -41,7 +43,14 @@ static uint64_t now_ms(void) {
 static uint64_t host_now(void *ctx) { (void)ctx; return now_ms(); }
 static void host_write(void *ctx, int stream, const char *p, size_t n) {
     Node *node = ctx;
-    if (stream == 2) { fwrite(p, 1, n, stderr); CHECK(false); }
+    if (stream == 2) {
+        char line[160]; CHECK(n < sizeof line); memcpy(line, p, n); line[n] = 0;
+        if (node->allow_disconnect_crash && strstr(line, "crashed: noconnection\n")) {
+            CHECK(++node->disconnect_crashes == 1); return; /* non-trapping linked worker on B */
+        }
+        fprintf(stderr, "node %u output before crash: %s", node->id, node->output);
+        fwrite(p, 1, n, stderr); CHECK(false);
+    }
     CHECK(n < sizeof node->output-node->output_n);
     memcpy(node->output+node->output_n, p, n); node->output_n += n; node->output[node->output_n] = 0;
 }
@@ -74,7 +83,9 @@ static PeerResult publish(void *ctx, const PeerRouteSpec *s, PeerReservation *re
     n->reserved = false;
     uint8_t out[PEER_FRAME_MAX]; size_t len;
     PeerResult rc = peer_session_write(&e->session, frame, out, sizeof out, &len);
-    if (rc != PEER_OK) return rc;
+    if (rc != PEER_OK) {
+        peer_session_fail(&e->session, rc); server_reactor_close(n->reactor, e->connection); return rc;
+    }
     if (server_reactor_write(n->reactor, e->connection, out, len) != SERVER_OK) {
         peer_session_fail(&e->session, PEER_CLOSED); server_reactor_close(n->reactor, e->connection); return PEER_CLOSED;
     }
@@ -82,6 +93,20 @@ static PeerResult publish(void *ctx, const PeerRouteSpec *s, PeerReservation *re
 }
 static void cancel(void *ctx, PeerReservation *reservation) {
     Node *n = ctx; CHECK(n->reserved && reservation->ticket == n); n->reserved = false;
+}
+static void transport_fail(void *ctx, const PeerRouteSpec *s, PeerResult reason) {
+    Node *n = ctx;
+    for (unsigned i = 0; i < 2; i++) {
+        End *e = &n->ends[i];
+        /* A failed wire may no longer be ACTIVE, but its exact socket
+         * still needs closing. A reused endpoint token must not match. */
+        if (e->used && e->token == s->connection &&
+            peer128_equal(&e->session.remote.peer, &s->remote.peer) &&
+            peer128_equal(&e->session.remote.boot, &s->remote.boot) &&
+            peer128_equal(&e->session.wire.negotiated.session, &s->session)) {
+            peer_session_fail(&e->session, reason); server_reactor_close(n->reactor, e->connection);
+        }
+    }
 }
 static void node_init(Node *n, ValueImage image, unsigned id, ServerPollBackend backend) {
     memset(n, 0, sizeof *n); n->id = id; n->domain = value_domain(id);
@@ -94,7 +119,7 @@ static void node_init(Node *n, ValueImage image, unsigned id, ServerPollBackend 
     identity.domain_id = n->domain.domain; identity.domain_boot = n->domain.generation;
     CHECK(gogo_set_wide_identity(n->value.g, &identity) == GOGO_OK);
     CHECK(gogo_load(n->value.g, image.data, image.size, GOGO_LOAD_COPY) == GOGO_OK);
-    PeerDispatchConfig dc = {4, 16, {n, transport_ready, reserve, publish, cancel}};
+    PeerDispatchConfig dc = {4, 16, {n, transport_ready, reserve, publish, cancel, transport_fail}, 64};
     CHECK(peer_dispatch_install(&n->value.g->vm, &dc, &n->dispatch) == PEER_OK);
     CHECK(gogo_start(n->value.g) == GOGO_OK); n->door = n->value.g->vm.runq_head;
     CHECK(wide_bind_door(&n->value.g->vm, n->door) == GOGO_OK);
@@ -146,7 +171,10 @@ static void route_up(Node *n, End *e) {
 }
 static void route_down(Node *n, End *e) {
     peer_session_fail(&e->session, PEER_CLOSED);
-    if (e->routed) { CHECK(peer_dispatch_route_down(n->dispatch, e->route) == PEER_OK); e->routed = false; }
+    if (e->routed) {
+        PeerResult result = peer_dispatch_route_down(n->dispatch, e->route);
+        CHECK(result == PEER_OK || result == PEER_STALE); e->routed = false;
+    }
 }
 static void pump(Node *n) {
     ServerTerminal t;
@@ -163,7 +191,10 @@ static void pump(Node *n) {
             PeerFrame frame; bool has;
             CHECK(peer_session_receive(&e->session, server_message_data(m), server_message_length(m), &frame, &has) == PEER_OK);
             route_up(n, e);
-            if (has) CHECK(peer_dispatch_receive(n->dispatch, e->route, &frame) == PEER_OK);
+            if (has) {
+                PeerResult result = peer_dispatch_receive(n->dispatch, e->route, &frame);
+                CHECK(result == PEER_OK || result == PEER_STALE);
+            }
         }
         server_message_release(m);
     }
@@ -210,20 +241,27 @@ static void network(ValueImage image, ServerPollBackend backend) {
     }
     bootstrap(a, b, 0); bootstrap(b, c, 0); bootstrap(c, a, 0);
     for (unsigned i = 0; i < 3; i++) expect(nodes, i, "round trip ok\n", 1);
+    bootstrap(a, b, 5); bootstrap(b, c, 5); bootstrap(c, a, 5);
+    for (unsigned i = 0; i < 3; i++) expect(nodes, i, "signals ok\n", 1);
     bootstrap(a, b, 2); expect(nodes, 0, "timeout ok\n", 1); CHECK(!peer_dispatch_pending(a->dispatch));
     bootstrap(a, b, 3); expect(nodes, 0, "timeout ok\n", 2); CHECK(!peer_dispatch_pending(a->dispatch));
+    bootstrap(a, b, 6); expect(nodes, 0, "watch waiting\n", 1); CHECK(peer_dispatch_watches(a->dispatch) == 2);
     bootstrap(a, b, 1); until = now_ms()+5000;
     while (!peer_dispatch_pending(a->dispatch)) { CHECK(now_ms() < until); advance(nodes); }
+    b->allow_disconnect_crash = true;
     server_reactor_close(b->reactor, b->ends[0].connection); server_reactor_close(b->reactor, b->ends[1].connection);
     expect(nodes, 0, "disconnect ok\n", 1); CHECK(!peer_dispatch_pending(a->dispatch));
+    expect(nodes, 0, "watch disconnect ok\n", 1); CHECK(!peer_dispatch_watches(a->dispatch));
     until = now_ms()+5000;
     while (!a->ends[0].terminal || !b->ends[0].terminal || !b->ends[1].terminal || !c->ends[1].terminal) {
         CHECK(now_ms() < until); advance(nodes);
     }
+    CHECK(b->disconnect_crashes == 1);
     bootstrap(a, c, 0); expect(nodes, 0, "round trip ok\n", 2);
+    bootstrap(a, c, 5); expect(nodes, 0, "signals ok\n", 2);
     bootstrap(a, b, 4); expect(nodes, 0, "stale domain ok\n", 1);
     for (unsigned i = 0; i < 3; i++) {
-        Node *n = &nodes[i]; CHECK(!peer_dispatch_pending(n->dispatch) && !n->reserved);
+        Node *n = &nodes[i]; CHECK(!peer_dispatch_pending(n->dispatch) && !peer_dispatch_watches(n->dispatch) && !n->reserved);
         ServerReactorStats st; server_reactor_stats(n->reactor, &st); CHECK(st.partial_writes && st.rx_frames && st.tx_bytes);
         for (unsigned j = 0; j < 2; j++) route_down(n, &n->ends[j]);
         server_reactor_free(n->reactor); server_inbox_free(n->in);

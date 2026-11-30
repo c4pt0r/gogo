@@ -160,9 +160,24 @@ NetState 默认四项在宽构建增加 32 B，固定状态由本机 3792 B 变�
 
 新增 profile 的 5 组宽测试和 3 组 compact 测试，覆盖配置参数/复制/不可变性/OOM、两个 loader、同名 driver/mount、24 个分配失败位置与重试，以及真实编译程序的 Spawn/Call/Reply。普通与 ASan/UBSan/LSan 通过。完整跨 peer 能力协商仍未验收。
 
+## Peer pending / watch / export 保存者
+
+原生宽 dispatcher 已接入消息和 Actor 信号。它在 VM owner 中持有有界 route/pending/watch/export 表；不会把 Actor、heap 或 table 指针交给 reactor。
+
+| 保存者 | 准入与寿命边界 | 释放/迟到事件保护 |
+|---|---|---|
+| Call pending 的 `Actor *` | 只在 owner 访问，另存完整 caller ActorID、remote target ActorID、serial 和 route generation | reply、timeout、call_done、route down、released 清理；released 在 table/ActorExtra/free 前执行 |
+| Watch 的 `Actor *` | 本地实体计费并持有预分配通知；完整 local/remote ActorID、serial、route generation | exited 先发送终止/取消，再删除元数据；released 兜底直接销毁。直接销毁先标 A_EXITED，避免控制失败清理另一关系时把待释放对象重新入 run queue |
+| Route | 包含完整远端 DomainInstance、SessionID、connection incarnation；本地 token generation 不回绕 | 关闭先禁止准入，再清 pending/watch；旧 token 不能定位复用后的 route；关键控制失败清除同一准确连接承载的全部本 VM domain |
+| Link edge serial | 每个 dispatcher 单调 u64，不占 language Ref；标明发起端，双方并发 Link 可各有一条 edge | Unlink/Exit 匹配具体 edge；旧 Exit 不能影响同 session 的新 Link；一侧死亡仅通知 pair 一次 |
+| Export | 按 native slot 保存完整 incarnation；Call/Monitor/Link/Kill 的 From 或编码 PID 在完整 transport admission 后发布 | Actor released 撤销；断链不清本地身份；实际 4096 次 slot 复用测试继续拒绝旧地址 |
+| Down/Exit / failed Reply | 在建立关系/调用时分配，计入相关 Actor 配额；Down Ref 使用本地完整来源，From 使用远端完整地址 | 断链无需分配 VM 内存；即使 host allocator/VM cap 拒绝分配仍可通知，消息成为 mailbox 自己的 charge |
+
+原生宽 Ref64 最后序号、Ref48 拒绝、Demonitor 后迟到 Down、同 session Unlink/relink、双向 Link 去重、跨 session 控制、控制 OOM/Full、一个连接多个 domain、直接销毁和真实三 VM TCP 的对应路径均有单元/程序回归。共享连接跨 worker 的控制器、credit、生产监听/发现和大规模容量验收仍未完成。
+
 ## 接下来的实现顺序
 
-1. 将已验证的宽 codec 接入真实 dispatcher 路由、session 和 export 权限；新增的 pending/watch 等保存者使用完整实例；完成跨 peer Ref64/Ref48 协商和拒绝回归。
-2. 完成 CLI/真实跨 VM 和多 peer 链路，以及容量、churn、OOM、GC 验收，才开启完整宽 server profile。
+1. 把已验证的 dispatcher/session 接入生产配置、listener/static dial 与 worker 控制器；补齐实际 peer 重启和跨 profile 能力边界的完整部署回归。
+2. 完成共享连接跨 worker 的 domain multiplexing、credit、恢复，以及容量/churn/长期 OOM/GC 验收，才开启完整宽 server profile。
 
 06-W 仍未完成，07–11 的网络、恢复、复用与最终性能验收也不因此缩减。

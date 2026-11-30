@@ -1330,7 +1330,7 @@ int interp_run(Vm *vm, Actor *a) {
                 R[ra] = T_NIL;
                 break;
             case B_UNLINK:
-                sig_unlink(vm, a, pid_native(vm, a, R[rb]));
+                sig_unlink_value(vm, a, R[rb]);
                 R[ra] = T_NIL;
                 break;
             case B_TRAP_EXIT:
@@ -1343,7 +1343,7 @@ int interp_run(Vm *vm, Actor *a) {
                 CHECK(int_val(vm, a, R[rb + 1], &c));
                 term target = pid_native(vm, a, R[rb]);
                 if (port_is(vm, target)) port_close(vm, target);   /* any caller, any code */
-                else if (!sig_kill(vm, a, target, (uint32_t)c)) CRASH(R_OUT_OF_MEMORY);
+                else if (!sig_kill_value(vm, a, R[rb], (uint32_t)c)) CRASH(R_OUT_OF_MEMORY);
                 R[ra] = T_NIL;
                 break;
             }

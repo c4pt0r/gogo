@@ -26,7 +26,7 @@ typedef struct PeerTransport {
     /* Must verify exact authenticated peer/boot/session/connection and
      * announced domain instance, including when called after admission. */
     bool (*ready)(void *ctx, const PeerRouteSpec *route);
-    /* Reserve space/credit for one entire max_frame BEFORE value encoding.
+    /* Reserve space/credit for one entire frame BEFORE value encoding.
      * data holds payload only; capacity >= requested payload capacity.
      * Failure leaves no reservation. No callback may reenter the VM or
      * dispatcher, GC, yield or deliver a message synchronously. */
@@ -37,16 +37,22 @@ typedef struct PeerTransport {
      * Source/target fields are filled; sequence/MAC belong to transport. */
     PeerResult (*publish)(void *ctx, const PeerRouteSpec *route, PeerReservation *reservation, const PeerFrame *frame);
     void (*cancel)(void *ctx, PeerReservation *reservation);
+    /* Reliable terminal fallback: fence/close this exact connection when
+     * a critical control frame cannot be accepted. Must not reenter the
+     * dispatcher. The controller eventually delivers route_down for every
+     * domain sharing the failed connection. Never closes a replacement. */
+    void (*fail)(void *ctx, const PeerRouteSpec *route, PeerResult reason);
 } PeerTransport;
 typedef struct PeerDispatchConfig {
     uint32_t max_routes, max_calls;
     PeerTransport transport;
+    uint32_t max_watches; /* both monitor directions and link edges; zero disables new watches */
 } PeerDispatchConfig;
 
 /* Install once on a wide VM before actors/start. VM-owned bounded storage;
  * no detach/reset/reinstall. Failure leaves wide state unchanged. */
 PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *config, PeerDispatch **out);
-/* Host has stopped listener/transport admission: fence every route and
+/* Host has stopped listening and closed/fenced its transports: fence every route and
  * release the scheduler's external-input keepalive. Idempotent; terminal,
  * cannot restart this dispatcher. Identity/export lifetimes are unchanged. */
 void peer_dispatch_stop(PeerDispatch *dispatch);
@@ -60,9 +66,13 @@ PeerResult peer_dispatch_route_up(PeerDispatch *dispatch, const PeerRouteSpec *s
 PeerResult peer_dispatch_route_down(PeerDispatch *dispatch, PeerRouteToken token);
 /* Only complete frames authenticated by the token's active session. Header
  * domain instances are checked here again. Caller owns immutable payload
- * until return. A non-OK result has no partial mailbox/export mutation. */
+ * until return. Rejected payloads have no partial mailbox/export mutation.
+ * A critical control submission failure fences the connection and delivers
+ * reserved terminal notices. PEER_STALE is a harmless late/cancelled signal;
+ * a message to a dead local target also returns STALE after sending GONE. */
 PeerResult peer_dispatch_receive(PeerDispatch *dispatch, PeerRouteToken token, const PeerFrame *frame);
 uint32_t peer_dispatch_pending(const PeerDispatch *dispatch);
+uint32_t peer_dispatch_watches(const PeerDispatch *dispatch);
 /* Native-wide published Actor capabilities are transferable within the
  * authenticated cluster. Exports live until Actor release, across sessions;
  * pending Calls live only for one route incarnation. Door ID 0 is public.
@@ -72,5 +82,9 @@ bool peer_dispatch_exported(const PeerDispatch *dispatch, uint64_t actor);
 #define PEER_SEND_PREFIX 28u /* mode:u8, zero[3], from:u64, to:u64, serial:u64 */
 #define PEER_REPLY_PREFIX 16u /* caller:u64, serial:u64 */
 enum { PEER_MESSAGE_SEND, PEER_MESSAGE_CALL };
+#define PEER_CONTROL_BYTES 32u /* from:u64,to:u64,serial:u64,code:u32,origin:u8,zero[3] */
+/* origin=1: serial belongs to source; origin=0: it belongs to target.
+ * Monitor uses the language Ref serial; Link uses a separate non-reused
+ * edge serial. Crossed Links can have one edge from each endpoint. */
 #endif
 #endif

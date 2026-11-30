@@ -142,9 +142,9 @@ flowchart TD
 - [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；真实 TCP/reactor 与三 VM 消息已验证。尚待接入生产 server 控制器。
 - [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
 - [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。Monitor/Link 等关系仍待实现。
-- [ ] Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限。
-- [ ] 路由、代理、watch、pending 以精确实例和 session generation 索引。
-- [ ] 断链仅清理受影响 peer；最后一个连接断开仍保留本地 node 身份。
+- [x] 原生宽 Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限；真实编译程序/TCP 已验证，生产 server 接线待配置入口。
+- [x] 原生宽路由、watch、pending 以精确实例和 session generation 索引；Link 另带不复用 edge serial。原生宽路径不分配 compact proxy。
+- [x] 分发核心断链仅清理准确连接的相关 domain；其他 peer 正常，最后一个连接断开仍保留本地身份。共享连接跨 worker 的终止分发按 09 接入。
 
 验收：A/B/C 业务直连，移除 B 后 A/C 正常；重启 B 不复活旧 PID；旧 reply/控制帧无法影响新实例。
 
@@ -204,7 +204,7 @@ flowchart TD
 | 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
-| 07 | 进行中：会话与 Send/Call/Reply 里程碑完成并提交 | session 6 组；dispatcher 5 组、真实三 VM Actor TCP epoll/poll 2 组，ASan/UBSan/LSan/TSan；配置/监听入口、远程 watch/control 未完成 |
+| 07 | 进行中：会话、消息及远程 Actor 信号核心里程碑已验证并提交 | session 6 组；dispatcher 5、signals 10、三 VM TCP epoll/poll 2 组；ASan/UBSan/LSan/TSan；生产配置/监听/静态拨号入口尚未接入 |
 | 08–11 | 待开发；HMAC 实验会话已有基础 | mTLS、发现恢复、domain 消息复用和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
@@ -627,3 +627,29 @@ native export 的权限沿用可转交的 cluster 内 Actor 能力：发布本�
 这个里程碑完成 Send/Call/Reply 的真实 Actor 垂直链路，不代表 07 整体完成。网络测试中 controller/transport adapter 是测试 glue；生产配置、listener/static dial、远程 Monitor/Link/Unlink/Demonitor/Kill/GONE、共享连接下的 domain control/credit 仍未接入。HMAC 为实验认证，测试 nonce/PSK 固定，仅测试使用；mTLS、CSPRNG、发现恢复按 08 继续。现有 `gogoserver` 仍运行 v1。09–11 以及此前记录的性能退化和 macOS/硬件验证维持原验收要求。
 
 用户已要求此后每个验收里程碑完成即提交。本次提交包含此前累积的固定分片、独立 I/O、宽身份/codec/会话基础与消息闭环；后续 watch/control 和生产 peer controller 分阶段提交，不再长期积压整个计划。
+
+### 07 远程 Actor 信号里程碑
+
+在 `284d023` 消息闭环基础上接入 Monitor/Demonitor、Link/Unlink/Exit、Kill、Down 和 GONE。VM 的 signal hooks 只在 native 宽 profile 安装；本地/compact/v1 仍走已有路径。新 Watch 表有显式容量，保存完整双端 ActorID、Ref/edge serial 和准确 route generation，metadata 与预分配通知计入本地 Actor。普通目标必须已 export，door 可 Monitor，但不能作为 Link/Kill 目标。
+
+每次新 Link 分配独立、不复用的 u64 edge serial，并在 wire 标明发起端。解决了仅匹配 Actor pair 无法拒绝同一 session 内 Unlink/relink 后旧 Exit 的问题。并发双向 Link 可保留双方各一条 edge；重复 Link 不新增状态，一侧死亡仅向 pair 通知一次。Monitor 用完整本地 Ref，Demonitor 先移除本地关系；已入邮箱的 Down 保留，尚未入队的迟到 Down 不再交付。
+
+正常返回、TrapExit、direct Kill(Killed) 与 linked Killed 的区别按本地语义实现；remote Reason.Func 为空，32-bit reason code 完整保留，包括需要 K_INT 装箱的值。GONE 只作用于准确 domain/session 的对应 Actor，不积累无界 tombstone。Call 终止仍使用 NoConnection，monitor/link 对已死亡目标返回 NoProc。
+
+关键控制帧不能悄悄丢弃。新增 mandatory transport fail hook；reserve、ready 或 publish 失败时关闭准确连接，本 dispatcher 清理该 peer boot/session/connection 承载的所有 domain，而保留其他 peer。预留的 Down/Exit/failed Reply 在 OOM 时仍能结束等待。Unlink 即使 transport 已不 ready、terminal 还未消费，也先取消本地关系。Actor direct destruction 在任何控制提交前标为 exited，避免失败清理另一关系时重新唤醒即将释放的 Actor。
+
+| 检查 | 结果 |
+|---|---|
+| dispatcher 既有消息回归 | 5 组继续通过 |
+| `test_peer_signals` | 10 组：monitor 寿命/顺序/取消、Ref64 最后值与 Ref48 拒绝、quota/OOM/32 项容量、无分配断链、Unlink/relink 迟到 Exit、双向 Link 去重、旧 session、unready Unlink、direct free、Kill/Reason/door/export/GONE、关键控制失败的多 domain 清理 |
+| 三 VM compiled Actor TCP | epoll/poll 两组；各 peer 实际执行 Monitor/Link/Kill、Demonitor/Unlink、NoProc/GONE、door 防护、Normal linked exit；断开 B 后 A 收到 Down/Exit NoConnection，B 的非 TrapExit linked worker 正常按语义退出，A-C 消息/信号继续正常 |
+| ASan/UBSan/LSan / Clang 18 TSan | 5+10+2 组通过；无内存、泄漏、未定义行为或线程报告 |
+| 默认 host / MCU / check32 | core 各 344 通过；ARM/i386 ABI/layout 通过 |
+| 兼容回归 | 宽值 22，profile 宽 5 / compact 3，embedding 53；v1 failure host/MCU 各 16、carrier 7、HMAC vectors，通过 |
+| lint / globals | gofmt/vet 通过，shellcheck 未安装仍按原规则跳过；wide dispatcher/signals/identity 无 mutable global 或 weak symbol |
+
+真实网络测试原先把所有 stderr 当作失败，加入 Link 后，故意断开 B 会使 B 上非 TrapExit 的 linked worker 以 NoConnection 退出。测试现只在该故障阶段允许并要求 B 精确发生一次预期退出，其他 crash 仍失败；没有关闭错误检测。跨 domain 的失败通知测试不假定全局交付顺序。
+
+日志：`/tmp/gogo-peer-signals-{base,unit,net,final-san,final-tsan,compat,lint,globals}.log`。新信号测试加入既有 `test-peer-dispatch` 普通/sanitizer/TSan 目标，因此 CI 同步覆盖。接口契约、控制 payload 和 native 保存者审计已更新。
+
+本里程碑之后，07 剩余生产配置、身份/监听/静态拨号与 server controller 接线，以及真实进程重启的部署验收；当前网络 adapter 仍在测试中，`gogoserver` 仍使用 v1。08–11、macOS/设备验证及性能退化项保持原范围，不以这个信号里程碑代替完整 P2P server 验收。
