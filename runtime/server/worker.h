@@ -91,6 +91,12 @@ typedef struct ServerPeerDomainInfo {
     bool local, status_known, business_ready;
     uint64_t directory; /* query ActorID in identity, zero when absent */
 } ServerPeerDomainInfo;
+typedef struct ServerPeerEventStats {
+    uint64_t sequence, lost_reads;
+    uint32_t capacity, journal_bytes, subscriptions;
+    bool exhausted;
+} ServerPeerEventStats;
+bool server_runtime_peer_event_stats(ServerRuntime *, ServerPeerEventStats *);
 typedef struct ServerPeerNameInfo {
     char peer_id[33], peer_boot[33], name[32];
     bool local;

@@ -257,6 +257,45 @@ static void drain_test(const void *image, size_t bytes, bool timeout) {
     puts(timeout ? "peer worker: absolute transport drain deadline and buffer reclamation PASS" :
         "peer worker: accepted credit-waiting sends drain after worker stop, then owner LEAVE PASS");
 }
+static void wait_no_subscribers(Node *n) {
+    ServerPeerEventStats stats; uint64_t until = now()+5000;
+    do { CHECK(server_runtime_peer_event_stats(n->runtime, &stats)); CHECK(now() < until); nap(); }
+    while (stats.subscriptions);
+    CHECK(stats.capacity == 512 && stats.journal_bytes > stats.capacity && !stats.exhausted);
+}
+static void events_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
+    start(&nodes[1], image, bytes, "events-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "events-restart", &nodes[1].id);
+    wait_text(&nodes[0].capture, "events remote waiting");
+    ServerPeerEventStats event; CHECK(server_runtime_peer_event_stats(nodes[0].runtime, &event) && event.subscriptions == 2);
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_OK);
+    wait_text(&nodes[0].capture, "events remote down");
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[1], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    wait_text(&nodes[0].capture, "events local waiting");
+    CHECK(server_domain_stop(nodes[0].runtime, 1, 1) == SERVER_OK);
+    wait_text(&nodes[0].capture, "events local down");
+    until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[0], 1).state)) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_restart(nodes[0].runtime, 1) == SERVER_OK);
+    wait_text(&nodes[0].capture, "events pass"); wait_no_subscribers(&nodes[0]);
+    CHECK(server_runtime_peer_event_stats(nodes[0].runtime, &event) && !event.lost_reads);
+    finish(nodes); puts("peer worker: exact-instance event subscriptions, Ready/directory changes, domain restart and cleanup PASS");
+}
+static void events_gap_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    n->capture.block = true; n->capture.block_at = "events paused";
+    start(n, image, bytes, "events-gap", &n->id);
+    wait_text(&n->capture, "event burst done");
+    pthread_mutex_lock(&n->capture.mu); CHECK(n->capture.entered); n->capture.release = true;
+    pthread_cond_signal(&n->capture.cv); pthread_mutex_unlock(&n->capture.mu);
+    wait_text(&n->capture, "events gap pass"); wait_no_subscribers(n);
+    ServerPeerEventStats event; CHECK(server_runtime_peer_event_stats(n->runtime, &event) && event.lost_reads == 2);
+    finish(nodes); puts("peer worker: fixed event journal overflow reports a gap, stops observers and permits explicit resubscription PASS");
+}
 static void node_facade_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes);
     strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
@@ -359,6 +398,7 @@ int main(void) {
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
+    events_test(image, (size_t)n); events_gap_test(image, (size_t)n);
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     free(image); return 0;
 }

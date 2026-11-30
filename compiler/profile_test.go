@@ -108,6 +108,7 @@ func main() {
 	node.Unregister("echo")
 	p, e := node.Whereis("worker/2", "echo", 1000)
 	println(p, e == nil, node.Self(), len(node.Nodes()))
+	node.Subscribe()
 	println(node.Listen(4370, "worker") == nil)
 	println(node.ListenOpt(4370, node.Options{}) == nil)
 	println(node.Connect("127.0.0.1", "worker") == nil)
@@ -141,7 +142,7 @@ func main() {
 }
 
 func TestNodePeerUnsupportedOperations(t *testing.T) {
-	for _, name := range []string{"Subscribe", "Disconnect"} {
+	for _, name := range []string{"Disconnect"} {
 		for _, body := range []string{"node." + name + "()", "f := node." + name + "; f()"} {
 			p, err := Load(writeProg(t, "package main\nimport \"gogo/node\"\nfunc main() { "+body+" }"))
 			if err != nil {

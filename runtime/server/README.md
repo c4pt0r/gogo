@@ -20,6 +20,13 @@ runs wide identity images with fixed workers and the peer dispatcher;
 see [PEER_SERVER.md](PEER_SERVER.md). A `wide_identity` image requires the
 wide VM profile described in [the peer runtime](../dist/peer/README.md).
 
+`peer.Subscribe` observes domain lifecycle, Ready and directory changes with
+full instances and remote session generations. A fixed process journal
+reports explicit gaps; the VM owner delivers events through a waiting port.
+`server_runtime_peer_event_stats` exposes the sequence, capacity, allocated
+journal bytes, active subscriptions, overrun reads and sequence exhaustion.
+See the [event contract](../../docs/plans/2026-11-29-peer-events.md).
+
 ## Peer host startup
 
 `peer_config.h` and `peer_host.h` provide process-level inputs for the peer

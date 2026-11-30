@@ -534,6 +534,10 @@ bool server_runtime_peer_drain_stats(ServerRuntime *r, ServerPeerDrainStats *sta
     if (!r->peer || !stats) return false;
     server_peer_bridge_drain_stats(r->peer, stats); return true;
 }
+bool server_runtime_peer_event_stats(ServerRuntime *r, ServerPeerEventStats *stats) {
+    if (!r->peer || !stats) return false;
+    server_peer_bridge_event_stats(r->peer, stats); return true;
+}
 bool server_runtime_peer_domain_next(ServerRuntime *r, uint32_t *cursor, ServerPeerDomainInfo *out) {
     return r->peer && cursor && out && server_peer_bridge_domain_next(r->peer, cursor, out);
 }

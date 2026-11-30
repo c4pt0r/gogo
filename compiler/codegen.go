@@ -55,8 +55,6 @@ func CompileWithOptions(p *Program, options CompileOptions) ([]byte, error) {
 				continue
 			}
 			switch fn.Name() {
-			case "Subscribe":
-				return nil, fmt.Errorf("gogo: node.Subscribe peer events are not implemented yet; use peer.Peers/peer.Domains for current observations")
 			case "Disconnect":
 				return nil, fmt.Errorf("gogo: node.Disconnect is v1-only; peer connections belong to the host runtime")
 			}

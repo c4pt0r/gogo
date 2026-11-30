@@ -16,7 +16,7 @@
 | `node.Nodes()` | 当前 domain 以外的可路由 domain，包括同进程；无名称或名称冲突时使用 PeerID/domain |
 | `node.Listen/ListenOpt/Connect/ConnectOpt` | 返回 Unsupported，连接与监听由 host runtime 配置 |
 | `node.Disconnect` | wide 编译时明确拒绝；这是 v1 board→server 连接操作，不能关闭共享 peer transport |
-| `node.Subscribe` | peer 事件尚未实现，wide 编译时明确拒绝；后续接完整实例事件，不能把 v1 node 事件假装成 peer 事件 |
+| `node.Subscribe` | 将未来 peer domain 事件投影为 Up/Down；Node 固定为 PeerID/domain，启动失败或事件缺口通过 EventsLost 报告 |
 
 ```go
 err := node.Register("worker", actor.Self())
@@ -33,6 +33,10 @@ BadArg。这里不提供裸 peer 名隐式 `/0` 的别名。peer-name 最长 31 
 再分页读取 domain，把冲突名称换成显式 ID，但这些读取不是原子快照，后续查询
 仍重新检查冲突和路由。Nodes 保留旧返回类型，观察失败也可能返回 nil；需要错误、
 完整 PeerBoot/DomainBoot 或有界分页，应使用 peer.Peers/Domains。
+
+Subscribe 使用固定的 PeerID/domain 标签，可能与 Self/Nodes 的名称表示不同。
+需要完整实例/session、Ready/目录变化或主动取消时直接使用 peer.Subscribe；
+见 [事件交付与缺口契约](2026-11-29-peer-events.md)。它不枚举当前存活 domain。
 
 Register 不设置业务 Ready；Unregister 不撤销已有 PID。默认 compact 编译仍使用
 v1 node agent、星型 TCP 协议、旧名称规则和 Subscribe/Disconnect 语义。v1 与 peer
@@ -82,5 +86,6 @@ peer 包冲突；这个类型只存在于本地 agent 的表中，不是 v1 线�
 `GOTOOLCHAIN=go1.27.1 go test ./compiler ./cmd/gogo`。v1/golden 额外用例设置
 GOGO_VM/GOGO_VM_MCU 为已构建的对应 C VM，按测试名称执行。
 
-完整 peer 事件订阅、候选/重复身份诊断、factory 放置、统一预算、blocking pool 和
+完整 peer 事件订阅已在后续里程碑接通；上述验证数字记录原 facade 提交。
+候选/重复身份诊断、factory 放置、统一预算、blocking pool 和
 业务生命周期继续开发；扩展异常、资源耗尽、性能与稳定性验证按原计划后补。

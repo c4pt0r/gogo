@@ -157,7 +157,8 @@ flowchart TD
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
 - [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
 - [x] owner LEAVE 广播与有界传输 shutdown drain：冻结源实例、关闭准入、排空已接受发送、按序 LEAVE、到期回收已接通；HMAC/mTLS 正常退出、动态 owner tombstone 和 credit 等待排空基本验证通过。业务停服和 native 回调强制终止不在此项承诺内。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。Actor 名称服务已接通；完整候选/重复身份诊断和携带完整实例的事件订阅仍待实现。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。Actor 名称服务与实例事件已接通；完整候选/重复身份诊断仍待实现。
+- [x] 携带完整实例/session 的 domain 事件订阅：固定 512 条进程 journal、VM owner 等待式交付、明确的 EventsLost 缺口和 node Up/Down 投影；本地/远端重启、Ready/目录变化与订阅清理基本测试通过。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
 
@@ -177,7 +178,7 @@ flowchart TD
 ### 10 — 放置、配额与服务生命周期
 
 - [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
-- [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。peer 事件订阅仍属于 08 的后续工作。
+- [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。08 的 peer 事件及 node Subscribe 投影已接通。
 - [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
 - [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
 - [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
@@ -211,7 +212,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录和 node wide facade；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready 和服务目录均通过基本验证；完整事件订阅、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：08/09 基本链路与完整实例事件已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录和 node wide facade；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready、服务目录及事件订阅均通过基本验证；候选/重复身份诊断、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -1058,3 +1059,29 @@ Subscribe 的 peer 事件尚未实现，两个入口仍在 wide 编译时明确�
 继续保留；本次只勾选 10 的 domain 名称与服务注册项。扩展异常与长稳验证后补。
 
 日志：`/tmp/gogo-node-profile-{compiler-final,final,golden,v1,mcu}.log`。
+
+### 08 完整实例事件订阅里程碑（2026-11-29）
+
+新增 peer.Subscribe/Unsubscribe 与 Event。Up/Down/Changed 保留完整 peer/domain
+实例；远端事件额外保留认证 SessionID、连接及路由代次。本地生命周期事件不重复
+报告本地 VM pair；Ready/目录变化独立于 Up，Down 保留实例最后观察状态。
+
+bridge 使用固定 512 条进程 journal，订阅的 native cursor 存在其 owner port 中。
+等待读取复用 worker RX 唤醒，没有轮询 timer；每轮最多完成 64 个等待回复。
+慢订阅覆盖后明确返回 EventsLost/Overflow 并终止，不静默跳过事件；序号不回绕。
+caller 退出、取消、port close/handoff 和 VM detach 清理订阅。普通 Actor 额度保持，
+意外 observer 退出可用 Monitor 观察；分页状态与事件不是原子快照。
+
+node.Subscribe 的 wide 编译限制已解除；映射未来 Up/Down，稳定使用 PeerID/domain
+字符串，启动/缺口/底层 observer 失败通过 node.EventsLost 通知。compact 仍选 v1，
+Disconnect 仍拒绝 wide。详细契约见 [peer 事件设计](2026-11-29-peer-events.md)。
+
+基本验证（Go 1.27.1）：worker 15 组通过；普通/TLS 进程回归通过，最终调整后 Events
+的 HMAC/mTLS 两个子场景再次通过；TLS seed 2 组、compact worker 7 组和进程/CLI
+2 项、compiler/cmd/gogo 通过。v1 host 的 Star/NoNetwork/NodeHello、MCU 配置的
+Star/NoNetwork、host/MCU identity_profile golden 通过。新增覆盖远端/本地域重启、
+精确旧/新事件、Ready/目录变化、node 投影、订阅清理和确定性 journal 缺口/重订阅。
+
+完整候选/重复身份诊断、factory 放置、统一预算、blocking pool、应用生命周期和
+发布验收继续保留。扩展异常/长稳/性能/跨物理主机测试按最新要求后补，08–11 未宣告完成。
+日志：`/tmp/gogo-peer-events-{feature,regression,compiler,final,v1}.log`。

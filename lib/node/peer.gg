@@ -106,3 +106,71 @@ func peerNodes() []string {
 	}
 	return result
 }
+
+// EventsLost reports a failed or incomplete peer subscription. The legacy
+// Subscribe signature has no error result. Subscribe again and query current
+// peer state; never assume a complete Up/Down history after this event.
+type EventsLost struct{ Error errors.Code }
+
+func peerSubscribe() {
+	parent := actor.Self()
+	self, domain, ok := peerContext()
+	if !ok {
+		actor.Send(parent, EventsLost{Error: errors.Unsupported})
+		return
+	}
+	helper := actor.SpawnOpt(func() {
+		init := actor.Receive().(actor.Request)
+		parentRef := actor.Monitor(parent)
+		sub, err := peer.Subscribe()
+		if err != nil {
+			actor.Reply(init, err)
+			return
+		}
+		subRef := actor.Monitor(sub)
+		actor.Reply(init, true)
+		for {
+			switch event := actor.Receive().(type) {
+			case actor.DownMsg:
+				if event.Ref == parentRef {
+					peer.Unsubscribe(sub)
+					return
+				}
+				if event.Ref == subRef {
+					actor.Send(parent, EventsLost{Error: errors.NoProc})
+					return
+				}
+			case peer.Event:
+				if event.Kind == peer.EventsLost {
+					actor.Send(parent, EventsLost{Error: event.Error})
+					return
+				}
+				if event.State.PeerID == self && event.State.Domain == domain {
+					continue
+				}
+				// Stable explicit IDs keep Up and Down paired even when the
+				// peer name is unknown at route-up, or later becomes ambiguous.
+				name := event.State.PeerID + "/" + strconv.FormatUint(uint64(event.State.Domain), 10)
+				if event.Kind == peer.DomainUp {
+					actor.Send(parent, Up{Node: name})
+				}
+				if event.Kind == peer.DomainDown {
+					actor.Send(parent, Down{Node: name})
+				}
+			}
+		}
+	}, actor.Options{MaxMemory: 256 * 1024})
+	v, err := actor.Call(helper, nil, 2000)
+	if err != nil {
+		actor.Kill(helper, actor.Shutdown)
+		code, ok := err.(errors.Code)
+		if !ok {
+			code = errors.NoProc
+		}
+		actor.Send(parent, EventsLost{Error: code})
+		return
+	}
+	if code, ok := v.(errors.Code); ok {
+		actor.Send(parent, EventsLost{Error: code})
+	}
+}

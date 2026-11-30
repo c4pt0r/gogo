@@ -24,6 +24,8 @@ struct ServerPeerQueueStats;
 void server_peer_bridge_queue_stats(ServerPeerBridge *, struct ServerPeerQueueStats *);
 struct ServerPeerDrainStats;
 void server_peer_bridge_drain_stats(ServerPeerBridge *, struct ServerPeerDrainStats *);
+struct ServerPeerEventStats;
+void server_peer_bridge_event_stats(ServerPeerBridge *, struct ServerPeerEventStats *);
 struct ServerPeerDomainInfo;
 bool server_peer_bridge_domain_next(ServerPeerBridge *, uint32_t *, struct ServerPeerDomainInfo *);
 int server_peer_bridge_resolve(ServerPeerBridge *, const char *, uint32_t, bool, struct ServerPeerDomainInfo *);

@@ -314,9 +314,43 @@ Build with `-actor-identity wide`: the compiler selects the peer facade and
 omits the legacy agent/handshake code. Default compact images keep v1 and do
 not include peer functions. `node.Listen/Connect` and their Opt variants
 return Unsupported in wide images because the host owns the transport.
-`node.Subscribe` peer events remain unimplemented, and `node.Disconnect` is
-v1-only; wide builds reject these two operations explicitly. See the
+`node.Subscribe` projects future domain transitions to Up/Down with stable
+`PeerID/domain` labels and reports `node.EventsLost` if the subscription fails
+or falls behind. `node.Disconnect` is v1-only and rejected in wide builds. See the
 [profile and facade contract](../../docs/plans/2026-11-29-node-peer-facade.md).
+
+## Domain event subscriptions
+
+`peer.Subscribe() (actor.PID, error)` installs a cursor before returning and
+sends future `peer.Event` messages to the caller. It does not enumerate
+existing domains. `peer.Unsubscribe(subscription)` stops that observer;
+already queued events remain identifiable by their `Subscription` PID.
+The observer also exits when the caller exits.
+
+`DomainUp`, `DomainDown` and `DomainChanged` carry the full peer/domain
+instance in `State`. Changed describes name/status, Ready or public directory
+changes. `Directory` is the query ActorID, zero when absent. Remote events
+also carry the authenticated `Session`, connection incarnation and route
+incarnation. Local lifecycle events have an empty Session and zero
+Connection/Route; they do not describe individual in-memory channel pairs.
+Up can precede the first name/Ready announcement. Ready is advisory, and an
+event can already be stale when consumed.
+
+The process keeps a fixed 512-record journal, without per-subscriber native
+queues or polling timers. Sequence numbers are contiguous within the
+observer process boot. A subscriber that falls behind receives `EventsLost`
+with `Error == errors.Overflow` and its last delivered Sequence, then stops.
+Re-subscribe and query current state; paged status and events are not an
+atomic snapshot. Normal Actor mailbox/memory quotas still apply. Monitor the
+subscription Actor if unexpected observer failure must be detected.
+
+`node.Subscribe` omits the caller's current domain and projects Up/Down for
+other domains, including local ones. Its labels always use `PeerID/domain`,
+even for named peers, so name arrival/conflicts cannot change the label
+between Up and Down. Its void API reports startup failure, event gaps or an
+unexpected underlying observer exit through `node.EventsLost{Error}`. Use
+`peer.Subscribe` when full instance identities or cancellation are required.
+See the [event contract and verification](../../docs/plans/2026-11-29-peer-events.md).
 
 ## Application entry
 

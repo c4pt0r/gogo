@@ -357,8 +357,11 @@ require `wide_identity` and format 15.9, and include own-struct wire shapes
 without requiring a `gogo/node` import. When imported, `gogo/node` now
 selects its peer service facade in wide images; compact images keep v1 and
 their minimum format. `sys.WideIdentity()` describes this compile-time
-choice. Wide Listen/Connect return Unsupported; Subscribe/Disconnect remain
-explicitly rejected. See the [facade contract](../../../docs/plans/2026-11-29-node-peer-facade.md). A library built with `GOGO_WIDE_IDENTITY=1`
+choice. Wide Listen/Connect return Unsupported; Disconnect is explicitly
+rejected. Subscribe projects the bounded peer event stream to Up/Down and
+reports EventsLost on failure or a gap. Use peer.Subscribe for complete
+instance/session identities; see the [event contract](../../../docs/plans/2026-11-29-peer-events.md)
+and [facade contract](../../../docs/plans/2026-11-29-node-peer-facade.md). A library built with `GOGO_WIDE_IDENTITY=1`
 still starts each VM in compact mode: the owner must call
 `gogo_set_wide_identity` once before loading, supplying nonzero PeerID,
 PeerBoot and DomainBoot, and a DomainID (zero allowed). The host is

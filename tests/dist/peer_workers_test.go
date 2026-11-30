@@ -82,6 +82,10 @@ func TestPeerWorkersCredits(t *testing.T) {
 	runPeerWorkersPair(t, "credit-basic", "credit-server", "credit pass")
 }
 
+func TestPeerWorkersEvents(t *testing.T) {
+	runPeerWorkersPair(t, "events-client", "events-server", "events pass")
+}
+
 func TestPeerWorkersNode(t *testing.T) {
 	runPeerWorkersPair(t, "node-client", "node-server", "node facade pass")
 }

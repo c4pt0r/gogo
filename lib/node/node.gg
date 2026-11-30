@@ -363,10 +363,17 @@ func Self() string {
 	}
 }
 
-// Subscribe makes the caller receive Up and Down for every node that joins
-// or goes (until it exits). Peer event subscriptions are not yet implemented;
-// this operation is rejected when compiling a wide image.
-func Subscribe() { call(subscribeReq{PID: actor.Self()}, 2000) }
+// Subscribe makes the caller receive future Up and Down events until it exits.
+// In wide images, Node is always PeerID/domain (including other local domains);
+// EventsLost reports a failed or incomplete subscription. Use peer.Subscribe
+// for full instance/session identities and explicit cancellation.
+func Subscribe() {
+	if sys.WideIdentity() {
+		peerSubscribe()
+	} else {
+		call(subscribeReq{PID: actor.Self()}, 2000)
+	}
+}
 
 // asError is the agent's answer (an errors.Code) as an error: nil for OK,
 // the Call's error if it did not answer.

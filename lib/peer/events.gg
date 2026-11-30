@@ -1,0 +1,156 @@
+//gogo:ondemand
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+	"gogo/strconv"
+	"gogo/strings"
+)
+
+const (
+	DomainUp      = 1
+	DomainDown    = 2
+	DomainChanged = 3
+	EventsLost    = 4
+)
+
+// Event is an observation from this process, not a membership consensus or
+// a business-delivery acknowledgement. Subscription identifies its sender;
+// Sequence increases within the observing process boot. State identifies
+// the exact domain instance. Remote events also identify the authenticated
+// session, connection incarnation and route incarnation. Local domain events
+// have an empty Session and zero Connection/Route (not per-pair channel events).
+// Directory is the query ActorID in State's exact domain, zero when absent.
+// EventsLost terminates the subscription: Error explains why, Sequence is
+// its last consumed cursor (the starting cursor if no event was delivered).
+// Subscribe again and re-observe current state;
+// paged status queries and events do not form an atomic snapshot.
+type Event struct {
+	Subscription actor.PID
+	Sequence     uint64
+	Kind         int
+	State        DomainStatus
+	Directory    uint64
+	Session      string
+	Connection   uint64
+	Route        uint64
+	Error        errors.Code
+}
+
+func parseEvent(text string) (Event, error) {
+	var event Event
+	f := strings.Split(text, "/")
+	if len(f) != 15 {
+		return event, errors.BadFormat
+	}
+	var err error
+	event.Sequence, err = strconv.ParseUint(f[0], 16, 64)
+	if err != nil {
+		return event, err
+	}
+	event.Kind, err = strconv.Atoi(f[1])
+	if err != nil || event.Kind < DomainUp || event.Kind > DomainChanged {
+		return event, errors.BadFormat
+	}
+	code, err := strconv.Atoi(f[2])
+	if err != nil {
+		return event, err
+	}
+	event.Error = errors.Code(code)
+	status := f[3]
+	for i := 4; i < 11; i++ {
+		status += "/" + f[i]
+	}
+	event.State, err = parseStatus(status)
+	if err != nil {
+		return event, err
+	}
+	event.Directory, err = strconv.ParseUint(f[11], 16, 64)
+	if err != nil {
+		return event, err
+	}
+	event.Session = f[12]
+	event.Connection, err = strconv.ParseUint(f[13], 16, 64)
+	if err != nil {
+		return event, err
+	}
+	event.Route, err = strconv.ParseUint(f[14], 16, 64)
+	return event, err
+}
+
+func eventObserver() {
+	init := actor.Receive().(actor.Request)
+	ref := actor.Monitor(init.From)
+	p, err := port.Open("peer", port.Host{})
+	if err != nil {
+		actor.Reply(init, result{Err: err})
+		return
+	}
+	actor.Send(p, "watch-start")
+	v := actor.Receive()
+	if down, ok := v.(actor.DownMsg); ok && down.Ref == ref {
+		return
+	}
+	if code, ok := v.(int); ok {
+		actor.Reply(init, result{Err: errors.Code(code)})
+		return
+	}
+	cursor, err := strconv.ParseUint(v.(string), 16, 64)
+	if err != nil {
+		actor.Reply(init, result{Err: err})
+		return
+	}
+	self := actor.Self()
+	actor.Reply(init, result{PID: self})
+	for {
+		// The native port waits without polling and allows one outstanding
+		// event read. Only the VM owner constructs and delivers its reply.
+		actor.Send(p, "watch-next")
+		v = actor.Receive()
+		if down, ok := v.(actor.DownMsg); ok && down.Ref == ref {
+			return
+		}
+		if code, ok := v.(int); ok {
+			actor.Send(init.From, Event{Subscription: self, Sequence: cursor, Kind: EventsLost, Error: errors.Code(code)})
+			return
+		}
+		text, ok := v.(string)
+		if !ok {
+			actor.Send(init.From, Event{Subscription: self, Sequence: cursor, Kind: EventsLost, Error: errors.BadFormat})
+			return
+		}
+		event, err := parseEvent(text)
+		if err != nil || event.Sequence != cursor+1 {
+			actor.Send(init.From, Event{Subscription: self, Sequence: cursor, Kind: EventsLost, Error: errors.BadFormat})
+			return
+		}
+		cursor = event.Sequence
+		event.Subscription = self
+		actor.Send(init.From, event)
+	}
+}
+
+// Subscribe sends future domain Up/Down/Changed events to the caller; it
+// does not enumerate existing domains. Success means its native cursor is
+// installed, so subsequent transitions cannot be missed silently. The host
+// journal retains 512 events. A lagging subscriber receives EventsLost with
+// Overflow and then stops. Its Actor mailbox still has the ordinary quota;
+// monitor the returned Actor if unexpected observer failure must be detected.
+// The observer stops when the caller exits. Ready is only advisory, and a
+// queued event can already be stale: compare full instance/session identities.
+func Subscribe() (actor.PID, error) {
+	p := actor.SpawnOpt(eventObserver, actor.Options{MaxMemory: 256 * 1024})
+	v, err := actor.Call(p, nil, 1000)
+	if err != nil {
+		actor.Kill(p, actor.Shutdown)
+		return actor.NoPID, err
+	}
+	r := v.(result)
+	return r.PID, r.Err
+}
+
+// Unsubscribe stops the observer. Already queued Event messages remain in
+// the caller's mailbox; their Subscription field identifies their source.
+func Unsubscribe(subscription actor.PID) { actor.Kill(subscription, actor.Shutdown) }

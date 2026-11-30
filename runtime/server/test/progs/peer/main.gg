@@ -474,9 +474,144 @@ func nodeClient(id string) {
 	}
 	println("node facade pass")
 }
+func eventWait(sub actor.PID, id string, domain uint32, kind, ready int, directory bool) peer.Event {
+	for {
+		v, ok := actor.ReceiveTimeout(5000)
+		require(ok, "event timeout")
+		if event, ok := v.(peer.Event); ok {
+			require(event.Subscription == sub && event.Kind != peer.EventsLost, "event source/history")
+			if event.State.PeerID == id && event.State.Domain == domain && event.Kind == kind {
+				if ready >= 0 && event.State.Ready != (ready == 1) {
+					continue
+				}
+				if directory && event.Directory == 0 {
+					continue
+				}
+				return event
+			}
+		}
+	}
+}
+func eventTransition(sub actor.PID, id string, domain uint32, up bool) peer.Event {
+	var result peer.Event
+	projected, full := false, false
+	name := id + "/" + strconv.FormatUint(uint64(domain), 10)
+	for !projected || !full {
+		v, ok := actor.ReceiveTimeout(5000)
+		require(ok, "transition timeout")
+		switch event := v.(type) {
+		case peer.Event:
+			require(event.Subscription == sub && event.Kind != peer.EventsLost, "transition source/history")
+			if event.State.PeerID == id && event.State.Domain == domain &&
+				(up && event.Kind == peer.DomainUp || !up && event.Kind == peer.DomainDown) {
+				require(!full, "duplicate transition")
+				result = event
+				full = true
+			}
+		case node.Up:
+			if up && event.Node == name {
+				require(!projected, "duplicate node Up")
+				projected = true
+			}
+		case node.Down:
+			if !up && event.Node == name {
+				require(!projected, "duplicate node Down")
+				projected = true
+			}
+		case node.EventsLost:
+			panic("node event history lost")
+		}
+	}
+	return result
+}
+func eventsClient(id string, restart bool) {
+	remote := door(id, 1)
+	self, _ := sys.Config("peer.id")
+	local := door(self, 2)
+	sub, err := peer.Subscribe()
+	require(err == nil, "peer subscription")
+	ref := actor.Monitor(sub)
+	serviceCall(remote, "ready")
+	a := eventWait(sub, id, 1, peer.DomainChanged, 1, false)
+	require(!a.State.Local && a.State.Known && a.State.Name == "worker" && a.State.DomainBoot == 1 &&
+		len(a.State.PeerBoot) == 32 && len(a.Session) == 32 && a.Connection != 0 && a.Route != 0, "remote full event identity")
+	serviceCall(local, "ready")
+	b := eventWait(sub, self, 2, peer.DomainChanged, 1, false)
+	require(b.Sequence > a.Sequence && b.State.Local && b.Session == "" && b.Connection == 0 && b.Route == 0, "local event identity")
+	serviceCall(remote, "unready")
+	c := eventWait(sub, id, 1, peer.DomainChanged, 0, false)
+	require(c.Sequence > b.Sequence && c.Session == a.Session && c.Connection == a.Connection, "ready update event order")
+	serviceCall(remote, "service-start")
+	c = eventWait(sub, id, 1, peer.DomainChanged, 0, true)
+	require(c.Directory != 0 && c.Sequence > b.Sequence, "directory publication event")
+	node.Subscribe()
+	if restart {
+		println("events remote waiting")
+		down := eventTransition(sub, id, 1, false)
+		require(down.State.PeerBoot == a.State.PeerBoot && down.State.DomainBoot == 1 &&
+			down.Session == a.Session && down.Connection == a.Connection && down.Route == a.Route, "old remote instance Down")
+		println("events remote down")
+		up := eventTransition(sub, id, 1, true)
+		require(up.State.PeerBoot == down.State.PeerBoot && up.State.DomainBoot == 2 &&
+			up.Session == down.Session && up.Connection == down.Connection && up.Sequence > down.Sequence, "new remote domain Up")
+		println("events local waiting")
+		down = eventTransition(sub, self, 2, false)
+		require(down.State.Local && down.State.DomainBoot == 1 && down.Session == "", "old local domain Down")
+		println("events local down")
+		up = eventTransition(sub, self, 2, true)
+		require(up.State.Local && up.State.DomainBoot == 2 && up.Sequence > down.Sequence, "new local domain Up")
+	}
+	peer.Unsubscribe(sub)
+	for {
+		v, ok := actor.ReceiveTimeout(1000)
+		require(ok, "unsubscribe timeout")
+		if down, ok := v.(actor.DownMsg); ok && down.Ref == ref {
+			break
+		}
+	}
+	println("events pass")
+}
+func eventsGap() {
+	self, _ := sys.Config("peer.id")
+	producer := door(self, 2)
+	sub, err := peer.Subscribe()
+	require(err == nil, "gap subscription")
+	node.Subscribe()
+	actor.Send(producer, "event-burst")
+	println("events paused") // the C fixture pauses this VM, not the producer
+	full, projected := false, false
+	for !full || !projected {
+		v, ok := actor.ReceiveTimeout(5000)
+		require(ok, "event gap timeout")
+		switch event := v.(type) {
+		case peer.Event:
+			require(event.Subscription == sub, "gap source")
+			if event.Kind == peer.EventsLost {
+				require(!full && event.Error == errors.Overflow, "explicit journal gap")
+				full = true
+			}
+		case node.EventsLost:
+			require(!projected && event.Error == errors.Overflow, "legacy projection reports gap")
+			projected = true
+		}
+	}
+	sub, err = peer.Subscribe()
+	require(err == nil, "subscribe again after gap")
+	require(peer.SetReady(true) == nil, "post-gap change")
+	e := eventWait(sub, self, 1, peer.DomainChanged, 1, false)
+	require(e.State.Local && e.Sequence > 512, "new subscription after gap")
+	peer.Unsubscribe(sub)
+	println("events gap pass")
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
+	if mode == "events-client" || mode == "events-restart" {
+		actor.Spawn(func() { eventsClient(target, mode == "events-restart") })
+	}
+	if mode == "events-gap" {
+		actor.Spawn(eventsGap)
+	}
 	if mode == "node-client" {
 		actor.Spawn(func() { nodeClient(target) })
 	}
@@ -543,6 +678,13 @@ func main() {
 	var service actor.PID
 	for {
 		switch req := actor.Receive().(type) {
+		case string:
+			if req == "event-burst" {
+				for i := 0; i < 600; i++ {
+					require(peer.SetReady(i%2 == 0) == nil, "event journal producer")
+				}
+				println("event burst done")
+			}
 		case int:
 			if mode == "credit-server" {
 				require(req == count, "credit FIFO")
