@@ -267,6 +267,81 @@ New lookup APIs use uint32 domains and preserve uint64 DomainBoot values.
 Worker peers now require DOMAIN_STATUS capability 512; old versions fail
 negotiation explicitly. See the [wire, ownership and validation record](../../docs/plans/2026-11-29-peer-domain-status.md).
 
+## Identity and candidate diagnostics
+
+The I/O owner keeps bounded diagnostics of why peers are (not) connected.
+They are observations only: recording or reading them never evicts, fences,
+prefers or re-dials a session, and no third-party report can do so either.
+Each entry has a kind:
+
+| Kind | Contents |
+|---|---|
+| `candidate` | one per peer slot: PeerID, address and its source (`static`, `owner` = authenticated owner record, `relay` = third-party record, `inbound`), state (`idle`, `backoff`, `dialing`, `active`, `cleanup`, `inbound`, `no-address`), active PeerBoot, failures, retry deadline, last dial decision/reason and last terminal result |
+| `seed` | each configured discovery seed, with the same decision/result fields |
+| `member` | each discovery record: exact PeerID/PeerBoot, owner revision, name, first address, `verified`, `connected` (pinned live session), `left` (owner LEAVE tombstone) and TTL |
+| `pending` | each unauthenticated connection: `connecting`, `tls`, `hello`, `handshake` or `discovery`, role (`dial`, `accept`, `seed`), known PeerID/boot, start time and deadline |
+| `conflict` | both parties of a `peer-id`, `boot` or `name` conflict (below) |
+| `decision` | aggregated dial/admission decisions: `allowed`, `deferred` (`backoff`, `pass-limit`, `pending-full`, `slots-full`, `cleanup`, `discovery-full`), `refused` (`address`, `pending-full`, `peer-slots`) and `failed` (with the PeerResult, such as `timeout`, `conflict` or `auth`) |
+
+Conflict roles:
+
+- `peer-id`: a connection claimed a PeerID whose lease is already active or
+  claimed. It is rejected exactly as before; the entry keeps the active boot
+  and the rival's address and boot. With HMAC the rival boot is the
+  unauthenticated HELLO claim (`verified=0`). mTLS authenticates the rival's
+  PeerID (`verified=1`) but rejects before HELLO, so its boot is all zeros.
+  States: `suspect` when first seen; `concurrent` once the active session
+  answers a heartbeat probe sent after the rival appeared (two live
+  processes share the identity); `ended` when the active session ends
+  without such proof; `replaced` when a different boot then becomes active
+  (a restart, including one behind a half-open connection); `same-boot` when
+  the rival claims the active boot (a reconnect from the same instance).
+- `boot`: two verified, live owner records of one PeerID in discovery
+  metadata, for example a seed that authenticated both processes.
+- `name`: two authenticated sessions (or this process) announce one
+  `peer-name`. `peer.Resolve` already reports this as `errors.Exists`.
+
+Restarts normally produce no conflict: a killed process closes its sockets,
+so the old session ends before the new boot connects. A rival is only seen
+by a peer it connects to; an acceptor-only duplicate (higher PeerID than the
+observer) is visible through discovery metadata instead.
+
+`make test-peer-network` checks HMAC rivals (concurrent, then a restart that
+ends and replaces), 40-rival churn, a deferred dial and a pending handshake
+timeout; `TestPeerWorkersIdentity` (in `make test-peer-server[-tls]`) runs
+duplicate-PeerID processes, a frozen half-open process replaced by a new
+boot, and a seed relaying a second boot without evicting the healthy session.
+
+`--stats-ms` prints every conflict and a summary line; add `--peer-diag all`
+to print every entry:
+
+```text
+server diag kind=conflict state=concurrent role=peer-id ... peer=...01 boot=4f1c... other_boot=9a07... other_addr=127.0.0.1:53110 verified=0 ... count=3 since_ms=812 age_ms=40
+server diag_summary candidates=1 pending=0 conflicts=1 dial_attempts=0 dial_deferred=0 dial_refused=0 accept_refused=0 pending_timeouts=0 identity_conflicts=3 concurrent=1 replaced=0 conflicts_dropped=0 authenticated=1 disconnected=0
+```
+
+Each line has the same 24 `key=value` fields. Absent text is `-`, unknown
+IDs are zeros and absent times are `-1`; `since_ms`/`age_ms` are the first
+and last observation ages and `due_ms` is the time left to a retry, timeout
+or TTL deadline. `pending_timeouts` counts connect, TLS, HELLO/READY and
+discovery deadlines; `dial_deferred` counts transitions into a deferral.
+
+C hosts page the same snapshot with `server_runtime_peer_diag_next` and format
+it with `server_peer_diag_format`; gogo programs call
+`peer.Diagnostics(cursor, limit)` (limit 1..64, next=-1 at the end). The I/O
+owner publishes a double-buffered snapshot whenever an entry changes and at
+least once a second, so pages are recent observations, not an atomic view.
+
+Every table is fixed: one candidate per peer slot, configured seeds, the
+member table (at most min(2*max-peers+1, 512)), one pending entry per
+connection slot, 16 rival observations, 32 aggregated decisions and at most
+one name conflict per peer. A full rival or decision table replaces the
+least recently seen entry (`conflicts_dropped` counts rival evictions).
+An entry is 208 bytes on 64-bit macOS/Linux; the two preallocated snapshot
+buffers hold 2*(3*max-peers + max-pending + seeds + 2*members + 48) entries:
+about 230 KiB with the discovery defaults (64 peers, 64 pending) and 0.86 MiB
+at the 256-peer, 256-pending, 16-seed maximum. Static mode has no members.
+
 ## Public Actor services
 
 ```go

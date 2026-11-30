@@ -933,6 +933,17 @@ rebuilt:
   link queue, a full table, a receiver over its memory limit) without the
   sender knowing; the link stays up (frames carry their number, gaps are
   accepted). The counters (`dist_stats`) are visible to C only.
+- **Peer server identity diagnostics are observations, not decisions**
+  (`gogopeer`, `peer.Diagnostics`). Nothing evicts or chooses between
+  two processes sharing a PeerID: the first authenticated session stays
+  and the other keeps being rejected with backoff. A rival is only seen by
+  peers it dials (or through discovery metadata), an HMAC rival's boot is
+  an unauthenticated HELLO claim, and mTLS rejects a rival before HELLO,
+  so its boot shows as zeros. `concurrent` needs a heartbeat round trip
+  after the rival appeared; without heartbeats a duplicate stays `suspect`.
+  The rival (16) and decision (32) tables keep the most recently seen
+  entries, so a flood of fake HELLOs can push older observations out
+  (counted in `conflicts_dropped`). Pages are not an atomic snapshot.
 - **Remote link and monitor notes are made when they fire.** The VM
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it
