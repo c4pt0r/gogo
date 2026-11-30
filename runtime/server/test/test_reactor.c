@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #include "reactor.h"
 #include "inbox_posix.h"
 #include <errno.h>
@@ -459,6 +460,13 @@ static void owned_reactor(ServerPollBackend backend) {
         if (!m) m = server_inbox_take(f.in, 1, SIZE_MAX);
     }
     CHECK(!memcmp(server_message_data(m), "\003\000abc", 5)); server_message_release(m);
+    /* An owned reactor writes only while it is polled: keep polling until
+     * the committed reply is readable (one turn may not reach it). */
+    struct pollfd rf = { .fd = data[1], .events = POLLIN }; until = now_ms() + 3000;
+    while (poll(&rf, 1, 0) == 0) {
+        CHECK(now_ms() < until && server_reactor_poll(f.r, 10, events, 1, &count) == SERVER_OK);
+        for (uint32_t i = 0; i < count; i++) CHECK(!events[i].slot && events[i].generation == generation);
+    }
     char reply[5]; read_exact(data[1], reply, sizeof reply); CHECK(!memcmp(reply, "\003\000xyz", 5));
     CHECK(!server_reactor_retired(f.r, connection)); server_reactor_close(f.r, connection);
     CHECK(server_reactor_poll(f.r, 0, events, 1, &count) == SERVER_OK && server_reactor_retired(f.r, connection));
