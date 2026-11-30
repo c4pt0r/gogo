@@ -29,6 +29,7 @@ typedef struct Node {
     unsigned id;
     bool hold[3]; /* owner-only */
     int fail_alloc;
+    bool wide; /* advertise and require the wide identity profile */
 } Node;
 enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_HOLD, CMD_OOM_SEND, CMD_LEAVE, CMD_STOP };
 typedef struct Command { unsigned kind, target; ServerPeerToken token; char text[96]; } Command;
@@ -120,6 +121,7 @@ static void start(Node *n, ServerPollBackend backend) {
     CHECK(server_inbox_new(&limits, NULL, &n->commands) == SERVER_OK && server_producer_new(n->commands, 1, &n->producer) == SERVER_OK);
     ServerPeerNetworkConfig c; server_peer_network_defaults(&c); c.reactor.backend = backend;
     c.reactor.io_bytes_per_pass = 17; c.reactor.socket_ops.write = fragment; c.command_fd = server_inbox_fd(n->commands);
+    if (n->wide) { c.capabilities |= PEER_CAP_WIDE; c.required |= PEER_CAP_WIDE | PEER_CAP_REF64; }
     ServerAllocator a = {n, allocate, deallocate}; c.reactor.allocator = &a;
     ServerPeerCallbacks callbacks = {n, up, frame, down};
     CHECK(server_peer_network_new(n->host, &c, &callbacks, &n->net) == SERVER_OK);
@@ -235,6 +237,28 @@ static void refused_and_wrong_key(ServerPollBackend backend) {
     stop(a); stop(b);
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+/* Compact and wide identity profiles never form a session, in either
+ * dial direction; the refusal is counted and no Actor route is announced. */
+static void profile_mismatch(ServerPollBackend backend) {
+    for (unsigned wide_dialer = 0; wide_dialer < 2; wide_dialer++) {
+        Node nodes[3]; prepare(nodes); Node *a = &nodes[0], *b = &nodes[1];
+        a->disk.config.peer_count = b->disk.config.peer_count = 1;
+        a->wide = wide_dialer; b->wide = !wide_dialer; /* A (lower PeerID) dials */
+        start(b, backend); start(a, backend); /* B listens first: every rejection is a handshake */
+        uint64_t until = now_ms()+5000;
+        while (view(a).stats.rejected < 2 || view(b).stats.rejected < 2) { CHECK(now_ms() < until); pause_short(); }
+        View av = view(a), bv = view(b);
+        CHECK(!av.stats.authenticated && !bv.stats.authenticated && !av.ups[1] && !bv.ups[0]);
+        CHECK(!av.stats.active && !bv.stats.active);
+        stop(b); b->wide = a->wide; start(b, backend); until = now_ms()+10000;
+        while (!view(a).active[1] || !view(b).active[0] || !view(a).frames[1] || !view(b).frames[0]) { CHECK(now_ms() < until); pause_short(); }
+        CHECK(view(a).ups[1] == 1 && view(b).ups[0] == 1);
+        CHECK(!!(view(a).info[1].negotiated.capabilities & PEER_CAP_WIDE) == a->wide);
+        if (a->wide) CHECK(view(a).info[1].negotiated.ref_bits == 64);
+        stop(a); stop(b);
+        for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+    }
+}
 static void setup_rollback(void) {
     Node nodes[3]; prepare(nodes); Node *n = &nodes[0]; n->disk.config.peer_count = 0;
     n->host = open_host(&n->disk.config);
@@ -295,5 +319,6 @@ int main(void) {
     refused_and_wrong_key(SERVER_POLL_AUTO); refused_and_wrong_key(SERVER_POLL_PORTABLE); setup_rollback();
     incoming_cleanup_gate(SERVER_POLL_AUTO); incoming_cleanup_gate(SERVER_POLL_PORTABLE);
     owner_leave(SERVER_POLL_AUTO); owner_leave(SERVER_POLL_PORTABLE);
-    puts("static peer network: 11 groups passed"); return 0;
+    profile_mismatch(SERVER_POLL_AUTO); profile_mismatch(SERVER_POLL_PORTABLE);
+    puts("static peer network: 13 groups passed"); return 0;
 }

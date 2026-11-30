@@ -86,6 +86,76 @@ static void negotiation(void) {
     b.capabilities |= PEER_CAP_CREDIT;
     CHECK(peer_negotiate(&a, &b, &n) == PEER_OK && (n.capabilities & PEER_CAP_CREDIT));
 }
+#define WIDE_REQUIRED (PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE)
+static PeerHello wide_hello(bool dialer) {
+    PeerHello h = hello(dialer); h.capabilities = WIDE_REQUIRED | (dialer ? 0 : PEER_CAP_REF48);
+    h.required = WIDE_REQUIRED; return h;
+}
+/* Compact (no bit 11) and wide profiles: wire vectors, every mismatch. */
+static void profiles(void) {
+    PeerHello a = wide_hello(true), b = wide_hello(false), c = hello(true), d = hello(false), read;
+    uint8_t data[PEER_HELLO_BYTES]; PeerNegotiated n, reverse;
+    CHECK(peer_hello_write(&a, data, sizeof data) == PEER_OK);
+    expect_hex(data, PEER_HELLO_BYTES,
+        "6c00000047475032020001020508000000000000050800000000000000100000"
+        "7777777777777777777777777777777711111111111111111111111111111111"
+        "3333333333333333333333333333333355555555555555555555555555555555"
+        "55555555555555555555555555555555");
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_OK && read.required == WIDE_REQUIRED);
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_OK && n.ref_bits == 64 && n.capabilities == WIDE_REQUIRED);
+    CHECK(peer_negotiate(&b, &a, &reverse) == PEER_OK && peer128_equal(&n.session, &reverse.session));
+    expect_hex(n.session.bytes, 16, "3073838f27aaf429ca1e5c099a14d115");
+    PeerWire w; CHECK(peer_wire_init(&w, &n, true, NULL) == PEER_INVALID); /* HMAC needs a key */
+    n.auth = PEER_TLS; CHECK(peer_wire_init(&w, &n, true, NULL) == PEER_OK);
+    n.ref_bits = 48; n.capabilities |= PEER_CAP_REF48;
+    CHECK(peer_wire_init(&w, &n, true, NULL) == PEER_INVALID); /* wide never runs Ref48 */
+    /* compact <-> wide in both roles and both argument orders: explicit, no downgrade */
+    CHECK(peer_negotiate(&a, &d, &n) == PEER_PROFILE && peer_negotiate(&d, &a, &n) == PEER_PROFILE);
+    CHECK(peer_negotiate(&c, &b, &n) == PEER_PROFILE && peer_negotiate(&b, &c, &n) == PEER_PROFILE);
+    /* A compact peer that offers Ref64 is still compact. */
+    d.capabilities |= PEER_CAP_REF64; d.required |= PEER_CAP_REF64;
+    CHECK(peer_negotiate(&a, &d, &n) == PEER_PROFILE);
+    c.capabilities |= PEER_CAP_REF64;
+    CHECK(peer_negotiate(&c, &d, &n) == PEER_OK && n.ref_bits == 64 && !(n.capabilities & PEER_CAP_WIDE));
+    c = hello(true); d = hello(false);
+    /* Inconsistent wide claims: optional profile, missing/optional Ref64. */
+    PeerHello bad[3] = {a, a, a};
+    bad[0].required &= ~PEER_CAP_WIDE;
+    bad[1].required &= ~PEER_CAP_REF64;
+    bad[2].capabilities &= ~PEER_CAP_REF64; bad[2].required &= ~PEER_CAP_REF64; bad[2].capabilities |= PEER_CAP_REF48;
+    for (unsigned i = 0; i < 3; i++) {
+        CHECK(peer_hello_write(&bad[i], data, sizeof data) == PEER_PROFILE);
+        CHECK(peer_negotiate(&bad[i], &b, &n) == PEER_PROFILE && peer_negotiate(&b, &bad[i], &n) == PEER_PROFILE);
+        CHECK(peer_negotiate(&bad[i], &d, &n) == PEER_PROFILE);
+    }
+    CHECK(peer_hello_write(&a, data, sizeof data) == PEER_OK);
+    data[20] &= (uint8_t)~PEER_CAP_REF64; /* required Ref64 bit cleared on the wire */
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_PROFILE);
+    data[20] |= PEER_CAP_REF64; data[21] &= (uint8_t)~(PEER_CAP_WIDE >> 8);
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_PROFILE);
+    data[13] &= (uint8_t)~(PEER_CAP_WIDE >> 8); /* now an ordinary compact HELLO */
+    CHECK(peer_hello_read(data, sizeof data, &read) == PEER_OK && !(read.capabilities & PEER_CAP_WIDE));
+    /* Wrong version/magic is checked before any profile rule. */
+    CHECK(peer_hello_write(&a, data, sizeof data) == PEER_OK);
+    data[8] = 3; CHECK(peer_hello_read(data, sizeof data, &read) == PEER_VERSION); data[8] = 2;
+    data[9] = 1; CHECK(peer_hello_read(data, sizeof data, &read) == PEER_VERSION); data[9] = 0;
+    memcpy(data+4, "GGP1", 4); CHECK(peer_hello_read(data, sizeof data, &read) == PEER_VERSION);
+    /* Missing required and unknown capabilities between two wide peers. */
+    a.capabilities |= PEER_CAP_CREDIT; a.required |= PEER_CAP_CREDIT;
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_CAPABILITY);
+    b.capabilities |= PEER_CAP_CREDIT;
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_OK && (n.capabilities & PEER_CAP_CREDIT));
+    a = wide_hello(true); b = wide_hello(false);
+    a.capabilities |= UINT64_C(1) << 12; /* unknown optional: ignored, still transcript-bound */
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_OK && n.capabilities == WIDE_REQUIRED);
+    a.required |= UINT64_C(1) << 12; b.capabilities |= UINT64_C(1) << 12;
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_CAPABILITY); /* unknown required */
+    /* Other mismatches keep their earlier, more specific diagnosis. */
+    a = wide_hello(true); d = hello(false);
+    d.cluster = id(99); CHECK(peer_negotiate(&a, &d, &n) == PEER_CLUSTER); d = hello(false);
+    d.auth = PEER_TLS; CHECK(peer_negotiate(&a, &d, &n) == PEER_AUTH); d = hello(false);
+    d.peer = a.peer; CHECK(peer_negotiate(&a, &d, &n) == PEER_CONFLICT);
+}
 static void wires(bool tls, PeerWire *a, PeerWire *b) {
     PeerHello x = hello(true), y = hello(false); PeerNegotiated n;
     if (tls) x.auth = y.auth = PEER_TLS;
@@ -344,7 +414,7 @@ static void transactions(void) {
     free(many);
 }
 int main(void) {
-    identities(); negotiation(); frames(); frame_headers();
+    identities(); negotiation(); profiles(); frames(); frame_headers();
     actor_roundtrip(); exports_and_reconnect(); capacity_and_retirement(); refs(); transactions();
-    puts("peer v2 protocol/registry: 9 passed, 0 failed"); return 0;
+    puts("peer v2 protocol/registry: 10 passed, 0 failed"); return 0;
 }

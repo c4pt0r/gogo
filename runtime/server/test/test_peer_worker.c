@@ -405,10 +405,29 @@ static void status_high_test(const void *image, size_t bytes) {
     wait_text(&n->capture, "high status pass"); finish(nodes);
     puts("peer worker: full uint32 domain identity in status and named resolution PASS");
 }
+/* A compact-profile image never starts in a wide peer runtime. */
+static void compact_image_test(const void *wide, size_t wide_bytes) {
+    const char *path = getenv("GOGO_PEER_COMPACT_IMAGE"); CHECK(path);
+    FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
+    void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
+    CHECK(!server_image_wide(image, (size_t)n) && server_image_wide(wide, wide_bytes));
+    CHECK(!server_image_wide(image, 8) && !server_image_wide(NULL, 0));
+    Node nodes[3]; setup(nodes); ServerDomainConfig d[2];
+    for (unsigned i = 0; i < 2; i++) {
+        server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = i ? image : wide; d[i].image_bytes = i ? (size_t)n : wide_bytes;
+    }
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
+    c.write = capture; c.ctx = &nodes[0].capture;
+    nodes[0].runtime = (ServerRuntime *)&c;
+    CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_INVALID && !nodes[0].runtime);
+    free(image); finish(nodes);
+    puts("peer worker: compact-profile image refused at setup PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
+    compact_image_test(image, (size_t)n);
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);

@@ -399,6 +399,17 @@ keys `peer.id`, `peer.boot`, `domain.id` and `domain.boot` cannot be
 shadowed by user settings. Wide images require Ref64 and domain mux support
 from their peers; compact node images remain on the v1 server.
 
+`gogopeer` accepts only images that declare `wide_identity`. A compact image
+fails at startup (`domain N image does not require wide_identity`; the
+library returns `SERVER_INVALID` from `server_runtime_new`) instead of running
+compact-compiled code under wide semantics. On the wire, `gogopeer` offers
+and requires the wide identity profile (capability 2048) together with
+Ref64. A compact-profile peer fails the handshake with `PEER_PROFILE` on the
+wide side (an older peer reports an unknown required capability); the
+attempt is counted in the network `rejected` statistic, no session or Actor
+route is created, and nothing is downgraded. See the
+[profile negotiation table](../dist/peer/README.md#identity-profile-negotiation).
+
 ## Communication between local domains
 
 Use this process's PeerID to address a different fixed VM domain with the

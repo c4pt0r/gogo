@@ -267,7 +267,6 @@ static bool immediate(PeerDispatch *d, Actor *a, const uint8_t target[52], uint6
 static uint32_t monitor(Vm *vm, Actor *a, const uint8_t to[52], uint64_t serial) {
     PeerDispatch *d = state(vm); Route *r = route_of(d, to);
     if (!r) return immediate(d, a, to, serial, R_NO_CONNECTION) ? R_NORMAL : R_OUT_OF_MEMORY;
-    if (r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return R_SYSTEM_LIMIT;
     uint64_t self = local_id(d, a), remote = read64(to+44);
     PeerResult result = watch_new(d, r, MON_OUT, a, remote, serial);
     if (result != PEER_OK) return R_OUT_OF_MEMORY;
@@ -367,7 +366,6 @@ static int message(Vm *vm, Actor *from, const uint8_t to[52], uint64_t serial, t
     if (!wide_valid(K_PID, to) || kind > WIDE_REPLY || ((kind != WIDE_SEND) != (serial != 0))) return -R_BAD_MSG;
     Route *r = route_of(d, to);
     if (!r) return msg_send(vm, from, T_ZEROPID, body);
-    if (r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return -R_BAD_MSG;
     uint8_t caller[52];
     if (!wide_actor_address(vm, from, caller)) return -R_BAD_CODE;
     uint32_t prefix = kind == WIDE_REPLY ? PEER_REPLY_PREFIX : PEER_SEND_PREFIX;
@@ -445,8 +443,11 @@ PeerResult peer_dispatch_route_up(PeerDispatch *d, const PeerRouteSpec *s, PeerR
     if (!d || !s || !out || !peer_domain_valid(&s->remote) || !peer128_valid(&s->session) || !s->connection ||
         peer_domain_equal(&d->self, &s->remote) || s->max_frame < PEER_FRAME_MIN || s->max_frame > PEER_FRAME_MAX)
         return PEER_INVALID;
-    if (!(s->capabilities & PEER_CAP_IDENTITY) || (s->ref_bits != 48 && s->ref_bits != 64) ||
-        !(s->capabilities & (s->ref_bits == 48 ? PEER_CAP_REF48 : PEER_CAP_REF64))) return PEER_CAPABILITY;
+    if (!(s->capabilities & PEER_CAP_IDENTITY)) return PEER_CAPABILITY;
+    /* Production admission: a compact session, or a wide one that did not
+     * negotiate Ref64, never reaches a wide VM (no downgrade, no truncation). */
+    if (!(s->capabilities & PEER_CAP_WIDE) || !(s->capabilities & PEER_CAP_REF64) || s->ref_bits != 64)
+        return PEER_PROFILE;
     if (!d->accepting) return PEER_CLOSED;
     if (!d->transport.ready(d->transport.ctx, s)) return PEER_AUTH;
     Route *slot = NULL;
@@ -507,12 +508,10 @@ static PeerResult receive_control(PeerDispatch *d, Route *r, const PeerFrame *f)
     if (p[28] > 1 || p[29] || p[30] || p[31]) return PEER_BAD_VALUE;
     uint64_t from = read64(p), to = read64(p+8), serial = read64(p+16);
     uint32_t code = read32(p+24); bool origin = p[28] != 0;
-    bool mon = f->type == PEER_MONITOR || f->type == PEER_DEMONITOR || f->type == PEER_DOWN;
     if (f->type == PEER_KILL ? (serial || origin) : !serial) return PEER_BAD_VALUE;
     if (f->type != PEER_KILL && f->type != PEER_DOWN && f->type != PEER_EXIT && code) return PEER_BAD_VALUE;
     if (((f->type == PEER_MONITOR || f->type == PEER_DEMONITOR || f->type == PEER_LINK) && !origin) ||
         (f->type == PEER_DOWN && origin)) return PEER_BAD_VALUE;
-    if (mon && r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return PEER_CAPABILITY;
     uint8_t address[52]; memcpy(address, wide_state(d->vm)->domain, PEER_DOMAIN_BYTES); write64(address+44, to);
     Actor *a = wide_actor_lookup(d->vm, address);
     if (f->type == PEER_MONITOR || f->type == PEER_LINK) {
@@ -574,7 +573,6 @@ PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const Pe
         actor = read64(data+12); serial = read64(data+20);
         if (call != (serial != 0) || (!call && read64(data+4))) return PEER_BAD_VALUE;
     } else { actor = read64(data); serial = read64(data+8); if (!serial) return PEER_BAD_VALUE; }
-    if (r->spec.ref_bits == 48 && serial > PEER_REF48_MAX) return PEER_CAPABILITY;
     uint8_t address[52]; memcpy(address, wide_state(d->vm)->domain, PEER_DOMAIN_BYTES); write64(address+44, actor);
     Actor *to = wide_actor_lookup(d->vm, address);
     if (!to) {

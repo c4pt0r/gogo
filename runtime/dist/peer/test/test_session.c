@@ -221,8 +221,62 @@ static void tls_identity_binding(void) {
     uint8_t key[32] = {1};
     CHECK(peer_session_init(&s, &lease, &h, key, 1, 100) == PEER_AUTH && !lease.dial);
 }
+/* Compact/wide identity profiles over both authentication backends. A
+ * mismatch fails BOTH ends with PEER_PROFILE before any AUTH/READY record and
+ * without claiming a lease; matching wide peers activate with Ref64. */
+static void profile_pair(SessionPair *p, bool tls, uint64_t a_caps, uint64_t a_req, uint64_t b_caps, uint64_t b_req) {
+    PeerHello a = session_hello(1, 2, 0), b = session_hello(2, 1, 0);
+    a.capabilities = a_caps; a.required = a_req; b.capabilities = b_caps; b.required = b_req;
+    CHECK(peer_lease_init(&p->la, &b.peer) == PEER_OK && peer_lease_init(&p->lb, &a.peer) == PEER_OK);
+    uint8_t key[32]; memset(key, 0x42, sizeof key);
+    if (tls) {
+        a.auth = b.auth = PEER_TLS;
+        CHECK(peer_session_init_tls(&p->a, &p->la, &a, &b.peer, 100, 1000) == PEER_OK);
+        CHECK(peer_session_init_tls(&p->b, &p->lb, &b, &a.peer, 100, 1000) == PEER_OK);
+    } else {
+        CHECK(peer_session_init(&p->a, &p->la, &a, key, 100, 1000) == PEER_OK);
+        CHECK(peer_session_init(&p->b, &p->lb, &b, key, 100, 1000) == PEER_OK);
+    }
+}
+static void profiles(void) {
+    const uint64_t wide = PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE;
+    const uint64_t compact[3][2] = {{3, 1}, {7, 1}, {7, 5}}; /* Ref48; Ref48+64; Ref64 required */
+    for (unsigned tls = 0; tls < 2; tls++) {
+        SessionPair p; uint8_t out[4096]; size_t n; PeerFrame f; bool has;
+        profile_pair(&p, tls, wide | PEER_CAP_REF48, wide, wide, wide);
+        if (tls) {
+            CHECK(session_transfer(&p.a, &p.b, out) == PEER_HELLO_BYTES);
+            CHECK(session_transfer(&p.b, &p.a, out) == PEER_HELLO_BYTES);
+            CHECK(session_transfer(&p.a, &p.b, out) == 56 && session_transfer(&p.b, &p.a, out) == 56);
+        } else session_ready(&p.a, &p.b);
+        CHECK(peer_session_active(&p.a) && peer_session_active(&p.b));
+        CHECK(p.a.wire.negotiated.ref_bits == 64 && p.b.wire.negotiated.capabilities == wide);
+        peer_session_fail(&p.a, PEER_CLOSED); peer_session_fail(&p.b, PEER_CLOSED);
+        for (unsigned c = 0; c < 3; c++) for (unsigned wide_dialer = 0; wide_dialer < 2; wide_dialer++) {
+            if (wide_dialer) profile_pair(&p, tls, wide, wide, compact[c][0], compact[c][1]);
+            else profile_pair(&p, tls, compact[c][0], compact[c][1], wide, wide);
+            uint8_t ha[PEER_HELLO_BYTES], hb[PEER_HELLO_BYTES];
+            CHECK(peer_session_output(&p.a, ha, sizeof ha, &n) == PEER_OK && peer_session_sent(&p.a) == PEER_OK);
+            CHECK(peer_session_output(&p.b, hb, sizeof hb, &n) == PEER_OK && peer_session_sent(&p.b) == PEER_OK);
+            CHECK(peer_session_receive(&p.b, ha, sizeof ha, &f, &has) == PEER_PROFILE);
+            CHECK(peer_session_receive(&p.a, hb, sizeof hb, &f, &has) == PEER_PROFILE);
+            CHECK(p.a.error == PEER_PROFILE && p.b.error == PEER_PROFILE);
+            CHECK(p.a.phase == PEER_SESSION_FAILED && p.b.phase == PEER_SESSION_FAILED);
+            CHECK(p.la.state == PEER_LEASE_FREE && !p.la.generation && p.lb.state == PEER_LEASE_FREE && !p.lb.generation);
+            CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_CLOSED); /* no AUTH/READY */
+            CHECK(!p.la.dial); /* the dialer's attempt reservation is released */
+        }
+    }
+    /* An inconsistent local wide claim is refused before any connection state. */
+    PeerHello h = session_hello(1, 2, 0); PeerSession s; PeerSessionLease lease; Peer128 remote = sid(2);
+    uint8_t key[32]; memset(key, 0x42, sizeof key); CHECK(peer_lease_init(&lease, &remote) == PEER_OK);
+    h.capabilities = wide; h.required = PEER_CAP_IDENTITY | PEER_CAP_WIDE;
+    CHECK(peer_session_init(&s, &lease, &h, key, 100, 1000) == PEER_PROFILE && !lease.dial && !lease.next_dial);
+    h.required = PEER_CAP_IDENTITY | PEER_CAP_REF64;
+    CHECK(peer_session_init(&s, &lease, &h, key, 100, 1000) == PEER_PROFILE && !lease.dial);
+}
 int main(void) {
     handshake(); auth_failures(); readiness(); duplicate_and_cleanup(); limits_and_timeout(); frames_and_capabilities();
-    tls_authenticated_channel(); tls_identity_binding();
-    puts("peer sessions: 8 groups passed"); return 0;
+    tls_authenticated_channel(); tls_identity_binding(); profiles();
+    puts("peer sessions: 9 groups passed"); return 0;
 }

@@ -81,8 +81,15 @@ static bool hello_valid(const PeerHello *h) {
         peer128_valid(&h->cluster) && peer128_valid(&h->peer) && peer128_valid(&h->boot) &&
         nonzero(h->nonce, sizeof h->nonce);
 }
+/* Structurally valid HELLOs only. Absence of the bit is the compact
+ * profile; existing compact HELLOs are unchanged on the wire. */
+static bool profile_valid(const PeerHello *h) {
+    const uint64_t wide = PEER_CAP_WIDE | PEER_CAP_REF64;
+    return !(h->capabilities & PEER_CAP_WIDE) || (h->required & wide) == wide;
+}
 PeerResult peer_hello_write(const PeerHello *h, uint8_t *out, size_t size) {
     if (!out || !hello_valid(h)) return PEER_INVALID;
+    if (!profile_valid(h)) return PEER_PROFILE;
     if (size < PEER_HELLO_BYTES) return PEER_SIZE;
     w32(out, PEER_HELLO_BYTES - 4); memcpy(out+4, "GGP2", 4);
     out[8] = 2; out[9] = 0; out[10] = h->role; out[11] = h->auth;
@@ -101,6 +108,7 @@ PeerResult peer_hello_read(const uint8_t *data, size_t size, PeerHello *out) {
     memcpy(h.cluster.bytes, data+32, 16); memcpy(h.peer.bytes, data+48, 16);
     memcpy(h.boot.bytes, data+64, 16); memcpy(h.nonce, data+80, 32);
     if (!hello_valid(&h)) return PEER_INVALID;
+    if (!profile_valid(&h)) return PEER_PROFILE;
     *out = h; return PEER_OK;
 }
 PeerResult peer_negotiate(const PeerHello *a, const PeerHello *b, PeerNegotiated *out) {
@@ -108,6 +116,8 @@ PeerResult peer_negotiate(const PeerHello *a, const PeerHello *b, PeerNegotiated
     if (!peer128_equal(&a->cluster, &b->cluster)) return PEER_CLUSTER;
     if (peer128_equal(&a->peer, &b->peer)) return PEER_CONFLICT; /* either boot: no ordering */
     if (a->auth != b->auth) return PEER_AUTH; /* no downgrade */
+    if (!profile_valid(a) || !profile_valid(b) ||
+        ((a->capabilities ^ b->capabilities) & PEER_CAP_WIDE)) return PEER_PROFILE; /* never mixed */
     PeerNegotiated n = {0};
     n.capabilities = a->capabilities & b->capabilities & PEER_CAP_KNOWN;
     if (((a->required | b->required) & ~n.capabilities) ||
@@ -142,7 +152,8 @@ PeerResult peer_wire_init(PeerWire *w, const PeerNegotiated *n, bool dialer, con
         n->max_frame > PEER_FRAME_MAX || (n->auth != PEER_TLS && n->auth != PEER_HMAC) ||
         (n->auth == PEER_HMAC && !key) || (n->ref_bits != 48 && n->ref_bits != 64) ||
         (n->capabilities & ~PEER_CAP_KNOWN) || !(n->capabilities & PEER_CAP_IDENTITY) ||
-        !(n->capabilities & (n->ref_bits == 48 ? PEER_CAP_REF48 : PEER_CAP_REF64))) return PEER_INVALID;
+        !(n->capabilities & (n->ref_bits == 48 ? PEER_CAP_REF48 : PEER_CAP_REF64)) ||
+        ((n->capabilities & PEER_CAP_WIDE) && n->ref_bits != 64)) return PEER_INVALID;
     memset(w, 0, sizeof *w); w->negotiated = *n; w->dialer = dialer;
     if (key) w->key = *key;
     w->tx_next = w->rx_next = 1;

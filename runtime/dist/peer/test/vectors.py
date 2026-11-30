@@ -12,9 +12,9 @@ import struct
 import sys
 
 
-def hello(role, peer, boot, nonce, limit):
+def hello(role, peer, boot, nonce, limit, caps=3, required=1):
     return (
-        struct.pack("<I4sHBBQQI", 108, b"GGP2", 2, role, 2, 3, 1, limit)
+        struct.pack("<I4sHBBQQI", 108, b"GGP2", 2, role, 2, caps, required, limit)
         + bytes([0x77]) * 16 + bytes([peer]) * 16
         + bytes([boot]) * 16 + bytes([nonce]) * 32
     )
@@ -31,7 +31,13 @@ session = hashlib.sha256(b"gogo-peer-v2-session" + a + b).digest()[:16]
 frame = struct.pack("<IBBHIQIQQ", 54, 1, 0, 0, 0x01020304,
                     0x1122334455667788, 0x05060708, 0x0102030405060708, 1) + b"\x02\x01"
 frame += tag(b"peer-test-key", session, frame)
-print(json.dumps({"hello": a.hex(), "session": session.hex(), "frame": frame.hex()}))
+# Wide identity profile (bit 11) must be required together with Ref64 (bit 2).
+WIDE = 1 | 4 | 2048
+wa = hello(1, 0x11, 0x33, 0x55, 4096, WIDE, WIDE)
+wb = hello(2, 0x22, 0x44, 0x66, 2048, WIDE | 2, WIDE)
+wide_session = hashlib.sha256(b"gogo-peer-v2-session" + wa + wb).digest()[:16]
+print(json.dumps({"hello": a.hex(), "session": session.hex(), "frame": frame.hex(),
+                  "wide_hello": wa.hex(), "wide_session": wide_session.hex()}))
 if len(sys.argv) > 1:
     directory = Path(sys.argv[1])
     directory.mkdir(parents=True, exist_ok=True)
@@ -53,6 +59,7 @@ if len(sys.argv) > 1:
             (directory / "quota-after-ref").write_bytes(b"\x0d" + ref64[:-1] + b"\xef")
         sys.exit(0)
     (directory / "hello").write_bytes(a)
+    (directory / "wide-hello").write_bytes(wa)
     (directory / "identity").write_bytes(bytes([1]) * 16 + bytes([33]) * 16
                                           + struct.pack("<IQQ", 0, 1, 2))
     plain = struct.pack("<IBBHIQIQQ", 38, 1, 0, 0, 0, 1, 1, 2, 1) + b"\x02\x01"

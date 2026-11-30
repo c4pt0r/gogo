@@ -46,6 +46,7 @@ static PeerResult configured(const PeerCodec *c) {
     }
 #endif
     if (!c->registry || c->policy) return PEER_INVALID;
+    if (c->capabilities & PEER_CAP_WIDE) return PEER_PROFILE; /* compact VM on a wide session */
     if (c->ref_bits != 48 || !(c->capabilities & PEER_CAP_IDENTITY) || !(c->capabilities & PEER_CAP_REF48))
         return PEER_CAPABILITY;
     if (!peer_vm_matches(c->vm, c->registry)) return PEER_INVALID;

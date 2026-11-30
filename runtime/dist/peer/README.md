@@ -67,7 +67,7 @@ alone cannot admit traffic.
 Capabilities currently assign bits 0–7 to full identities, Ref48, Ref64,
 domain multiplexing, float values, transport heartbeat, membership exchange
 and channel credit; bits 8–10 add owner LEAVE, domain status and service
-directory publication. The worker server requires these four capabilities; older peers
+directory publication; bit 11 is the wide identity profile (below). The worker server requires these four capabilities; older peers
 without this capability are rejected during negotiation. Unknown optional bits are ignored;
 unknown required bits fail negotiation. Both sides must offer full
 identities and at least one shared Ref width. Negotiation intersects known
@@ -77,6 +77,39 @@ compact registry supports Ref48, not a Ref64 VM object. The negotiated
 maximum frame is the smaller offer. Cluster mismatch, equal PeerIDs (even
 with different boots), equal roles, and authentication-mode mismatch fail.
 There is no implicit downgrade to HMAC or plaintext.
+
+### Identity profile negotiation
+
+Bit 11 (`PEER_CAP_WIDE`, 2048) declares the **wide identity profile**: every
+domain behind the HELLO uses full 52-byte PID/Ref heap objects, no proxy or
+origin tables, and Ref64 serials. Its absence is the **compact profile**
+(bounded proxy/origin tables, Ref48), so compact HELLOs are unchanged on the
+wire. The two never share a session:
+
+| Case | Result |
+|---|---|
+| wide HELLO without bit 11 in *required*, or without Ref64 offered **and** required | `PEER_PROFILE` from write/read/negotiate and `peer_session_init*` |
+| exactly one side wide (either role, either argument order), including a compact side that offers or requires Ref64 | `PEER_PROFILE` on both ends, before AUTH/READY, no lease claim |
+| both wide | Ref64; negotiated capabilities include bit 11 |
+| both compact | unchanged: Ref64 if shared, otherwise Ref48 |
+| magic or version wrong | `PEER_VERSION`, checked first |
+| cluster / PeerID / auth mode mismatch | `PEER_CLUSTER` / `PEER_CONFLICT` / `PEER_AUTH`, checked before profile |
+| other required capability missing, or unknown required bit | `PEER_CAPABILITY` |
+
+A peer built before bit 11 existed sees the wide side's required bit as
+unknown and fails with `PEER_CAPABILITY`; the wide side reports
+`PEER_PROFILE`. `peer_wire_init` refuses a wide negotiation that is not
+Ref64. The dispatcher's `peer_dispatch_route_up` refuses any route that did
+not negotiate bit 11 with Ref64 (`PEER_PROFILE`), so a compact or Ref48
+session never reaches a wide VM; a compact `PeerCodec` refuses bit 11 in
+both directions. The worker server (`gogopeer`) offers and requires bit 11
+and Ref64, and refuses compact images at setup. There is no fallback mode.
+
+Deterministic vectors (`test/vectors.py`, checked in `test_peer.c`): the
+wide dialer HELLO with capabilities/required `0x805` is
+`6c000000474750320200010205080000000000000508000000000000001000007777…`
+(cluster/peer/boot/nonce as in the compact vector), and the wide session for
+the vector pair is `3073838f27aaf429ca1e5c099a14d115`.
 
 SessionID is the first 16 bytes of
 `SHA256("gogo-peer-v2-session" || dialer_hello || acceptor_hello)`, where both
@@ -450,7 +483,8 @@ must preserve that requirement when introducing a separate peer API.
 fields, frame header and MAC; it cannot exceed 4096. Depth is limited to 16.
 The receiver permits at most `2 * input_bytes + 64` heap words (plus a reply
 header). This limits allocation amplification, including many empty slices.
-Compact VMs support Ref48; native wide VMs support negotiated Ref48 or Ref64.
+Compact VMs support Ref48; the native wide codec supports Ref48 or Ref64 as a
+primitive, but the dispatcher admits only wide-profile Ref64 routes.
 A serial exceeding the negotiated width returns `PEER_CAPABILITY`, including
 the explicit reply serial. A wide VM can still forward existing values after
 exhausting its own Ref allocator. Width negotiation never truncates a Ref.
@@ -594,7 +628,8 @@ LINK/UNLINK/EXIT/MONITOR/DEMONITOR/DOWN/KILL use a 32-byte payload:
 | 29 | 3 | zero reserved bytes |
 
 MONITOR/DEMONITOR use the watcher's Ref serial and origin=1; DOWN uses the
-same serial and origin=0. Ref48 negotiation is enforced without truncation.
+same serial and origin=0. Routes are always Ref64 (wide profile), so a
+serial is never truncated.
 DOWN is authorized by the exact local watcher incarnation, remote target,
 serial and route generation. Demonitor removes local state before sending
 its cancellation; a delayed DOWN is ignored and cannot recreate the watch.
@@ -655,7 +690,8 @@ GOTOOLCHAIN=go1.27.1 make test-peer-dispatch test-peer-dispatch-san
 GOTOOLCHAIN=go1.27.1 make CC=clang-18 test-peer-dispatch-tsan
 ```
 
-The nine protocol/registry test groups cover identity vectors, HELLO/capabilities, frames,
+The ten protocol/registry test groups cover identity vectors, HELLO/capabilities,
+compact/wide profile vectors and every mismatch combination, frames,
 header/length limits, A→B→C→A identity round trips, export/reconnect lifetimes,
 capacity/generation retirement, compact Ref origin boundaries, and transaction
 commit/abort/reentry/journal limits. Python
@@ -713,7 +749,7 @@ Normal, ASan/UBSan/LSan and Clang 18 TSan runs pass. This is not production
 listener/domain-mux integration, automatic reconnect, mTLS or a load benchmark.
 
 Ten additional remote signal groups cover monitor lifetime/order/cancellation,
-full Ref64 and Ref48 refusal, inbound quota/OOM, bounded watch capacity,
+full Ref64 beyond 48 bits and Ref48-route refusal, inbound quota/OOM, bounded watch capacity,
 allocation-free disconnect, crossed links, same-session Unlink/relink races,
 late-session controls, unready Unlink, direct-destruction cleanup, boxed reason
 codes, TrapExit/Killed semantics, export/door protection, GONE and critical

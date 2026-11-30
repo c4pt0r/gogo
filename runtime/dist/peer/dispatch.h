@@ -15,7 +15,7 @@ typedef struct PeerRouteSpec {
     uint64_t connection; /* controller's non-reused connection incarnation */
     uint64_t capabilities;
     uint32_t max_frame;
-    uint8_t ref_bits;
+    uint8_t ref_bits; /* always 64: route_up refuses anything else */
 } PeerRouteSpec;
 typedef struct PeerReservation {
     uint8_t *data;
@@ -60,7 +60,11 @@ PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *config, PeerD
 void peer_dispatch_stop(PeerDispatch *dispatch);
 /* Route tokens never wrap/reuse; a stale async event cannot address a new
  * session. Conflict for an already active stable peer/domain, including a
- * different boot: complete route_down before installing its replacement. */
+ * different boot: complete route_down before installing its replacement.
+ * PEER_PROFILE unless the session negotiated PEER_CAP_WIDE with Ref64:
+ * compact or Ref48 sessions are refused here, never downgraded. A route
+ * slot whose generation reaches UINT64_MAX is retired (PEER_FULL when no
+ * usable slot is left). */
 PeerResult peer_dispatch_route_up(PeerDispatch *dispatch, const PeerRouteSpec *spec, PeerRouteToken *out);
 /* Fence local admission FIRST, then fail calls without allocation. Host
  * fences transport before this, and drains all old queued VM events before
