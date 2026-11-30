@@ -198,6 +198,9 @@ static void rival_session(ServerPeerNetwork *n, const ServerPeerInfo *info, bool
     for (unsigned i = 0; i < SERVER_PEER_RIVALS; ++i) {
         Rival *r = &n->rivals[i];
         if (!r->count || !peer128_equal(&r->peer, &info->peer)) continue;
+        /* A rival of a claimed (still authenticating) lease has no active
+         * boot yet; the claimant that becomes active is that first party. */
+        if (up && !peer128_valid(&r->active)) { r->active = info->boot; diag_changed(n); continue; }
         bool same = peer128_equal(&r->active, &info->boot);
         if (!up && same && r->state == SERVER_PEER_CONFLICT_SUSPECT) r->state = SERVER_PEER_CONFLICT_ENDED;
         else if (up && !same && (r->state == SERVER_PEER_CONFLICT_SUSPECT || r->state == SERVER_PEER_CONFLICT_ENDED)) {
@@ -1269,8 +1272,9 @@ static bool diag_decision(ServerPeerNetwork *n, uint32_t i, ServerPeerDiag *d) {
 bool server_peer_network_diag_next(ServerPeerNetwork *n, uint32_t *cursor, ServerPeerDiag *out) {
     if (!n || !cursor || !out) return false;
     uint64_t now = monotonic_ms(); uint32_t seeds = diag_seeds(n), members = diag_members(n);
+    uint32_t capacity = server_peer_network_diag_capacity(n);
     (void)seeds; (void)members;
-    while (*cursor < server_peer_network_diag_capacity(n)) {
+    while (*cursor < capacity) {
         uint32_t i = (*cursor)++; ServerPeerDiag d; bool found;
         if (i < n->peer_capacity) found = diag_candidate(n, i, now, &d);
 #if GOGO_PEER_TLS
