@@ -338,6 +338,14 @@ static void *run_domain(void *ctx) {
     error = gogo_start(d->g);
     if (error) goto end;
     d->g->vm.runq_head->flags |= AF_HOST_ENTRY;
+    /* The server never posts to a domain, so a registered name must not keep
+     * it alive (libgogo's rule while posts are open): a v1 domain is done
+     * when its actors are, as under gogovm and on a board. Peer domains keep
+     * the embedding rule: their registered services wait for peer calls. */
+#if GOGO_WIDE_IDENTITY
+    if (!r->peer)
+#endif
+        gogo_close_posts(d->g);
 #if GOGO_WIDE_IDENTITY
     if (r->peer) {
         if (wide_bind_door(&d->g->vm, d->g->vm.runq_head) != GOGO_E_OK) { error = GOGO_ESTATE; goto end; }

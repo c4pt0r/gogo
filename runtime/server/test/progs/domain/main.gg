@@ -31,10 +31,22 @@ func main() {
 		}
 	}
 	if mode == "idle" {
+		// Idle but not done: a pending timer keeps a domain running, as it
+		// keeps gogovm running. A registered name does not (the server never
+		// posts to a domain; see runtime/server/README.md).
 		actor.Register("idle", actor.Self())
 		for {
-			actor.Receive()
+			actor.Sleep(1000000000)
 		}
+	}
+	if mode == "named" {
+		// main returns; an actor holding a registered name waits forever.
+		// Nothing can reach it: the domain is done, as gogovm would be.
+		actor.Spawn(func() {
+			actor.Register("named", actor.Self())
+			actor.Receive()
+		})
+		return
 	}
 	if mode == "crash" {
 		actor.Exit(123)

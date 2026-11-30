@@ -145,6 +145,17 @@ static void main_incarnation(Image image) {
     wait_terminal(r, 0, SERVER_DOMAIN_DONE); CHECK(contains(&c, 0, "reuse finished"));
     server_runtime_free(r); capture_end(&c);
 }
+/* A v1 domain ends as gogovm does: when no actor can run again. An actor
+ * that holds a registered name and waits keeps nothing alive, since the
+ * server never posts to a domain (libgogo's rule while posts are open). */
+static void named_done(Image image) {
+    Capture c; capture_init(&c);
+    ServerSetting settings[] = {{"test.mode", "named"}};
+    ServerDomainConfig d; config(&d, image, 0, settings, 1);
+    ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE); CHECK(stats(r, 0).error == 0);
+    server_runtime_free(r); capture_end(&c);
+}
 static void quota(Image image) {
     Capture c; capture_init(&c);
     ServerSetting settings[] = {{"test.mode", "busy"}};
@@ -367,9 +378,9 @@ static void measure(Image image) {
 int main(void) {
     Image image = image_read();
     if (getenv("GOGO_WORKER_MEASURE")) { measure(image); free(image.data); return 0; }
-    fixed_domains(image); failures_are_local(image); main_incarnation(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
+    fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
     blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image);
     free(image.data);
-    puts("server worker: 11 passed, 0 failed (affinity conditional on Linux)");
+    puts("server worker: 12 passed, 0 failed (affinity conditional on Linux)");
     return 0;
 }

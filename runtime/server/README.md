@@ -599,6 +599,14 @@ Runtime lifecycle and observability:
   failed and leaves other owners running. A normal main return permits its
   remaining Actors to finish. The CLI reports each terminal domain and exits
   nonzero if any domain failed, once all domains stop.
+- A `gogoserver` domain is done exactly when `gogovm` would end: no Actor
+  can run again (no runnable Actor, no pending timer, no port that can still
+  produce an event). The server never posts to a domain, so it closes posts
+  (`gogo_close_posts`) after start: a registered name does not keep a
+  domain alive, as it does in a libgogo host with open posts. A v1 board
+  domain whose node link ended therefore finishes, as under `gogovm`.
+  `gogopeer` domains keep the embedding rule (registered services wait for
+  peer calls).
   The entry marker lives on that Actor and is not inherited by Spawn;
   recycling its compact PID cannot turn a later child's crash into a main
   failure. The current host still adapts the VM's textual crash report.
