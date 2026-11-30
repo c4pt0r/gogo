@@ -123,9 +123,11 @@ static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *ou
 #endif
     /* Measurement aid: monotonic microseconds since the runtime was
      * created, read synchronously on the owner (no message round trip).
-     * Comparable between domains of one process only; not a wall clock. */
+     * Comparable between domains of one process only; not a wall clock.
+     * Fixed width (20 zero-padded digits): sys.Config asks for the length,
+     * then the value, and the two calls must agree as the clock ticks. */
     if (len == 15 && !memcmp(key, "server.clock_us", len)) {
-        snprintf(value, sizeof value, "%llu",
+        snprintf(value, sizeof value, "%020llu",
             (unsigned long long)((clock_ns(CLOCK_MONOTONIC) - d->runtime->clock_base_ns) / 1000u));
         return config_value(value, out, cap);
     }
