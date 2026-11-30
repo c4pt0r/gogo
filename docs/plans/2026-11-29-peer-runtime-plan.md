@@ -138,10 +138,10 @@ flowchart TD
 
 先在单 VM host 上完成三节点真实直连，再接入异步后端。
 
-- [ ] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。
+- [ ] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。配置解析、持久身份和 host 会话初始化已实现；listener/static dial 与 server 接线待完成。
 - [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；真实 TCP/reactor 与三 VM 消息已验证。尚待接入生产 server 控制器。
 - [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
-- [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。Monitor/Link 等关系仍待实现。
+- [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。
 - [x] 原生宽 Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限；真实编译程序/TCP 已验证，生产 server 接线待配置入口。
 - [x] 原生宽路由、watch、pending 以精确实例和 session generation 索引；Link 另带不复用 edge serial。原生宽路径不分配 compact proxy。
 - [x] 分发核心断链仅清理准确连接的相关 domain；其他 peer 正常，最后一个连接断开仍保留本地身份。共享连接跨 worker 的终止分发按 09 接入。
@@ -150,7 +150,8 @@ flowchart TD
 
 ### 08 — 认证、发现与会话恢复
 
-- [ ] 系统 CSPRNG、持久 PeerID、安全文件创建、证书/身份绑定。
+- [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库已验证；完整 server 接线待 07 controller。
+- [ ] 证书/身份绑定。
 - [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
 - [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
@@ -204,8 +205,8 @@ flowchart TD
 | 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
-| 07 | 进行中：会话、消息及远程 Actor 信号核心里程碑已验证并提交 | session 6 组；dispatcher 5、signals 10、三 VM TCP epoll/poll 2 组；ASan/UBSan/LSan/TSan；生产配置/监听/静态拨号入口尚未接入 |
-| 08–11 | 待开发；HMAC 实验会话已有基础 | mTLS、发现恢复、domain 消息复用和最终性能验收尚未完成 |
+| 07 | 进行中：会话、消息、Actor 信号已提交；host 配置/身份启动库已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP epoll/poll 2 组；host 启动 8+2 组；ASan/UBSan/LSan/TSan；监听/静态拨号与 server 接线未完成 |
+| 08–11 | 进行中：HMAC 会话与 host CSPRNG/持久身份已有基础 | mTLS/证书绑定、发现恢复、domain 消息复用和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -653,3 +654,28 @@ native export 的权限沿用可转交的 cluster 内 Actor 能力：发布本�
 日志：`/tmp/gogo-peer-signals-{base,unit,net,final-san,final-tsan,compat,lint,globals}.log`。新信号测试加入既有 `test-peer-dispatch` 普通/sanitizer/TSan 目标，因此 CI 同步覆盖。接口契约、控制 payload 和 native 保存者审计已更新。
 
 本里程碑之后，07 剩余生产配置、身份/监听/静态拨号与 server controller 接线，以及真实进程重启的部署验收；当前网络 adapter 仍在测试中，`gogoserver` 仍使用 v1。08–11、macOS/设备验证及性能退化项保持原范围，不以这个信号里程碑代替完整 P2P server 验收。
+
+### 07/08 host 配置与身份启动库里程碑
+
+在 `0c5e5d4` 之后，新增 `runtime/server/peer_config.{h,...}` 与 `peer_host.{h,...}`，作为实际 listener/controller 的启动依赖。现有测试节点使用固定 nonce，不能直接成为实际入口；因此把 08 的系统随机源和持久身份部分先接入 host 启动库。没有改变 07–11 的整体范围。
+
+配置解析最多 64 KiB、每行 2047 字节、256 个静态 peer。cluster、state-dir、listen、advertise、显式 `experimental-hmac` 和 psk-file 必填；重复 ID/地址、未知键、重复单值、错误边界和自身 advertise 地址拒绝。数值 IPv4 是本轮明确支持的地址适配；无 DNS/IPv6 或静默解析降级。路径必须绝对且不含空、dot、dot-dot 分量。解析无文件写入或网络行为，失败保留输出原值；文件加载还检查 owner/权限、regular file 和最终分量 symlink。诊断只含固定字段名、行号和 errno，不打印输入/密钥。
+
+host 在 worker/reactor 启动前打开预置的私有 0700 state-dir，持有 `peer.lock` 的非阻塞独占锁直到 close。同一目录并发创建只有一个成功；进程死亡释放锁，exec 的 CLOEXEC 也释放锁。文件存在本身不被当作存活标志。锁只解决本地实例所有权，不把它当作分布式共识；复制目录必须重建身份，后续还需证书绑定。
+
+`peer.id` 在独占锁内原子发布：0600 独占临时文件、完整写入及 fsync、linkat 不覆盖发布、unlink 临时名、fsync 目录。中途失败拒绝启动；若已发布有效 ID，下次保留同一 inode/ID。发布后清理前崩溃的多余 hardlink 不使身份更换。已有损坏或不安全文件始终拒绝，不自动重新生成。每个 host 启动生成新的 PeerBoot，每次握手都用系统 getentropy 生成新 nonce；失败或异常全零值拒绝，绝不回退到时钟/VM PRNG。PSK 是单独的 owner-only 0600 文件，严格 64 hex + newline，读取缓冲和 host 中的密钥会清零。
+
+host 会话工厂核对静态允许列表与真实 capabilities，从 PeerID 推导唯一拨号方向，并进入原有 HELLO/AUTH/READY 状态机；不会因为配置加载成功就报告 authenticated/ready。所有状态由实例保存，无可变全局，不访问 VM，也未新增调度线程。
+
+| 检查 | 结果 |
+|---|---|
+| `test_peer_host` | 8 组通过：配置边界/256 peers、错误与文件权限、ID 持久性、损坏状态拒绝、8 线程首次启动竞争、真实子进程 SIGKILL 后重开、exec 后锁释放、64 轮新 nonce 的完整双向认证 |
+| `test_peer_host_fault` | 2 组通过：逐一注入随机源、写入、文件/目录同步、原子发布/清理错误；失败后可重试且已发布 ID/inode 不变；short write/EINTR、随机失败和全零 nonce 不修改 session/lease |
+| ASan/UBSan/LSan / Clang 18 TSan | 上述 8+2 组通过，无报告 |
+| 已有 session 回归 | 协议 6 组、真实 TCP/reactor epoll/poll 2 组通过 |
+| 默认 server 构建 | `make server` 通过；新 host 库未链接到现有 v1 默认入口 |
+| globals / diff | 新 host 模块无 mutable global/weak symbol；diff 检查通过 |
+
+日志：`/tmp/gogo-peer-host-{native,san,tsan,globals,legacy-build}.log`。`make test-peer-host` 已加入 `make test`，两个 sanitizer 目标纳入 Linux/macOS CI；本机执行是 Linux，macOS 结果仍待 CI。此轮没有重新宣称此前的全量 VM/Go/MCU 检查。
+
+该里程碑完成启动库，不代表完整 peer server 可用：配置中的 listen/connect/pending 参数目前仅校验，真实 socket/controller 的额度和生命周期接线仍须实现；`gogoserver` 仍为 v1。下一步是有界 listener/static-dial 状态机、认证后 domain 宣告与 worker adapter；随后完成 mTLS、发现恢复、进程连接复用和既定验收。

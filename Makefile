@@ -776,6 +776,23 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
+SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
+.PHONY: test-peer-host test-peer-host-san test-peer-host-tsan
+test: test-peer-host
+$(BUILD)/test_peer_host: runtime/server/test/test_peer_host.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_HOST_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_host.c $(SERVER_PEER_HOST_SRCS)
+$(BUILD)/test_peer_host_fault: runtime/server/test/test_peer_host_fault.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_HOST_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_host_fault.c runtime/server/peer_config_posix.c $(PEER_SESSION_SRCS)
+test-peer-host: $(BUILD)/test_peer_host $(BUILD)/test_peer_host_fault
+	$(BUILD)/test_peer_host
+	$(BUILD)/test_peer_host_fault
+test-peer-host-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-host
+test-peer-host-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-host-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-host
+
 test-dist-reactor: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
 	GOGO_DIST_REACTOR=1 GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
 test: test-server

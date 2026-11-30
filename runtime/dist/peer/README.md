@@ -7,15 +7,19 @@ do not link them. They now encode/decode real VM values and deliver mailbox
 blocks, authenticate experimental HMAC sessions with mutual READY, and install
 native-wide messaging and remote Actor signal hooks with explicit route/export/pending admission.
 Three real VMs run compiled Actor programs over TCP in the integration test.
-Configured peer listening/dialing and production server integration remain
-unfinished. The current `gogoserver` uses v1.
+The [host startup library](../../server/README.md#peer-host-startup-implemented-library-server-wiring-pending)
+now parses static peer configuration and owns persistent identity/OS entropy.
+Configured peer listening/dialing and server integration remain unfinished.
+The current `gogoserver` uses v1.
 
 ## Identities
 
 `Peer128` is 16 opaque bytes, compared bytewise for equality and canonical
 connection direction. Numeric or lexicographic ordering of a boot is never
 a freshness decision. PeerID, PeerBoot, cluster ID and session ID must be
-nonzero; host CSPRNG and persistent identity creation are later work.
+nonzero. `server/peer_host_posix.c` provides persistent PeerID creation,
+an exclusive process lock, random PeerBoot and per-attempt CSPRNG nonces;
+the socket-free protocol module never creates these values itself.
 
 | DomainInstance field | Offset | Bytes |
 |---|---:|---:|
@@ -136,10 +140,11 @@ should be replaced.
 This backend explicitly requires HMAC and a 32-byte random PSK. It provides
 integrity and proof of shared-key possession, with no encryption or forward
 secrecy; a key holder can impersonate another member. TLS configuration is
-rejected by this backend. Production mTLS, host CSPRNG/persistent identity
-and listener/dial configuration remain work packages 07/08. Every caller
-must supply a fresh CSPRNG nonce for each attempt; tests use fixed public
-keys/nonces only.
+rejected by this backend. The host startup library now loads strict PSK
+files and supplies persistent identity and fresh OS entropy. Production
+mTLS and listener/dial controller wiring remain work packages 07/08. Every
+caller must supply a fresh CSPRNG nonce for each attempt; the low-level
+protocol tests use fixed public vectors, while host tests use OS entropy.
 
 Let `T = dialer_HELLO || acceptor_HELLO`, including length prefixes. Key
 separation uses HKDF-SHA256's Extract and single-block Expand operations,

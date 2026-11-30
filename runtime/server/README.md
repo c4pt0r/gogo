@@ -11,6 +11,99 @@ in [the peer runtime](../dist/peer/README.md); they do not yet enable a P2P
 dispatcher in this server. A `wide_identity` image is explicitly refused
 until the VM has the required profile.
 
+## Peer host startup (implemented library; server wiring pending)
+
+`peer_config.h` and `peer_host.h` provide process-level inputs for the peer
+controller. They have no VM dependency and are separate from the default
+v1 server build. They do not yet open sockets or enable peer mode in
+`gogoserver`. The listener/static-dial controller and worker integration
+remain the next step.
+
+The parser accepts at most 64 KiB, 2047 bytes per line, 256 static peers,
+and 1023 bytes per path. It returns an immutable configuration snapshot;
+no DNS, environment substitution, file writes or connection attempts occur
+while parsing. Unknown keys, duplicate singleton keys, duplicate peer IDs
+or addresses, self advertise addresses and malformed values fail. Errors
+contain only a static field label, line number and optional system errno.
+No key material or arbitrary configuration values appear in diagnostics.
+
+Example **library input**, not a current CLI option:
+
+```ini
+cluster=632bb7d20404a9f65d915cb10fef3892
+state-dir=/var/lib/gogo/peer-a
+listen=0.0.0.0:4371
+advertise=10.0.0.1:4371
+security=experimental-hmac
+psk-file=/var/lib/gogo/cluster.psk
+peer=e60f94255c234e0a8121d503c6a47cda@10.0.0.2:4371
+max-pending=64
+handshake-ms=5000
+connect-ms=5000
+```
+
+The first six fields are required, even for an isolated bootstrap with no
+`peer` lines. IDs are 32 hexadecimal digits and nonzero. Addresses are
+numeric IPv4 with a port in 1..65535; wildcard is permitted only for listen.
+DNS/IPv6 are not supported by this initial adapter. `max-pending` is 1..256;
+both timeouts are 1..60000 ms. These values are validated here; enforcing
+pending/connect budgets belongs to the controller. The session constructor
+already uses `handshake-ms`. Paths are absolute, without empty, dot or
+dot-dot components. File loading rejects a symlink final component,
+nonregular files, owners other than effective uid/root, and group/world
+writable configuration files. Path ancestors must be trusted.
+
+`server_peer_host_open` performs blocking startup I/O before threads start
+(and after any fork). The state directory must already exist on a local
+filesystem, owned by the effective uid with mode 0700. The host opens it
+without following its final symlink, holds an exclusive nonblocking lock
+on `peer.lock`, and keeps that descriptor until close. Concurrent attempts
+using the same state return Busy. The lock file persists after shutdown;
+its presence is not a live-process test. Do not delete/replace a running
+host's state directory/lock, or clone the directory for another peer.
+This is a local process ownership guard, not distributed identity consensus.
+The descriptor uses CLOEXEC, and inherited descriptors retain the lock
+until all copies close. See [flock ownership](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+On first open, `peer.id` is created with a random nonzero 128-bit PeerID,
+using the format `gogo-peer-id-v1\n` followed by 32 hex digits and newline.
+The file is owner-only (0600). Creation writes a private exclusive temp file,
+flushes it, publishes with `linkat` without overwriting an existing name,
+unlinks the temporary name, and flushes the directory. Both file and
+directory sync failures refuse startup. Existing malformed/unsafe identity
+files are errors, never a reason to generate a replacement. A failure after
+publication may leave a valid ID for the next attempt. A crash between
+publication and temp removal may leave an extra hardlink; reopening retains
+the same identity. See [linkat's no-overwrite rule](https://man7.org/linux/man-pages/man2/link.2.html)
+and [directory durability](https://man7.org/linux/man-pages/man2/fsync.2.html).
+
+Every successful host open generates a new PeerBoot, while each session
+attempt gets a fresh 32-byte nonce through OS `getentropy`. Random failure
+or an all-zero result refuses the operation with no clock/VM-PRNG fallback.
+Nonce failure does not mutate the caller's session or lease. The kernel may
+wait for its initial entropy pool during startup; there is no weak fallback.
+See [getentropy](https://man7.org/linux/man-pages/man3/getentropy.3.html).
+
+HMAC mode is explicit and experimental: it authenticates a shared trust
+domain, does not encrypt, and lets key holders impersonate peer identities.
+The PSK file must be an effective-uid-owned regular file with mode 0600,
+one link, and exactly 64 hex digits plus newline encoding 32 random bytes.
+All-zero keys, passwords, symlinks, FIFOs and extra/truncated bytes fail;
+there is no built-in key. Read buffers and host secret storage are erased.
+`server_peer_host_session_init` checks the static allowlist, derives the
+canonical dialer role, and creates the existing HELLO/AUTH/READY state
+machine. A valid host snapshot is not an authenticated connection. TLS
+configuration is refused until the actual mTLS adapter and certificate
+identity binding exist.
+
+`make test-peer-host` runs eight configuration/identity groups and two
+startup-fault groups: bounded parsing, bad inputs/files, persistent IDs,
+concurrent first startup, real process crash/reopen and exec lock release, 64 fresh-nonce mutual
+handshakes, entropy failure, partial writes and each injected publication
+failure. `test-peer-host-san` and `test-peer-host-tsan` run the same cases.
+Linux has been exercised locally; macOS execution is delegated to CI and
+is not claimed as locally verified.
+
 ## Bounded inbox (implemented)
 
 `inbox.h` defines an MPSC inbox with one consumer. `inbox_posix.c` implements
