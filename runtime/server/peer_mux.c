@@ -140,7 +140,7 @@ static PeerResult network_frame(void *ctx, ServerPeerNetwork *net, const ServerP
             ServerPeerRoute route = m->routes[s->route].value;
             result = m->callbacks.frame(m->callbacks.ctx, m, &route, f);
         }
-    } else result = PEER_CAPABILITY; /* discovery/heartbeats have not been implemented */
+    } else result = PEER_CAPABILITY; /* other control frames belong to the network owner */
     if (result == PEER_STALE) m->stats.stale_frames++;
     return result;
 }
@@ -160,7 +160,7 @@ ServerResult server_peer_mux_new(const ServerPeerHost *host, const ServerPeerMux
         !(c->network.capabilities & PEER_CAP_DOMAIN_MUX)) return SERVER_INVALID;
     ServerPeerMux *m = calloc(1, sizeof *m); if (!m) return SERVER_NOMEM;
     m->config = *c; m->config.network.reactor.allocator = NULL; m->callbacks = *cb;
-    m->peer_count = server_peer_host_config(host)->peer_count;
+    m->peer_count = server_peer_capacity(server_peer_host_config(host));
     m->local = calloc(c->max_local_domains, sizeof *m->local);
     m->remote = calloc((size_t)(m->peer_count+1)*c->max_peer_domains, sizeof *m->remote);
     m->peers = calloc(m->peer_count+1, sizeof *m->peers);

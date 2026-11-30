@@ -1,4 +1,4 @@
-/* Process-level static peer transport. Drive on ONE I/O owner, separately
+/* Process-level peer transport. Drive on ONE I/O owner, separately
  * from VM workers. Callbacks may publish host buffers/control state only;
  * they must never access a VM, Actor, term, heap or language codec. */
 #ifndef GOGO_SERVER_PEER_NETWORK_H
@@ -41,13 +41,18 @@ typedef struct ServerPeerNetworkStats {
     uint64_t heartbeat_sent, heartbeat_received, pongs_received, pongs_stale, heartbeat_timeouts;
     uint64_t heartbeat_rtt_max_ms, owner_lag_events, owner_lag_ms;
     uint32_t heartbeat_active; /* active connections with negotiated heartbeat */
+    uint64_t discovery_attempts, discovery_syncs, discovery_served, discovery_failed, member_rejected;
+    uint32_t members;
+    uint8_t discovery_state; /* 0 static, 1 joining, 2 joined, 3 bootstrap */
 } ServerPeerNetworkStats;
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
 /* Binds/listens synchronously, or rolls back all network setup. Borrows
  * host (must outlive network) and callback context. No thread is created:
  * runtime assigns one process I/O owner, with this SAME reactor for socket
  * framing and handshake/session security. All APIs below are owner-only.
- * Configuration is immutable; there is one lease per static peer. */
+ * Configuration is immutable; stable bounded slots own one lease per PeerID.
+ * Discovery slots retain generation counters and wait for complete cleanup
+ * before reuse. TLS discovery exchanges never publish Actor routes. */
 ServerResult server_peer_network_new(const ServerPeerHost *host, const ServerPeerNetworkConfig *config,
                                      const ServerPeerCallbacks *callbacks, ServerPeerNetwork **out);
 /* Bounded I/O/control pass. timeout_ms<0 waits until next internal deadline
@@ -59,7 +64,7 @@ bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerP
  * Acceptance is not delivery/ACK; never retry an accepted frame on reconnect.
  * Domain/Actor permissions and codec validation remain the worker adapter's
  * responsibility; this layer authenticates the full frame and peer session.
- * PING/PONG are controller-owned and cannot be submitted through this API. */
+ * PING/PONG/MEMBERS are controller-owned and cannot be submitted here. */
 PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeerToken *token, const PeerFrame *frame);
 PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
 PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);

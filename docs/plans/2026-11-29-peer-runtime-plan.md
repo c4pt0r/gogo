@@ -154,8 +154,9 @@ flowchart TD
 - [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库及 `gogopeer` 配置入口已验证。
 - [x] 证书 URI SAN 绑定 cluster/持久 PeerID；离线身份初始化、严格凭据加载及失败不更换身份。
 - [x] host 双向 TLS 1.3，HELLO/READY 处于同一认证 channel，绑定 cluster/身份/版本/能力；独立 `gogopeer-tls` 入口与显式实验 HMAC，无降级。Linux 三进程 Actor 与 sanitizer/TSan 通过。
-- [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。有界成员表与事务分页核心已验证，TLS seed/controller 接线待实现。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、动态槽位和拨号预算待接入。
+- [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
+- [ ] 完整 gossip 与反熵：成员表/DELTA 处理已接通，当前定期同步配置中的 seeds；自动向已发现 peers 广播增量/反熵、owner LEAVE 广播待实现。元数据过期/拒收不会关闭健康直连。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、保留 generation 的动态槽位和拨号预算已接入，面向运维的冲突查询及名称服务待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；当前 probe、真实 worker adapter 和全部旧 route/宿主缓冲退役后的 ACK gate 已实现，channel credit 尚未完成。
 
@@ -208,7 +209,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通；成员核心与 seed TLS 隔离已验证，动态接线待完成 | TLS 组件 14、网络 4、进程/配置 2 组及 sanitizer/TSan；成员核心 12 组、sanitizer 和 297 万次 fuzz；Go 进程测试 race 下 20 轮通过；多 seed/controller、worker/channel 配额和最终性能验收尚未完成 |
+| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；完整 gossip、同进程跨 VM、channel credit、服务生命周期及最终验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -836,3 +837,26 @@ Linux TLS 组件扩展为 14 组，native、ASan/UBSan/LSan、Clang TSan 通过�
 host/CLI 尚不启用该内部发现选项；SELF/boot 绑定、成员交换、多个 seed 的
 join/bootstrap、地址策略和动态 peer 槽位仍待接入。[TLS 记录](2026-11-29-peer-tls.md#discovery-transport-boundary-implemented-internal-api)
 说明当前契约和测试证据；08–11 原范围及未完成 checkbox 保持。
+
+
+### 08 基本自动发现直连里程碑（2026-11-29）
+
+按最新要求，先完成基本功能测试并推进实现，扩展异常和稳定性测试后补。
+本次接通 `gogopeer-tls` 的 `discovery=join|bootstrap`、多个 seed（可选 PeerID
+pin）、显式地址 CIDR、有界成员快照、动态 peer 槽位和 `--stats-ms` 状态。
+SELF → SUMMARY → REQUEST/PAGE → ACK 在真实 TLS 上完成；只有完整快照提交后
+才报告 joined。普通 peer 也可服务 seed 请求；业务仍由认证后的 peer 直连承载。
+
+动态容量贯通 TLS、network、mux 和 worker bridge；槽位等完整会话/worker/buffer
+退役后才能复用，lease generation/dial serial 保留。直接会话交换 owner SELF，
+固定住准确的活跃实例；成员信息不建立业务路由，也不因第三方 TTL/准入拒绝踢掉健康连接。
+
+本轮基本验证（`GOTOOLCHAIN=go1.27.1`）：
+
+- `make test-peer-discovery test-peer-members`：真实 TLS 交换 2 组（双向身份排序、两页快照、DELTA、ACK），成员核心 12 组通过。
+- `make test-peer-server-discovery`：单 seed 周期发现后加入节点、多 seed 两个场景；三进程各两个 VM，两个 leaf 的 Actor PID/整数 Call/Reply 双向通过。
+- `make test-peer-server-tls test-peer-network test-peer-tls-network test-peer-mux`：5 个 Go 顶层测试（包含新 discovery 子场景）、原静态网络 9、TLS 网络 4、mux 27 组通过。
+
+尚未完成：对已发现 peers 的 gossip/反熵、owner LEAVE 广播、名称服务与冲突诊断、
+同进程内存 transport、channel credit、公平调度及 10/11 后续工作。本次不新增
+sanitizer/fuzz/长稳轮次，不把基础三进程验证称为最终生产验收。

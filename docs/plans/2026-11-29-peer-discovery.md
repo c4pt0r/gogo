@@ -3,9 +3,9 @@
 This extends work package 08, retaining the full architecture and acceptance
 scope in [the runtime design](2026-11-29-peer-runtime-design.md#6-服务器对等网络).
 Static mTLS is committed in `46c19a3`. The pure membership core below is
-implemented and tested; membership discovery is not yet available in the
-server. This document records the implementation sequence and the boundaries
-that its tests enforce.
+implemented and tested. The server now supports explicit join/bootstrap,
+periodic seed synchronization and dynamic direct Actor sessions. This document
+separates the working basic path from pending gossip and fault/stability work.
 
 ## Milestones
 
@@ -14,21 +14,28 @@ that its tests enforce.
    digest/pagination, owner revisions, expiry, conflict observations and
    assembly deadlines. Tests include missing/reordered pages, partial/full
    rejection, poisoned relay revisions and exact-instance LEAVE.
-2. **In progress: TLS seed channels and dynamic controller integration.** The
-   opt-in TLS transport now supports unknown/pinned seed identities and
-   separate discovery ALPN/handler checks (see [TLS boundary](2026-11-29-peer-tls.md#discovery-transport-boundary-implemented-internal-api)). Multi-seed
-   join/bootstrap, explicit candidate admission/address policy, bounded
-   discovery connections and dial budgets, incremental updates and periodic
-   anti-entropy. Seed control channels must work in either PeerID ordering;
-   canonical Actor sessions remain lower-ID dialed and single per peer.
-   Candidate/peer slots may only be reclaimed after exact session and worker
-   cleanup; slot generations never rewind and Ref origins are unaffected.
-3. **Pending: runnable discovery and acceptance.** Expose joining/joined/bootstrap
-   status, never report join success before a seed authenticates and a full
-   snapshot commits. Test multiple seeds, a cold three-process mesh, seed
-   loss, partitions/recovery, stale summaries, address/name/identity conflicts,
-   8–64 peers and resource pressure. Linux/macOS and performance evidence
-   remain distinct.
+2. **Implemented: TLS seed exchange and dynamic controller.** Unknown/pinned
+   seed identities use isolated discovery ALPN. Both roles exchange SELF;
+   the dialer pulls paged snapshots and ACKs the atomic commit. Multi-seed
+   join/bootstrap, explicit CIDRs, bounded discovery storage/pending dials,
+   stable dynamic peer slots and periodic seed pulls are connected to the
+   existing I/O owner, domain mux and fixed VM workers. Direct Actor sessions
+   send authenticated owner SELF and pin the exact live instance.
+3. **Implemented: basic runnable discovery.** CLI stats distinguish
+   joining/joined/bootstrap, direct peers and temporary discovery connections.
+   A join succeeds only after a full seed snapshot commits. Linux basic tests
+   cover paged TLS exchange with an incremental update in both identity
+   orders, and three processes/two domains each with periodic discovery of
+   a later leaf, multiple seeds and direct leaf-to-leaf Actor Call/Reply.
+4. **Pending functional work:** gossip fanout and anti-entropy to learned
+   peers (current periodic pulls use configured seeds), owner LEAVE broadcast,
+   explicit name/identity conflict diagnostics and service-name APIs. DELTA
+   handling exists; the network controller does not yet broadcast changes.
+5. **Deferred validation:** seed loss, partitions/recovery, stale summaries,
+   address/name/identity conflicts, 8–64 peers and resource pressure. Per the
+   current development priority, complete basic functions first and expand
+   fault/stability tests afterward. macOS, physical multi-host and performance
+   evidence remain distinct.
 
 ## Candidate data model
 
@@ -77,7 +84,7 @@ matching session and wait for worker cleanup before reusing it.
 The MEMBERS payload has an explicit 64-byte header and fixed 512-byte
 records, encoded field by field. A full 4096-byte peer frame carries at most
 seven records; the sender also respects the negotiated frame maximum.
-Header kinds are SUMMARY, REQUEST, PAGE, DELTA and SELF. Fields include
+Header kinds are SUMMARY, REQUEST, PAGE, DELTA, SELF and ACK. Fields include
 publisher epoch, cursor/count/total and a SHA-256 content digest. Reserved
 bytes and unused record slots must be zero. Records are sorted by PeerID
 then opaque boot bytes for hashing, never to order liveness.
@@ -108,7 +115,7 @@ Integers are unsigned little-endian. Identity and digest bytes are opaque.
 | Header offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 4 | `GGM1` magic |
-| 4 | 1 | SUMMARY=1, REQUEST=2, PAGE=3, DELTA=4, SELF=5 |
+| 4 | 1 | SUMMARY=1, REQUEST=2, PAGE=3, DELTA=4, SELF=5, ACK=6 |
 | 5 | 1 | Version 1 |
 | 6 | 2 | Record count, 0–7 |
 | 8 | 8 | Publisher epoch, nonzero and never wrapping within its boot |
@@ -117,7 +124,8 @@ Integers are unsigned little-endian. Identity and digest bytes are opaque.
 | 20 | 12 | Reserved zero |
 | 32 | 32 | SHA-256 content digest |
 
-SUMMARY/REQUEST have no records; SUMMARY has cursor zero. PAGE contains
+SUMMARY/REQUEST/ACK have no records; SUMMARY has cursor zero. ACK has
+cursor=total and echoes the committed snapshot epoch/digest/total. PAGE contains
 contiguous records within total; only an empty view permits a zero-count
 page. DELTA has cursor zero and total=count>0; SELF has cursor zero and
 total=count=1. The digest is SHA-256 of ASCII `gogo-peer-members-v1` followed
@@ -190,7 +198,8 @@ an otherwise healthy Actor session should be disconnected.
   owner pin/LEAVE boundaries. This is a short fuzz run, not soak acceptance.
 - `make test-peer-c test-peer-session`: protocol/registry 9, session 8 and
   TCP/reactor 2 backend groups pass. Existing caps and session wire format
-  are unchanged; MEMBERS is not advertised by the network controller yet.
+  were unchanged at that core milestone. The controller now negotiates
+  the MEMBERS capability (bit 6) in explicit discovery mode only.
 - `tools/globals.sh --allow /dev/null runtime/dist/peer/members.c` with
   `GLOBALS_CFLAGS=-std=c99`: no mutable globals or weak symbols. The core
   has no threads; controller thread testing remains part of integration.
@@ -202,25 +211,56 @@ or `--corpus DIR`; run the complete fuzz target with
 `GOTOOLCHAIN=go1.27.1 make FUZZ_SECONDS=45 fuzz-peer-members`.
 Local logs: `/tmp/gogo-peer-members-{final,compat,fuzz,fuzz-target}.log`.
 
-## Controller work still required
+## Controller integration
 
-The existing immutable `peer[]` array also sizes the mux, bridge and TLS
-connection cap. Discovery therefore needs a configured peer capacity,
-stable dynamic slots, and auditable generation retirement across all three
-layers; simply appending learned addresses is insufficient.
+The immutable config sets peer capacity (default 64, max 256) independently
+of optional static candidates. Mux, bridge and TLS pool use that capacity.
+A dynamic slot is reclaimed only after no live candidate, outbound attempt,
+active lease or retained endpoint references it, and worker/buffer cleanup
+is complete. Lease generation and dial serial survive reuse by another
+PeerID. Learned records never directly announce a domain or create a route.
 
-A seed is a regular server, not an Actor relay or identity issuer. The
-TLS discovery transport now has its own ALPN; its future application handler
-must admit membership control only. It can authenticate a seed whose PeerID
-is not known before dialing, then learns that identity from its certificate. It never weakens
-the pinned-identity requirement of normal Actor TLS connections. Explicit
-discovery mode grants cluster-CA membership; the default static mode keeps
-its configured allowlist. The server host does not yet enable this internal
-transport option. Candidate address ranges, connection/dial quotas
-and join deadlines must be configured and enforced before enabling this.
+One owner-local table holds `min(2 * max-peers + 1, 512)` instances. It has
+one equally bounded scratch array. Each active discovery exchange allocates
+one record array of that capacity, either frozen send or receive assembly,
+up to `max-discovery` (default min(4, max-pending), maximum 32). Closing
+exchanges remain charged until their retained buffers retire. TLS connections
+share the `max-peers + max-pending` hard pool; discovery creates at most one
+outbound attempt per owner pass, ordinary Actor dials at most eight.
 
-Experimental HMAC remains an explicit static mode. Runtime discovery
-initially requires individual TLS identities; no shared-token claim is
-silently treated as a certificate. Domain/service name APIs and placement
-remain work package 10; the membership core only provides conflict-aware
-metadata lookup and cannot create a route.
+Each discovery exchange has an absolute handshake-ms deadline after TLS
+verification; connect and TLS have their existing deadlines. The client
+waits for the server's close after queuing ACK, avoiding lost buffered ACKs.
+The server closes only after an exact ACK proves the full snapshot was
+committed. A committed client retains join evidence even if ACK/close fails.
+Temporary discovery sessions never claim an Actor lease or invoke worker
+up/down callbacks. The first SELF must match the channel certificate's
+PeerID and fixes its PeerBoot for that exchange.
+
+Every advertised candidate address must match explicit configured CIDRs,
+as must accepted source addresses. Dynamic mode admits the cluster CA's
+individual TLS identities, while static mode keeps its configured allowlist.
+HMAC remains static-only. A seed is any discovery-enabled server, not an
+Actor relay or identity issuer. See [operator configuration](../../runtime/server/PEER_SERVER.md#automatic-discovery).
+
+Direct Actor sessions require MEMBERS support in dynamic mode and exchange
+SELF after HELLO/READY. Verified exact instances are pinned until session
+fencing. Admission/table pressure rejects metadata without closing a healthy
+Actor session. No third-party down/expiry instruction fences a direct peer.
+Names and domain hints remain metadata; current SELF advertises one configured
+endpoint, immutable name and no domain hints. DOMAIN_UP/DOWN remains authoritative.
+
+Basic Linux checks for this milestone:
+
+- `make test-peer-discovery`: two real TLS groups, both PeerID orderings,
+  two-page snapshot, owner DELTA during transfer, atomic commit and ACK.
+- `make test-peer-server-discovery`: periodic single-seed and multiple-seed
+  cases, three processes with two domains each, no static peer lists,
+  later-node discovery and bidirectional leaf Actor PID/integer Call/Reply.
+- `make test-peer-server-tls`: all five top-level Go tests pass, including
+  the new discovery cases and existing TLS/HMAC process/provisioning/CLI tests.
+- Existing `test-peer-members` 12, `test-peer-network` 9,
+  `test-peer-tls-network` 4 and `test-peer-mux` 27 groups pass.
+
+These runs used `GOTOOLCHAIN=go1.27.1`. No new discovery sanitizer/fuzz/soak
+campaign is claimed. Expanded fault/stability acceptance stays pending.

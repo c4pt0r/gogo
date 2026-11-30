@@ -60,6 +60,42 @@ bool server_peer_address_parse(const char *s, bool wildcard, ServerPeerAddress *
 static bool same_address(const ServerPeerAddress *a, const ServerPeerAddress *b) {
     return a->port == b->port && !memcmp(a->ip, b->ip, sizeof a->ip);
 }
+static uint32_t ipv4(const uint8_t ip[4]) {
+    return (uint32_t)ip[0] << 24 | (uint32_t)ip[1] << 16 | (uint32_t)ip[2] << 8 | ip[3];
+}
+static uint32_t mask(unsigned bits) { return bits ? UINT32_MAX << (32-bits) : 0; }
+bool server_peer_range_parse(const char *s, ServerPeerRange *out) {
+    if (!s || !out) return false;
+    const char *slash = strchr(s, '/');
+    if (!slash || slash == s || slash-s >= INET_ADDRSTRLEN) return false;
+    uint32_t bits = 0;
+    if (strcmp(slash+1, "0") && !number(slash+1, 32, &bits)) return false;
+    char text[INET_ADDRSTRLEN]; memcpy(text, s, (size_t)(slash-s)); text[slash-s] = 0;
+    ServerPeerRange range = {.bits=(uint8_t)bits};
+    if (inet_pton(AF_INET, text, range.network) != 1 || (ipv4(range.network) & ~mask(bits))) return false;
+    *out = range; return true;
+}
+bool server_peer_address_allowed(const ServerPeerConfig *c, const uint8_t ip[4]) {
+    if (!c || !ip) return false;
+    if (!c->discovery) return true;
+    for (uint32_t i = 0; i < c->range_count && i < SERVER_PEER_RANGES; ++i)
+        if (c->ranges[i].bits <= 32 && (ipv4(ip) & mask(c->ranges[i].bits)) == ipv4(c->ranges[i].network)) return true;
+    return false;
+}
+uint32_t server_peer_capacity(const ServerPeerConfig *c) { return c->discovery ? (c->max_peers ? c->max_peers : 64) : c->peer_count; }
+uint32_t server_peer_discovery_capacity(const ServerPeerConfig *c) {
+    return c->max_discovery ? c->max_discovery : (c->max_pending < 4 ? c->max_pending : 4);
+}
+uint32_t server_peer_discovery_interval(const ServerPeerConfig *c) { return c->discovery_ms ? c->discovery_ms : 5000; }
+uint32_t server_peer_member_ttl(const ServerPeerConfig *c) { return c->member_ttl_ms ? c->member_ttl_ms : 60000; }
+static bool name_valid(const char name[32]) {
+    const char *end = memchr(name, 0, 32); if (!end) return false;
+    for (const char *p = name; p < end; ++p) {
+        bool alnum = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9');
+        if (!alnum && (p == name || (*p != '_' && *p != '-' && *p != '.'))) return false;
+    }
+    return true;
+}
 static bool path_valid(const char *s) {
     const char *end = memchr(s, 0, SERVER_PEER_PATH);
     if (!end || s[0] != '/' || end <= s+1 || end[-1] == '/') return false;
@@ -93,10 +129,30 @@ ServerResult server_peer_config_validate(const ServerPeerConfig *c, ServerPeerEr
     else if ((c->heartbeat_ms || c->heartbeat_timeout_ms) &&
         (!c->heartbeat_ms || c->heartbeat_ms >= c->heartbeat_timeout_ms || c->heartbeat_timeout_ms > 60000)) bad = "heartbeat-timeout-ms";
     else if (c->peer_count > SERVER_PEER_LIMIT) bad = "peer";
+    else if (c->discovery > SERVER_DISCOVERY_BOOTSTRAP || (c->discovery && c->security != PEER_TLS)) bad = "discovery";
+    else if (!name_valid(c->peer_name)) bad = "peer-name";
+    else if (c->seed_count > SERVER_PEER_SEEDS || (!c->seed_count && c->discovery == SERVER_DISCOVERY_JOIN)) bad = "seed";
+    else if (c->range_count > SERVER_PEER_RANGES || (c->discovery && !c->range_count)) bad = "allow-peer-cidr";
+    else if (!c->discovery && (c->seed_count || c->range_count || c->max_peers || c->max_discovery || c->discovery_ms || c->member_ttl_ms || c->peer_name[0])) bad = "discovery";
+    else if (server_peer_capacity(c) > SERVER_PEER_LIMIT || c->peer_count > server_peer_capacity(c)) bad = "max-peers";
+    else if (server_peer_discovery_capacity(c) > 32 || server_peer_discovery_capacity(c) > c->max_pending) bad = "max-discovery";
+    else if (server_peer_discovery_interval(c) > 60000) bad = "discovery-ms";
+    else if (server_peer_member_ttl(c) > 600000 || server_peer_member_ttl(c) < server_peer_discovery_interval(c)) bad = "member-ttl-ms";
     if (bad) return problem(e, SERVER_INVALID, 0, bad, 0);
+    for (uint32_t i = 0; i < c->range_count; ++i) {
+        const ServerPeerRange *r = &c->ranges[i];
+        if (r->bits > 32 || (ipv4(r->network) & ~mask(r->bits))) return problem(e, SERVER_INVALID, 0, "allow-peer-cidr", 0);
+    }
+    if (!server_peer_address_allowed(c, c->advertise.ip)) return problem(e, SERVER_INVALID, 0, "advertise", 0);
+    for (uint32_t i = 0; i < c->seed_count; ++i) {
+        const ServerPeerSeed *s = &c->seeds[i];
+        if (!address_valid(&s->address, false) || !server_peer_address_allowed(c, s->address.ip) || same_address(&s->address, &c->advertise))
+            return problem(e, SERVER_INVALID, 0, "seed", 0);
+        for (uint32_t j = 0; j < i; ++j) if (same_address(&s->address, &c->seeds[j].address)) return problem(e, SERVER_INVALID, 0, "seed", 0);
+    }
     for (uint32_t i = 0; i < c->peer_count; i++) {
         const ServerPeerSeed *p = &c->peers[i];
-        if (!peer128_valid(&p->id) || !address_valid(&p->address, false) || same_address(&p->address, &c->advertise))
+        if (!peer128_valid(&p->id) || !address_valid(&p->address, false) || same_address(&p->address, &c->advertise) || !server_peer_address_allowed(c, p->address.ip))
             return problem(e, SERVER_INVALID, 0, "peer", 0);
         for (uint32_t j = 0; j < i; j++) if (peer128_equal(&p->id, &c->peers[j].id) || same_address(&p->address, &c->peers[j].address))
             return problem(e, SERVER_INVALID, 0, "peer", 0);
@@ -117,7 +173,8 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
     const char *s = text; size_t offset = 0; uint32_t line = 0, seen = 0;
     static const char *const keys[] = {"cluster", "state-dir", "listen", "advertise", "security", "psk-file",
                                       "max-pending", "handshake-ms", "connect-ms", "peer", "heartbeat-ms", "heartbeat-timeout-ms",
-                                      "tls-cert-file", "tls-key-file", "tls-ca-file"};
+                                      "tls-cert-file", "tls-key-file", "tls-ca-file", "discovery", "seed", "allow-peer-cidr",
+                                      "max-peers", "max-discovery", "discovery-ms", "member-ttl-ms", "peer-name"};
     while (offset < bytes) {
         size_t end = offset; line++;
         while (end < bytes && s[end] != '\n') end++;
@@ -131,7 +188,7 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         unsigned k;
         for (k = 0; k < sizeof keys/sizeof *keys; k++) if (!strcmp(key, keys[k])) break;
         if (k == sizeof keys/sizeof *keys) return problem(e, SERVER_INVALID, line, "key", 0);
-        if (k != 9 && (seen & (1u << k))) return problem(e, SERVER_INVALID, line, keys[k], 0);
+        if (k != 9 && k != 16 && k != 17 && (seen & (1u << k))) return problem(e, SERVER_INVALID, line, keys[k], 0);
         seen |= 1u << k;
         bool ok = true;
         switch (k) {
@@ -151,6 +208,28 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         case 8: ok = number(value, 60000, &c.connect_ms); break;
         case 10: ok = number(value, 60000, &c.heartbeat_ms); break;
         case 11: ok = number(value, 60000, &c.heartbeat_timeout_ms); break;
+        case 15:
+            c.discovery = !strcmp(value, "join") ? SERVER_DISCOVERY_JOIN : !strcmp(value, "bootstrap") ? SERVER_DISCOVERY_BOOTSTRAP : 0;
+            ok = c.discovery || !strcmp(value, "static"); break;
+        case 16: {
+            ok = c.seed_count < SERVER_PEER_SEEDS;
+            if (ok) {
+                ServerPeerSeed *seed = &c.seeds[c.seed_count]; char *at = strchr(value, '@');
+                if (at) { *at = 0; ok = server_peer_id_parse(value, &seed->id); }
+                ok = ok && server_peer_address_parse(at ? at+1 : value, false, &seed->address);
+                if (ok) ++c.seed_count;
+            }
+            break;
+        }
+        case 17:
+            ok = c.range_count < SERVER_PEER_RANGES && server_peer_range_parse(value, &c.ranges[c.range_count]);
+            if (ok) ++c.range_count;
+            break;
+        case 18: ok = number(value, SERVER_PEER_LIMIT, &c.max_peers); break;
+        case 19: ok = number(value, 32, &c.max_discovery); break;
+        case 20: ok = number(value, 60000, &c.discovery_ms); break;
+        case 21: ok = number(value, 600000, &c.member_ttl_ms); break;
+        case 22: ok = strlen(value) < sizeof c.peer_name; if (ok) strcpy(c.peer_name, value); break;
         case 9: {
             char *at = strchr(value, '@');
             ok = at && c.peer_count < SERVER_PEER_LIMIT;

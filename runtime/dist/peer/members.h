@@ -36,7 +36,7 @@ int peer_member_compare(const PeerMemberRecord *, const PeerMemberRecord *);
 PeerResult peer_members_digest(const PeerMemberRecord *, uint16_t, uint8_t out[32]);
 
 enum { PEER_MEMBERS_SUMMARY = 1, PEER_MEMBERS_REQUEST, PEER_MEMBERS_PAGE_DATA,
-       PEER_MEMBERS_DELTA, PEER_MEMBERS_SELF };
+       PEER_MEMBERS_DELTA, PEER_MEMBERS_SELF, PEER_MEMBERS_ACK };
 typedef struct PeerMembersHeader {
     uint64_t epoch;
     uint16_t first, total, count;

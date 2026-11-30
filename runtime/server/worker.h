@@ -60,6 +60,10 @@ ServerResult server_domain_probe(ServerRuntime *runtime, uint32_t index, uint64_
 ServerResult server_domain_stats(ServerRuntime *runtime, uint32_t index, ServerDomainStats *stats);
 ServerResult server_runtime_io_probe(ServerRuntime *runtime, uint64_t *serial);
 void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
+#if GOGO_WIDE_IDENTITY
+struct ServerPeerNetworkStats;
+bool server_runtime_peer_stats(ServerRuntime *runtime, struct ServerPeerNetworkStats *stats);
+#endif
 bool server_domain_terminal(ServerDomainState state);
 const char *server_domain_state_name(ServerDomainState state);
 #endif

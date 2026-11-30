@@ -57,6 +57,7 @@ struct ServerPeerBridge {
     ServerResult startup;
     uint64_t probe;
     ServerReactorStats stats;
+    ServerPeerNetworkStats network_stats;
     /* I/O owner only. */
     ServerPeerMux *mux;
     uint64_t *announced;
@@ -229,7 +230,10 @@ static void terminals(ServerPeerBridge *b) {
 static void *run_io(void *ctx) {
     ServerPeerBridge *b = ctx; ServerPeerMuxCallbacks cb = {b, mux_up, mux_frame, mux_down};
     ServerResult rc = server_peer_mux_new(b->host, &b->config, &cb, &b->mux);
+    ServerPeerMuxStats initial = {0};
+    if (rc == SERVER_OK) server_peer_mux_stats(b->mux, &initial);
     pthread_mutex_lock(&b->mu); b->startup = rc; b->initialized = true;
+    b->network_stats = initial.network;
     pthread_cond_signal(&b->started_cv); pthread_mutex_unlock(&b->mu);
     if (rc != SERVER_OK) return NULL;
     for (;;) {
@@ -240,6 +244,7 @@ static void *run_io(void *ctx) {
         rc = server_peer_mux_step(b->mux, 50);
         ServerPeerMuxStats stats; server_peer_mux_stats(b->mux, &stats);
         pthread_mutex_lock(&b->mu); b->stats = stats.network.io; b->stats.probe_ack = probe;
+        b->network_stats = stats.network;
         if (rc != SERVER_OK) b->failed = b->stopping = true;
         pthread_mutex_unlock(&b->mu); if (rc != SERVER_OK) break;
     }
@@ -257,7 +262,8 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     if (pthread_cond_init(&b->started_cv, NULL)) { pthread_mutex_destroy(&b->mu); free(b); return SERVER_NOMEM; }
     ServerPeerError error; ServerResult rc = server_peer_host_open(c, &b->host, &error);
     if (rc != SERVER_OK) goto failed;
-    b->count = count; b->capacity = (c->peer_count ? c->peer_count : 1)*SERVER_PEER_DOMAINS*2;
+    uint32_t peer_capacity = server_peer_capacity(c);
+    b->count = count; b->capacity = (peer_capacity ? peer_capacity : 1)*SERVER_PEER_DOMAINS*2;
     b->routes = calloc(b->capacity, sizeof *b->routes); b->endpoints = calloc(count, sizeof *b->endpoints);
     b->announced = calloc(count, sizeof *b->announced);
     if (!b->routes || !b->endpoints || !b->announced) { rc = SERVER_NOMEM; goto failed; }
@@ -323,6 +329,9 @@ ServerResult server_peer_bridge_probe(ServerPeerBridge *b, uint64_t *serial) {
 }
 void server_peer_bridge_stats(ServerPeerBridge *b, ServerReactorStats *out) {
     pthread_mutex_lock(&b->mu); *out = b->stats; pthread_mutex_unlock(&b->mu);
+}
+void server_peer_bridge_network_stats(ServerPeerBridge *b, ServerPeerNetworkStats *out) {
+    pthread_mutex_lock(&b->mu); *out = b->network_stats; pthread_mutex_unlock(&b->mu);
 }
 bool server_peer_bridge_failed(ServerPeerBridge *b) {
     pthread_mutex_lock(&b->mu); bool failed = b->failed; pthread_mutex_unlock(&b->mu); return failed;

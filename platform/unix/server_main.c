@@ -4,6 +4,7 @@
 #if GOGO_WIDE_IDENTITY
 #include "../../runtime/server/peer_config.h"
 #include "../../runtime/server/peer_host.h"
+#include "../../runtime/server/peer_network.h"
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -279,6 +280,16 @@ invalid:
             pthread_mutex_lock(&out.mu);
             fprintf(stderr, "server io_probe_ack=%llu active=%u rx_frames=%llu tx_bytes=%llu\n",
                 (unsigned long long)io.probe_ack, io.active, (unsigned long long)io.rx_frames, (unsigned long long)io.tx_bytes);
+#if GOGO_WIDE_IDENTITY
+            ServerPeerNetworkStats peers;
+            if (server_runtime_peer_stats(runtime, &peers)) {
+                static const char *const states[] = {"static", "joining", "joined", "bootstrap"};
+                fprintf(stderr, "server discovery=%s peers=%u members=%u syncs=%llu served=%llu failed=%llu rejected=%llu\n",
+                    states[peers.discovery_state], peers.active, peers.members,
+                    (unsigned long long)peers.discovery_syncs, (unsigned long long)peers.discovery_served,
+                    (unsigned long long)peers.discovery_failed, (unsigned long long)peers.member_rejected);
+            }
+#endif
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;
         }

@@ -512,6 +512,12 @@ void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) {
 #endif
     server_reactor_stats(r->reactor, stats);
 }
+#if GOGO_WIDE_IDENTITY
+bool server_runtime_peer_stats(ServerRuntime *r, ServerPeerNetworkStats *stats) {
+    if (!r->peer || !stats) return false;
+    server_peer_bridge_network_stats(r->peer, stats); return true;
+}
+#endif
 void server_runtime_free(ServerRuntime *r) {
     if (!r) return;
     server_runtime_stop(r);

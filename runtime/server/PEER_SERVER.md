@@ -1,6 +1,6 @@
-# Static peer server
+# Peer server
 
-`gogopeer` connects the static peer controller and domain mux to fixed VM
+`gogopeer` connects the peer controller and domain mux to fixed VM
 workers. Each domain owns one VM on one OS thread. A process has one peer
 I/O owner and one authenticated TCP connection per remote peer, regardless
 of domain count. This is an experimental server profile, with separate
@@ -120,8 +120,10 @@ Credentials are loaded once before owners start. To rotate them, install
 the new files and restart while keeping `peer.id`. CA bundles can include
 overlapping old/new roots (up to 32) for a staged trust rollout. Restarting
 changes PeerBoot and invalidates old Actor addresses as usual. There is no
-credential hot reload or CRL/OCSP checking in this adapter; removing a peer
-from configuration and restarting affected hosts ends its authorization.
+credential hot reload or CRL/OCSP checking in this adapter. In static mode,
+removing a peer from configuration and restarting affected hosts ends its
+authorization. Discovery mode admits identities certified by the configured
+cluster CA; removing a seed does not revoke its certificate.
 Keep certificate lifetime and CA issuance policy aligned with that boundary.
 
 ```sh
@@ -136,6 +138,84 @@ The transport suite covers malformed identity/ALPN/trust, half handshakes,
 bounded pending connections, duplicate sessions, delayed cleanup, heartbeat
 failure and new boots on reconnect. See the [TLS design and validation
 record](../../docs/plans/2026-11-29-peer-tls.md).
+
+## Automatic discovery
+
+`gogopeer-tls` can build a direct mesh from seed addresses, with no `peer=`
+list. Provision each host's persistent identity and certificate as above.
+On the initial host, add these lines to its TLS configuration:
+
+```ini
+discovery=bootstrap
+peer-name=server-a
+allow-peer-cidr=10.0.0.0/24
+max-peers=64
+max-discovery=4
+discovery-ms=5000
+member-ttl-ms=60000
+```
+
+On a joining host, use `discovery=join` and add one or more seed addresses:
+
+```ini
+discovery=join
+peer-name=server-b
+allow-peer-cidr=10.0.0.0/24
+seed=10.0.0.11:4371
+seed=33333333333333333333333333333333@10.0.0.13:4371
+```
+
+A seed is any discovery-enabled server. It supplies membership metadata;
+Actor traffic uses authenticated direct connections between peers. A seed
+without an ID pin learns the remote identity from its cluster certificate.
+An optional ID pin must match that certificate. Discovery channels use
+`gogo-discovery/1` independently of Actor connection ordering. Actor channels
+remain `gogo-peer/2`, lower-PeerID dialed, one connection per peer.
+
+Explicit IPv4 CIDRs are required in both discovery modes. They constrain
+advertised/seed/candidate addresses and accepted source addresses; list
+additional ranges for hosts behind a different source subnet. They do not
+replace certificate authentication. There is no DNS, IPv6 or NAT traversal.
+`peer=` entries may additionally pin initial candidates, within `max-peers`.
+Static mode is the default; HMAC supports static mode only.
+
+Limits/defaults: up to 16 seeds and 16 CIDRs; `max-peers` 1..256 (default 64),
+`max-discovery` 1..min(32, max-pending) (default min(4, max-pending)),
+`discovery-ms` 1..60000 (default 5000), `member-ttl-ms` between the discovery
+interval and 600000 (default 60000). Names are optional, at most 31 ASCII
+characters, alphanumeric first followed by alphanumeric, `_`, `-` or `.`.
+They are metadata; `peer.Door` still resolves by PeerID and domain.
+
+Seeds are polled periodically with jitter and bounded retry backoff. Each
+exchange sends SELF, freezes a snapshot, transfers contiguous pages, and
+ACKs only after the whole snapshot commits. Candidate metadata alone never
+creates an Actor route: TLS, HELLO/READY and DOMAIN_UP are still required.
+Direct sessions exchange owner SELF records and pin the exact live instance.
+Metadata expiry cannot close a healthy Actor connection. Dynamic slots are
+reused only after session, worker and retained-buffer cleanup; their
+generation counters never rewind.
+
+`--stats-ms` includes a separate business-peer count (temporary discovery
+sockets also appear in the existing I/O count):
+
+```text
+server discovery=joined peers=2 members=3 syncs=1 served=0 failed=0 rejected=0
+```
+
+`joining` becomes `joined` only after a complete authenticated seed snapshot
+commits. Until then it keeps retrying, even if some direct sessions work.
+`bootstrap` explicitly permits starting a new membership view without seeds.
+These states describe membership synchronization, not quorum or application
+readiness. `members` counts live candidate instances, including self; `syncs`
+counts committed pulls and `served` counts acknowledged snapshots.
+
+Run the basic functional checks with `make test-peer-server-discovery` and
+`make test-peer-discovery`. They cover seed TLS paging/DELTA/ACK in both
+identity orders and three processes with two VM domains each: periodic
+discovery of a later node, multiple seeds, and leaf-to-leaf Actor Calls.
+Broader discovery fault and stability testing is deferred. Periodic exchange
+currently pulls configured seeds; automatic gossip to learned peers,
+owner LEAVE broadcast and name-based service lookup remain follow-up work.
 
 ## Application entry
 
@@ -204,7 +284,7 @@ unrelated-peer progress, one connection per peer and clean shutdown.
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
-There is still no dynamic discovery, per-domain credit/fairness,
+There is still no per-domain credit/fairness,
 local in-memory cross-domain routing, durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref

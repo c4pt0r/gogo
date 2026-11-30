@@ -8,8 +8,12 @@
 #define SERVER_PEER_LIMIT 256u
 #define SERVER_PEER_PATH 1024u
 #define SERVER_PEER_CONFIG_BYTES 65536u
+#define SERVER_PEER_SEEDS 16u
+#define SERVER_PEER_RANGES 16u
+enum { SERVER_DISCOVERY_STATIC, SERVER_DISCOVERY_JOIN, SERVER_DISCOVERY_BOOTSTRAP };
 typedef struct ServerPeerAddress { uint8_t ip[4]; uint16_t port; } ServerPeerAddress;
 typedef struct ServerPeerSeed { Peer128 id; ServerPeerAddress address; } ServerPeerSeed;
+typedef struct ServerPeerRange { uint8_t network[4], bits; } ServerPeerRange;
 typedef struct ServerPeerConfig {
     Peer128 cluster;
     ServerPeerAddress listen, advertise;
@@ -21,6 +25,11 @@ typedef struct ServerPeerConfig {
     /* Zero/zero in programmatic inputs selects 1000/5000 ms defaults.
      * Otherwise 1 <= heartbeat_ms < heartbeat_timeout_ms <= 60000. */
     uint32_t heartbeat_ms, heartbeat_timeout_ms;
+    uint8_t discovery;
+    char peer_name[32];
+    uint32_t seed_count, range_count, max_peers, max_discovery, discovery_ms, member_ttl_ms;
+    ServerPeerSeed seeds[SERVER_PEER_SEEDS]; /* optional ID pin, zero learns certificate ID */
+    ServerPeerRange ranges[SERVER_PEER_RANGES];
 } ServerPeerConfig;
 typedef struct ServerPeerError {
     ServerResult result;
@@ -34,6 +43,12 @@ bool server_peer_id_parse(const char *text, Peer128 *out);
 void server_peer_id_format(const Peer128 *id, char out[33]);
 /* Numeric IPv4, nonzero port. Wildcard is only allowed for listen. */
 bool server_peer_address_parse(const char *text, bool wildcard, ServerPeerAddress *out);
+bool server_peer_range_parse(const char *text, ServerPeerRange *out);
+bool server_peer_address_allowed(const ServerPeerConfig *, const uint8_t ip[4]);
+uint32_t server_peer_capacity(const ServerPeerConfig *);
+uint32_t server_peer_discovery_capacity(const ServerPeerConfig *);
+uint32_t server_peer_discovery_interval(const ServerPeerConfig *);
+uint32_t server_peer_member_ttl(const ServerPeerConfig *);
 /* Strict bounded key=value text. Unknown/duplicate keys and peers fail.
  * Required: cluster, state-dir, listen, advertise, security.
  * experimental-hmac requires psk-file and forbids TLS paths; mutual-tls
@@ -43,6 +58,13 @@ bool server_peer_address_parse(const char *text, bool wildcard, ServerPeerAddres
  * Optional peer=ID@IP:PORT (repeatable), max-pending (1..256),
  * handshake-ms/connect-ms (1..60000), heartbeat-ms (default 1000),
  * heartbeat-timeout-ms (default 5000, greater than heartbeat-ms, <=60000).
+ * TLS discovery: discovery=join|bootstrap (default static), repeatable
+ * seed=[ID@]IP:PORT and allow-peer-cidr=canonical-IPv4/prefix. Join requires
+ * a seed; both dynamic modes require explicit allowed CIDRs. Optional
+ * max-peers (1..256, default 64), max-discovery (1..min(32,max-pending),
+ * default min(4,max-pending)), discovery-ms (default 5000, <=60000),
+ * member-ttl-ms (default 60000, interval..600000), peer-name (0..31 ASCII).
+ * Discovery fields are forbidden in static mode and HMAC stays static.
  * No inline comments or substitutions.
  * Outputs remain unchanged on failure, except the optional error. */
 ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeerConfig *out, ServerPeerError *error);

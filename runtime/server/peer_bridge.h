@@ -15,6 +15,7 @@ void server_peer_bridge_free(ServerPeerBridge *); /* workers must be joined */
 void server_peer_bridge_stop(ServerPeerBridge *);
 ServerResult server_peer_bridge_probe(ServerPeerBridge *, uint64_t *);
 void server_peer_bridge_stats(ServerPeerBridge *, ServerReactorStats *);
+void server_peer_bridge_network_stats(ServerPeerBridge *, ServerPeerNetworkStats *);
 void server_peer_bridge_identity(ServerPeerBridge *, uint32_t index, uint64_t boot, gogo_wide_identity *);
 /* These operations run only on the corresponding VM owner. attach is
  * after load/before start; online is after binding main as the door. */

@@ -108,6 +108,7 @@ static bool header_valid(const PeerMembersHeader *h) {
         return (!h->total && !h->count && !h->first) || (h->count && h->first+h->count <= h->total);
     case PEER_MEMBERS_DELTA: return h->count && !h->first && h->total == h->count;
     case PEER_MEMBERS_SELF: return h->count == 1 && !h->first && h->total == 1;
+    case PEER_MEMBERS_ACK: return !h->count && h->first == h->total;
     default: return false;
     }
 }

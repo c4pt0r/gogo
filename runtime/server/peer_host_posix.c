@@ -180,13 +180,17 @@ ServerResult server_peer_host_open(const ServerPeerConfig *c, ServerPeerHost **o
     for (uint32_t i = 0; i < c->peer_count; i++) if (peer128_equal(&c->peers[i].id, &h->id)) {
         server_peer_host_close(h); return host_error(e, SERVER_INVALID, "peer-self", 0);
     }
+    for (uint32_t i = 0; i < c->seed_count; i++) if (peer128_equal(&c->seeds[i].id, &h->id)) {
+        server_peer_host_close(h); return host_error(e, SERVER_INVALID, "seed-self", 0);
+    }
     field = "peer-boot";
     if (!entropy(&h->boot, sizeof h->boot)) goto fail;
 #if GOGO_PEER_TLS
     if (c->security == PEER_TLS) {
         ServerPeerTLSConfig tls = { .cluster = c->cluster, .peer = h->id,
             .certificate_file = c->tls_cert_file, .private_key_file = c->tls_key_file,
-            .ca_file = c->tls_ca_file, .max_connections = c->peer_count+c->max_pending };
+            .ca_file = c->tls_ca_file, .max_connections = server_peer_capacity(c)+c->max_pending,
+            .allow_discovery = c->discovery != SERVER_DISCOVERY_STATIC };
         ServerPeerTLSError error;
         result = server_peer_tls_new(&tls, &h->tls, &error);
         if (result != SERVER_OK) {
@@ -230,7 +234,7 @@ static PeerResult session_init(const ServerPeerHost *h, PeerSessionLease *l,
     if (!h || !l || !out || (caps & ~PEER_CAP_KNOWN) ||
         !(required & PEER_CAP_IDENTITY) || (required & ~caps) ||
         (caps & (PEER_CAP_IDENTITY | PEER_CAP_REF64)) != (PEER_CAP_IDENTITY | PEER_CAP_REF64)) return PEER_INVALID;
-    if (!server_peer_host_find(h, &l->peer)) return PEER_UNKNOWN_ROUTE;
+    if (!h->config.discovery && !server_peer_host_find(h, &l->peer)) return PEER_UNKNOWN_ROUTE;
     PeerHello hello = {.role = peer128_compare(&h->id, &l->peer) < 0 ? PEER_DIALER : PEER_ACCEPTOR,
         .auth = h->config.security, .capabilities = caps, .required = required,
         .max_frame = PEER_FRAME_MAX, .cluster = h->config.cluster, .peer = h->id, .boot = h->boot};
