@@ -202,6 +202,10 @@ static bool source_deadline(const Vm *vm, void *ctx, uint64_t *deadline) {
 }
 static void source_drain(Vm *vm, void *ctx, uint64_t now) {
     Endpoint *e = ctx;
+    /* pending and drain read the same clock (vm_now), later here than in
+     * pending, so a deadline pending saw due is always expired below. */
+    (void)now;
+    now = vm_now(vm);
     ServerBlockingTask *t;
     while ((t = server_blocking_take(e->client))) {
         uint64_t slot = server_blocking_task_cookie(t);
