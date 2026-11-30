@@ -557,8 +557,16 @@ build/peer-runtime/gogoserver \
 Each listed image runs its own `main`; domain IDs must be unique. `--workers`
 is an optional count assertion, not permission to replicate an entry point.
 Use `--config ID:FILE` for per-domain `key=value` settings or repeat
-`--set ID:KEY=VALUE`. Duplicate keys and attempts to override `domain.id` or
-`domain.boot` are rejected. `sys.Config` exposes those two values to the VM.
+`--set ID:KEY=VALUE`. Duplicate keys and attempts to override `domain.id`,
+`domain.boot` or `server.clock_us` are rejected. `sys.Config` exposes those
+values to the VM. `server.clock_us` is monotonic microseconds since the
+runtime was created, as 20 zero-padded decimal digits, read synchronously
+on the owner (no message round trip). It is a measurement
+aid for benchmarks (`runtime/server/bench/peer`), comparable only between
+domains of one process, and not a wall clock. Host threads are named for
+per-thread accounting (`ps`, `/proc/PID/task/*/comm`, `perf`): `gogo-dN` for
+the owner of domain N, `gogo-reactor` (v1 reactor), `gogo-io` (peer I/O
+owner) and `gogo-blocking` (blocking pool).
 The CLI limits each image to 16 MiB and their total to 64 MiB; the runtime
 copies images and settings before starting workers. It supports 1–256
 domains and at most 128 settings per domain. The default VM allocation limit

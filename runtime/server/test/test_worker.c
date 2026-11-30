@@ -344,6 +344,14 @@ static void host_resolver(Image image) {
     small.blocking.max_input = 253; small.blocking.max_output = 31;
     CHECK(server_runtime_new(&small, &d, 1, &none) == SERVER_INVALID && !none);
     small.blocking.max_output = SIZE_MAX; CHECK(server_runtime_new(&small, &d, 1, &none) == SERVER_INVALID && !none);
+    /* Host-provided keys cannot be shadowed by settings. */
+    server_runtime_defaults(&small); small.reactor.max_connections = 16;
+    static const char *const reserved[] = {"domain.id", "domain.boot", "server.clock_us"};
+    for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++) {
+        ServerSetting shadow[] = {{reserved[i], "1"}};
+        ServerDomainConfig bad; config(&bad, image, 0, shadow, 1);
+        CHECK(server_runtime_new(&small, &bad, 1, &none) == SERVER_INVALID && !none);
+    }
     ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
     wait_terminal(r, 0, SERVER_DOMAIN_DONE);
     CHECK(contains(&c, 0, " 2130706433")); /* 127.0.0.1 */

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "blocking.h"
+#include "thread_name.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,7 @@ static void pool_destroy(ServerBlockingPool *p) {
 }
 
 static void *run(void *ctx) {
+    server_thread_name("gogo-blocking");
     Thread *th = ctx;
     ServerBlockingPool *p = th->pool;
     pthread_mutex_lock(&p->mu);
