@@ -987,6 +987,16 @@ rebuilt:
   *Workaround:* upgrade every host of a cluster together, and rebuild
   compact images with `gogo build -actor-identity wide`. See
   [PEER_SERVER.md](../runtime/server/PEER_SERVER.md).
+- **`gogopeer` reconnects slowly after repeated failures.** Each peer's dial
+  backoff doubles from 250 ms up to a fixed 30 s cap (jittered between half
+  and the full cap) and is not configurable. Only the lower PeerID dials, so
+  after a partition that flapped many times the mesh can take up to 30 s to
+  re-form even though the network is healthy again.
+- **A burst to one remote `gogopeer` domain can fence the session.** Sends
+  never block: more than one channel's 64 queued frames (or 256 KiB) to one
+  remote domain, faster than the peer grants credit, fails that whole peer
+  session with NoConnection (messages already accepted are not replayed).
+  *Workaround:* pace streams, for example a Call every few dozen Sends.
 
 ## Storage
 

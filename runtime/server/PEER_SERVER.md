@@ -917,12 +917,45 @@ serials and route tokens retire at their limits instead of wrapping. See
 [identity capacity and churn](../dist/peer/README.md#identity-capacity-and-churn)
 (`make test-peer-churn`, `GOGO_PEER_CHURN_SCALE=N` for longer runs).
 
-These tests use one host. They do not establish throughput, tail latency,
-NUMA scalability or partition behavior on three physical Linux machines.
-Credit protects transport storage, not Actor mailbox capacity or successful
+These tests use one host. The two-host and fault-injection runs below add
+cross-platform and partition evidence; none of them establish throughput,
+tail latency, NUMA scalability or behavior on three or more physical
+machines. Credit protects transport storage, not Actor mailbox capacity or successful
 execution. There is still no durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref
 cannot be echoed back into its origin domain as message data. Call/Reply authorization uses a separate path.
 
 See the [integration plan and actual regression record](../../docs/plans/2026-11-29-peer-server-integration.md).
+
+### Tested environment
+
+Two physical hosts on one Wi-Fi LAN (ICMP RTT 4.5–10.6 ms), static HMAC and
+mutual TLS, plus seed discovery:
+
+| Host | Hardware | OS / poller | Toolchain |
+|---|---|---|---|
+| Mac Studio | Apple M3 Ultra, 32 cores | macOS 15.7.9, kqueue | Apple clang 17, OpenSSL 3.6, Go 1.27.1 |
+| Workstation | AMD Ryzen 9 9950X, 32 threads | Ubuntu 24.04.3, Linux 6.17, epoll | gcc 13.3, OpenSSL 3.0.13, Go 1.27.1 |
+
+`make test-peer-multihost` (with `GOGO_PEER_REMOTE`, `GOGO_PEER_REMOTE_ADDR`,
+`GOGO_PEER_REMOTE_BUILD` and `GOGO_PEER_LOCAL_ADDR`) splits three processes
+across both hosts in all four cross-host placements: direct A–C traffic while
+B is killed or stopped and restarted with its persistent ID, old Actor and
+door rejection, identical same-process and network Actor semantics, isolated
+domain restart (`--restart-on-usr1`) on either host while the peer session and
+the other domain stay up, padded traffic with budgets returning to zero, and
+discovery join/bootstrap with the seed leaving. The single-host variants run in
+`make test-peer-server[-tls]`.
+
+`tools/peer-netns-faults.sh` (Linux, sudo) runs processes in private network
+namespaces and injects faults only inside them: wrong PSK/cluster/CA,
+stalled handshakes beyond `max-pending`, two-way and one-way partitions,
+40±20 ms delay with loss, Call timeouts shorter than the RTT, reconnect
+storms with SIGKILL, channel saturation behind a slow consumer, remote VM
+OOM and SIGTERM during traffic. It also runs with ASan/UBSan/LSan servers
+(`SAN=1`). Observed limits: a partition is detected within
+`heartbeat-timeout-ms` plus about 0.3 s; after a reconnect storm the static
+dial backoff (up to 30 s, not configurable) bounds convergence; a burst of
+more than 64 queued frames to one remote domain fences that session. See the
+[multi-host and fault-injection record](../../docs/plans/2026-11-30-peer-multihost-faults.md).
