@@ -331,6 +331,7 @@ func runSemantics(t *testing.T, hosts []*mhHost, tls bool) {
 	a = c.start(t, 0, "--set", "1:test.mode=semantics", "--set", "1:test.target="+c.ids[1])
 	a.waitLine("[domain 1/1] semantics pass")
 	remote := semanticsLines(a)
+	waitLateReplies(t, a, 2) // both late Replies of the network run were dropped and counted
 	if strings.Join(local, "\n") != strings.Join(remote, "\n") || len(local) < 20 {
 		t.Fatalf("same-process and network transcripts differ\n--- same process ---\n%s\n--- network ---\n%s",
 			strings.Join(local, "\n"), strings.Join(remote, "\n"))
@@ -485,6 +486,19 @@ func runDiscovery(t *testing.T, hosts []*mhHost) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	stopClean(t, a, c)
+}
+
+// waitLateReplies waits until p's --stats-ms reports at least n quietly
+// dropped late Replies.
+func waitLateReplies(t *testing.T, p *mhProc, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for lastDiag(p, "late_replies") < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: late_replies below %d\n%s", p.name, n, p.diagnostics())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // budgetIdle reports whether every traffic budget node is back to zero: only

@@ -80,6 +80,9 @@ PeerResult peer_dispatch_route_down(PeerDispatch *dispatch, PeerRouteToken token
  * a message to a dead local target also returns STALE after sending GONE. */
 PeerResult peer_dispatch_receive(PeerDispatch *dispatch, PeerRouteToken token, const PeerFrame *frame);
 uint32_t peer_dispatch_pending(const PeerDispatch *dispatch);
+/* Replies dropped as stale because their Call had already completed (timed
+ * out, or a duplicate Reply). Owner thread only. */
+uint64_t peer_dispatch_late_replies(const PeerDispatch *dispatch);
 uint32_t peer_dispatch_watches(const PeerDispatch *dispatch);
 /* Native-wide published Actor capabilities are transferable within the
  * authenticated cluster. Exports live until Actor release, across sessions;

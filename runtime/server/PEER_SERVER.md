@@ -608,6 +608,10 @@ these attempts do not imply dropped messages. Existing aggregate inbox
 rejections include global limits. `credit_requests`, `credit_grants` and
 `credit_received` count units; `credit_waiting` counts staged outgoing frames
 without a grant, and `credit_buffers` counts reserved, not-yet-consumed grants.
+`late_replies` counts Replies that arrived after their Call had completed
+(timed out, or a duplicate Reply) and were dropped without failing the
+session; a steadily growing value with few local timeouts means a peer is
+answering old serials.
 
 A send reserves the complete host buffer before encoding. Sender queue exhaustion
 fences admission for the affected connection and fails it explicitly.

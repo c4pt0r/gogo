@@ -121,6 +121,7 @@ struct ServerPeerBridge {
     ServerReactorStats stats;
     ServerPeerNetworkStats network_stats;
     ServerLocalStats local_stats;
+    uint64_t late_replies; /* stale Replies dropped by all domains, under mu */
     /* Identity/candidate diagnostics, published under mu. The I/O owner fills
      * diag_stage and swaps it with diag_view; both are preallocated to the
      * configuration bound plus one name conflict per peer. */
@@ -855,7 +856,8 @@ void server_peer_bridge_queue_stats(ServerPeerBridge *b, ServerPeerQueueStats *o
         out->channels += stats.used_channels; out->channel_rejected += stats.rejected_channel;
         out->rejected_full += stats.rejected_full; out->budget_rejected += stats.rejected_budget;
     }
-    pthread_mutex_lock(&b->mu); out->fenced_full = b->fenced_full; out->fenced_nomem = b->fenced_nomem; pthread_mutex_unlock(&b->mu);
+    pthread_mutex_lock(&b->mu); out->fenced_full = b->fenced_full; out->fenced_nomem = b->fenced_nomem;
+    out->late_replies = b->late_replies; pthread_mutex_unlock(&b->mu);
 }
 bool server_peer_bridge_failed(ServerPeerBridge *b) {
     pthread_mutex_lock(&b->mu); bool failed = b->failed; pthread_mutex_unlock(&b->mu); return failed;
@@ -1004,6 +1006,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     server_inbox_ack(e->rx); sync_routes(e);
     ServerMessage *m = server_inbox_take(e->rx, DRAIN_ITEMS, b->budget.domain_rx_bytes);
     bool released = m != NULL;
+    uint64_t late = peer_dispatch_late_replies(e->dispatch);
     while (m) {
         ServerMessage *next = server_message_next(m); Record record; memcpy(&record, server_message_data(m), sizeof record);
         OwnerRoute *r = &e->routes[record.token.slot];
@@ -1027,7 +1030,9 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
         }
         pthread_mutex_unlock(&b->mu); m = next;
     }
+    late = peer_dispatch_late_replies(e->dispatch) - late;
     sync_routes(e); pthread_mutex_lock(&b->mu);
+    b->late_replies += late;
     for (uint32_t i = 0; i < b->capacity; i++) {
         SharedRoute *s = &b->routes[i];
         if (s->retiring && !e->pending[i] && !e->routes[i].active && e->cleaned[i] != s->value.token.generation) {

@@ -31,6 +31,7 @@ struct PeerDispatch {
     PeerTransport transport;
     uint32_t nroutes, ncalls, pending, nwatches, watching, watch_head;
     uint64_t next_link;
+    uint64_t late_replies; /* Replies dropped because their Call had completed */
     bool accepting;
     Route *routes;
     Pending *calls;
@@ -81,6 +82,7 @@ bool peer_dispatch_exported(const PeerDispatch *d, uint64_t actor) {
     return slot < d->vm->table_cap && d->exports[slot] == actor;
 }
 uint32_t peer_dispatch_pending(const PeerDispatch *d) { return d ? d->pending : 0; }
+uint64_t peer_dispatch_late_replies(const PeerDispatch *d) { return d ? d->late_replies : 0; }
 PeerResult peer_dispatch_publish_actor(PeerDispatch *d, Actor *a) {
     uint8_t address[PEER_IDENTITY_BYTES];
     if (!d || !d->accepting || !a || actor_lookup_live(d->vm, a->id) != a || !wide_actor_address(d->vm, a, address)) return PEER_STALE;
@@ -599,7 +601,8 @@ PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const Pe
             bool issued = !d->vm->next_ref || serial < d->vm->next_ref;
             for (uint32_t i = 0; issued && i < d->ncalls; i++)
                 if (d->calls[i].caller == to && d->calls[i].serial == serial) issued = false;
-            return issued ? PEER_STALE : PEER_FORGED;
+            if (!issued) return PEER_FORGED;
+            d->late_replies++; return PEER_STALE;
         }
     } else if (!peer_dispatch_exported(d, actor)) return PEER_FORGED;
     Admission admission = { .dispatch = d, .route = r };

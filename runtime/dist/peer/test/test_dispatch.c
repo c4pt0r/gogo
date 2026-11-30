@@ -165,6 +165,7 @@ static void late_reply(ValueImage image) {
     CHECK(send_to(&b, 1, &a, 1, late, T_TRUE, WIDE_REPLY) == 0 && deliver(&b, &a) == PEER_STALE);
     CHECK(msg_take_reply(vm, a.value.actor[1], late, &out) == 0 && !a.value.actor[1]->mbox_head);
     CHECK(deliver(&b, &a) == PEER_STALE); /* duplicate */
+    CHECK(peer_dispatch_late_replies(a.dispatch) == 2);
     /* The next Call is already pending when the late Reply arrives. */
     CHECK(wide_ref_new(vm, a.value.actor[1], NULL) != T_NIL);
     uint64_t next = vm->next_ref - 1;
@@ -174,7 +175,9 @@ static void late_reply(ValueImage image) {
     CHECK(msg_take_reply(vm, a.value.actor[1], next, &out) == 1 && out == term_from_int(7));
     wide_call_done(vm, a.value.actor[1], next);
     CHECK(!peer_dispatch_pending(a.dispatch));
+    CHECK(peer_dispatch_late_replies(a.dispatch) == 3);
     CHECK(send_to(&b, 1, &a, 1, vm->next_ref, T_TRUE, WIDE_REPLY) == 0 && deliver(&b, &a) == PEER_FORGED);
+    CHECK(peer_dispatch_late_replies(a.dispatch) == 3); /* forged is not counted as late */
     finish_fixture(&a); finish_fixture(&b);
 }
 int main(void) {

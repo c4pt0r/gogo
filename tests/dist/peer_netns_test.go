@@ -360,7 +360,8 @@ func netnsLate(t *testing.T, l *netLab, tls bool) {
 	if sa["timeout"] < 5 || sa["ok"] <= mid["ok"] || sa["noconn"] != 0 {
 		t.Fatalf("late completions: mid %v final %v", mid, sa)
 	}
-	t.Logf("A mid %v final %v", mid, sa)
+	waitLateReplies(t, a, 1)
+	t.Logf("A mid %v final %v late_replies=%d", mid, sa, lastDiag(a, "late_replies"))
 	idleAll(t, a, b)
 	stopClean(t, a, b)
 }

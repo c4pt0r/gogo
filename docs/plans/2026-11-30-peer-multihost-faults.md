@@ -127,8 +127,10 @@ that cannot be matched"). It showed up as NoConnection in the netns
 late-completion scenario and as an intermittent `semantics` failure across
 the two hosts (the session had not yet reconnected when the next Call ran).
 The receiver now drops a Reply whose serial this VM issued but no longer waits
-for as `PEER_STALE` before decoding; a
-serial never issued, or one still pending on another route, stays forged.
+for as `PEER_STALE` before decoding and counts it (`late_replies` in the
+`--stats-ms` queue line, so a peer naming old serials is observable); a
+serial never issued, or a Reply that does not match the Call its caller still
+waits on (target Actor, route, incarnation), stays forged.
 Regression tests: `late_reply` in `make test-peer-dispatch` and the
 `call-late-overlap` step of `TestPeerWorkersSemantics` (both failed before the
 fix).

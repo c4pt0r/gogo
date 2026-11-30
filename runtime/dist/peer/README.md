@@ -590,9 +590,11 @@ nonpositive timeout, actor exit and failed submission release the reservation.
 Disconnect only fails calls on the affected route; a late Reply or terminal
 callback cannot revive or fail calls in a new route incarnation. A Reply whose
 Call already completed (it timed out, or the Reply is a duplicate) is dropped
-as stale before decoding and the session stays up; only a Reply naming a serial
-this VM never issued, or one still pending for another route, is treated as
-forged and fails the session.
+as stale before decoding, counted (`peer_dispatch_late_replies`, `late_replies`
+in `gogopeer --stats-ms`), and the session stays up. A Reply is treated as
+forged and fails the session when its serial was never issued by this VM, or
+when the addressed caller is still waiting on that serial but the Reply does
+not match the pending Call's target Actor, route or route incarnation.
 
 Published local Actor PIDs are transferable capabilities inside the
 authenticated cluster, as with v1 exports. Encoding a local PID or publishing
