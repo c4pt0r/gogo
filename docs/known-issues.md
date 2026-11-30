@@ -957,9 +957,12 @@ rebuilt:
   process stop a domain that finished keeps running until every local
   domain has. At the `app-drain-ms` deadline the VM is torn down with no
   Actor cleanup code; only a host callback that never returns can delay
-  that. A factory waits for its direct children only. `SIGHUP` rebuilds
-  running domains one at a time and does not restart domains that already
-  ended. Calls outstanding at a deadline have unknown results: use
+  that. Factories join a drain only with `FactoryOptions.Drain`; a joined
+  factory waits for its direct children only, and children watching at a
+  higher stage than their factory hold the drain to its deadline. `SIGHUP`
+  rebuilds running domains one at a time, needs each rebuilt domain to set
+  Ready within `app-drain-ms` (otherwise it stops with `rebuild_failed`), and
+  does not restart domains that already ended. Calls outstanding at a deadline have unknown results: use
   idempotency keys and reconcile (see
   [PEER_SERVER.md](../runtime/server/PEER_SERVER.md#unknown-results-idempotency-and-reconciliation)).
 - **No rolling upgrade of experimental `gogopeer` across the wide-profile

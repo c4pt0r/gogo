@@ -667,11 +667,19 @@ case peer.Drain:            // Watch, Stage, Deadline (an actor.Now value)
 Stage 0 participants are notified first; stage *n* only after every
 participant of the lower stages called `DrainDone` or exited (an exiting
 participant counts as done). A typical split is front-door admission at 0,
-request workers and factories at 1, flushing/storage at 2. `peer.StartFactory`
-joins at `FactoryOptions.DrainStage` (default 0): once draining it refuses
-`Create` with `Closed` (`Creation.Uncertain` is false; nothing was created),
-`ChooseFactory` skips it, and it acknowledges when its last direct child has
-exited. Children that serve indefinitely should watch the drain themselves.
+request workers and factories at 1, flushing/storage at 2.
+
+**Factories join only when asked.** While its domain drains every factory
+refuses `Create` with `Closed` (`Creation.Uncertain` is false; nothing was
+created) and `ChooseFactory` skips it. A factory *participates* only with
+`FactoryOptions{Drain: true, DrainStage: n}`: it then acknowledges stage *n*
+when its last direct child has exited. Without `Drain` (the default) a factory
+never delays a drain, stop or rebuild; its children run until the VM teardown.
+A participating factory's children must finish on their own or call
+`WatchDrain` at a stage **no higher than the factory's**: a child at a higher
+stage is not notified until the factory acknowledges, and the factory waits for
+the child, so the drain runs to its deadline. Children that serve indefinitely
+must watch the drain themselves.
 `peer.Draining()` and `DomainStatus.Draining` (local domains only) report the
 state; remote peers see Ready=false (a `DomainChanged` event), not a separate
 draining flag, and `WaitReady`/`ResolveReady` return `Busy`.
@@ -700,8 +708,17 @@ exit. `actor.Kill(factory, actor.Killed)` remains a forced stop, not a drain.
   withdrawal before the owner LEAVE. Repeated signals neither extend nor
   shorten the deadlines.
 - `SIGHUP`: rolling rebuild of the running domains, one at a time: drain with
-  the `app-drain-ms` deadline, then restart with a new boot (`server rebuild
-  domain=N old_boot=B boot=B+1`). Domains that already ended are not restarted.
+  the `app-drain-ms` deadline, restart with a new boot (`server rebuild
+  domain=N old_boot=B boot=B+1`), then wait up to `app-drain-ms` for that boot
+  to run and call `SetReady(true)` (`server rebuild_ready domain=N boot=B+1`)
+  before the next domain drains. Domains that already ended are not restarted.
+  If the rebuilt domain ends or is not Ready in time, or a restart fails, the
+  rebuild stops with `server rebuild_failed domain=N boot=B reason=...`
+  (`not-ready`, `ended`, `restart`), the process keeps serving, and its exit
+  status becomes 1. Applications that never set Ready cannot be rolled.
+- Runtime threads (workers, including rebuilt ones, and the I/O owner) block
+  asynchronous signals whatever the caller's mask, so process signals reach
+  only the controlling thread.
 - C: `server_domain_drain(runtime, index, boot, deadline_ms)` (0 selects
   `app-drain-ms`; a later call can only shorten it; `STALE` for another boot,
   `CLOSED` when terminal or stopping) followed by `server_runtime_restart`;

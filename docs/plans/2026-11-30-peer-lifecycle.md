@@ -52,7 +52,7 @@ and an application that never calls `WatchDrain` keep the previous timing.
 - `DrainDone(watch)`: acknowledges (`drain-ack`); Busy before notification.
   Closing the port (observer exit, caller exit) counts as acknowledged.
 - `Draining()`, `DomainStatus.Draining` (local domains only).
-- Factories: `FactoryOptions.DrainStage`; a factory joins at start, refuses
+- Factories: `FactoryOptions.Drain`/`DrainStage` (opt-in, see review fix 2); a joined factory joins at start, refuses
   `Create` with `Closed` (also when `LocalLoad` already reports draining,
   before its own notification), `ChooseFactory` skips draining targets, and
   it acknowledges when its last direct child exited. `Creation.Uncertain` is
@@ -141,6 +141,32 @@ Linux workstation (`GOTOOLCHAIN=go1.27.1`, gcc and clang, LSan active):
 
 No VM or MCU source changed (`make vmsize` not applicable).
 
+## Review fixes (2026-11-30)
+
+1. Rebuilt workers inherited the CLI controller's unblocked SIGINT/SIGTERM/
+   SIGHUP. `server_thread_create` (inbox_posix.c) now blocks every
+   asynchronous signal around `pthread_create` for workers, the peer I/O
+   owner and the v1 reactor. Test `signal_mask_test`: after a drain and
+   rebuild, a process SIGUSR1 stays pending while the controller blocks it
+   and is then handled on the controller (fails without the fix).
+2. Factory participation is opt-in (`FactoryOptions.Drain`); a default
+   factory never delays a drain. `lifecycle_test` adds a non-participating
+   factory with a never-ending child; the drain still finishes without a
+   timeout.
+3. Documented: children of a participating factory must watch at a stage no
+   higher than the factory's (not validated: the runtime does not know which
+   participant belongs to which factory).
+4. `drains_notify` returns on an owner-only flag set by the owner's
+   `drain_begin`, so owners do not scan ports or take the bridge mutex
+   before their boot drains.
+5. SIGHUP waits (bounded by `app-drain-ms`) for each rebuilt boot to run and
+   be Ready before draining the next; otherwise it stops and reports
+   `rebuild_failed reason=not-ready|ended`.
+6. The stopped boot is reported once; a failed restart reports
+   `rebuild_failed reason=restart` and makes the exit status 1. Go tests:
+   rebuild order (domain 2 drains after domain 1 is Ready), single report,
+   and `TestPeerWorkersLifecycleRebuildStall` (exit status 1).
+
 ## Not done / limits
 
 - No wire flag for draining: remote peers see Ready=false only.
@@ -150,7 +176,7 @@ No VM or MCU source changed (`make vmsize` not applicable).
   done; per-domain stop order inside a process is not configurable.
 - No operator API beyond SIGHUP (all running domains) and the C calls; no
   per-domain CLI selector or remote admin command.
-- Factory drain waits for direct children only; no built-in drain signal is
-  forwarded to children.
+- Factory drain is opt-in and waits for direct children only; no built-in
+  drain signal is forwarded to children, and child stages are not validated.
 - Extended fault/stability coverage (drain under partitions, overload,
   OOM during drain, long runs) remains with work package 11.
