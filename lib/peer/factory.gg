@@ -18,8 +18,9 @@ type FactoryEntry struct {
 }
 
 type FactoryOptions struct {
-	Capacity int // 1..1024 live children; 0 selects 256
-	Memory   int // factory MaxMemory; 0 selects 1 MiB
+	Capacity   int // 1..1024 live children; 0 selects 256
+	Memory     int // factory MaxMemory; 0 selects 1 MiB
+	DrainStage int // 0..DrainStages-1: the factory's application drain stage
 }
 
 // DomainLoad is sampled by the VM owner. Runnable counts queued Actors,
@@ -115,6 +116,11 @@ func factoryEntry(entries []FactoryEntry, name string) int {
 	return -1
 }
 
+// factoryRun owns its direct children. During an application drain it
+// refuses Create with Closed, lets existing children finish and acknowledges
+// its stage when none is left; children still alive at the drain deadline
+// end with the VM teardown. Children that serve indefinitely should watch
+// the drain themselves (WatchDrain) and exit.
 func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 	init := actor.Receive().(actor.Request)
 	actor.TrapExit(true)
@@ -123,11 +129,26 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 		actor.Reply(init, result{Err: err})
 		return
 	}
+	watch, err := WatchDrain(options.DrainStage)
+	if err != nil {
+		Unregister(name)
+		actor.Reply(init, result{Err: err})
+		return
+	}
 	children := make([]factoryChild, options.Capacity)
 	stats := FactoryStats{Capacity: options.Capacity}
+	draining, drained := false, false
 	actor.Reply(init, result{PID: actor.Self()})
 	for {
+		if draining && !drained && stats.Active == 0 {
+			drained = true
+			DrainDone(watch)
+		}
 		switch message := actor.Receive().(type) {
+		case Drain:
+			if message.Watch == watch {
+				draining = true
+			}
 		case actor.DownMsg:
 			for i := 0; i < len(children); i++ {
 				if children[i].PID != actor.NoPID && children[i].Ref == message.Ref {
@@ -167,6 +188,11 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 				actor.Reply(message, factoryAnswer{Stats: stats})
 				continue
 			}
+			// Admission stops with the drain, before this stage is notified.
+			if draining || load.State.Draining {
+				actor.Reply(message, factoryAnswer{Stats: stats, Error: errors.Closed})
+				continue
+			}
 			if stats.Active == stats.Capacity || ready && !load.State.Ready {
 				stats.Rejected++
 				actor.Reply(message, factoryAnswer{Stats: stats, Error: errors.Busy})
@@ -192,6 +218,8 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 // StartFactory publishes local entry implementations in this domain's public
 // directory. It persists after the caller exits. Kill it with actor.Killed to
 // force-stop it and its linked children (other exit signals are trapped).
+// A forced kill is not a graceful drain: the factory takes part in the
+// domain's application drain at options.DrainStage (see factoryRun).
 // Children use the VM's default Actor memory limit. Domain restart requires
 // explicit factory deployment again.
 func StartFactory(name string, entries []FactoryEntry, options FactoryOptions) (actor.PID, error) {
@@ -199,7 +227,8 @@ func StartFactory(name string, entries []FactoryEntry, options FactoryOptions) (
 		return actor.NoPID, errors.Unsupported
 	}
 	if len(name) < 1 || len(name) > 128 || len(entries) < 1 || len(entries) > 64 ||
-		options.Capacity < 0 || options.Capacity > 1024 || options.Memory < 0 {
+		options.Capacity < 0 || options.Capacity > 1024 || options.Memory < 0 ||
+		options.DrainStage < 0 || options.DrainStage >= DrainStages {
 		return actor.NoPID, errors.BadArg
 	}
 	for i := 0; i < len(entries); i++ {
@@ -391,6 +420,10 @@ func ChooseFactory(targets []FactoryTarget, service, entry string, options Place
 			last = errors.BadFormat
 			continue
 		}
+		if stats.Load.State.Draining {
+			last = errors.Closed
+			continue
+		}
 		if stats.Active == stats.Capacity || options.RequireReady && !stats.Load.State.Ready {
 			last = errors.Busy
 			continue
@@ -415,7 +448,8 @@ type Creation struct {
 }
 
 // Create sends exactly one creation request to the pinned factory. The
-// factory rechecks its capacity and optional Ready state. A successful reply
+// factory rechecks its capacity and optional Ready state. A draining
+// target domain refuses with Closed and Uncertain=false: nothing was created. A successful reply
 // means Spawn succeeded, not that initialization completed or the child is
 // still alive. Entry code/closures stay in the target VM. Cross-domain arguments
 // must obey the peer codec. There is no retry, migration or deduplication.

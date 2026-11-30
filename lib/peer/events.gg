@@ -42,7 +42,7 @@ type Event struct {
 func parseEvent(text string) (Event, error) {
 	var event Event
 	f := strings.Split(text, "/")
-	if len(f) != 15 {
+	if len(f) != 16 {
 		return event, errors.BadFormat
 	}
 	var err error
@@ -60,23 +60,23 @@ func parseEvent(text string) (Event, error) {
 	}
 	event.Error = errors.Code(code)
 	status := f[3]
-	for i := 4; i < 11; i++ {
+	for i := 4; i < 12; i++ {
 		status += "/" + f[i]
 	}
 	event.State, err = parseStatus(status)
 	if err != nil {
 		return event, err
 	}
-	event.Directory, err = strconv.ParseUint(f[11], 16, 64)
+	event.Directory, err = strconv.ParseUint(f[12], 16, 64)
 	if err != nil {
 		return event, err
 	}
-	event.Session = f[12]
-	event.Connection, err = strconv.ParseUint(f[13], 16, 64)
+	event.Session = f[13]
+	event.Connection, err = strconv.ParseUint(f[14], 16, 64)
 	if err != nil {
 		return event, err
 	}
-	event.Route, err = strconv.ParseUint(f[14], 16, 64)
+	event.Route, err = strconv.ParseUint(f[15], 16, 64)
 	return event, err
 }
 

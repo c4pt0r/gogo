@@ -23,7 +23,9 @@
  * the fixed per-worker ingress, process egress and channel tables. */
 enum { FLOW_SLOTS = 256, DRAIN_ITEMS = 64, CREDIT_WINDOW = 16,
     CREDIT_REQUEST = 1, CREDIT_GRANT = 2, SERVICE_CAPACITY = 256, SERVICE_NAME_BYTES = 128, EVENT_CAPACITY = 512,
-    EVENT_UP = 1, EVENT_DOWN = 2, EVENT_CHANGED = 3 };
+    EVENT_UP = 1, EVENT_DOWN = 2, EVENT_CHANGED = 3,
+    /* Peer port roles (Port.state[0]); participant state[2] values. */
+    PORT_WATCH = 1, PORT_DRAIN = 2, DRAIN_JOINED = 0, DRAIN_NOTIFIED = 1, DRAIN_ACKED = 2 };
 typedef struct BridgeEvent {
     ServerPeerDomainInfo domain;
     Peer128 session;
@@ -80,12 +82,18 @@ typedef struct Endpoint {
     uint32_t watchers; /* shared count; port state and scan cursor stay owner-only */
     uint64_t *cleaned;
     size_t *pending;
+    /* Application drain of the attached instance, reset by attach. Joining
+     * closes when the drain begins, so the counts only decrease afterwards. */
+    bool app_draining;
+    uint64_t app_deadline; /* monotonic ms */
+    uint32_t participants[SERVER_DRAIN_STAGES]; /* joined, not yet acknowledged or closed */
+    size_t tx_pending; /* reserved or queued remote sends from this endpoint (any boot) */
     /* Only the VM owner accesses these. */
     Vm *vm;
     PeerDispatch *dispatch;
     OwnerRoute *routes;
     Port *directory_port;
-    uint32_t watch_scan;
+    uint32_t watch_scan, drain_waiters, drain_scan;
     ServiceEntry *services; /* VM-charged, VM-owner-only fixed table, allocated on first registration */
 } Endpoint;
 struct ServerPeerBridge {
@@ -191,13 +199,17 @@ static void event_remote_locked(ServerPeerBridge *b, const ServerPeerRoute *r, u
 static void event_local_locked(Endpoint *e, uint32_t kind) {
     ServerPeerBridge *b = e->bridge;
     BridgeEvent event = {.domain={.identity=GOGO_WIDE_IDENTITY_INIT, .local=true, .status_known=true,
-        .business_ready=e->business_ready, .directory=e->directory}, .kind=kind,
+        .business_ready=e->business_ready, .draining=e->app_draining, .directory=e->directory}, .kind=kind,
         .code=kind == EVENT_DOWN ? GOGO_E_CLOSED : GOGO_E_OK};
     server_peer_bridge_identity(b, e->index, e->boot, &event.domain.identity);
     memcpy(event.domain.name, server_peer_host_config(b->host)->peer_name, sizeof event.domain.name);
     event_append_locked(b, &event);
 }
 static void watches_drain(Endpoint *e);
+static void drains_notify(Endpoint *e);
+static bool number32(const char *text, uint32_t *out);
+static void port_text(Vm *vm, Port *p, const char *text);
+static void port_code(Vm *vm, Port *p, int code);
 /* Returns true only when this call fenced a live route. */
 static bool fence_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) {
     SharedRoute *r = &b->routes[slot];
@@ -245,6 +257,7 @@ static PeerResult reserve(void *ctx, const PeerRouteSpec *s, uint32_t cap, PeerR
         .token = b->routes[route->local ? route->reverse : (uint32_t)slot].value.token};
     memcpy(server_message_buffer(m), &record, sizeof record); b->routes[slot].pending++;
     if (route->local) b->endpoints[route->target].pending[route->reverse]++;
+    else e->tx_pending++;
     *out = (PeerReservation){(uint8_t *)server_message_buffer(m)+sizeof record, cap, m};
     pthread_mutex_unlock(&b->mu); return PEER_OK;
 }
@@ -255,6 +268,7 @@ static void cancel(void *ctx, PeerReservation *r) {
     pthread_mutex_lock(&b->mu); SharedRoute *route = &b->routes[record.reserved_slot]; assert(route->pending);
     route->pending--;
     if (route->local) { assert(b->endpoints[route->target].pending[route->reverse]); b->endpoints[route->target].pending[route->reverse]--; }
+    else { assert(e->tx_pending); e->tx_pending--; }
     pthread_mutex_unlock(&b->mu); server_inbox_wake(b->commands);
 }
 static PeerResult publish(void *ctx, const PeerRouteSpec *s, PeerReservation *r, const PeerFrame *f) {
@@ -274,6 +288,7 @@ static PeerResult publish(void *ctx, const PeerRouteSpec *s, PeerReservation *r,
     if (rc != SERVER_OK) {
         route->pending--;
         if (route->local) { b->endpoints[route->target].pending[route->reverse]--; b->local_stats.rejected_frames++; }
+        else { assert(e->tx_pending); e->tx_pending--; }
         fence_locked(b, record.reserved_slot, PEER_CLOSED);
     } else if (route->local) { b->local_stats.sent_frames++; b->local_stats.sent_bytes += f->payload_bytes; }
     pthread_mutex_unlock(&b->mu); return rc == SERVER_OK ? PEER_OK : PEER_CLOSED;
@@ -389,10 +404,13 @@ static PeerResult mux_frame(void *ctx, ServerPeerMux *mux, const ServerPeerRoute
 end:
     pthread_mutex_unlock(&b->mu); return result;
 }
+static Endpoint *endpoint_by_id(ServerPeerBridge *b, uint32_t id);
 static void outgoing_release(ServerPeerBridge *b, ServerMessage *m) {
     Record record; memcpy(&record, server_message_data(m), sizeof record);
     server_message_release(m); pthread_mutex_lock(&b->mu); assert(b->routes[record.token.slot].pending);
-    b->routes[record.token.slot].pending--; pthread_mutex_unlock(&b->mu);
+    b->routes[record.token.slot].pending--;
+    Endpoint *e = endpoint_by_id(b, record.source); assert(e && e->tx_pending);
+    e->tx_pending--; pthread_mutex_unlock(&b->mu);
 }
 static void flows_clean(ServerPeerBridge *b) {
     for (uint32_t i = 0; i < FLOW_SLOTS; ++i) {
@@ -854,7 +872,7 @@ static bool domain_info(ServerPeerBridge *b, uint32_t slot, ServerPeerDomainInfo
         server_peer_bridge_identity(b, slot, e->boot, &value.identity);
         memcpy(value.name, server_peer_host_config(b->host)->peer_name, sizeof value.name);
         value.local = value.status_known = true; value.business_ready = e->business_ready;
-        value.directory = e->directory;
+        value.draining = e->app_draining; value.directory = e->directory;
     } else {
         slot -= b->count; if (slot >= b->network_capacity) return false;
         SharedRoute *s = &b->routes[slot]; if (!current(b, &s->value.token)) return false;
@@ -930,7 +948,8 @@ int server_peer_bridge_attach(ServerPeerBridge *b, uint32_t index, Vm *vm, uint6
         .transport = {e, ready, reserve, publish, cancel, fail}};
     if (peer_dispatch_install(vm, &c, &e->dispatch) != PEER_OK || !port_add_source(vm, &bridge_source, e)) return GOGO_ENOMEM;
     pthread_mutex_lock(&b->mu); e->boot = boot; e->attached = true; e->business_ready = false;
-    pthread_mutex_unlock(&b->mu); return GOGO_OK;
+    e->app_draining = false; e->app_deadline = 0; memset(e->participants, 0, sizeof e->participants);
+    pthread_mutex_unlock(&b->mu); e->drain_waiters = e->drain_scan = 0; return GOGO_OK;
 }
 void server_peer_bridge_online(ServerPeerBridge *b, uint32_t index) {
     pthread_mutex_lock(&b->mu); b->endpoints[index].online = b->endpoints[index].dirty = true;
@@ -1016,7 +1035,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     }
     pthread_mutex_unlock(&b->mu);
     if (released) server_inbox_wake(b->commands); /* retry pending grants after RX credit returns */
-    watches_drain(e);
+    watches_drain(e); drains_notify(e);
 }
 void server_peer_bridge_detach(ServerPeerBridge *b, uint32_t index) {
     Endpoint *e = &b->endpoints[index]; pthread_mutex_lock(&b->mu);
@@ -1145,7 +1164,14 @@ static void directory_close(Vm *vm, Port *p) {
     Endpoint *e = endpoint(vm);
     if (!e || e->vm != vm) return;
     pthread_mutex_lock(&e->bridge->mu);
-    if (p->state[0]) { assert(e->watchers); e->watchers--; memset(p->state, 0, sizeof p->state); }
+    if (p->state[0] == PORT_WATCH) { assert(e->watchers); e->watchers--; memset(p->state, 0, sizeof p->state); }
+    bool participant = p->state[0] == PORT_DRAIN;
+    /* A closed participant (its observer exited) counts as acknowledged. */
+    if (participant) {
+        if (p->state[2] != DRAIN_ACKED) { assert(e->participants[p->state[1]]); e->participants[p->state[1]]--; }
+        if (p->state[3]) { assert(e->drain_waiters); e->drain_waiters--; }
+        memset(p->state, 0, sizeof p->state);
+    }
     bool directory = e->directory_port == p;
     if (directory) {
         e->directory_port = NULL; e->directory = 0;
@@ -1153,6 +1179,7 @@ static void directory_close(Vm *vm, Port *p) {
     }
     pthread_mutex_unlock(&e->bridge->mu);
     if (directory) server_inbox_wake(e->bridge->commands);
+    if (participant) server_inbox_wake(e->rx); /* a later stage may now be notified */
 }
 static void directory_bind(Endpoint *e, Vm *vm, Port *p) {
     Actor *owner = port_owner(vm, p); uint8_t id[WIDE_ID_BYTES]; PeerActor address;
@@ -1203,13 +1230,13 @@ static void info_text(const ServerPeerDomainInfo *d, char text[192]) {
     Peer128 id, boot; char peer[33], process[33];
     memcpy(id.bytes, d->identity.peer_id, 16); memcpy(boot.bytes, d->identity.peer_boot, 16);
     server_peer_id_format(&id, peer); server_peer_id_format(&boot, process);
-    snprintf(text, 192, "%s/%s/%u/%016llx/%s/%u/%u/%u", peer, process, d->identity.domain_id,
-        (unsigned long long)d->identity.domain_boot, d->name, d->business_ready, d->local, d->status_known);
+    snprintf(text, 192, "%s/%s/%u/%016llx/%s/%u/%u/%u/%u", peer, process, d->identity.domain_id,
+        (unsigned long long)d->identity.domain_boot, d->name, d->business_ready, d->local, d->status_known, d->draining);
 }
 /* One outstanding read per watch port. The cursor is native port state,
  * never a saved compact Actor PID; close/handoff cancels it synchronously. */
 static bool watch_poll(Endpoint *e, Port *p) {
-    if (!p->state[0] || !p->state[3]) return false;
+    if (p->state[0] != PORT_WATCH || !p->state[3]) return false;
     ServerPeerBridge *b = e->bridge; BridgeEvent event; int code = GOGO_E_OK;
     uint64_t cursor = (uint64_t)p->state[1] | (uint64_t)p->state[2] << 32;
     pthread_mutex_lock(&b->mu);
@@ -1236,7 +1263,7 @@ static bool watch_command(Endpoint *e, Vm *vm, Port *p, const char *text) {
         int code = !e->online || b->stopping || b->draining ? GOGO_E_CLOSED :
             b->event_exhausted ? GOGO_E_OVERFLOW : p->state[0] ? GOGO_E_BUSY : GOGO_E_OK;
         cursor = b->event_sequence;
-        if (!code) { p->state[0] = 1; p->state[1] = (uint32_t)cursor;
+        if (!code) { p->state[0] = PORT_WATCH; p->state[1] = (uint32_t)cursor;
             p->state[2] = (uint32_t)(cursor >> 32); p->state[3] = 0; e->watchers++; }
         pthread_mutex_unlock(&b->mu);
         if (code) port_code(vm, p, code);
@@ -1244,7 +1271,7 @@ static bool watch_command(Endpoint *e, Vm *vm, Port *p, const char *text) {
         return true;
     }
     if (!strcmp(text, "watch-next")) {
-        if (!p->state[0]) port_code(vm, p, GOGO_E_CLOSED);
+        if (p->state[0] != PORT_WATCH) port_code(vm, p, GOGO_E_CLOSED);
         else if (p->state[3]) port_code(vm, p, GOGO_E_BUSY);
         else { p->state[3] = 1; (void)watch_poll(e, p); }
         return true;
@@ -1263,6 +1290,97 @@ static void watches_drain(Endpoint *e) {
     }
     if (!budget) server_inbox_wake(e->rx);
 }
+/* Application drain. mu held. A participant is notified once every lower
+ * stage has acknowledged or closed; joining is refused once draining. */
+static bool drain_eligible_locked(const Endpoint *e, uint32_t stage) {
+    for (uint32_t s = 0; s < stage; ++s) if (e->participants[s]) return false;
+    return true;
+}
+static uint32_t drain_pending_locked(const Endpoint *e) {
+    uint32_t n = 0; for (uint32_t s = 0; s < SERVER_DRAIN_STAGES; ++s) n += e->participants[s];
+    return n;
+}
+static uint32_t drain_begin_locked(Endpoint *e, uint64_t deadline) {
+    if (!e->online) return 0;
+    if (!e->app_draining) {
+        /* Admission stop: Ready is withdrawn and cannot be set again on this
+         * boot; the I/O owner announces it before any transport LEAVE. */
+        e->app_draining = true; e->app_deadline = deadline; e->business_ready = false;
+        event_local_locked(e, EVENT_CHANGED); server_inbox_wake(e->bridge->commands);
+    } else if (deadline < e->app_deadline) e->app_deadline = deadline;
+    server_inbox_wake(e->rx);
+    return drain_pending_locked(e);
+}
+uint32_t server_peer_bridge_drain_begin(ServerPeerBridge *b, uint32_t index, uint64_t deadline_ms) {
+    pthread_mutex_lock(&b->mu); uint32_t n = drain_begin_locked(&b->endpoints[index], deadline_ms);
+    pthread_mutex_unlock(&b->mu); return n;
+}
+uint32_t server_peer_bridge_drain_all(ServerPeerBridge *b, uint64_t deadline_ms) {
+    uint32_t n = 0; pthread_mutex_lock(&b->mu);
+    for (uint32_t i = 0; i < b->count; ++i) n += drain_begin_locked(&b->endpoints[i], deadline_ms);
+    pthread_mutex_unlock(&b->mu); return n;
+}
+uint32_t server_peer_bridge_drain_pending(ServerPeerBridge *b, uint32_t index) {
+    pthread_mutex_lock(&b->mu); uint32_t n = drain_pending_locked(&b->endpoints[index]);
+    pthread_mutex_unlock(&b->mu); return n;
+}
+bool server_peer_bridge_flushed(ServerPeerBridge *b, uint32_t index) {
+    pthread_mutex_lock(&b->mu); bool flushed = !b->endpoints[index].tx_pending;
+    for (uint32_t i = b->network_capacity; flushed && i < b->capacity; ++i)
+        if (b->routes[i].owner == index && b->routes[i].pending) flushed = false;
+    pthread_mutex_unlock(&b->mu); return flushed;
+}
+static bool drain_poll(Endpoint *e, Port *p) {
+    if (p->state[0] != PORT_DRAIN || !p->state[3]) return false;
+    ServerPeerBridge *b = e->bridge; pthread_mutex_lock(&b->mu);
+    bool due = e->app_draining && drain_eligible_locked(e, p->state[1]);
+    uint64_t deadline = e->app_deadline; pthread_mutex_unlock(&b->mu);
+    if (!due) return false;
+    uint64_t now = now_ms(), left = deadline > now ? deadline-now : 0;
+    p->state[3] = 0; assert(e->drain_waiters); e->drain_waiters--; p->state[2] = DRAIN_NOTIFIED;
+    char text[48]; snprintf(text, sizeof text, "%llu/%u", (unsigned long long)left, p->state[1]);
+    port_text(e->vm, p, text); return true;
+}
+static void drains_notify(Endpoint *e) {
+    if (!e->drain_waiters) return;
+    uint32_t budget = DRAIN_ITEMS, count = e->vm->port_n;
+    for (uint32_t i = 0; i < count && budget && e->drain_waiters; ++i) {
+        if (e->drain_scan >= count) e->drain_scan = 0;
+        Port *p = port_at(e->vm, e->drain_scan++);
+        if (p->drv == &server_peer_driver && drain_poll(e, p)) budget--;
+    }
+    if (!budget) server_inbox_wake(e->rx);
+}
+/* drain-join/<stage>, drain-wait (one outstanding read), drain-ack. */
+static bool drain_command(Endpoint *e, Vm *vm, Port *p, const char *text) {
+    ServerPeerBridge *b = e->bridge;
+    if (!strncmp(text, "drain-join/", 11)) {
+        uint32_t stage;
+        if (!number32(text+11, &stage) || stage >= SERVER_DRAIN_STAGES) { port_code(vm, p, GOGO_E_BADARG); return true; }
+        if (p->state[0]) { port_code(vm, p, GOGO_E_BUSY); return true; }
+        pthread_mutex_lock(&b->mu);
+        bool open = e->online && !b->stopping && !b->draining && !e->app_draining;
+        if (open) { p->state[0] = PORT_DRAIN; p->state[1] = stage; p->state[2] = DRAIN_JOINED; p->state[3] = 0; e->participants[stage]++; }
+        pthread_mutex_unlock(&b->mu); port_code(vm, p, open ? GOGO_E_OK : GOGO_E_CLOSED); return true;
+    }
+    if (!strcmp(text, "drain-wait")) {
+        if (p->state[0] != PORT_DRAIN || p->state[2] != DRAIN_JOINED) port_code(vm, p, GOGO_E_CLOSED);
+        else if (p->state[3]) port_code(vm, p, GOGO_E_BUSY);
+        else { p->state[3] = 1; e->drain_waiters++; (void)drain_poll(e, p); }
+        return true;
+    }
+    if (!strcmp(text, "drain-ack")) {
+        int code = GOGO_E_OK;
+        if (p->state[0] != PORT_DRAIN) code = GOGO_E_CLOSED;
+        else if (p->state[2] == DRAIN_JOINED) code = GOGO_E_BUSY; /* not notified yet */
+        else if (p->state[2] == DRAIN_NOTIFIED) {
+            pthread_mutex_lock(&b->mu); assert(e->participants[p->state[1]]); e->participants[p->state[1]]--;
+            pthread_mutex_unlock(&b->mu); p->state[2] = DRAIN_ACKED; server_inbox_wake(e->rx);
+        }
+        port_code(vm, p, code); return true;
+    }
+    return false;
+}
 void server_peer_bridge_event_stats(ServerPeerBridge *b, ServerPeerEventStats *out) {
     pthread_mutex_lock(&b->mu);
     *out = (ServerPeerEventStats){.sequence=b->event_sequence, .lost_reads=b->event_lost_reads,
@@ -1271,7 +1389,7 @@ void server_peer_bridge_event_stats(ServerPeerBridge *b, ServerPeerEventStats *o
     pthread_mutex_unlock(&b->mu);
 }
 static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
-    if (watch_command(e, vm, p, text)) return true;
+    if (watch_command(e, vm, p, text) || drain_command(e, vm, p, text)) return true;
     if (!strcmp(text, "load")) {
         ServerPeerBridge *b = e->bridge; ServerPeerDomainInfo d;
         pthread_mutex_lock(&b->mu);
@@ -1296,7 +1414,8 @@ static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
     }
     if (!strcmp(text, "ready/0") || !strcmp(text, "ready/1")) {
         ServerPeerBridge *b = e->bridge; pthread_mutex_lock(&b->mu);
-        bool active = e->online && !b->stopping && !b->draining;
+        /* Ready cannot be restored once the application drain began. */
+        bool active = e->online && !b->stopping && !b->draining && !(e->app_draining && text[6] == '1');
         if (active && e->business_ready != (text[6] == '1')) {
             e->business_ready = text[6] == '1'; event_local_locked(e, EVENT_CHANGED); server_inbox_wake(b->commands);
         }

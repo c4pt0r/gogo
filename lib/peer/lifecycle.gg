@@ -1,0 +1,149 @@
+//gogo:ondemand
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+	"gogo/strconv"
+	"gogo/strings"
+)
+
+// DrainStages is the number of ordered drain stages, 0..DrainStages-1.
+const DrainStages = 4
+
+// Drain tells a WatchDrain caller that its domain began a graceful stop.
+// The domain no longer accepts participants, its Ready is withdrawn and
+// cannot be set again on this boot, and factories refuse Create with Closed.
+// Finish or refuse in-flight work, then call DrainDone(Watch). Stage is the
+// caller's stage: every participant of a lower stage has already finished.
+// Deadline is an actor.Now value: at that time the runtime tears the VM down
+// whether or not participants finished; Actors that trap exits are not
+// exempt, and no Actor code runs during the teardown.
+type Drain struct {
+	Watch    actor.PID
+	Stage    int
+	Deadline int64
+}
+
+type drainAck struct{}
+
+func drainObserver() {
+	init := actor.Receive().(actor.Request)
+	stage := init.Body.(int)
+	ref := actor.Monitor(init.From)
+	p, err := port.Open("peer", port.Host{})
+	if err != nil {
+		actor.Reply(init, result{Err: err})
+		return
+	}
+	actor.Send(p, "drain-join/"+strconv.Itoa(stage))
+	v := actor.Receive()
+	if down, ok := v.(actor.DownMsg); ok && down.Ref == ref {
+		return
+	}
+	if code, ok := v.(int); !ok || code != 0 {
+		if !ok {
+			code = int(errors.BadFormat)
+		}
+		actor.Reply(init, result{Err: errors.Code(code)})
+		return
+	}
+	self := actor.Self()
+	actor.Reply(init, result{PID: self})
+	// One outstanding native read; the VM owner answers it when this stage
+	// becomes due. Closing the port (this Actor exiting) counts as done.
+	actor.Send(p, "drain-wait")
+	notified := false
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.DownMsg:
+			if m.Ref == ref {
+				return
+			}
+		case string:
+			ms, stage, ok := strings.Cut(m, "/")
+			left, e1 := strconv.ParseUint(ms, 10, 64)
+			s, e2 := strconv.Atoi(stage)
+			if !ok || e1 != nil || e2 != nil {
+				return
+			}
+			notified = true
+			actor.Send(init.From, Drain{Watch: self, Stage: s, Deadline: actor.Now() + int64(left)})
+		case int:
+			// The port was closed under the observer (domain stopping).
+			return
+		case actor.Request:
+			if _, ok := m.Body.(drainAck); !ok {
+				actor.Reply(m, errors.BadArg)
+				continue
+			}
+			if !notified {
+				actor.Reply(m, errors.Busy)
+				continue
+			}
+			actor.Send(p, "drain-ack")
+			for {
+				w := actor.Receive()
+				if down, ok := w.(actor.DownMsg); ok && down.Ref == ref {
+					return
+				}
+				if code, ok := w.(int); ok {
+					actor.Reply(m, errors.Code(code))
+					return
+				}
+			}
+		}
+	}
+}
+
+// WatchDrain makes the caller a participant in this domain's application
+// drain at stage 0..3. It returns the participant handle. When a drain
+// begins (SIGTERM/stop of the process, or an operator drain/rebuild of this
+// domain) stage 0 participants receive Drain first; stage n is notified only
+// after every participant of the lower stages called DrainDone or exited.
+// A participant that exits counts as finished. Joining fails with Closed once
+// a drain has begun. With no participants a drain proceeds at once.
+func WatchDrain(stage int) (actor.PID, error) {
+	if stage < 0 || stage >= DrainStages {
+		return actor.NoPID, errors.BadArg
+	}
+	p := actor.SpawnOpt(drainObserver, actor.Options{MaxMemory: 64 * 1024})
+	v, err := actor.Call(p, stage, 1000)
+	if err != nil {
+		actor.Kill(p, actor.Shutdown)
+		return actor.NoPID, err
+	}
+	r := v.(result)
+	if r.Err != nil {
+		return actor.NoPID, r.Err
+	}
+	return r.PID, nil
+}
+
+// DrainDone acknowledges the Drain delivered for watch. It returns Busy
+// before that notification. Unneeded participants may instead stop watch
+// with actor.Kill(watch, actor.Shutdown), which also counts as finished.
+func DrainDone(watch actor.PID) error {
+	v, err := actor.Call(watch, drainAck{}, 1000)
+	if err != nil {
+		return err
+	}
+	code, ok := v.(errors.Code)
+	if !ok {
+		return errors.BadFormat
+	}
+	if code != 0 {
+		return code
+	}
+	return nil
+}
+
+// Draining reports whether this domain's application drain has begun.
+func Draining() (bool, error) {
+	load, err := LocalLoad()
+	if err != nil {
+		return false, err
+	}
+	return load.State.Draining, nil
+}

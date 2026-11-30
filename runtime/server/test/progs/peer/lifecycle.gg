@@ -1,0 +1,256 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// Application drain scenarios. The server's main Actor is the stage 0
+// participant: it refuses new work once draining and acknowledges after its
+// in-flight requests have replied. A stage 1 factory then waits for its
+// remaining child.
+type lcDone struct{ Request actor.Request }
+type lcResult struct {
+	Value any
+	Err   error
+}
+type lcServer struct {
+	watch                     actor.PID
+	draining, done            bool
+	inflight, executed, stuck int
+}
+
+func lifecycleChild(arg any) { actor.Sleep(400) }
+
+func lifecycleSetup(mode string) *lcServer {
+	s := &lcServer{}
+	if mode == "lifecycle-server" {
+		p := actor.Spawn(func() {
+			r := actor.Receive().(actor.Request)
+			f, err := peer.StartFactory("lcfactory", []peer.FactoryEntry{{Name: "app/short-v1", Run: lifecycleChild}},
+				peer.FactoryOptions{Capacity: 4, DrainStage: 1})
+			require(err == nil, "lifecycle factory")
+			actor.Reply(r, f)
+		})
+		_, err := actor.Call(p, nil, 6000)
+		require(err == nil, "lifecycle factory starter")
+	}
+	if mode == "lifecycle-stuck" {
+		// An Actor trapping exits survives an ordinary Shutdown signal; only
+		// the drain deadline's VM teardown ends it. A CPU-bound Actor is
+		// preempted by the scheduler budget and torn down the same way.
+		trap := actor.Spawn(func() {
+			actor.TrapExit(true)
+			for {
+				if r, ok := actor.Receive().(actor.Request); ok {
+					actor.Reply(r, "alive")
+				}
+			}
+		})
+		_, err := actor.Call(trap, "ping", 2000) // trapping is installed
+		require(err == nil, "trap-exit Actor started")
+		actor.Kill(trap, actor.Shutdown)
+		v, err := actor.Call(trap, "ping", 2000)
+		require(err == nil && v.(string) == "alive", "trap-exit Actor survives Shutdown")
+		actor.Spawn(func() {
+			n := 0
+			for {
+				n++
+				if n == 1000000 {
+					n = 0
+				}
+			}
+		})
+		println("lifecycle trap survived")
+	}
+	watch, err := peer.WatchDrain(0)
+	require(err == nil, "watch drain")
+	s.watch = watch
+	_, err = peer.WatchDrain(peer.DrainStages)
+	require(err == errors.BadArg, "drain stage range")
+	require(peer.SetReady(true) == nil, "lifecycle ready")
+	println("lifecycle serving")
+	return s
+}
+
+func (s *lcServer) finish() {
+	if s.draining && !s.done && s.inflight == 0 && s.stuck == 0 {
+		s.done = true
+		require(peer.DrainDone(s.watch) == nil, "drain acknowledgement")
+		require(peer.DrainDone(s.watch) != nil, "acknowledged participant exits")
+		println("lifecycle acknowledged")
+	}
+}
+
+// handle returns true when it consumed the message.
+func (s *lcServer) handle(mode string, message any) bool {
+	switch m := message.(type) {
+	case peer.Drain:
+		require(m.Watch == s.watch && m.Stage == 0 && m.Deadline > actor.Now(), "drain notification")
+		draining, err := peer.Draining()
+		require(err == nil && draining, "draining status")
+		require(peer.SetReady(true) == errors.Closed, "Ready stays withdrawn")
+		self, _ := sys.Config("peer.id")
+		st, err := peer.Status(self, 1)
+		require(err == nil && st.Draining && !st.Ready, "local drain status")
+		_, err = peer.WatchDrain(1)
+		require(err == errors.Closed, "no participant joins during drain")
+		s.draining = true
+		if mode == "lifecycle-stuck" {
+			s.stuck = 1
+			println("lifecycle stuck notified")
+		}
+		s.finish()
+		return true
+	case lcDone:
+		s.inflight--
+		actor.Reply(m.Request, "slow done")
+		s.finish()
+		return true
+	case actor.Request:
+		body, ok := m.Body.(string)
+		if !ok || body != "lc-slow" && body != "lc-work" && body != "lc-count" {
+			return false
+		}
+		if body == "lc-count" {
+			actor.Reply(m, s.executed)
+			return true
+		}
+		// Admission: the Drain message can trail the native state change.
+		draining := s.draining
+		if !draining {
+			draining, _ = peer.Draining()
+		}
+		if draining {
+			actor.Reply(m, int(errors.Closed))
+			return true
+		}
+		s.executed++
+		if body == "lc-work" {
+			actor.Reply(m, "work done")
+			return true
+		}
+		s.inflight++
+		self := actor.Self()
+		actor.Spawn(func() {
+			actor.Sleep(300)
+			actor.Send(self, lcDone{Request: m})
+		})
+		println("lifecycle slow accepted")
+		return true
+	}
+	return false
+}
+
+// Client: exercises a drain of the target's domain 1, then either its
+// rebuild (domain drain/SIGHUP) or the target process exit (SIGTERM).
+func lifecycleClient(id string, rebuild bool) {
+	entry, err := peer.WaitReady(id, 1, 10000)
+	require(err == nil, "lifecycle ready door")
+	st, err := peer.Status(id, 1)
+	require(err == nil && st.Ready && !st.Draining, "remote ready status")
+	// Subscribed after Ready was observed: a later Ready=false is a withdrawal.
+	sub, err := peer.Subscribe()
+	require(err == nil, "lifecycle subscribe")
+	boot := st.DomainBoot
+	worker := getWorker(entry)
+	targets := []peer.FactoryTarget{{PeerID: id, Domain: 1}}
+	choice, err := peer.ChooseFactory(targets, "lcfactory", "app/short-v1", peer.Placement{RequireReady: true}, 4000)
+	require(err == nil, "lifecycle factory choice")
+	created, err := peer.Create(choice, nil, 2000)
+	require(err == nil && !created.Uncertain, "lifecycle child before drain")
+	self := actor.Self()
+	actor.Spawn(func() {
+		v, err := actor.Call(entry, "lc-slow", 8000)
+		actor.Send(self, lcResult{Value: v, Err: err})
+	})
+	println("lifecycle inflight")
+	withdrawn, slow, down := false, false, false
+	for !withdrawn || !slow || !down {
+		v, ok := actor.ReceiveTimeout(10000)
+		require(ok, "lifecycle progress")
+		switch m := v.(type) {
+		case lcResult:
+			require(m.Err == nil && m.Value.(string) == "slow done", "in-flight Call completes during drain")
+			require(withdrawn, "Ready withdrawn before the in-flight reply")
+			slow = true
+		case peer.Event:
+			if m.State.PeerID != id || m.State.Domain != 1 || m.State.DomainBoot != boot {
+				continue
+			}
+			if m.Kind == peer.DomainChanged && !m.State.Ready && !withdrawn {
+				withdrawn = true
+				println("lifecycle ready withdrawn")
+				// New work is refused with Closed; nothing is created.
+				v, err := actor.Call(entry, "lc-work", 3000)
+				require(err == nil && v.(int) == int(errors.Closed), "new work refused while draining")
+				_, err = peer.ChooseFactory(targets, "lcfactory", "app/short-v1", peer.Placement{}, 2000)
+				require(err == errors.Closed, "draining factory not chosen")
+				c, err := peer.Create(choice, nil, 2000)
+				require(err == errors.Closed && !c.Uncertain && c.PID == actor.NoPID, "draining factory refuses Create")
+				_, err = peer.WaitReady(id, 1, 200)
+				require(err == errors.Busy, "draining domain is not ready")
+			}
+			if m.Kind == peer.DomainDown {
+				require(withdrawn, "Ready withdrawn before Down")
+				down = true
+			}
+		}
+	}
+	println("lifecycle down")
+	if !rebuild {
+		println("lifecycle sigterm pass")
+		return
+	}
+	// Rebuild: a new boot; the old instance's PIDs fail and nothing replays.
+	_, err = actor.Call(worker, 1, 1000)
+	require(err != nil, "old worker PID fails after rebuild")
+	_, err = actor.Call(entry, "lc-count", 1000)
+	require(err != nil, "old door fails after rebuild")
+	fresh, err := peer.WaitReady(id, 1, 10000)
+	require(err == nil && fresh != entry, "rebuilt door")
+	st, err = peer.Status(id, 1)
+	require(err == nil && st.DomainBoot > boot, "rebuilt boot")
+	v, err := actor.Call(fresh, "lc-count", 2000)
+	require(err == nil && v.(int) == 0, "no implicit replay into the new boot")
+	peer.Unsubscribe(sub)
+	println("lifecycle pass " + strconv.FormatUint(st.DomainBoot, 10))
+}
+
+// Watcher: records each boot's Ready, its withdrawal and Down of the
+// target's domain 1, in event order.
+func lifecycleWatch(id string) {
+	_, err := peer.WaitReady(id, 1, 10000)
+	require(err == nil, "watch ready")
+	st, err := peer.Status(id, 1)
+	require(err == nil, "watch status")
+	sub, err := peer.Subscribe()
+	require(err == nil, "lifecycle watch subscribe")
+	boot, ready := st.DomainBoot, true
+	println("lifecycle watching " + strconv.FormatUint(boot, 10))
+	for {
+		v, ok := actor.ReceiveTimeout(60000)
+		require(ok, "watch progress")
+		m, ok := v.(peer.Event)
+		if !ok || m.State.PeerID != id || m.State.Domain != 1 {
+			continue
+		}
+		require(m.Subscription == sub && m.Kind != peer.EventsLost, "watch history")
+		if m.State.DomainBoot != boot {
+			boot, ready = m.State.DomainBoot, false
+		}
+		text := strconv.FormatUint(boot, 10)
+		if m.Kind == peer.DomainDown {
+			println("lifecycle remote down " + text)
+		} else if m.State.Ready && !ready {
+			ready = true
+			println("lifecycle watching " + text)
+		} else if !m.State.Ready && ready {
+			ready = false
+			println("lifecycle ready withdrawn " + text)
+		}
+	}
+}

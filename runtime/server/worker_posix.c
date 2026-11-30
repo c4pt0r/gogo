@@ -37,6 +37,8 @@ typedef struct Domain {
     pthread_t thread;
     bool started; /* controller-owned until join */
     bool stop; /* runtime.mu, like stats and probe */
+    bool drain, quiesced; /* runtime.mu: application drain requested / finished for a process stop */
+    uint64_t drain_deadline; /* runtime.mu, monotonic ms */
     uint64_t probe;
     ServerDomainStats stats;
     /* Owner-thread-only, including all gogo calls. */
@@ -57,6 +59,9 @@ struct ServerRuntime {
     Domain *domains;
     uint32_t count;
     bool started, stopping;
+    bool app_draining; /* process stop in its application phase, before stopping */
+    uint64_t app_deadline;
+    uint32_t app_drain_ms;
 };
 
 static const PortDriver *const ports[] = { &hostnet_tcp_driver, &hostnet_listen_driver, &dist_node_driver, NULL };
@@ -203,6 +208,10 @@ void server_domain_defaults(ServerDomainConfig *c) {
 bool server_domain_terminal(ServerDomainState s) {
     return s == SERVER_DOMAIN_DONE || s == SERVER_DOMAIN_STOPPED || s == SERVER_DOMAIN_FAILED;
 }
+const char *server_lifecycle_name(ServerLifecycle s) {
+    static const char *const names[] = { "running", "draining", "flushing", "quiesced", "stopped" };
+    return (unsigned)s < sizeof names / sizeof *names ? names[s] : "invalid";
+}
 const char *server_domain_state_name(ServerDomainState s) {
     static const char *const names[] = { "new", "starting", "runnable", "idle", "throttled", "done", "stopped", "failed" };
     return (unsigned)s < sizeof names / sizeof *names ? names[s] : "invalid";
@@ -272,6 +281,67 @@ static int timeout_ms(uint64_t now, uint64_t until) {
     uint64_t ms = (until - now + 999999u) / 1000000u;
     return ms > INT_MAX ? INT_MAX : (int)ms;
 }
+#if GOGO_WIDE_IDENTITY
+/* Freeze the transport sources, then let workers stop their VMs. */
+static void runtime_halt(ServerRuntime *r) {
+    server_peer_bridge_stop(r->peer);
+    pthread_mutex_lock(&r->mu);
+    r->stopping = true;
+    for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
+    pthread_mutex_unlock(&r->mu);
+}
+/* Any thread: the process stop proceeds once every domain is quiesced or
+ * terminal. Concurrent callers may both halt; halting is idempotent. */
+static void app_drain_check(ServerRuntime *r) {
+    pthread_mutex_lock(&r->mu);
+    bool all = r->app_draining && !r->stopping;
+    for (uint32_t i = 0; all && i < r->count; i++)
+        if (!r->domains[i].quiesced && !server_domain_terminal(r->domains[i].stats.state)) all = false;
+    pthread_mutex_unlock(&r->mu);
+    if (all) runtime_halt(r);
+}
+/* Owner thread. Returns true when the VM should stop now; *wait_ms bounds
+ * the next idle wait while a drain deadline is pending. */
+static bool lifecycle(Domain *d, ServerLifecycle *phase, int *wait_ms) {
+    ServerRuntime *r = d->runtime;
+    pthread_mutex_lock(&r->mu);
+    bool requested = d->drain, process = r->app_draining; uint64_t deadline = d->drain_deadline;
+    pthread_mutex_unlock(&r->mu);
+    if (!requested) return false;
+    uint64_t now = h_now(NULL);
+    if (*phase == SERVER_LIFECYCLE_RUNNING) {
+        (void)server_peer_bridge_drain_begin(r->peer, d->index, deadline);
+        *phase = SERVER_LIFECYCLE_DRAINING;
+        pthread_mutex_lock(&r->mu); d->stats.lifecycle = *phase; d->stats.drain_deadline_ms = deadline; pthread_mutex_unlock(&r->mu);
+    }
+    if (*phase == SERVER_LIFECYCLE_DRAINING) {
+        uint32_t pending = server_peer_bridge_drain_pending(r->peer, d->index);
+        if (!pending || now >= deadline) {
+            *phase = process ? SERVER_LIFECYCLE_QUIESCED : SERVER_LIFECYCLE_FLUSHING;
+            pthread_mutex_lock(&r->mu);
+            d->stats.lifecycle = *phase; d->stats.drain_pending = pending; d->stats.drain_timed_out = pending != 0;
+            d->quiesced = process;
+            pthread_mutex_unlock(&r->mu);
+            if (process) app_drain_check(r);
+        }
+    }
+    /* A process stop that begins during a domain drain takes the process path. */
+    if (*phase == SERVER_LIFECYCLE_FLUSHING && process) {
+        *phase = SERVER_LIFECYCLE_QUIESCED;
+        pthread_mutex_lock(&r->mu); d->stats.lifecycle = *phase; d->quiesced = true; pthread_mutex_unlock(&r->mu);
+        app_drain_check(r);
+    }
+    if (*phase == SERVER_LIFECYCLE_FLUSHING) {
+        if (server_peer_bridge_flushed(r->peer, d->index) || now >= deadline) return true;
+        *wait_ms = 5; /* the I/O owner releases sends without waking this VM */
+    }
+    if (*phase == SERVER_LIFECYCLE_DRAINING) {
+        uint64_t left = deadline - now;
+        if (*wait_ms < 0 || left < (uint64_t)*wait_ms) *wait_ms = left > INT_MAX ? INT_MAX : (int)left;
+    }
+    return false;
+}
+#endif
 static void *run_domain(void *ctx) {
     Domain *d = ctx;
     ServerRuntime *r = d->runtime;
@@ -323,13 +393,18 @@ static void *run_domain(void *ctx) {
     }
 #endif
     uint64_t window = clock_ns(CLOCK_MONOTONIC), window_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+#if GOGO_WIDE_IDENTITY
+    ServerLifecycle phase = SERVER_LIFECYCLE_RUNNING;
+#endif
     for (;;) {
         server_inbox_ack(d->control); /* before checking external flags */
         if (control(d)) { stopped = true; break; }
+        int drain_wait = -1;
 #if GOGO_WIDE_IDENTITY
         if (r->peer) {
             if (server_peer_bridge_failed(r->peer)) { error = -GOGO_E_IO; break; }
             server_peer_bridge_drain(r->peer, d->index);
+            if (lifecycle(d, &phase, &drain_wait)) { stopped = true; break; }
         }
 #endif
         uint64_t now = clock_ns(CLOCK_MONOTONIC), cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
@@ -363,6 +438,7 @@ static void *run_domain(void *ctx) {
         uint64_t now_ms = h_now(NULL);
         uint64_t delay = deadline < 0 || (uint64_t)deadline <= now_ms ? 0 : (uint64_t)deadline - now_ms;
         int wait = deadline == GOGO_NEVER ? -1 : delay > INT_MAX ? INT_MAX : (int)delay;
+        if (drain_wait >= 0 && (wait < 0 || drain_wait < wait)) wait = drain_wait;
         if (poll(fds, (nfds_t)(count + base), wait) < 0 && errno != EINTR) { error = -GOGO_E_IO; break; }
     }
 end:
@@ -382,7 +458,11 @@ end:
     d->stats.cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
     d->stats.mem_used = 0;
     d->stats.state = error ? SERVER_DOMAIN_FAILED : stopped ? SERVER_DOMAIN_STOPPED : SERVER_DOMAIN_DONE;
+    d->stats.lifecycle = SERVER_LIFECYCLE_STOPPED;
     pthread_mutex_unlock(&r->mu);
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) app_drain_check(r); /* a domain ending during a process drain */
+#endif
     return NULL;
 }
 
@@ -443,6 +523,9 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     if (pthread_mutex_init(&r->mu, NULL)) { free(r); return SERVER_NOMEM; }
     r->config = *c;
     r->config.reactor.allocator = NULL; /* reactor_new copies allocator */
+#if GOGO_WIDE_IDENTITY
+    r->app_drain_ms = c->peer->app_drain_ms ? c->peer->app_drain_ms : 5000;
+#endif
     r->domains = calloc(n, sizeof *r->domains);
     if (!r->domains) { pthread_mutex_destroy(&r->mu); free(r); return SERVER_NOMEM; }
     r->count = n;
@@ -514,7 +597,7 @@ ServerResult server_runtime_restart(ServerRuntime *r, uint32_t index) {
     if (index >= r->count) return SERVER_INVALID;
     Domain *d = &r->domains[index];
     pthread_mutex_lock(&r->mu);
-    ServerResult result = r->stopping ? SERVER_CLOSED : !server_domain_terminal(d->stats.state) ? SERVER_BUSY :
+    ServerResult result = r->stopping || r->app_draining ? SERVER_CLOSED : !server_domain_terminal(d->stats.state) ? SERVER_BUSY :
         d->stats.boot == UINT64_MAX ? SERVER_FULL : SERVER_OK;
     pthread_mutex_unlock(&r->mu);
     if (result != SERVER_OK) return result;
@@ -522,7 +605,7 @@ ServerResult server_runtime_restart(ServerRuntime *r, uint32_t index) {
     pthread_mutex_lock(&r->mu);
     uint64_t boot = d->stats.boot + 1;
     d->stats = (ServerDomainStats){ .id = d->config.id, .boot = boot };
-    d->stop = false; d->probe = 0;
+    d->stop = d->drain = d->quiesced = false; d->drain_deadline = 0; d->probe = 0;
     pthread_mutex_unlock(&r->mu);
     d->main_failed = false; d->error_length = 0;
     start_domain(d);
@@ -538,15 +621,59 @@ void server_runtime_join(ServerRuntime *r) {
     if (stopping) server_peer_bridge_join(r->peer);
 #endif
 }
+#if GOGO_WIDE_IDENTITY
+static uint64_t deadline_after(uint32_t ms) {
+    uint64_t now = h_now(NULL);
+    return now > UINT64_MAX - ms ? UINT64_MAX : now + ms;
+}
+#endif
 void server_runtime_stop(ServerRuntime *r) {
 #if GOGO_WIDE_IDENTITY
-    /* Freeze admitted source instances before any worker can detach. */
-    server_peer_bridge_stop(r->peer);
+    if (r->peer) {
+        pthread_mutex_lock(&r->mu);
+        bool begin = r->started && !r->stopping && !r->app_draining, draining = r->app_draining && !r->stopping;
+        if (begin) {
+            r->app_draining = true; r->app_deadline = deadline_after(r->app_drain_ms);
+            for (uint32_t i = 0; i < r->count; i++) {
+                Domain *d = &r->domains[i];
+                if (!d->drain || r->app_deadline < d->drain_deadline) d->drain_deadline = r->app_deadline;
+                d->drain = true;
+                if (d->control) server_inbox_wake(d->control);
+            }
+        }
+        uint64_t deadline = r->app_deadline;
+        pthread_mutex_unlock(&r->mu);
+        /* With no joined participant nothing can delay the stop: freeze the
+         * transport now, preserving the transport-only shutdown path. */
+        if (begin && server_peer_bridge_drain_all(r->peer, deadline)) { app_drain_check(r); return; }
+        if (draining) { app_drain_check(r); return; }
+        /* Freeze admitted source instances before any worker can detach. */
+        runtime_halt(r);
+        return;
+    }
 #endif
     pthread_mutex_lock(&r->mu);
     r->stopping = true;
     for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
     pthread_mutex_unlock(&r->mu);
+}
+ServerResult server_domain_drain(ServerRuntime *r, uint32_t index, uint64_t boot, uint32_t ms) {
+#if GOGO_WIDE_IDENTITY
+    if (!r->peer || index >= r->count) return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu);
+    Domain *d = &r->domains[index];
+    ServerResult result = d->stats.boot != boot ? SERVER_STALE :
+        r->stopping || r->app_draining || server_domain_terminal(d->stats.state) ? SERVER_CLOSED : SERVER_OK;
+    if (result == SERVER_OK) {
+        uint64_t deadline = deadline_after(ms ? ms : r->app_drain_ms);
+        if (!d->drain || deadline < d->drain_deadline) d->drain_deadline = deadline;
+        d->drain = true; server_inbox_wake(d->control);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return result;
+#else
+    (void)r; (void)index; (void)boot; (void)ms; return SERVER_INVALID;
+#endif
 }
 ServerResult server_domain_stop(ServerRuntime *r, uint32_t index, uint64_t boot) {
     if (index >= r->count) return SERVER_INVALID;
@@ -606,7 +733,16 @@ bool server_runtime_peer_queue_stats(ServerRuntime *r, ServerPeerQueueStats *sta
 }
 bool server_runtime_peer_drain_stats(ServerRuntime *r, ServerPeerDrainStats *stats) {
     if (!r->peer || !stats) return false;
-    server_peer_bridge_drain_stats(r->peer, stats); return true;
+    server_peer_bridge_drain_stats(r->peer, stats);
+    pthread_mutex_lock(&r->mu);
+    stats->app_started = r->app_draining; stats->app_deadline_ms = r->app_deadline;
+    for (uint32_t i = 0; r->app_draining && i < r->count; i++) {
+        const ServerDomainStats *s = &r->domains[i].stats;
+        if (s->drain_timed_out) stats->app_timed_out = true;
+        stats->app_pending += s->drain_pending;
+    }
+    pthread_mutex_unlock(&r->mu);
+    return true;
 }
 bool server_runtime_peer_event_stats(ServerRuntime *r, ServerPeerEventStats *stats) {
     if (!r->peer || !stats) return false;

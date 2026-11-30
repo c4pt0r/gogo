@@ -719,6 +719,16 @@ func main() {
 	if mode == "conflict-client" {
 		actor.Spawn(func() { conflictClient(target) })
 	}
+	if mode == "lifecycle-client" || mode == "lifecycle-sigterm" {
+		actor.Spawn(func() { lifecycleClient(target, mode == "lifecycle-client") })
+	}
+	if mode == "lifecycle-watch" {
+		actor.Spawn(func() { lifecycleWatch(target) })
+	}
+	var lc *lcServer
+	if mode == "lifecycle-server" || mode == "lifecycle-stuck" {
+		lc = lifecycleSetup(mode)
+	}
 	if mode == "local" || mode == "local-basic" {
 		actor.Spawn(func() { local(mode == "local") })
 	}
@@ -729,7 +739,11 @@ func main() {
 	count := 0
 	var service actor.PID
 	for {
-		switch req := actor.Receive().(type) {
+		message := actor.Receive()
+		if lc != nil && lc.handle(mode, message) {
+			continue
+		}
+		switch req := message.(type) {
 		case string:
 			if req == "event-burst" {
 				for i := 0; i < 600; i++ {

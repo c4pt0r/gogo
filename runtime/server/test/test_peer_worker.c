@@ -639,6 +639,102 @@ static void compact_image_test(const void *wide, size_t wide_bytes) {
     free(image); finish(nodes);
     puts("peer worker: compact-profile image refused at setup PASS");
 }
+static void wait_terminal(Node *n, unsigned index) {
+    uint64_t until = now()+10000;
+    while (!server_domain_terminal(stats(n, index).state)) { CHECK(now() < until); nap(); }
+}
+static void wait_lifecycle(Node *n, unsigned index, ServerLifecycle at_least) {
+    uint64_t until = now()+10000;
+    while (stats(n, index).lifecycle < at_least) { CHECK(now() < until); nap(); }
+}
+/* Domain drain and controlled rebuild: Ready withdrawn and observed remotely,
+ * the in-flight Call completes, new work and factory Create are refused with
+ * Closed, stages run in order (main, then the factory waiting for its child),
+ * the domain stops before its deadline; the rebuilt boot rejects old PIDs and
+ * receives no replay. Budgets return to zero. */
+static void lifecycle_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    start(&nodes[1], image, bytes, "lifecycle-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "lifecycle-client", &nodes[1].id);
+    wait_text(&nodes[1].capture, "lifecycle slow accepted");
+    ServerDomainStats s = stats(&nodes[1], 0);
+    CHECK(s.boot == 1 && s.lifecycle == SERVER_LIFECYCLE_RUNNING && !s.drain_deadline_ms);
+    CHECK(server_domain_drain(nodes[1].runtime, 0, 2, 3000) == SERVER_STALE);
+    uint64_t begin = now();
+    CHECK(server_domain_drain(nodes[1].runtime, 0, 1, 4000) == SERVER_OK);
+    CHECK(server_domain_drain(nodes[1].runtime, 0, 1, 60000) == SERVER_OK); /* cannot extend */
+    wait_lifecycle(&nodes[1], 0, SERVER_LIFECYCLE_DRAINING);
+    s = stats(&nodes[1], 0); CHECK(s.drain_deadline_ms && s.drain_deadline_ms <= begin+4000+50);
+    wait_terminal(&nodes[1], 0);
+    s = stats(&nodes[1], 0);
+    CHECK(s.state == SERVER_DOMAIN_STOPPED && s.lifecycle == SERVER_LIFECYCLE_STOPPED && !s.error);
+    CHECK(!s.drain_timed_out && !s.drain_pending && now()-begin < 4000);
+    CHECK(now()-begin >= 300); /* stage 0 waited for the in-flight reply */
+    CHECK(server_domain_drain(nodes[1].runtime, 0, 1, 0) == SERVER_CLOSED);
+    CHECK(stats(&nodes[1], 1).lifecycle == SERVER_LIFECYCLE_RUNNING); /* other domain unaffected */
+    wait_text(&nodes[1].capture, "lifecycle acknowledged"); wait_text(&nodes[0].capture, "lifecycle down");
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    wait_text(&nodes[0].capture, "lifecycle pass 2");
+    CHECK(stats(&nodes[1], 0).boot == 2 && stats(&nodes[1], 0).lifecycle == SERVER_LIFECYCLE_RUNNING);
+    for (unsigned i = 0; i < 2; ++i) {
+        budget_settled(&nodes[i]);
+        server_runtime_stop(nodes[i].runtime); server_runtime_join(nodes[i].runtime); budget_zero(&nodes[i]);
+    }
+    finish(nodes);
+    puts("peer worker: domain drain withdraws Ready, completes in-flight Calls, refuses new work/Create, rebuilds without replay PASS");
+}
+/* Deadlines: a participant that never acknowledges, an Actor trapping exits
+ * (it survived Shutdown) and a CPU-bound Actor all end with the VM teardown
+ * at the deadline, for a domain drain and for a process stop. In the process
+ * stop a peer observes the Ready withdrawal before the owner LEAVE. */
+static void lifecycle_deadline_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    nodes[1].fixture.config.app_drain_ms = 700;
+    start(&nodes[1], image, bytes, "lifecycle-stuck", &nodes[0].id);
+    start(&nodes[0], image, bytes, "lifecycle-watch", &nodes[1].id);
+    wait_text(&nodes[1].capture, "lifecycle trap survived"); wait_text(&nodes[0].capture, "lifecycle watching 1");
+    uint64_t begin = now();
+    CHECK(server_domain_drain(nodes[1].runtime, 0, 1, 300) == SERVER_OK);
+    wait_terminal(&nodes[1], 0);
+    ServerDomainStats s = stats(&nodes[1], 0);
+    CHECK(s.state == SERVER_DOMAIN_STOPPED && s.drain_timed_out && s.drain_pending == 1);
+    CHECK(now()-begin >= 290 && now()-begin < 3000);
+    wait_text(&nodes[1].capture, "lifecycle stuck notified");
+    wait_text(&nodes[0].capture, "lifecycle ready withdrawn 1"); wait_text(&nodes[0].capture, "lifecycle remote down 1");
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    wait_text(&nodes[0].capture, "lifecycle watching 2");
+    ServerPeerNetworkStats peers; CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers) && !peers.leave_received);
+    begin = now(); server_runtime_stop(nodes[1].runtime);
+    ServerPeerDrainStats drain; CHECK(server_runtime_peer_drain_stats(nodes[1].runtime, &drain));
+    CHECK(drain.app_started && !drain.started && drain.app_deadline_ms);
+    server_runtime_stop(nodes[1].runtime); /* repeated: same deadline */
+    ServerPeerDrainStats again; CHECK(server_runtime_peer_drain_stats(nodes[1].runtime, &again));
+    CHECK(again.app_deadline_ms == drain.app_deadline_ms);
+    CHECK(server_runtime_restart(nodes[1].runtime, 1) == SERVER_CLOSED);
+    wait_text(&nodes[0].capture, "lifecycle ready withdrawn 2");
+    /* The stuck participant holds the application phase until its deadline:
+     * no LEAVE can precede it (checked only while a slow run is still early). */
+    CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers)); ServerDomainStats held = stats(&nodes[1], 0);
+    if (now() < drain.app_deadline_ms) { CHECK(!peers.leave_received); CHECK(held.lifecycle <= SERVER_LIFECYCLE_DRAINING); }
+    wait_lifecycle(&nodes[1], 1, SERVER_LIFECYCLE_QUIESCED); CHECK(!stats(&nodes[1], 1).drain_timed_out);
+    server_runtime_join(nodes[1].runtime);
+    CHECK(now()-begin >= 690 && now()-begin < 4000);
+    CHECK(server_runtime_peer_drain_stats(nodes[1].runtime, &drain));
+    CHECK(drain.app_started && drain.app_timed_out && drain.app_pending == 1 && drain.started && drain.done && !drain.timed_out);
+    s = stats(&nodes[1], 0); CHECK(s.state == SERVER_DOMAIN_STOPPED && s.boot == 2 && s.drain_timed_out && s.drain_pending == 1);
+    s = stats(&nodes[1], 1); CHECK(s.state == SERVER_DOMAIN_STOPPED && !s.drain_timed_out && !s.drain_pending);
+    budget_zero(&nodes[1]);
+    uint64_t until = now()+5000;
+    do { CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers)); CHECK(now() < until); nap(); } while (!peers.leave_received);
+    CHECK(peers.leave_received == 1);
+    /* Event order at the peer: the Ready withdrawal precedes the LEAVE's Down. */
+    wait_text(&nodes[0].capture, "lifecycle remote down 2");
+    pthread_mutex_lock(&nodes[0].capture.mu);
+    const char *withdrawn = strstr(nodes[0].capture.text, "lifecycle ready withdrawn 2"), *down = strstr(nodes[0].capture.text, "lifecycle remote down 2");
+    CHECK(withdrawn && down && withdrawn < down); pthread_mutex_unlock(&nodes[0].capture.mu);
+    finish(nodes);
+    puts("peer worker: drain deadline tears down stuck, trap-exit and busy Actors; Ready withdrawn before LEAVE PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -652,5 +748,6 @@ int main(void) {
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     budget_ownership_test(image, (size_t)n); budget_pressure_test(image, (size_t)n);
     budget_inbound_test(image, (size_t)n); budget_validation_test();
+    lifecycle_test(image, (size_t)n); lifecycle_deadline_test(image, (size_t)n);
     free(image); return 0;
 }

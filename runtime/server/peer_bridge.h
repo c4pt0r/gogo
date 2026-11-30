@@ -48,6 +48,17 @@ int server_peer_bridge_attach(ServerPeerBridge *, uint32_t index, Vm *, uint64_t
 void server_peer_bridge_online(ServerPeerBridge *, uint32_t index);
 void server_peer_bridge_drain(ServerPeerBridge *, uint32_t index);
 void server_peer_bridge_detach(ServerPeerBridge *, uint32_t index);
+/* Application drain of an online domain instance: withdraws and locks Ready,
+ * refuses new participants and notifies joined ones stage by stage. Repeated
+ * calls keep the earliest absolute monotonic deadline. Both return the
+ * participants still to acknowledge (closing a participant port counts as
+ * acknowledging); drain_all covers every online domain. */
+uint32_t server_peer_bridge_drain_begin(ServerPeerBridge *, uint32_t index, uint64_t deadline_ms);
+uint32_t server_peer_bridge_drain_all(ServerPeerBridge *, uint64_t deadline_ms);
+uint32_t server_peer_bridge_drain_pending(ServerPeerBridge *, uint32_t index);
+/* No reserved/queued remote send and no unconsumed local send from this
+ * domain remains in host queues (accepted sends reached the network layer). */
+bool server_peer_bridge_flushed(ServerPeerBridge *, uint32_t index);
 int server_peer_bridge_fd(ServerPeerBridge *, uint32_t index);
 bool server_peer_bridge_failed(ServerPeerBridge *);
 extern const PortDriver server_peer_driver;

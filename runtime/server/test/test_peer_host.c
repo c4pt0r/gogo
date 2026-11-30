@@ -18,7 +18,7 @@ static void test_config(void) {
     CHECK(server_peer_config_parse(valid_config, sizeof valid_config-1, &c, &e) == SERVER_OK);
     CHECK(c.peer_count == 1 && c.peers[0].id.bytes[0] == 16 && c.max_pending == 64);
     CHECK(c.listen.port == 4371 && c.listen.ip[0] == 0 && c.handshake_ms == 5000);
-    CHECK(c.heartbeat_ms == 1000 && c.heartbeat_timeout_ms == 5000 && c.drain_ms == 1000);
+    CHECK(c.heartbeat_ms == 1000 && c.heartbeat_timeout_ms == 5000 && c.drain_ms == 1000 && c.app_drain_ms == 5000);
     static const char *const bad[] = {
         "cluster=123456789abcdef0123456789abcdef0\n", "security=experimental-hmac\n", "unknown=secret\n",
         "peer=10000000000000000000000000000000@127.0.0.1:4373\n",
@@ -33,7 +33,8 @@ static void test_config(void) {
         "connect-ms=99999999999999999999999\n", "peer=x@y\n",
         "heartbeat-ms=0\n", "heartbeat-ms=60001\n", "heartbeat-timeout-ms=-1\n",
         "heartbeat-timeout-ms=60001\n", "heartbeat-ms=20\nheartbeat-ms=30\n",
-        "drain-ms=0\n", "drain-ms=60001\n", "drain-ms=100\ndrain-ms=200\n"
+        "drain-ms=0\n", "drain-ms=60001\n", "drain-ms=100\ndrain-ms=200\n",
+        "app-drain-ms=0\n", "app-drain-ms=600001\n", "app-drain-ms=100\napp-drain-ms=200\n"
     };
     for (unsigned i = 0; i < sizeof bad/sizeof *bad; i++) {
         char buf[2048]; snprintf(buf, sizeof buf, "%s%s", valid_config, bad[i]); c = untouched;
@@ -47,6 +48,10 @@ static void test_config(void) {
     CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_OK && c.drain_ms == 250);
     c.drain_ms = 0; CHECK(server_peer_config_validate(&c, &e) == SERVER_OK);
     c.drain_ms = 60001; CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID && !strcmp(e.field, "drain-ms"));
+    snprintf(buf, sizeof buf, "%sapp-drain-ms=600000\n", valid_config);
+    CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_OK && c.app_drain_ms == 600000);
+    c.app_drain_ms = 0; CHECK(server_peer_config_validate(&c, &e) == SERVER_OK);
+    c.app_drain_ms = 600001; CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID && !strcmp(e.field, "app-drain-ms"));
     snprintf(buf, sizeof buf, "%s", valid_config);
     char *mode = strstr(buf, "experimental-hmac"); memcpy(mode, "tls              ", 17);
     CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_INVALID && !strcmp(e.field, "security"));

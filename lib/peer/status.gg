@@ -13,11 +13,14 @@ import (
 // preserve the full unsigned identities. Known distinguishes an owner status
 // announcement from a route that has not received its first status yet.
 // Ready is the application's claim, not a health check or execution guarantee.
+// Draining is reported for local domains only: the domain began its
+// application drain (see WatchDrain), so Ready is false and stays false for
+// this boot. Remote peers observe the withdrawn Ready, not Draining.
 type DomainStatus struct {
-	PeerID, PeerBoot, Name string
-	Domain                 uint32
-	DomainBoot             uint64
-	Ready, Local, Known    bool
+	PeerID, PeerBoot, Name        string
+	Domain                        uint32
+	DomainBoot                    uint64
+	Ready, Local, Known, Draining bool
 }
 
 // PeerStatus identifies an active peer's authenticated name announcement.
@@ -149,6 +152,7 @@ func WaitReady(peerID string, domain uint32, timeoutMs int) (actor.PID, error) {
 // every domain boot. Any local Actor may set it; applications coordinate
 // their own initialization and stop admission before clearing readiness.
 // Clearing it does not revoke existing PIDs or cancel in-flight work.
+// Once the domain's application drain began, SetReady(true) returns Closed.
 func SetReady(ready bool) error {
 	command := "ready/0"
 	if ready {
@@ -171,7 +175,7 @@ func SetReady(ready bool) error {
 func parseStatus(text string) (DomainStatus, error) {
 	var d DomainStatus
 	f := strings.Split(text, "/")
-	if len(f) != 8 {
+	if len(f) != 9 {
 		return d, errors.BadFormat
 	}
 	domain, err := strconv.ParseUint(f[2], 10, 32)
@@ -183,7 +187,7 @@ func parseStatus(text string) (DomainStatus, error) {
 		return d, err
 	}
 	return DomainStatus{PeerID: f[0], PeerBoot: f[1], Domain: uint32(domain), DomainBoot: boot,
-		Name: f[4], Ready: f[5] == "1", Local: f[6] == "1", Known: f[7] == "1"}, nil
+		Name: f[4], Ready: f[5] == "1", Local: f[6] == "1", Known: f[7] == "1", Draining: f[8] == "1"}, nil
 }
 
 // Status reads one current domain observation. A successful query means a

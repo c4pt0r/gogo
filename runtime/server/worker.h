@@ -33,12 +33,27 @@ typedef enum ServerDomainState {
     SERVER_DOMAIN_IDLE, SERVER_DOMAIN_THROTTLED, SERVER_DOMAIN_DONE,
     SERVER_DOMAIN_STOPPED, SERVER_DOMAIN_FAILED
 } ServerDomainState;
+/* Application lifecycle of one domain boot (peer runtime). RUNNING ->
+ * DRAINING (admission closed, Ready withdrawn, participants notified by
+ * stage) -> FLUSHING (domain drain: this domain's accepted sends leave the
+ * host queues) or QUIESCED (process stop: waits for every local domain, then
+ * the transport freezes and drains) -> STOPPED. The absolute deadline bounds
+ * DRAINING and FLUSHING; at the deadline the VM is torn down regardless. */
+typedef enum ServerLifecycle {
+    SERVER_LIFECYCLE_RUNNING, SERVER_LIFECYCLE_DRAINING, SERVER_LIFECYCLE_FLUSHING,
+    SERVER_LIFECYCLE_QUIESCED, SERVER_LIFECYCLE_STOPPED
+} ServerLifecycle;
+#define SERVER_DRAIN_STAGES 4u
 typedef struct ServerDomainStats {
     uint32_t id;
     uint64_t boot;
     ServerDomainState state;
     int error, placement_errno;
     uint64_t step_calls, last_step_ns, cpu_ns, probe_ack, mem_used, mem_peak;
+    ServerLifecycle lifecycle;
+    bool drain_timed_out;     /* the application drain reached its deadline */
+    uint32_t drain_pending;   /* participants not acknowledged when it ended */
+    uint64_t drain_deadline_ms; /* monotonic; zero before a drain */
 } ServerDomainStats;
 
 void server_runtime_defaults(ServerRuntimeConfig *config);
@@ -66,9 +81,21 @@ ServerResult server_runtime_restart(ServerRuntime *runtime, uint32_t index);
 void server_runtime_join(ServerRuntime *runtime);
 void server_runtime_free(ServerRuntime *runtime); /* stop, join, reactor join, free */
 
-/* Thread-safe until free begins. Stop/probe only publish control state. */
+/* Thread-safe until free begins. Stop/probe only publish control state.
+ * Peer runtime: stop first drains applications (every domain DRAINING, then
+ * QUIESCED, transport still open) up to app-drain-ms; when no participant is
+ * joined the transport stops at once. Then admission closes, the transport
+ * freezes the source instances, workers stop and I/O drains (drain-ms).
+ * Repeated calls neither extend nor shorten either deadline. */
 void server_runtime_stop(ServerRuntime *runtime);
 ServerResult server_domain_stop(ServerRuntime *runtime, uint32_t index, uint64_t boot);
+/* Graceful stop of one domain boot (peer runtime; v1 returns SERVER_INVALID):
+ * the lifecycle above with deadline_ms (0 selects the configured
+ * app-drain-ms). Ends STOPPED; server_runtime_restart then rebuilds it with
+ * a new boot. Old PIDs stay invalid and nothing is replayed. A second call
+ * can only shorten the deadline. STALE for another boot, CLOSED when the
+ * domain is terminal or the process is stopping. */
+ServerResult server_domain_drain(ServerRuntime *runtime, uint32_t index, uint64_t boot, uint32_t deadline_ms);
 ServerResult server_domain_probe(ServerRuntime *runtime, uint32_t index, uint64_t boot, uint64_t *serial);
 ServerResult server_domain_stats(ServerRuntime *runtime, uint32_t index, ServerDomainStats *stats);
 ServerResult server_runtime_io_probe(ServerRuntime *runtime, uint64_t *serial);
@@ -108,12 +135,17 @@ typedef struct ServerPeerDrainStats {
     uint64_t deadline_ms;
     size_t unflushed_frames; /* process TX buffers still held at deadline */
     uint64_t unflushed_wire_bytes; /* charged network TX storage at deadline */
+    /* Application drain of a process stop (server_runtime_stop). */
+    bool app_started, app_timed_out;
+    uint64_t app_deadline_ms; /* monotonic absolute */
+    uint32_t app_pending;     /* participants unacknowledged at the deadline */
 } ServerPeerDrainStats;
 bool server_runtime_peer_drain_stats(ServerRuntime *runtime, ServerPeerDrainStats *stats);
 typedef struct ServerPeerDomainInfo {
     gogo_wide_identity identity;
     char name[32];
     bool local, status_known, business_ready;
+    bool draining; /* local domains only: application drain in progress */
     uint64_t directory; /* query ActorID in identity, zero when absent */
 } ServerPeerDomainInfo;
 typedef struct ServerPeerEventStats {
@@ -143,5 +175,6 @@ int server_runtime_peer_resolve(ServerRuntime *, const char *name, uint32_t doma
                                 bool require_ready, ServerPeerDomainInfo *);
 #endif
 bool server_domain_terminal(ServerDomainState state);
+const char *server_lifecycle_name(ServerLifecycle lifecycle);
 const char *server_domain_state_name(ServerDomainState state);
 #endif
