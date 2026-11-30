@@ -24,6 +24,11 @@ type lcServer struct {
 }
 
 func lifecycleChild(arg any) { actor.Sleep(400) }
+func lifecycleForever(arg any) {
+	for {
+		actor.Receive()
+	}
+}
 
 func lifecycleSetup(mode string) *lcServer {
 	s := &lcServer{}
@@ -31,12 +36,22 @@ func lifecycleSetup(mode string) *lcServer {
 		p := actor.Spawn(func() {
 			r := actor.Receive().(actor.Request)
 			f, err := peer.StartFactory("lcfactory", []peer.FactoryEntry{{Name: "app/short-v1", Run: lifecycleChild}},
-				peer.FactoryOptions{Capacity: 4, DrainStage: 1})
+				peer.FactoryOptions{Capacity: 4, Drain: true, DrainStage: 1})
 			require(err == nil, "lifecycle factory")
 			actor.Reply(r, f)
 		})
 		_, err := actor.Call(p, nil, 6000)
 		require(err == nil, "lifecycle factory starter")
+		// A factory that did not opt in never delays the drain, even with a
+		// child that runs until the VM is torn down.
+		plain, err := peer.StartFactory("lcplain", []peer.FactoryEntry{{Name: "app/forever-v1", Run: lifecycleForever}},
+			peer.FactoryOptions{Capacity: 1})
+		require(err == nil && plain != actor.NoPID, "plain factory")
+		self, _ := sys.Config("peer.id")
+		choice, err := peer.ChooseFactory([]peer.FactoryTarget{{PeerID: self, Domain: 1}}, "lcplain", "app/forever-v1", peer.Placement{}, 2000)
+		require(err == nil, "plain factory choice")
+		c, err := peer.Create(choice, nil, 2000)
+		require(err == nil && !c.Uncertain, "plain factory child")
 	}
 	if mode == "lifecycle-stuck" {
 		// An Actor trapping exits survives an ordinary Shutdown signal; only

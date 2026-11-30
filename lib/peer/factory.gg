@@ -18,9 +18,16 @@ type FactoryEntry struct {
 }
 
 type FactoryOptions struct {
-	Capacity   int // 1..1024 live children; 0 selects 256
-	Memory     int // factory MaxMemory; 0 selects 1 MiB
-	DrainStage int // 0..DrainStages-1: the factory's application drain stage
+	Capacity int // 1..1024 live children; 0 selects 256
+	Memory   int // factory MaxMemory; 0 selects 1 MiB
+	// Drain opts the factory into the application drain at DrainStage
+	// (0..DrainStages-1): it then waits for its direct children before
+	// acknowledging, so children must finish or watch the drain themselves at
+	// a stage no higher than DrainStage, or the drain runs to its deadline.
+	// Without Drain the factory never delays a drain or stop; it still
+	// refuses Create with Closed while its domain drains.
+	Drain      bool
+	DrainStage int
 }
 
 // DomainLoad is sampled by the VM owner. Runnable counts queued Actors,
@@ -117,10 +124,11 @@ func factoryEntry(entries []FactoryEntry, name string) int {
 }
 
 // factoryRun owns its direct children. During an application drain it
-// refuses Create with Closed, lets existing children finish and acknowledges
-// its stage when none is left; children still alive at the drain deadline
-// end with the VM teardown. Children that serve indefinitely should watch
-// the drain themselves (WatchDrain) and exit.
+// refuses Create with Closed. With options.Drain it also joins the drain,
+// lets existing children finish and acknowledges its stage when none is
+// left; children still alive at the drain deadline end with the VM teardown.
+// Children that serve indefinitely should watch the drain themselves
+// (WatchDrain at a stage <= DrainStage) and exit.
 func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 	init := actor.Receive().(actor.Request)
 	actor.TrapExit(true)
@@ -129,11 +137,15 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 		actor.Reply(init, result{Err: err})
 		return
 	}
-	watch, err := WatchDrain(options.DrainStage)
-	if err != nil {
-		Unregister(name)
-		actor.Reply(init, result{Err: err})
-		return
+	watch := actor.NoPID
+	if options.Drain {
+		w, err := WatchDrain(options.DrainStage)
+		if err != nil {
+			Unregister(name)
+			actor.Reply(init, result{Err: err})
+			return
+		}
+		watch = w
 	}
 	children := make([]factoryChild, options.Capacity)
 	stats := FactoryStats{Capacity: options.Capacity}
@@ -146,7 +158,7 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 		}
 		switch message := actor.Receive().(type) {
 		case Drain:
-			if message.Watch == watch {
+			if watch != actor.NoPID && message.Watch == watch {
 				draining = true
 			}
 		case actor.DownMsg:
@@ -218,8 +230,8 @@ func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
 // StartFactory publishes local entry implementations in this domain's public
 // directory. It persists after the caller exits. Kill it with actor.Killed to
 // force-stop it and its linked children (other exit signals are trapped).
-// A forced kill is not a graceful drain: the factory takes part in the
-// domain's application drain at options.DrainStage (see factoryRun).
+// A forced kill is not a graceful drain. Set options.Drain to make the
+// factory take part in the application drain (see FactoryOptions).
 // Children use the VM's default Actor memory limit. Domain restart requires
 // explicit factory deployment again.
 func StartFactory(name string, entries []FactoryEntry, options FactoryOptions) (actor.PID, error) {
