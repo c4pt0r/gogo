@@ -61,11 +61,25 @@ func join(addr, name string) error {
 	}
 }
 
+// nodesAtLeast is node.Nodes once it lists n nodes, or after ms. Connect
+// returns when this board's link is up; the server announces the boards
+// already there (NODEUP) only after it has opened its side, so they may
+// arrive just after Connect (book 20.3: Up can come before or after).
+func nodesAtLeast(n, ms int) []string {
+	deadline := actor.Now() + int64(ms)
+	for {
+		nodes := node.Nodes()
+		if len(nodes) >= n || actor.Now() >= deadline {
+			return nodes
+		}
+		actor.Sleep(5)
+	}
+}
+
 func main() {
 	addr, _ := sys.Config("test.server")
 	println("connect", join(addr, "a") == nil, node.Self())
-	nodes := node.Nodes()
-	println("nodes", len(nodes))
+	println("nodes", len(nodesAtLeast(2, 2000)))
 	echo, werr := node.Whereis("server", "echo", 2000)
 	ok := werr == nil
 	println("whereis echo", ok, echo != actor.Self())
