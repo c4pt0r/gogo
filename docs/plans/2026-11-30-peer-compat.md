@@ -16,6 +16,7 @@ tree: main `683b395f` plus the fixes below. The 11 performance, fault,
 | `346b6fd2` tests | The TestStar flake (below). |
 | `9f8f9bef` tests | A TestSlowReaderEndsLink stall with the reactor (below). |
 | `62e3541f` tests | `dial` reports why a handshake read returned nothing. |
+| `2d9f50c1` compiler | Review fix to `d4eb4a2e`: a kept struct's field types (embedded or not, in arrays, slices, maps, pointers) keep their rows, and `rebuild` falls back to `typeIndex`. Before, a promoted or nested field path through an on-demand type main never names failed to compile ("struct type Stats has no index"), and a node silently dropped a message holding such a nested struct (no row to decode it by). Tests: `compiler` TestOnDemandFieldTypeRows (both profiles), golden `ondemand_fields` (gogovm and gogovm_mcu), `tests/dist` TestNestedOnDemandStruct; each fails without the fix. |
 
 ## 1. v1 regression
 
@@ -158,11 +159,14 @@ compact VM core from the host's. It is kept and recorded here.
 
 Bytecode images: every program in `tests/dist/progs`, `examples/` and
 `tests/golden` was compiled with the `e3c625a6` CLI and with the branch.
-227 images are byte-identical; the 18 that import `gogo/node` differ only
+227 images are byte-identical (228 with the later `ondemand_fields`
+golden); the 18 that import `gogo/node` (19 with `odrx`) differ only
 by gogo/node's internal agent type, renamed `node.peer` to `node.starPeer`
 (the package now imports `gogo/peer`; gogo has no import aliases): 4 bytes
 (8 in two images, by string padding), identical disassembly up to that
-name and the constant offsets after it. All are still minor 15.7. Before
+name and the constant offsets after it (every other differing
+disassembly line is a `LOADK` of a shifted constant offset; rechecked after
+the review fix). All are still minor 15.7. Before
 `d4eb4a2e` they were ~760 bytes larger (2.3% of `tests/dist/progs/server`).
 
 ## 3. Host single-worker fallback
