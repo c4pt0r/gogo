@@ -666,12 +666,21 @@ Bounds and refusals (checked and charged before allocation):
 | `client_tasks` per domain incarnation | 64 | `CLIENT` (`SERVER_BUSY`) | `errors.Busy` |
 | `client_threads`: running tasks per domain (all incarnations, abandoned included) | threads − 1, at least 1 | waits in the queue | — (slower) |
 | `max_input` / `max_output` per task (pool caps both at 64 KiB; the runtime requires at least 253 / 32) | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
-| budget hook `charge` | none | `BUDGET` (`SERVER_FULL`) | `errors.Busy` |
+| budget hook `charge` (peer runtime: the `blocking` node and the process cap) | none | `BUDGET` (`SERVER_FULL`) | `errors.NoMemory` |
 
 A resolve task holds at most about 420 bytes (header + name + 32 output
 bytes).
-`ServerBlockingConfig.charge/uncharge` is the single hook where the unified
-process budget (work package 10 item 1) will charge each task: `charge`
+`ServerBlockingConfig.charge/uncharge/refused` is the single hook through
+which the unified budget charges each task. In the peer runtime
+(`gogopeer`) the runtime installs it on a `blocking` child of the process
+node (bytes = `max_bytes`, `--blocking-bytes`; items = domains ×
+`client_tasks` + threads, the most tasks that can be outstanding), so the
+pool appears in `--stats-ms` budget lines, `server_runtime_budget_next`
+and `budget_refusal`; caller-supplied hooks are replaced there. The pool
+checks its own limits first and reports those refusals to the node with
+`refused` (program: `errors.Busy`); a refusal by the process cap comes from
+`charge` (program: `errors.NoMemory`). `gogoserver` (v1) has no budget
+tree and keeps the caller's hooks, normally none. `charge`
 runs before allocation and may refuse; `uncharge` runs exactly once when
 the task memory is freed, whichever thread frees it, and never after
 `server_blocking_free` returns: free settles the charges of operations

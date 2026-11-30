@@ -563,6 +563,7 @@ node of one budget tree before allocation and released after it is freed:
 | `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
 | `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
 | `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
+| `blocking` | blocking-pool tasks (resolve lookups): header, copied name, reserved answer | `--blocking-bytes` (1 MiB); items = domains × 64 + threads |
 
 A charge covers header plus reserved capacity, and stays while a buffer is
 reserved, queued, detached for decoding/writing or waiting for credit.
@@ -659,6 +660,10 @@ and 64 outstanding tasks per domain by default; a full pool or domain share
 answers `errors.Busy` at once rather than queuing without bound. One domain
 runs at most all but one thread at a time, counting lookups that already
 timed out but are still inside the resolver.
+Task memory is charged to the `blocking` budget node (see
+[Resource budgets](#resource-budgets)): the pool's own limits refuse with
+`errors.Busy` and are attributed to that node; the process cap refuses
+with `errors.NoMemory`. Size it with `--blocking-bytes N`.
 `--stats-ms` prints `server blocking threads=... busy=... queued=...
 completed=... held_bytes=... peak_bytes=... submitted=... refused_queue=...
 refused_bytes=... refused_domain=... expired=... canceled=... late_dropped=...`.

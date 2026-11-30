@@ -686,6 +686,40 @@ func main() {
 		require(err == errors.BadArg, "resolve empty name")
 		println("resolve pass")
 	}
+	if mode == "resolve-budget" {
+		// The test's resolver holds the long name; the pool's byte bound
+		// then refuses a second lookup (Busy), and with the process node
+		// exhausted by the test, the budget refuses one (NoMemory).
+		long := "slow"
+		for len(long) < 200 {
+			long = long + ".slow"
+		}
+		actor.Spawn(func() {
+			_, err := resolve.Lookup(long, 10000)
+			require(err == nil, "slow lookup")
+			println("budget slow done")
+		})
+		actor.Sleep(100)
+		_, err := resolve.Lookup("fast.test", 1000)
+		require(err == errors.Busy, "blocking node refusal is Busy")
+		println("budget busy")
+		for {
+			_, err = resolve.Lookup("fast.test", 1000)
+			if err == errors.NoMemory {
+				break
+			}
+			actor.Sleep(5)
+		}
+		println("budget nomemory")
+		for {
+			_, err = resolve.Lookup("fast.test", 1000)
+			if err == nil {
+				break
+			}
+			actor.Sleep(5)
+		}
+		println("budget resolved")
+	}
 	if mode == "client" {
 		actor.Spawn(func() { client(target) })
 	}

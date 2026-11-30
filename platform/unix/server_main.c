@@ -55,6 +55,7 @@ static void usage(FILE *out) {
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
           "  --blocking-threads N     Host threads for blocking work (resolve port), 1..64 (default 4)\n"
           "  --blocking-queue N       Blocking tasks waiting for a thread, 1..65536 (default 256)\n"
+          "  --blocking-bytes N       Bytes held by blocking tasks (the \"blocking\" budget node; default 1048576)\n"
           "  --stats-ms N             Report domain and I/O probes every N ms\n", out);
 #if GOGO_WIDE_IDENTITY
     fputs("  --limit KEY=VALUE        Host buffer capacity (repeatable; k/m/g suffixes):\n"
@@ -179,7 +180,7 @@ static void report(Output *o, const ServerDomainStats *s) {
 int main(int argc, char **argv) {
     int result = 2;
     uint32_t count = 0;
-    uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0, blocking_threads = 0, blocking_queue = 0;
+    uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0, blocking_threads = 0, blocking_queue = 0, blocking_bytes = 0;
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
     ServerPeerConfig peer;
@@ -231,6 +232,8 @@ int main(int argc, char **argv) {
             if (!number(value, SERVER_BLOCKING_MAX_THREADS, &blocking_threads) || !blocking_threads) goto bad;
         } else if (!strcmp(option, "--blocking-queue")) {
             if (!number(value, 65536, &blocking_queue) || !blocking_queue) goto bad;
+        } else if (!strcmp(option, "--blocking-bytes")) {
+            if (!number(value, SIZE_MAX, &blocking_bytes) || !blocking_bytes) goto bad;
         } else if (!strcmp(option, "--stats-ms")) {
             if (!number(value, 60000, &stats_ms) || !stats_ms) goto bad;
         } else if (strcmp(option, "--set") && strcmp(option, "--config") && strcmp(option, "--cpu-limit") &&
@@ -311,6 +314,7 @@ invalid:
     config.ctx = &out; config.write = output;
     if (blocking_threads) config.blocking.threads = (uint32_t)blocking_threads;
     if (blocking_queue) config.blocking.queue_capacity = (uint32_t)blocking_queue;
+    if (blocking_bytes) config.blocking.max_bytes = (size_t)blocking_bytes;
     uint32_t outstanding = config.blocking.queue_capacity + config.blocking.threads;
     if (config.blocking.client_tasks > outstanding) config.blocking.client_tasks = outstanding;
 #if GOGO_WIDE_IDENTITY

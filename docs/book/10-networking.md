@@ -167,7 +167,8 @@ timeout must be 1..60000 ms; at the deadline the lookup returns
 `errors.Timeout` and its late answer is dropped. Other errors:
 `errors.NotFound` (no such name, no IPv4 address), `errors.Busy` (the
 server's blocking pool or this domain's share of it is full: try again
-later), `errors.BadArg` (an empty name, one over 253 bytes, or a bad
+later), `errors.NoMemory` (the server's host-memory budget is
+exhausted), `errors.BadArg` (an empty name, one over 253 bytes, or a bad
 timeout), `errors.IO`, and `errors.Unsupported` on a board, which has no
 `resolve` port (use `gogo/dns` there).
 

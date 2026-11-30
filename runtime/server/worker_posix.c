@@ -55,6 +55,7 @@ struct ServerRuntime {
     ServerPeerBridge *peer;
 #endif
     ServerBudget *budget; /* peer runtime process node; NULL for v1 */
+    ServerBudget *blocking_budget; /* "blocking" child of budget; NULL for v1 */
     Domain *domains;
     uint32_t count;
     bool started, stopping;
@@ -69,6 +70,15 @@ static const PortDriver *const peer_ports[] = { &hostnet_tcp_driver, &hostnet_li
 static const VmBoard peer_board = { .ports = peer_ports };
 #endif
 
+/* Blocking pool tasks charge the "blocking" budget node (ctx), one item
+ * each. Only DATA: lookups are never terminal control progress. */
+static bool blocking_charge(void *ctx, uint32_t client, size_t bytes) {
+    (void)client; return server_budget_reserve(ctx, SERVER_BUDGET_DATA, bytes, 1) == SERVER_OK;
+}
+static void blocking_uncharge(void *ctx, uint32_t client, size_t bytes) { (void)client; server_budget_release(ctx, bytes, 1); }
+static void blocking_refused(void *ctx, uint32_t client, size_t bytes) {
+    (void)client; server_budget_refused(ctx, SERVER_BUDGET_DATA, bytes);
+}
 static uint64_t clock_ns(clockid_t clock) {
     struct timespec ts;
     if (clock_gettime(clock, &ts)) abort();
@@ -430,6 +440,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
      * per-task caps would refuse every lookup, so refuse the config. */
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
         c->blocking.max_input < SERVER_RESOLVE_NAME_MAX || c->blocking.max_output < SERVER_RESOLVE_ADDRESSES * 4u ||
+        c->blocking.max_bytes < server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u) ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
     if (server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
@@ -485,11 +496,6 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         if (result != SERVER_OK) goto fail;
         result = SERVER_NOMEM;
     }
-    ServerBlockingConfig blocking = c->blocking;
-    memset(blocking.ops, 0, sizeof blocking.ops);
-    blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ server_resolve_op, (void *)c->resolve };
-    result = server_blocking_new(&blocking, &r->blocking);
-    if (result != SERVER_OK) goto fail;
 #if GOGO_WIDE_IDENTITY
     uint32_t ids[256];
     for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
@@ -500,6 +506,23 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     result = server_reactor_new(&c->reactor, &r->reactor);
 #endif
     r->config.peer = NULL;
+    if (result != SERVER_OK) goto fail;
+    ServerBlockingConfig blocking = c->blocking;
+    memset(blocking.ops, 0, sizeof blocking.ops);
+    blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ server_resolve_op, (void *)c->resolve };
+    if (r->budget) {
+        /* The pool's tasks are host buffers of the process: a "blocking"
+         * node charged through the pool's hook. Its limits are the pool's
+         * own bounds (bytes; every outstanding task), which the pool checks
+         * first and attributes to this node; the process cap may refuse. */
+        ServerBudgetLimits limits = { .bytes = blocking.max_bytes,
+            .items = (size_t)n * blocking.client_tasks + blocking.threads };
+        result = server_budget_new(r->budget, "blocking", &limits, &r->blocking_budget);
+        if (result != SERVER_OK) goto fail;
+        blocking.budget_ctx = r->blocking_budget;
+        blocking.charge = blocking_charge; blocking.uncharge = blocking_uncharge; blocking.refused = blocking_refused;
+    }
+    result = server_blocking_new(&blocking, &r->blocking);
     if (result != SERVER_OK) goto fail;
     *out = r;
     return SERVER_OK;
@@ -659,6 +682,7 @@ void server_runtime_free(ServerRuntime *r) {
      * operations get the grace period; stragglers are detached, never
      * cancelled, and cannot publish to any domain. */
     (void)server_blocking_free(r->blocking, r->config.blocking_grace_ms);
+    server_budget_free(r->blocking_budget); /* settled by the pool's free */
     server_budget_free(r->budget); /* aborts if any host buffer charge leaked */
     for (uint32_t i = 0; i < r->count; i++) {
         Domain *d = &r->domains[i];

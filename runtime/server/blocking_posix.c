@@ -68,6 +68,9 @@ uint64_t server_blocking_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 uint32_t server_blocking_detached(void) { return __atomic_load_n(&detached_live, __ATOMIC_ACQUIRE); }
+size_t server_blocking_task_cost(size_t input_length, size_t output_capacity) {
+    return sizeof(ServerBlockingTask) + input_length + output_capacity;
+}
 
 static void list_push(List *l, ServerBlockingTask *t) {
     t->next = NULL; t->prev = l->tail;
@@ -300,7 +303,7 @@ uint32_t server_blocking_free(ServerBlockingPool *p, int grace_ms) {
             t->uncharged = true;
         } else join[i] = true;
     }
-    p->config.charge = NULL; p->config.uncharge = NULL; p->config.budget_ctx = NULL;
+    p->config.charge = NULL; p->config.uncharge = NULL; p->config.refused = NULL; p->config.budget_ctx = NULL;
     pthread_mutex_unlock(&p->mu);
     for (uint32_t i = 0; i < SERVER_BLOCKING_MAX_THREADS; i++)
         if (join[i]) pthread_join(p->threads[i].thread, NULL);
@@ -367,17 +370,18 @@ ServerResult server_blocking_submit(ServerBlockingClient *c, uint32_t op, const 
     const ServerBlockingConfig *cfg = &p->config;
     size_t cost = 0; /* computed once both sizes are within the creation caps */
     ServerResult r = SERVER_OK;
+    bool own = false; /* refused by one of the pool's own limits */
     pthread_mutex_lock(&p->mu);
     uint64_t now = server_blocking_now_ms();
     if (op >= SERVER_BLOCKING_MAX_OPS || !cfg->ops[op].fn || input_length > cfg->max_input ||
         output_capacity > cfg->max_output) { r = SERVER_INVALID; *why = SERVER_BLOCKING_ARGUMENT; p->stats.refused_argument++; goto out; }
-    cost = sizeof(ServerBlockingTask) + input_length + output_capacity;
+    cost = server_blocking_task_cost(input_length, output_capacity);
     if (p->stopping) { r = SERVER_CLOSED; *why = SERVER_BLOCKING_STOPPED; p->stats.refused_stopped++; goto out; }
-    if (c->count >= cfg->client_tasks) { r = SERVER_BUSY; *why = SERVER_BLOCKING_CLIENT; p->stats.refused_client++; goto out; }
+    if (c->count >= cfg->client_tasks) { r = SERVER_BUSY; *why = SERVER_BLOCKING_CLIENT; p->stats.refused_client++; own = true; goto out; }
     if (p->stats.queued >= cfg->queue_capacity) purge_expired(p, now);
-    if (p->stats.queued >= cfg->queue_capacity) { r = SERVER_FULL; *why = SERVER_BLOCKING_QUEUE; p->stats.refused_queue++; goto out; }
+    if (p->stats.queued >= cfg->queue_capacity) { r = SERVER_FULL; *why = SERVER_BLOCKING_QUEUE; p->stats.refused_queue++; own = true; goto out; }
     if (cost > cfg->max_bytes - p->stats.held_bytes || p->stats.held_bytes > cfg->max_bytes) {
-        r = SERVER_FULL; *why = SERVER_BLOCKING_BYTES; p->stats.refused_bytes++; goto out;
+        r = SERVER_FULL; *why = SERVER_BLOCKING_BYTES; p->stats.refused_bytes++; own = true; goto out;
     }
     /* The single place where a unified process budget is charged. */
     if (cfg->charge && !cfg->charge(cfg->budget_ctx, c->id, cost)) {
@@ -403,6 +407,7 @@ ServerResult server_blocking_submit(ServerBlockingClient *c, uint32_t op, const 
     *id = t->id; *why = SERVER_BLOCKING_ACCEPTED;
     pthread_cond_signal(&p->work);
 out:
+    if (own && cfg->refused) cfg->refused(cfg->budget_ctx, c->id, cost);
     pthread_mutex_unlock(&p->mu);
     return r;
 }

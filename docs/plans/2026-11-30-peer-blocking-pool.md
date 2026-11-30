@@ -84,7 +84,6 @@ book 18.7 lists).
 
 ## Not done
 
-- The pool is not yet charged to the unified budget (hook only).
 - One request per `resolve` port; IPv4 only. A domain may hold all but
   one pool thread (`client_threads`), so its hung lookups delay, but do
   not block, other domains' lookups.
@@ -107,3 +106,25 @@ book 18.7 lists).
   overflow); the runtime refuses caps below the resolve port's needs
   (253 / 32).
 - One clock: the resolve source's drain re-reads `vm_now` like `pending`.
+
+## Unified budget (after the budget merge)
+
+- In the peer runtime the pool is a `blocking` child of the process
+  budget node: bytes = `max_bytes` (`--blocking-bytes`, default 1 MiB),
+  items = domains x `client_tasks` + threads (the most tasks that can be
+  outstanding, so the node never refuses before the pool). Each task
+  reserves DATA (cost, 1 item) through the `charge` hook before
+  allocation; `uncharge` releases it when freed; the pool reports its own
+  QUEUE/BYTES/CLIENT refusals with the new `refused` hook, so they are
+  attributed to `blocking`.
+- Program mapping: pool limits give `errors.Busy`; a process-cap refusal
+  gives `errors.NoMemory` (`BUDGET`).
+- Teardown: the pool is freed (settling charges of detached operations)
+  before the `blocking` node, which is freed before the process node.
+- `server_runtime_new` refuses a `max_bytes` below one maximal resolve task
+  (`server_blocking_task_cost(253, 32)`).
+- `gogoserver` (v1) has no budget tree; the pool runs with no node.
+- Tests: the ownership test sees the `blocking` node under `process` and
+  at zero after stop; `resolve_budget_test` holds exactly one task
+  (Busy, attributed to `blocking`), exhausts the process node (NoMemory,
+  attributed to `process`), then recovers and returns to zero.

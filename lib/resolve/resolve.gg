@@ -34,7 +34,8 @@ type answer struct {
 // errors.Code): errors.NotFound for no such name or no IPv4 address,
 // errors.Timeout if the host resolver did not answer within timeoutMs
 // (1..60000), errors.Busy if the server's blocking pool or this domain's
-// share of it is full, errors.BadArg for a name of 0 or over 253 bytes or
+// share of it is full, errors.NoMemory if the server's host-memory budget
+// refused the task, errors.BadArg for a name of 0 or over 253 bytes or
 // a bad timeout, errors.IO for another resolver failure and
 // errors.Unsupported where the runtime has no "resolve" port. A dotted
 // IPv4 address is returned as it is. The lookup runs in a helper Actor,

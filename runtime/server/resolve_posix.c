@@ -156,8 +156,11 @@ static void resolve_command(Vm *vm, const Actor *from, Port *p, term msg) {
     ServerResult r = server_blocking_submit(e->client, SERVER_RESOLVE_OP, name, length, SERVER_RESOLVE_ADDRESSES * 4u,
                                             (uint32_t)timeout, slot, &id, &why);
     if (r != SERVER_OK) {
-        int code = r == SERVER_CLOSED ? GOGO_E_CLOSED : r == SERVER_NOMEM ? GOGO_E_NOMEMORY :
-            r == SERVER_INVALID ? GOGO_E_BADARG : GOGO_E_BUSY; /* FULL (queue, bytes, budget) or BUSY (domain) */
+        /* The pool's own limits are transient contention: Busy. A refusal
+         * by the process budget (or host allocation) is memory: NoMemory. */
+        int code = r == SERVER_CLOSED ? GOGO_E_CLOSED :
+            r == SERVER_NOMEM || why == SERVER_BLOCKING_BUDGET ? GOGO_E_NOMEMORY :
+            r == SERVER_INVALID ? GOGO_E_BADARG : GOGO_E_BUSY; /* FULL (queue, bytes) or BUSY (domain) */
         answer(vm, p, code, NULL, 0); return;
     }
     e->slots[slot] = (Slot){ .task = id, .deadline = vm_now(vm) + (uint64_t)timeout,

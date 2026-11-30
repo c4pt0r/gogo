@@ -101,6 +101,10 @@ typedef struct ServerBlockingConfig {
     void *budget_ctx;
     bool (*charge)(void *ctx, uint32_t client, size_t bytes);
     void (*uncharge)(void *ctx, uint32_t client, size_t bytes);
+    /* Optional: the pool refused a task by one of its OWN limits (QUEUE,
+     * BYTES, CLIENT), so a budget can attribute that refusal to its node.
+     * Same rules as charge; never called for a BUDGET refusal. */
+    void (*refused)(void *ctx, uint32_t client, size_t bytes);
 } ServerBlockingConfig;
 
 /* Why a submit was refused (actionable detail beside the ServerResult). */
@@ -142,6 +146,9 @@ void server_blocking_stats(ServerBlockingPool *pool, ServerBlockingStats *stats)
 /* Detached pool threads still alive in this process (all pools). */
 uint32_t server_blocking_detached(void);
 uint64_t server_blocking_now_ms(void);
+/* Bytes one task holds for the given input and output sizes (header
+ * included), as charged and checked against max_bytes. */
+size_t server_blocking_task_cost(size_t input_length, size_t output_capacity);
 
 /* A client belongs to one owner thread (one VM incarnation). wake is
  * called, under the pool lock and possibly from a pool thread, when a

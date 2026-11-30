@@ -112,6 +112,8 @@ func TestServerWorkerCLI(t *testing.T) {
 		{"--domain", "1:" + image, "--blocking-threads", "0"},
 		{"--domain", "1:" + image, "--blocking-threads", "65"},
 		{"--domain", "1:" + image, "--blocking-queue", "0"},
+		{"--domain", "1:" + image, "--blocking-bytes", "0"},
+		{"--domain", "1:" + image, "--blocking-bytes", "100"},
 	} {
 		out, err := exec.Command(server, args...).CombinedOutput()
 		if err == nil {

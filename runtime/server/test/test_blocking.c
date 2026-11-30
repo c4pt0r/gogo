@@ -97,6 +97,8 @@ static void uncharge(void *ctx, uint32_t client, size_t bytes) {
     pthread_mutex_lock(&b->mu); CHECK(b->used >= bytes); b->used -= bytes; b->uncharges++; pthread_mutex_unlock(&b->mu);
 }
 
+static int own_refusals;
+static void refused(void *ctx, uint32_t client, size_t bytes) { (void)ctx; (void)client; CHECK(bytes > 0); own_refusals++; }
 static ServerBlockingConfig config(uint32_t threads, uint32_t queue) {
     ServerBlockingConfig c; server_blocking_defaults(&c);
     c.threads = threads; c.queue_capacity = queue; c.client_tasks = queue + threads;
@@ -135,6 +137,7 @@ static void bounds(void) {
     Budget b = { PTHREAD_MUTEX_INITIALIZER, 0, SIZE_MAX, 0, 0 };
     ServerBlockingConfig c = config(1, 2);
     c.client_tasks = 3; c.max_input = 16; c.max_output = 16;
+    own_refusals = 0; c.refused = refused;
     c.budget_ctx = &b; c.charge = charge; c.uncharge = uncharge;
     ServerBlockingPool *p; CHECK(server_blocking_new(&c, &p) == SERVER_OK);
     Waker w; waker_init(&w);
@@ -155,12 +158,14 @@ static void bounds(void) {
     ServerBlockingStats s = stats(p);
     CHECK(s.queued == 2 && s.running == 1 && s.peak_queued == 2 && s.refused_client == 1 && s.refused_queue == 1 && s.refused_argument == 3);
     CHECK(b.used == s.held_bytes && b.charges == 3);
+    CHECK(own_refusals == 2); /* CLIENT and QUEUE, not ARGUMENT */
     gate_open();
     for (int i = 0; i < 3; i++) { ServerBlockingTask *t = take_wait(a, &w); CHECK(server_blocking_task_code(t) == 1); server_blocking_release(t); }
     CHECK(stats(p).held_bytes == 0 && b.used == 0 && b.uncharges == 3);
     /* Budget refusal and bytes refusal allocate nothing. */
     b.limit = 1;
     CHECK(server_blocking_submit(x, 0, "a", 1, 1, 0, 0, &id, &why) == SERVER_FULL && why == SERVER_BLOCKING_BUDGET);
+    CHECK(own_refusals == 2); /* a budget refusal is the budget's own */
     b.limit = SIZE_MAX;
     server_blocking_client_close(a); server_blocking_client_close(x);
     CHECK(server_blocking_free(p, -1) == 0);
