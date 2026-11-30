@@ -124,6 +124,13 @@ static void raw_handshake(Node *n, ServerPeerTLSConnection *raw) {
         CHECK(r == PEER_BUSY && now_ms() < until);
     }
 }
+/* connect() returning does not mean the listener is readable: macOS
+ * loopback completes the passive open asynchronously, so a zero-timeout step
+ * may not see it yet. Step until this node has accepted one more socket. */
+static void accepted_one(Node *n) {
+    uint64_t accepted = stats(n).accepted, until = now_ms()+3000;
+    while (stats(n).accepted == accepted) { CHECK(server_peer_network_step(n->net, 10) == SERVER_OK); CHECK(now_ms() < until); }
+}
 /* Owner-thread scan for one certificate-authenticated rival entry. */
 static bool tls_rival(Node *n, const Peer128 *peer, uint8_t state, ServerPeerDiag *out) {
     uint32_t cursor = 0; ServerPeerDiag d;
@@ -162,12 +169,15 @@ static void rejection(ServerPollBackend backend) {
     until = now_ms()+3000;
     while (stats(&n[1]).rejected == rejected) { step(n); CHECK(now_ms() < until); }
     CHECK(n[1].ups == 1); server_peer_tls_connection_free(raw); close(fd);
-    /* Trusted certificate absent from the configured allowlist. */
-    node_stop(&n[1]); n[1].config.peer_count = 0; n[1].config.handshake_ms = 100; node_start(&n[1], backend);
+    /* Trusted certificate absent from the configured allowlist. The TLS
+     * handshake must complete first, so keep the normal handshake budget. */
+    node_stop(&n[1]); n[1].config.peer_count = 0; node_start(&n[1], backend);
     fd = connect_to(&n[1]); CHECK(server_peer_tls_connection_new(f.tls[0], fd, true, &f.id[1], NULL, &raw) == SERVER_OK);
     raw_handshake(&n[1], raw); until = now_ms()+3000;
     while (!stats(&n[1]).rejected) { step(n); CHECK(now_ms() < until); }
     CHECK(!n[1].active); server_peer_tls_connection_free(raw); close(fd);
+    /* The remaining cases never finish a handshake: a short budget. */
+    node_stop(&n[1]); n[1].config.handshake_ms = 100; node_start(&n[1], backend);
     /* Plaintext HELLO and half a TLS record never reach application framing. */
     for (unsigned i = 0; i < 2; i++) {
         rejected = stats(&n[1]).rejected; fd = connect_to(&n[1]);
@@ -181,7 +191,7 @@ static void rejection(ServerPollBackend backend) {
         slow[i] = connect_to(&n[1]); CHECK(write(slow[i], "\x16", 1) == 1);
         /* Drain accept between synchronous test connects; the listener's
          * intentionally small kernel backlog is not the pending-TLS quota. */
-        CHECK(server_peer_network_step(n[1].net, 0) == SERVER_OK);
+        accepted_one(&n[1]);
     }
     until = now_ms()+2000;
     while (stats(&n[1]).rejected < rejected+6) {
@@ -193,7 +203,7 @@ static void rejection(ServerPollBackend backend) {
     /* Expired BEFORE entering step: no kernel readiness and no framed RX
      * terminal exists to wake an infinite wait after the initial pump. */
     fd = connect_to(&n[1]); CHECK(write(fd, "\x16", 1) == 1);
-    CHECK(server_peer_network_step(n[1].net, 0) == SERVER_OK);
+    accepted_one(&n[1]); CHECK(stats(&n[1]).pending == 1);
     CHECK(server_peer_network_step(n[1].net, 0) == SERVER_OK && stats(&n[1]).pending == 1);
     struct timespec delay = {.tv_nsec=150000000}; CHECK(!nanosleep(&delay, NULL));
     CHECK(server_peer_network_step(n[1].net, -1) == SERVER_OK && !stats(&n[1]).pending);
