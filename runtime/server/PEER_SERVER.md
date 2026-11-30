@@ -926,3 +926,87 @@ rejected by the existing codec and terminates that peer session: a Ref
 cannot be echoed back into its origin domain as message data. Call/Reply authorization uses a separate path.
 
 See the [integration plan and actual regression record](../../docs/plans/2026-11-29-peer-server-integration.md).
+
+## Soak test
+
+`tools/peersoak` is a long-running mixed-load stability harness (not part
+of `make test`). A Go driver starts a cluster of `gogopeer-tls` processes on
+one host (mutual TLS, discovery: node 0 bootstraps, the others join through
+seeds n0/n1), each with three domains running `tools/peersoak/app`, and
+injects faults while every domain generates load against every ready domain
+of the cluster:
+
+| Load (per domain) | What it checks |
+|---|---|
+| 2 callers: sequenced `Call`s to random doors | the reply echoes the exact request; the request carries the target PeerBoot/DomainBoot it resolved and the server rejects any other boot (`cross-boot`); per-stream sequence numbers never repeat at a server (`call-replay`); no stray late reply reaches the mailbox; the Call returns within its timeout + 2.5 s |
+| 2 senders: 120-message `Send` streams with a 24-message window, half to the slow domain | sink sees N strictly increasing per stream (`send-replay` on a repeat or reorder, gaps reported); acks are monotonic |
+| watcher: remote worker, `Monitor` + trapped `Link`, then `Kill` or normal exit | exactly one Down and one Exit per watch, within 27.5 s |
+| creator: `ChooseFactory` with keyed placement over up to 6 domains, `Create`, call and stop the child | one outcome per create ID; a child reports its birth, so two births (`duplicate-create`) or a birth after a certain refusal (`refused-created`) are violations; `Uncertain` creations are counted |
+| resolver: `resolve.Lookup("localhost")` and a missing `.invalid` name on the blocking pool | exactly one answer within the timeout |
+
+The last domain of each process is the *slow consumer*: `--cpu-limit` (20%
+by default) and a sink that sleeps 3 ms per message, so its mailbox, RX
+inbox and the senders' credit fill without exceeding the 64-item channel
+limit (the window is application flow control; unbounded sends would fence
+the session by design). Each domain participates in the application drain
+(stage 0) and acknowledges after stopping its load.
+
+Faults, one at a time every `-fault-every` (40 s mean): `hup` (SIGHUP rolling
+rebuild of a random process, all domains must report `rebuild_ready`), `kill`
+(kill -9 and restart after 1-4 s with the same identity), `term` (graceful
+SIGTERM: exit 0, `app_drain_timeout=0`, `drain_done=1`, then restart) and
+`join` (a transient process joins or leaves through discovery). Node 0 is
+never killed, so it carries the long-term memory trend.
+
+Every `-quiet-period` (5 min, wall clock) the load pauses for `-quiet` (20 s)
+and faults are kept out of a guard interval before it. In the second half of
+the window every process that lived through it must report, at least once,
+`used=0 items=0` for each `domain.N.rx`, `bridge.tx`, `net.rx`, `net.tx`,
+the process node minus TLS sessions, an idle blocking pool and empty queues
+with no credit waiting or reserved (`not-idle`). The RSS at the end of each
+quiet window is compared with the first one after `-warmup` (10 min) of the
+same process incarnation: growth above 25% + 48 MiB is `rss-growth`; above
+`-rss-max-mb` (600) at any time is `rss-limit`. Other checks: a domain with
+no completed operation for `-stall` (60 s) outside quiet windows and
+rebuilds (`stall`), an unchanged `io_probe_ack` for 30 s (`io-stall`), a mesh
+that is not full 45 s after the last membership change (`mesh`), any actor
+crash line, `state=failed`, `rebuild_failed`, an unexpected exit, and any
+sanitizer report.
+
+```sh
+make test-peer-soak                 # 3 minutes, foreground, frequent faults
+make test-peer-soak-san             # the same with -fsanitize=address,undefined
+# Detached long run (Linux: pinned with taskset; logs under /tmp/gogo-soak-*):
+SOAK_CPUS=24-31 tools/peersoak/run.sh -duration 24h
+SOAK_SAN=1 SOAK_CPUS=16-23 tools/peersoak/run.sh -duration 30m
+```
+
+`run.sh` builds, copies the binaries into the output directory, and starts
+the driver with `setsid nohup`; `SOAK_FOREGROUND=1` waits instead. Driver
+flags (`build/peersoak -h`) set the cluster size, intervals, thresholds,
+enabled faults (`-faults hup,kill,term,join`) and application settings
+(`-set soak.call_gap_ms=2`). The default cluster uses about 1.5 CPU cores
+and under 100 MiB RSS on Linux (about 4 cores and 0.7 GiB with sanitizers).
+
+The output directory holds:
+
+- `summary.txt` / `summary.json`: verdict, violations by kind with examples,
+  faults, quiet checks, operation outcome totals per role (for example
+  `call ok=... noconn=... closed=...`, `create uncertain=...`, `sink gaps=...`),
+  per-process incarnations, rebuilds, peak RSS, quiet-window RSS series with
+  its least-squares slope after warmup (KiB/hour; node 0's is the 24-hour
+  trend) and budget peaks. `exit-status` is 0 on pass and 1 on any violation.
+- `timeline.jsonl`: one JSON object per event (`t` seconds since start,
+  `ev`): `node_start`/`node_exit` (with the final drain fields), `fault`,
+  `rebuild`/`rebuild_ready`, `quiet_check` (`not_idle` lists what was never
+  idle), `rss_baseline`, `violation`, `warning`, `gap` and a per-process
+  `sample` every minute (RSS, ops per domain, VM `mem_peak`, budget peaks,
+  queue/credit counters, blocking pool).
+- `nodes/nN.I.log`: the non-periodic output of incarnation I of process N
+  (periodic `--stats-ms` lines are parsed, not stored).
+
+`grep '"violation"' timeline.jsonl` locates failures; the node log of the
+named incarnation has the surrounding output. Outcomes such as `noconn`,
+`timeout`, `closed`, `uncertain` and send `gaps` are expected around faults;
+they are counted, not violations. See the
+[soak record](../../docs/plans/2026-11-30-peer-soak.md) for pilot results.
