@@ -187,7 +187,7 @@ func runDuplicatePeerID(t *testing.T, server, image string, tls bool) {
 		t.Fatalf("duplicate evicted or misclassified the healthy session: %s", summary)
 	}
 	waitPeerConnections(t, na, 1)
-	stopIdentityNodes(t, nb2, nb1, na)
+	stopIdentityNodes(t, nb2, na, nb1) // A probes B every 100 ms: stop it before its target
 }
 
 // B1 is frozen (half-open: no FIN, no heartbeat replies) before B2 starts
