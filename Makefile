@@ -898,6 +898,20 @@ test-server-tsan:
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_inbox
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_reactor
 
+# Bounded blocking pool (runtime/server/blocking.h): host threads only.
+SERVER_BLOCKING_SRCS = runtime/server/blocking_posix.c
+.PHONY: test-server-blocking test-server-blocking-san test-server-blocking-tsan
+test: test-server-blocking
+$(BUILD)/test_server_blocking: runtime/server/test/test_blocking.c $(SERVER_BLOCKING_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_blocking.c $(SERVER_BLOCKING_SRCS)
+test-server-blocking: $(BUILD)/test_server_blocking
+	$(BUILD)/test_server_blocking
+test-server-blocking-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/server-blocking-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-blocking
+test-server-blocking-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/server-blocking-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-blocking
+
 test-hostnet: $(BUILD)/test_hostnet
 	$(BUILD)/test_hostnet
 
