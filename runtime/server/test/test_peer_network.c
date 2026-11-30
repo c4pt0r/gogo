@@ -246,8 +246,27 @@ static void profile_mismatch(ServerPollBackend backend) {
         a->wide = wide_dialer; b->wide = !wide_dialer; /* A (lower PeerID) dials */
         start(b, backend); start(a, backend); /* B listens first: every rejection is a handshake */
         uint64_t until = now_ms()+5000;
-        while (view(a).stats.rejected < 2 || view(b).stats.rejected < 2) { CHECK(now_ms() < until); pause_short(); }
+        /* The acceptor reads the dialer's HELLO before sending its own, so it
+         * diagnoses PEER_PROFILE; the dialer only sees the connection close. */
+        while (view(b).stats.profile_rejected < 2 || view(a).stats.rejected < 2) { CHECK(now_ms() < until); pause_short(); }
         View av = view(a), bv = view(b);
+        CHECK(bv.stats.rejected >= bv.stats.profile_rejected && !av.stats.profile_rejected);
+        /* An inconsistent wide claim from the wrong cluster fails on the
+         * cluster check first: not counted as a profile refusal. */
+        stop(a); /* no concurrent retries while B's counters are compared */
+        uint64_t before = view(b).stats.profile_rejected, rejected = view(b).stats.rejected;
+        int fd = raw_connect(b->disk.config.listen.port);
+        PeerHello h = {.role = PEER_DIALER, .auth = PEER_HMAC, .capabilities = 7 | PEER_CAP_WIDE, .required = 1,
+            .max_frame = PEER_FRAME_MAX, .cluster = {{0x5a}}, .peer = {{1}}, .boot = {{17}}, .nonce = {1}};
+        uint8_t data[PEER_HELLO_BYTES]; CHECK(peer_hello_write(&h, data, sizeof data) == PEER_PROFILE);
+        h.capabilities &= ~PEER_CAP_WIDE; CHECK(peer_hello_write(&h, data, sizeof data) == PEER_OK);
+        data[13] |= (uint8_t)(PEER_CAP_WIDE >> 8);
+        CHECK(write(fd, data, sizeof data) == sizeof data);
+        struct pollfd p = {.fd = fd, .events = POLLIN}; CHECK(poll(&p, 1, 5000) == 1);
+        CHECK(read(fd, data, sizeof data) <= 0); close(fd);
+        while (view(b).stats.rejected == rejected) { CHECK(now_ms() < until); pause_short(); }
+        CHECK(view(b).stats.profile_rejected == before);
+        start(a, backend);
         CHECK(!av.stats.authenticated && !bv.stats.authenticated && !av.ups[1] && !bv.ups[0]);
         CHECK(!av.stats.active && !bv.stats.active);
         stop(b); b->wide = a->wide; start(b, backend); until = now_ms()+10000;

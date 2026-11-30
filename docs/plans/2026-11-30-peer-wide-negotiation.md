@@ -43,7 +43,7 @@ Decisions:
 |---|---|
 | `test_peer` group `profiles` | Python-reproduced wide HELLO/session vectors; compact↔wide in both roles/orders; compact offering/requiring Ref64; three malformed wide claims via write/read/negotiate and wire-level bit flips; version/magic first; missing required and unknown optional/required bits between wide peers; cluster/conflict/auth precedence |
 | `test_peer_session` group `profiles` | HMAC and TLS backends: wide↔wide ACTIVE with Ref64; 3 compact variants × 2 roles fail both ends with `PEER_PROFILE`, no AUTH/READY, no lease claim, dial reservation released; inconsistent local wide HELLO refused at init |
-| `test_peer_network` group `profile_mismatch` (epoll/kqueue and portable poll) | real TCP: wide dialer vs compact acceptor and the reverse; `rejected` increments on both sides, no authentication/up; same nodes connect once profiles match |
+| `test_peer_network` group `profile_mismatch` (epoll/kqueue and portable poll) | real TCP: wide dialer vs compact acceptor and the reverse; the acceptor's new `profile_rejected` counter records `PEER_PROFILE` (the dialer only sees the close); an inconsistent wide HELLO from a wrong cluster is not counted as a profile refusal; no authentication/up; same nodes connect once profiles match |
 | `test_peer_dispatch` / `test_peer_signals` | Ref48, non-wide, Ref48-only, bad width routes refused (`PEER_PROFILE`), no frame sent; Ref64 serial beyond 2^48 travels untruncated |
 | `test_peer_value` | compact codec refuses bit 11 on encode and receive without mailbox mutation |
 | `test_peer_worker` | compact image refused by `server_runtime_new`; full peer worker suite still negotiates the wide profile |

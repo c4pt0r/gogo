@@ -407,7 +407,9 @@ and requires the wide identity profile (capability 2048) together with
 Ref64. A compact-profile peer fails the handshake with `PEER_PROFILE` on the
 wide side (an older peer reports an unknown required capability); the
 attempt is counted in the network `rejected` statistic, no session or Actor
-route is created, and nothing is downgraded. See the
+route is created, and nothing is downgraded. The accepting side, which reads
+the dialer's HELLO before sending its own, also counts it in
+`profile_rejected`; the dialer only observes the connection closing. See the
 [profile negotiation table](../dist/peer/README.md#identity-profile-negotiation).
 
 ## Communication between local domains
