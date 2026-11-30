@@ -776,6 +776,9 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
+# LeakSanitizer exists only on Linux; Apple's ASan aborts if asked for it.
+LEAK_CHECK := detect_leaks=$(if $(filter Darwin,$(shell uname -s)),0,1)
+
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
 # Optional host-only TLS adapter. Default/MCU builds do not acquire OpenSSL.
 # Without pkg-config (a stock macOS), Homebrew's openssl@3 is used if present.
@@ -790,7 +793,7 @@ $(BUILD)/test_peer_tls: runtime/server/test/test_peer_tls.c runtime/server/test/
 test-peer-tls: $(BUILD)/test_peer_tls
 	$(BUILD)/test_peer_tls
 test-peer-tls-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls
 test-peer-tls-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-tls
 SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c runtime/dist/peer/heartbeat.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
@@ -808,7 +811,7 @@ $(BUILD)/test_peer_tls_network: runtime/server/test/test_peer_tls_network.c runt
 test-peer-tls-network: $(BUILD)/test_peer_tls_network
 	$(BUILD)/test_peer_tls_network
 test-peer-tls-network-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-tls-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls-network
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-tls-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls-network
 test-peer-tls-network-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-tls-network-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-tls-network
 .PHONY: test-peer-heartbeat test-peer-heartbeat-san test-peer-heartbeat-tsan
@@ -823,7 +826,7 @@ test-peer-heartbeat: $(BUILD)/test_peer_heartbeat $(BUILD)/test_peer_heartbeat_n
 	$(BUILD)/test_peer_heartbeat
 	$(BUILD)/test_peer_heartbeat_net
 test-peer-heartbeat-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-heartbeat-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-heartbeat
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-heartbeat-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-heartbeat
 test-peer-heartbeat-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-heartbeat-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-heartbeat
 SERVER_PEER_MUX_SRCS = runtime/server/peer_mux.c $(SERVER_PEER_NETWORK_SRCS)
@@ -835,7 +838,7 @@ $(BUILD)/test_peer_mux: runtime/server/test/test_peer_mux.c runtime/server/test/
 test-peer-mux: $(BUILD)/test_peer_mux
 	$(BUILD)/test_peer_mux
 test-peer-mux-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-mux-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-mux
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-mux-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-mux
 test-peer-mux-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-mux-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-mux
 .PHONY: test-peer-network test-peer-network-san test-peer-network-tsan
@@ -846,7 +849,7 @@ $(BUILD)/test_peer_network: runtime/server/test/test_peer_network.c runtime/serv
 test-peer-network: $(BUILD)/test_peer_network
 	$(BUILD)/test_peer_network
 test-peer-network-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-network
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-network
 test-peer-network-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-network-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-network
 .PHONY: test-peer-host test-peer-host-san test-peer-host-tsan
@@ -861,7 +864,7 @@ test-peer-host: $(BUILD)/test_peer_host $(BUILD)/test_peer_host_fault
 	$(BUILD)/test_peer_host
 	$(BUILD)/test_peer_host_fault
 test-peer-host-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-host
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-host
 test-peer-host-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-host-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-host
 
@@ -903,13 +906,13 @@ $(BUILD)/test_peer_members: runtime/dist/peer/test/test_members.c $(PEER_MEMBERS
 test-peer-members: $(BUILD)/test_peer_members
 	$(BUILD)/test_peer_members
 test-peer-members-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-members-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-members
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-members-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-members
 $(BUILD)/fuzz_peer_members: runtime/dist/peer/test/fuzz_members.c $(PEER_MEMBERS_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	clang $(CFLAGS) -g -fsanitize=fuzzer,address,undefined -o $(BUILD)/fuzz_peer_members runtime/dist/peer/test/fuzz_members.c $(PEER_MEMBERS_SRCS)
 fuzz-peer-members: $(BUILD)/fuzz_peer_members
 	python3 runtime/dist/peer/test/members_vectors.py --corpus $(BUILD)/peer-members-corpus
-	ASAN_OPTIONS=detect_leaks=1 $(BUILD)/fuzz_peer_members -max_len=16384 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/peer-members-corpus
+	ASAN_OPTIONS=$(LEAK_CHECK) $(BUILD)/fuzz_peer_members -max_len=16384 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/peer-members-corpus
 .PHONY: test-peer-session test-peer-session-san test-peer-session-tsan
 $(BUILD)/test_peer_session: runtime/dist/peer/test/test_session.c runtime/dist/peer/test/session_fixture.h $(PEER_SESSION_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -921,7 +924,7 @@ test-peer-session: $(BUILD)/test_peer_session $(BUILD)/test_peer_session_net
 	$(BUILD)/test_peer_session
 	$(BUILD)/test_peer_session_net
 test-peer-session-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-session-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-session
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-session-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-session
 test-peer-session-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-session-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-session
 test-peer-c: $(BUILD)/test_peer
@@ -932,7 +935,7 @@ $(BUILD)/test_peer: runtime/dist/peer/test/test_peer.c $(PEER_SRCS) $(PEER_HDRS)
 	$(CC) $(CFLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_peer.c $(PEER_SRCS)
 
 test-peer-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-c test-peer-value
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-c test-peer-value
 
 .PHONY: peer-value-image test-peer-value
 test: test-peer-value
@@ -955,7 +958,7 @@ $(BUILD)/test_wide_values: runtime/dist/peer/test/test_wide.c runtime/dist/peer/
 test-wide-values: $(BUILD)/test_wide_values
 	$(BUILD)/test_wide_values
 test-wide-values-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-values
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-values
 
 $(BUILD)/test_wide_codec: runtime/dist/peer/test/test_wide_codec.c runtime/dist/peer/test/wide_value_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -963,7 +966,7 @@ $(BUILD)/test_wide_codec: runtime/dist/peer/test/test_wide_codec.c runtime/dist/
 test-wide-codec: $(BUILD)/test_wide_codec peer-value-image
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_wide_codec
 test-wide-codec-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-codec-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-codec
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-codec-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-codec
 
 .PHONY: test-peer-dispatch test-peer-dispatch-san test-peer-dispatch-tsan peer-dispatch-image
 test: test-peer-dispatch
@@ -984,7 +987,7 @@ test-peer-dispatch: $(BUILD)/test_peer_dispatch $(BUILD)/test_peer_signals $(BUI
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_signals
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/dispatch.ggb $(BUILD)/test_peer_dispatch_net
 test-peer-dispatch-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-dispatch-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-dispatch
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-dispatch-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-dispatch
 test-peer-dispatch-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-dispatch-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-dispatch
 
@@ -995,7 +998,7 @@ $(BUILD)/test_wide_net: runtime/dist/peer/test/test_wide_net.c runtime/dist/peer
 test-wide-net: $(BUILD)/test_wide_net
 	$(BUILD)/test_wide_net
 test-wide-net-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-net-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-net
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-net-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-net
 
 .PHONY: test-wide-input test-wide-input-san
 $(BUILD)/test_wide_input: runtime/dist/peer/test/test_wide_input.c runtime/dist/peer/test/value_fixture.h $(INPUT_SRCS) $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(wildcard runtime/input/*.h) $(FLAGS_STAMP)
@@ -1004,7 +1007,7 @@ $(BUILD)/test_wide_input: runtime/dist/peer/test/test_wide_input.c runtime/dist/
 test-wide-input: $(BUILD)/test_wide_input
 	$(BUILD)/test_wide_input
 test-wide-input-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-input-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-input
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-input-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-input
 
 .PHONY: test-wide-hostnet test-wide-hostnet-san
 .PHONY: test-wide-profile test-wide-profile-san wide-profile-image
@@ -1021,12 +1024,12 @@ test-wide-profile: $(BUILD)/test_wide_profile $(BUILD)/test_compact_profile wide
 	GOGO_WIDE_PROFILE_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-profile.ggb $(BUILD)/test_wide_profile
 	$(BUILD)/test_compact_profile
 test-wide-profile-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-profile-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-profile
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-profile-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-profile
 
 test-wide-hostnet:
 	$(MAKE) BUILD=$(BUILD)/wide-hostnet EXTRA_CFLAGS="$(EXTRA_CFLAGS) -DGOGO_WIDE_IDENTITY=1" test-hostnet
 test-wide-hostnet-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-io-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-hostnet
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-io-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-hostnet
 
 .PHONY: test-wide-host-api test-wide-host-api-san test-wide-host-api-tsan wide-host-image
 $(BUILD)/test_wide_host: runtime/dist/peer/test/test_wide_host.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
@@ -1038,7 +1041,7 @@ wide-host-image: gogo-cmd
 test-wide-host-api: $(BUILD)/test_wide_host wide-host-image
 	GOGO_WIDE_HOST_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-host.ggb $(BUILD)/test_wide_host
 test-wide-host-api-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-host-api
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/wide-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-host-api
 test-wide-host-api-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/wide-host-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-wide-host-api
 
@@ -1072,7 +1075,7 @@ fuzz-wide-codec: $(BUILD)/fuzz_wide_codec peer-value-image
 
 test-hostnet-san:
 	$(MAKE) BUILD=build/hostnet-san EXTRA_CFLAGS="$(SAN_FLAGS)" build/hostnet-san/test_hostnet
-	ASAN_OPTIONS="detect_leaks=1" build/hostnet-san/test_hostnet
+	ASAN_OPTIONS=$(LEAK_CHECK) build/hostnet-san/test_hostnet
 
 test-hostnet-tsan:
 	$(MAKE) BUILD=build/hostnet-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/hostnet-tsan/test_hostnet
@@ -1107,7 +1110,7 @@ test-server-workers: server test-workers
 	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogoserver go test -count=1 -run '^TestServerWorker' ./tests/dist/
 
 test-workers-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-workers
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-workers
 
 test-workers-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-workers
@@ -1248,7 +1251,7 @@ $(BUILD)/test_peer_worker: runtime/server/test/test_peer_worker.c runtime/server
 test-peer-worker: $(BUILD)/test_peer_worker peer-worker-images
 	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb $(BUILD)/test_peer_worker
 test-peer-worker-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker
 test-peer-worker-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-worker
 
@@ -1262,6 +1265,6 @@ test-peer-server-tls: peer-server-tls peer-worker-images test-peer-discovery
 test-peer-server-discovery: peer-server-tls peer-worker-images test-peer-discovery
 	GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=45s -run '^TestPeerWorkersDiscovery$$' ./tests/dist/
 test-peer-server-tls-san:
-	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-server-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-server-tls
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-server-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-server-tls
 test-peer-server-tls-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-server-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-server-tls
