@@ -260,6 +260,7 @@ typedef struct gogo_config {
 #define GOGO_CONFIG_CODE_LOAD 1u
 
 typedef struct gogo_vm gogo_vm;
+typedef struct gogo_poster gogo_poster;
 
 /* gogo_step results; every call returns a negative GOGO_E* on error. */
 enum { GOGO_RUNNABLE = 0, GOGO_IDLE = 1, GOGO_DONE = 2 };
@@ -277,7 +278,7 @@ enum {
     GOGO_EBUSY = -GOGO_E_BUSY,            /* called from a hook while the VM is stepping */
     GOGO_EINVAL = -GOGO_E_BADARG,         /* a bad argument */
     GOGO_ECLOSED = -GOGO_E_CLOSED,        /* the VM is being freed, or was freed; posts are closed; a host port is closed */
-    GOGO_EREQUIRES = -GOGO_E_UNSUPPORTED, /* the image requires a driver or mount the VM lacks (named on stream 2) */
+    GOGO_EREQUIRES = -GOGO_E_UNSUPPORTED, /* the image requires a driver, mount or runtime capability the VM lacks */
     GOGO_EIMAGE = -GOGO_E_BADIMAGE,       /* not a valid image */
     GOGO_E2BIG = -GOGO_E_OVERFLOW,        /* a name or data is too long */
     GOGO_EVERSION = -GOGO_E_BADVERSION,   /* the image's format is another major, or a newer minor than this VM runs */
@@ -331,10 +332,38 @@ GOGO_API uint32_t gogo_image_format(void);
  * a directory); GOGO_ENOMEM. */
 GOGO_API int gogo_new(const gogo_host *h, void *host_ctx, const gogo_config *cfg, gogo_vm **out);
 
+/* Experimental native wide identity profile; does not enable peer
+ * transport, authentication or discovery. The caller supplies a unique
+ * PeerID and boot/domain incarnations, and must not reuse a domain
+ * identity after releasing its VM. PeerID, PeerBoot and DomainBoot must
+ * be nonzero; DomainID zero is allowed. All fields are copied.
+ *
+ * Owner thread, once before any successful gogo_load. The configuration
+ * survives failed loads and cannot be replaced. No gogo_config ABI
+ * change. Requires a library built with GOGO_WIDE_IDENTITY=1; otherwise
+ * returns -GOGO_E_UNSUPPORTED. GOGO_EINVAL: invalid size/fields;
+ * GOGO_ESTATE: already configured/loaded; GOGO_EBUSY: inside a step;
+ * GOGO_ENOMEM: allocation failed (no profile installed, retry allowed).
+ * The image requirement wide_identity checks this installed profile, not
+ * merely the build flag. Legacy node requirements are refused by it.
+ * Ports still follow cfg.grant; this explicit call enables the runtime
+ * capability independently of port grants. */
+typedef struct gogo_wide_identity {
+    uint32_t size;          /* sizeof(gogo_wide_identity) */
+    uint32_t reserved;      /* 0 */
+    uint8_t peer_id[16];
+    uint8_t peer_boot[16];
+    uint32_t domain_id;
+    uint32_t reserved2;     /* 0 */
+    uint64_t domain_boot;
+} gogo_wide_identity;
+#define GOGO_WIDE_IDENTITY_INIT { .size = sizeof(gogo_wide_identity) }
+GOGO_API GOGO_EXPERIMENTAL int gogo_set_wide_identity(gogo_vm *vm, const gogo_wide_identity *identity);
+
 /* Loads the image (len bytes, little-endian words) as the VM's program.
  * Once, before gogo_start. GOGO_EIMAGE, GOGO_EVERSION (both formats are
  * named on stream 2), GOGO_EREQUIRES (the image requires a port driver or
- * mount this VM lacks: a host port must be registered before the load;
+ * mount or runtime capability this VM lacks: configure before the load;
  * the missing name is on stream 2), GOGO_ENOMEM, GOGO_EINVAL (borrowed and unaligned),
  * GOGO_ESTATE (already loaded). After a failure the VM may load again. */
 GOGO_API int gogo_load(gogo_vm *vm, const void *image, size_t len, int flags);
@@ -369,7 +398,8 @@ typedef struct gogo_name {
 } gogo_name;
 
 /* The image's requirements, validating it once: each a port driver's
- * name ("acme.ui", a host port's, "tcp") or a mount prefix ("/flash", "/sd"),
+ * name ("acme.ui", a host port's, "tcp"), a mount prefix ("/flash", "/sd"),
+ * or a runtime capability ("float", "wide_identity"),
  * as gogo_load checks them. *n is how many the image has; the first
  * min(*n, cap) go to out[] (out may be NULL when cap is 0, to count).
  * The names point into the image (valid while it is). A host may read
@@ -482,7 +512,7 @@ typedef struct gogo_port_driver {
 /* Names. The runtime's own driver names (and requirement names that are
  * not drivers) never have a '.', and are reserved on every board and
  * host: gpio, netif, udp, tcp, tcp_listen, tls, kbd, power, imu, ir_tx,
- * ir_rx, mic, speaker, screen, node, ble, file, float in this version
+ * ir_rx, mic, speaker, screen, node, ble, file, float, wide_identity in this version
  * (runtime/vm/port_names.h is the one list; book 18.7 prints it). New
  * ones may be added in any minor release. A host port that must keep
  * working on later releases takes a dotted name with a prefix of its
@@ -528,6 +558,43 @@ GOGO_API int gogo_port_emit(gogo_vm *vm, gogo_port port, int32_t kind, const voi
  * is exiting); GOGO_EBUSY (from the port's own open: refuse the open
  * instead); GOGO_EINVAL (a reason <= 0 or over 2^30 - 1, a bad port). */
 GOGO_API int gogo_port_close(gogo_vm *vm, gogo_port port, int32_t reason);
+
+/* Development wide runtime extension. These additive APIs do not change
+ * gogo_port or gogo_port_driver's ABI. They require a native wide-identity
+ * VM configured before load with gogo_set_wide_identity.
+ *
+ * A token is scoped to the VM that issued it (and that VM's posters).
+ * Keep that pairing; it is not an address usable in another VM. Its full
+ * 48-bit slot incarnation is never reused: exhausted slots are retired.
+ * A poster pins the VM shell, so an old poster cannot address a new VM.
+ * Do not cast between gogo_port and gogo_port64.
+ *
+ * Callback rules, open refusal, quota, re-entry and close ordering are
+ * the same as the legacy API. A wide VM refuses legacy driver opens with
+ * errors.Unsupported; a compact VM likewise refuses a 64-bit driver.
+ * register_port64 returns -GOGO_E_UNSUPPORTED in builds without wide
+ * identity support. In wide builds it may register before the profile is
+ * installed; the profile must match when the program opens the port. */
+typedef uint64_t gogo_port64;
+typedef struct gogo_port_driver64 {
+    uint32_t size;          /* sizeof(gogo_port_driver64) */
+    uint32_t reserved;      /* 0 */
+    int  (*open)(void *ctx, gogo_vm *vm, gogo_port64 port, int32_t arg, const uint8_t *data, size_t len);
+    void (*command)(void *ctx, gogo_vm *vm, gogo_port64 port, int32_t kind, const uint8_t *data, size_t len);
+    void (*close)(void *ctx, gogo_vm *vm, gogo_port64 port);
+    /* Fields are appended here, never inserted. */
+} gogo_port_driver64;
+#define GOGO_PORT_DRIVER64_INIT { .size = sizeof(gogo_port_driver64) }
+GOGO_API GOGO_EXPERIMENTAL int gogo_register_port64(gogo_vm *vm, const char *name, size_t name_len, const gogo_port_driver64 *drv,
+                                  void *ctx);
+GOGO_API GOGO_EXPERIMENTAL int gogo_port_emit64(gogo_vm *vm, gogo_port64 port, int32_t kind, const void *data, size_t len);
+GOGO_API GOGO_EXPERIMENTAL int gogo_port_close64(gogo_vm *vm, gogo_port64 port, int32_t reason);
+/* Any thread, with the poster for the issuing VM. As with port_post,
+ * success means queued; the owner checks the full incarnation at delivery
+ * and drops stale posts. No producer reads the VM or port table.
+ * emit64/close64/post64 return -GOGO_E_UNSUPPORTED without wide support. */
+GOGO_API GOGO_EXPERIMENTAL int gogo_poster_port_post64(gogo_poster *poster, gogo_port64 port, int32_t kind,
+                                    const void *data, size_t len);
 
 /* ---- board ports: the same drivers, compiled into a firmware or gogovm ----
  *
@@ -637,8 +704,6 @@ extern const char gogo_board_ports_enabled;
  * whichever comes last; then the host's destroy hook runs. After
  * gogo_free a poster's posts return GOGO_ECLOSED. Posts from one thread
  * are delivered in the order it made them. */
-typedef struct gogo_poster gogo_poster;
-
 /* A new poster for vm (a small block from the host's alloc), or NULL if
  * vm is NULL or memory runs out. Where gogo_free may be called: the
  * owner thread, or, while gogo_run_thread runs the VM, the thread that

@@ -20,11 +20,12 @@ int embed_set_state(EmbedPorts *g, int s) {
 }
 
 /* Queues a post for the name (port 0) or the host port, and wakes. */
-static int post(EmbedPorts *g, const char *name, size_t nl, uint32_t port, int32_t kind, const void *data, size_t len) {
+static int post(EmbedPorts *g, const char *name, size_t nl, InboxPort port, bool wide_port,
+                int32_t kind, const void *data, size_t len) {
     __atomic_fetch_add(&g->posting, 1, __ATOMIC_SEQ_CST);   /* handshake: seq_cst (above) */
     int r = GOGO_ECLOSED;
     if (__atomic_load_n(&g->state, __ATOMIC_SEQ_CST) == EMBED_LIVE) {
-        r = inbox_push(&g->inbox, g->uh, g->uctx, name, nl, port, kind, data, len);
+        r = inbox_push(&g->inbox, g->uh, g->uctx, name, nl, port, wide_port, kind, data, len);
         if (r == 0 && g->uh->wake) g->uh->wake(g->uctx);
     }
     __atomic_fetch_sub(&g->posting, 1, __ATOMIC_RELEASE);
@@ -34,7 +35,7 @@ static int post(EmbedPorts *g, const char *name, size_t nl, uint32_t port, int32
 static int post_name(EmbedPorts *g, const char *name, size_t nl, int32_t kind, const void *data, size_t len) {
     if (!g || !name || (len && !data)) return GOGO_EINVAL;
     if (nl > GOGO_POST_NAME_MAX || len > GOGO_POST_DATA_MAX) return GOGO_E2BIG;
-    return post(g, name, nl, 0, kind, data, len);
+    return post(g, name, nl, 0, false, kind, data, len);
 }
 
 int gogo_post(gogo_vm *g, const char *name, size_t name_len, int32_t kind, const void *data, size_t len) {
@@ -99,7 +100,18 @@ int gogo_poster_port_post(gogo_poster *p, gogo_port port, int32_t kind, const vo
     EmbedPorts *g = ports_of(p);
     if (!g || (len && !data) || !embed_port_valid(port)) return GOGO_EINVAL;
     if (len > GOGO_POST_DATA_MAX) return GOGO_E2BIG;
-    return post(g, "", 0, port, kind, data, len);
+    return post(g, "", 0, port, false, kind, data, len);
+}
+
+int gogo_poster_port_post64(gogo_poster *p, gogo_port64 port, int32_t kind, const void *data, size_t len) {
+    EmbedPorts *g = ports_of(p);
+    if (!g || (len && !data) || !embed_port_valid64(port)) return GOGO_EINVAL;
+    if (len > GOGO_POST_DATA_MAX) return GOGO_E2BIG;
+#if GOGO_WIDE_IDENTITY
+    return post(g, "", 0, port, true, kind, data, len);
+#else
+    (void)kind; return -GOGO_E_UNSUPPORTED;
+#endif
 }
 
 void gogo_poster_close_posts(gogo_poster *p) { close_posts(ports_of(p)); }

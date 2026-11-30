@@ -1693,7 +1693,7 @@ TEST(exit_notice_func_blank_across_modules) {
     sig_set_trap(m2, true);
     CHECK(sig_link(vm, h, m->id));
     CHECK(sig_link(vm, m2, m->id));
-    CHECK(sig_monitor(vm, w, m->id) != T_NIL);
+    CHECK(sig_monitor(vm, w, m->id, NULL) != T_NIL);
     capture_start();
     actor_exit(vm, m, R_DIV_ZERO, term_from_const(3) | tag);
     capture_stop();

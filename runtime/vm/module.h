@@ -189,7 +189,9 @@ uint32_t module_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t rc,
  * another arity), GOGO_E_BADARG (also an arg the cross-module rules refuse,
  * msg_build's R_BAD_MSG: no actor, no crash), GOGO_E_NOMEMORY; on GOGO_E_OK
  * sets *pid. -R_BAD_CODE if arg names a module that is gone: the caller's
- * badcode, as everywhere a stale value is used. */
+ * badcode, as everywhere a stale value is used. Wide PID boxing may GC
+ * caller; reload its heap/register pointers. With no caller, returns a
+ * private native PID for bootstrap rather than a language heap value. */
 int module_spawn(Vm *vm, Actor *caller, uint32_t handle, const uint8_t *entry, uint32_t len,
                  term arg, uint32_t flags, term *pid);
 

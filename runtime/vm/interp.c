@@ -48,6 +48,7 @@
  * an actor that dies takes it along. */
 #include "interp.h"
 #include "heap.h"
+#include "wide.h"
 #include "msg.h"
 #include "signals.h"
 #include "timer.h"
@@ -105,6 +106,9 @@ static bool term_live(const Vm *vm, const Actor *a, term t) {
     const uint32_t *o = obj_of(vm, a, t);
     if (!o) return true;                 /* not an object: the kind checks decide */
     uint32_t k = hdr_kind(o[0]);
+#if GOGO_WIDE_IDENTITY
+    if (wide_kind(k)) return wide_body(o) != NULL;
+#endif
     if (k == K_CLOSURE) return module_of_tag(vm, o[1]) != NULL;
     if (k == K_STRUCT) return o[1] < TYPE_OWN_BASE || module_of_tag(vm, o[1]) != NULL;
     return true;
@@ -204,6 +208,21 @@ static bool ref_serial(const Vm *vm, const Actor *a, term t, uint64_t *out) {
     if (!o || hdr_kind(o[0]) != K_REF || hdr_words(o[0]) != 3u) return false;
     *out = (uint64_t)o[1] | ((uint64_t)o[2] << 32);
     return true;
+}
+
+/* Local operations accept well-formed foreign Refs as no-ops, preserving
+ * their type without allowing equal serials from another origin to cancel
+ * or answer a local operation. Compact profiles retain their encoded origin. */
+static bool local_ref_serial(const Vm *vm, const Actor *a, term t, uint64_t *out) {
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(vm)) {
+        if (wide_ref_local(vm, a, t, out)) return true;
+        const uint32_t *o = obj_of(vm, a, t);
+        if (!o || hdr_kind(o[0]) != K_WIDE_REF || !wide_body(o)) return false;
+        *out = 0; return true;
+    }
+#endif
+    return ref_serial(vm, a, t, out);
 }
 
 /* Wrapping int32 arithmetic without signed-overflow UB. The conversion of
@@ -403,6 +422,10 @@ static int32_t out_term(Out *o, const Vm *vm, const Actor *a, term t, int depth,
         out_str(o, "<ref ");
         out_dec(o, obj[1], false);
         out_str(o, ">");
+#if GOGO_WIDE_IDENTITY
+    } else if (wide_kind(kind) && wide_body(obj)) {
+        wide_print(o, kind, wide_body(obj));
+#endif
     } else {
         out_str(o, "?");
     }
@@ -454,14 +477,15 @@ uint32_t vm_spawn_fn(Vm *vm, Actor *src, uint8_t mod, uint32_t f, term val, bool
     uint32_t why;
     if (src && !(m = msg_build(vm, src, val, mod, &why))) return why;
     uint32_t words = nregs + 2u + (m ? m->words : 0u) + 8u;
-    Actor *n = words <= HEAP_MAX_WORDS ? actor_new_in(vm, (gogo_words_t)words, mod) : NULL;
+    why = R_OUT_OF_MEMORY;
+    Actor *n = words <= HEAP_MAX_WORDS ? actor_new_in_reason(vm, (gogo_words_t)words, mod, &why) : NULL;
     /* The block is sized for the frame and the copy, so neither GCs; the
      * frame goes first anyway, so a GC could not drop the copy. */
     term copy = val;
     if (!n || !heap_push_frame(vm, n, (uint16_t)nregs, -1) || (m && !msg_unpack(vm, n, m, &copy))) {
         if (m) msg_free(vm, m);
-        if (n) actor_free(vm, n);      /* never ran, never visible: not an exit */
-        return R_OUT_OF_MEMORY;
+        if (n) { actor_free(vm, n); why = R_OUT_OF_MEMORY; } /* never published: not an exit */
+        return why;
     }
     if (m) msg_free(vm, m);
     if (max_words) n->max_words = max_words < words ? (gogo_words_t)words : max_words;
@@ -472,6 +496,11 @@ uint32_t vm_spawn_fn(Vm *vm, Actor *src, uint8_t mod, uint32_t f, term val, bool
         n->mem[n->fp] = copy;
     }
     n->pc = img->code + image_func_code_off(img, f);
+    term result = n->id;
+    if (src && (why = pid_box(vm, src, n->id, &result)) != R_NORMAL) {
+        actor_free(vm, n);             /* boxing failed before link/publication */
+        return why;
+    }
     if (link && !sig_link(vm, src, n->id)) {
         actor_free(vm, n);             /* never ran: not an exit */
         return R_OUT_OF_MEMORY;
@@ -483,7 +512,7 @@ uint32_t vm_spawn_fn(Vm *vm, Actor *src, uint8_t mod, uint32_t f, term val, bool
     if ((uint32_t)n->mem_words + actor_charged_words(n) > actor_max_words(n))
         actor_mark_exit(vm, n, R_OUT_OF_MEMORY, T_EMPTYSTR);
     runq_push(vm, n);
-    *pid = n->id;
+    *pid = result;
     return R_NORMAL;
 }
 
@@ -498,9 +527,8 @@ uint32_t vm_spawn_fn(Vm *vm, Actor *src, uint8_t mod, uint32_t f, term val, bool
  * child is freed unrun. A child whose captured off-heap Bytes exceed its
  * limit is spawned but marked to exit with OutOfMemory before it runs. On
  * success sets *pid and returns R_NORMAL; otherwise returns the crash
- * reason for the caller. Allocates only in the new actor, so the caller's
- * heap does not move (msg_build marks it while copying and restores it
- * byte for byte). */
+ * reason for the caller. Wide PID boxing may collect the caller's heap;
+ * the closure's captures have already been copied into the child. */
 static uint32_t do_spawn(Vm *vm, Actor *a, term clo, gogo_words_t max_words, bool link, term *pid) {
     const Image *img = &vm->mods[a->mod]->img;
     const uint32_t *obj = obj_of(vm, a, clo);
@@ -813,6 +841,9 @@ int interp_run(Vm *vm, Actor *a) {
             if (int_val(vm, a, R[rb], &x) && int_val(vm, a, R[rc], &y)) eq = x == y;
             else if (!term_live(vm, a, R[rb]) || !term_live(vm, a, R[rc])) CRASH(R_BAD_CODE);
             else if (int64_box(vm, a, R[rb]) || int64_box(vm, a, R[rc])) CRASH(R_BAD_CODE);
+#if GOGO_WIDE_IDENTITY
+            else if (wide_equal(vm, a, R[rb], R[rc], &eq)) {} /* complete identity, before compact serials */
+#endif
             else if (ref_serial(vm, a, R[rb], &sx)) eq = ref_serial(vm, a, R[rc], &sy) && sx == sy;
             else if (strs_equal(vm, a, R[rb], R[rc], &eq)) {}   /* by content */
             else eq = R[rb] == R[rc];   /* a ref never equals a non-ref term */
@@ -1003,6 +1034,10 @@ int interp_run(Vm *vm, Actor *a) {
                 else if (kind == K_REF) ty = TY_REF;
                 else if (kind == K_INT64) ty = TY_INT64;
                 else if (kind == K_BYTES) ty = TY_BYTES;
+#if GOGO_WIDE_IDENTITY
+                else if (kind == K_PID || kind == K_PORT_PID) ty = TY_PID;
+                else if (kind == K_WIDE_REF) ty = TY_REF;
+#endif
 #if GOGO_FLOAT
                 else if (kind == K_FLOAT) ty = float_type(obj);
 #endif
@@ -1022,7 +1057,7 @@ int interp_run(Vm *vm, Actor *a) {
             /* BI(n): rc == n; BI_VAR: any; 0 (bi - 1 wraps): none */
             CHECK((bi & 7u) == BI_VAR || (bi & 7u) - 1u == rc);
             if (bi & BI_TWO) CHECK(ra + 2u <= nregs);
-            if (bi & BI_PID) CHECK(term_is_pid(R[rb]));
+            if (bi & BI_PID) CHECK(pid_is_value(vm, a, R[rb]));
             if (bi & BI_INT) CHECK(int_val(vm, a, R[rb], &iarg));
             switch (ext) {
             case B_PRINTLN: case B_PRINTLNU: {
@@ -1042,26 +1077,39 @@ int interp_run(Vm *vm, Actor *a) {
                 term pid;
                 uint32_t err = do_spawn(vm, a, R[rb], max_words, ext == B_SPAWN_LINK, &pid);
                 if (err != R_NORMAL) CRASH(err);
+                RELOAD();
                 R[ra] = pid;
                 break;
             }
-            case B_SELF:
-                R[ra] = a->id;
+            case B_SELF: {
+                uint32_t why = pid_box(vm, a, a->id, &val);
+                if (why) CRASH(why);
+                RELOAD(); R[ra] = val;
                 break;
-            case B_SEND:
-                if (port_is(vm, R[rb])) {
+            }
+            case B_SEND: {
+                term target = pid_native(vm, a, R[rb]);
+                if (port_is(vm, target)) {
                     /* A command: handed to the driver in place, for any sender. */
                     CHECK(deep_live(vm, a, R[rb + 1], 0, WALK_BUDGET) >= 0);
-                    port_command(vm, a, R[rb], R[rb + 1]);
+                    port_command(vm, a, target, R[rb + 1]);
                     R[ra] = T_NIL;
                     break;
                 }
                 /* Only a failed copy (out of memory, or refused by the
                  * module rules) concerns the sender; a dropped message
                  * does not. */
-                if ((r = msg_send(vm, a, R[rb], R[rb + 1])) < 0) CRASH((uint32_t)-r);
+#if GOGO_WIDE_IDENTITY
+                if (wide_state(vm) && pid_is_remote(vm, a, R[rb])) {
+                    uint32_t id[WIDE_ID_WORDS]; CHECK(wide_pid_snapshot(vm, a, R[rb], id));
+                    r = wide_message(vm, a, (const uint8_t *)(id+1), 0, R[rb+1], WIDE_SEND);
+                } else
+#endif
+                    r = msg_send(vm, a, target, R[rb + 1]);
+                if (r < 0) CRASH((uint32_t)-r);
                 R[ra] = T_NIL;
                 break;
+            }
             case B_RECEIVE: {
                 term t;
                 if (!msg_receive(vm, a, &t)) {
@@ -1101,42 +1149,68 @@ int interp_run(Vm *vm, Actor *a) {
                  * a shared error code, instead of ok. */
                 CHECK(rc == 3);
                 REGS(ra, 2);
-                uint64_t serial;
+                uint64_t serial = 0;
                 uint32_t why;
                 if (!(a->flags & AF_CALL_PENDING)) {
                     int32_t ms;
                     CHECK(int_val(vm, a, R[rb + 2], &ms));
-                    term pid = R[rb];
+                    bool remote = pid_is_remote(vm, a, R[rb]);
+                    term pid = pid_native(vm, a, R[rb]);
+#if GOGO_WIDE_IDENTITY
+                    uint32_t destination[WIDE_ID_WORDS];
+                    bool wide_remote = remote && wide_state(vm);
+                    if (wide_remote) CHECK(wide_pid_snapshot(vm, a, R[rb], destination));
+#endif
                     /* Request{From: self, Ref: new ref, Body: req}. The
                      * ref is a root across the second allocation. */
                     term roots[1];
-                    roots[0] = heap_new_ref(vm, a);
-                    if (roots[0] == T_NIL) CRASH(R_OUT_OF_MEMORY);
+                    roots[0] = heap_new_ref(vm, a, &why);
+                    if (roots[0] == T_NIL) CRASH(why);
                     RELOAD();
-                    uint32_t off = heap_alloc(vm, a, 5, roots, 1);
+                    CHECK(local_ref_serial(vm, a, roots[0], &serial) && serial);
+#if GOGO_WIDE_IDENTITY
+                    if (wide_remote) {
+                        r = wide_message(vm, a, (const uint8_t *)(destination+1), serial, R[rb+1], WIDE_CALL);
+                    } else {
+#endif
+                    uint32_t from_words = 0;
+#if GOGO_WIDE_IDENTITY
+                    if (wide_state(vm)) from_words = WIDE_ID_WORDS;
+#endif
+                    uint32_t off = heap_alloc(vm, a, 5+from_words, roots, 1);
                     if (off == UINT32_MAX) CRASH(R_OUT_OF_MEMORY);
                     RELOAD();
                     uint32_t *obj = a->mem + off;
                     obj[0] = hdr_make(5, K_STRUCT);
                     obj[1] = TYPE_REQUEST;
                     obj[2] = a->id;
+#if GOGO_WIDE_IDENTITY
+                    if (from_words) {
+                        CHECK(wide_pid_native_object(vm, a->id, obj+5));
+                        obj[2] = term_from_ref(off+5);
+                    }
+#endif
                     obj[3] = roots[0];
                     obj[4] = R[rb + 1];
-                    if ((r = msg_send(vm, a, pid, term_from_ref(off))) < 0) CRASH((uint32_t)-r);
+                    r = msg_send(vm, a, pid, term_from_ref(off));
+#if GOGO_WIDE_IDENTITY
+                    }
+#endif
+                    if (r < 0) CRASH((uint32_t)-r);
                     if (r == 1) {   /* no live target (a dead local actor, a remote one with no route) */
                         val = T_NIL;
-                        why = vm_dist_of(vm, pid) ? GOGO_E_NOCONNECTION : GOGO_E_NOPROC;
+                        why = remote ? GOGO_E_NOCONNECTION : GOGO_E_NOPROC;
                         goto call_done;
                     }
                     R[ra] = roots[0];
-                    CHECK(ref_serial(vm, a, R[ra], &serial));
+                    CHECK(local_ref_serial(vm, a, R[ra], &serial) && serial);
                     if (ms > 0) {
                         if (!timer_add_wakeup(vm, a, vm_now(vm) + (uint32_t)ms))
                             CRASH(R_OUT_OF_MEMORY);
                         a->flags |= AF_CALL_PENDING;
                     }
                 } else {
-                    CHECK(ref_serial(vm, a, R[ra], &serial));
+                    CHECK(local_ref_serial(vm, a, R[ra], &serial) && serial);
                 }
                 term t = T_NIL;
                 int got = msg_take_reply(vm, a, serial, &t);
@@ -1155,6 +1229,9 @@ int interp_run(Vm *vm, Actor *a) {
                 val = got == 1 ? t : T_NIL;   /* 2: failed (its node is gone) */
                 why = got == 1 ? GOGO_E_OK : got == 2 ? GOGO_E_NOCONNECTION : GOGO_E_TIMEOUT;
             call_done:
+#if GOGO_WIDE_IDENTITY
+                wide_call_done(vm, a, serial);
+#endif
                 ok = why == GOGO_E_OK;
                 if (ext == B_CALL) goto two;
                 R[ra] = val;
@@ -1168,8 +1245,23 @@ int interp_run(Vm *vm, Actor *a) {
                 /* A dead sender, or a Request not made by Call (no Ref:
                  * serial 0), drops it. */
                 uint64_t serial;
-                if (!ref_serial(vm, a, req[3], &serial)) serial = 0;
-                if ((r = msg_send_reply(vm, a, req[2], serial, R[rb + 1])) < 0) CRASH((uint32_t)-r);
+#if GOGO_WIDE_IDENTITY
+                if (wide_state(vm) && pid_is_remote(vm, a, req[2])) {
+                    uint32_t id[WIDE_ID_WORDS]; CHECK(wide_pid_snapshot(vm, a, req[2], id));
+                    const uint32_t *ref = obj_of(vm, a, req[3]);
+                    const uint8_t *body = ref && hdr_kind(ref[0]) == K_WIDE_REF ? wide_body(ref) : NULL;
+                    if (body && !memcmp(body, id+1, WIDE_DOMAIN_BYTES)) {
+                        serial = (uint64_t)ref[12] | (uint64_t)ref[13] << 32;
+                        r = wide_message(vm, a, (const uint8_t *)(id+1), serial, R[rb+1], WIDE_REPLY);
+                    } else r = msg_send_reply(vm, a, T_ZEROPID, 0, R[rb+1]);
+                } else {
+#endif
+                if (!local_ref_serial(vm, a, req[3], &serial)) serial = 0;
+                r = msg_send_reply(vm, a, pid_native(vm, a, req[2]), serial, R[rb + 1]);
+#if GOGO_WIDE_IDENTITY
+                }
+#endif
+                if (r < 0) CRASH((uint32_t)-r);
                 R[ra] = T_NIL;
                 break;
             }
@@ -1177,11 +1269,11 @@ int interp_run(Vm *vm, Actor *a) {
                 /* like Send, a non-PID target just drops it; ms is checked
                  * after the remote-PID refusal (not BI_INT), whose reason
                  * comes first */
-                if (vm_dist_of(vm, R[rb + 1])) CRASH(R_BAD_MSG);   /* no timers to remote PIDs yet */
+                if (pid_is_remote(vm, a, R[rb + 1])) CRASH(R_BAD_MSG);   /* no timers to remote PIDs yet */
                 CHECK(int_val(vm, a, R[rb], &iarg));
                 uint64_t deadline = vm_now(vm) + (iarg > 0 ? (uint32_t)iarg : 0u);
                 uint32_t why;
-                term ref = timer_add_send(vm, a, deadline, R[rb + 1], R[rb + 2], &why);
+                term ref = timer_add_send(vm, a, deadline, pid_native(vm, a, R[rb + 1]), R[rb + 2], &why);
                 if (ref == T_NIL) CRASH(why);
                 RELOAD();
                 R[ra] = ref;
@@ -1189,7 +1281,7 @@ int interp_run(Vm *vm, Actor *a) {
             }
             case B_CANCEL_TIMER: {
                 uint64_t serial;
-                CHECK(ref_serial(vm, a, R[rb], &serial));
+                CHECK(local_ref_serial(vm, a, R[rb], &serial));
                 R[ra] = term_from_bool(serial != 0 && timer_cancel(vm, serial));   /* zero Ref: false */
                 break;
             }
@@ -1205,38 +1297,40 @@ int interp_run(Vm *vm, Actor *a) {
                 goto put_int;
             case B_MEMORY: case B_LIMIT: {
                 /* The caller's own state (mem, mem_words) is current in a. */
-                const Actor *p = actor_lookup(vm, R[rb]);
+                const Actor *p = actor_lookup(vm, pid_native(vm, a, R[rb]));
                 ires = !p ? 0 : ext == B_MEMORY ? (int64_t)actor_memory_bytes(p) : (int64_t)actor_max_words(p) * 4;
                 wide = false;
                 goto put_int;
             }
             case B_MAKE_REF: {
-                term ref = heap_new_ref(vm, a);
-                if (ref == T_NIL) CRASH(R_OUT_OF_MEMORY);
+                uint32_t why;
+                term ref = heap_new_ref(vm, a, &why);
+                if (ref == T_NIL) CRASH(why);
                 RELOAD();
                 R[ra] = ref;
                 break;
             }
             case B_MONITOR: {
-                term ref = sig_monitor(vm, a, R[rb]);
-                if (ref == T_NIL) CRASH(R_OUT_OF_MEMORY);
+                uint32_t why;
+                term ref = sig_monitor_value(vm, a, R[rb], &why);
+                if (ref == T_NIL) CRASH(why);
                 RELOAD();
                 R[ra] = ref;
                 break;
             }
             case B_DEMONITOR: {
                 uint64_t serial;
-                CHECK(ref_serial(vm, a, R[rb], &serial));
+                CHECK(local_ref_serial(vm, a, R[rb], &serial));
                 if (serial != 0) sig_demonitor(vm, a, serial);   /* zero Ref: nothing */
                 R[ra] = T_NIL;
                 break;
             }
             case B_LINK:
-                if (!sig_link(vm, a, R[rb])) CRASH(R_OUT_OF_MEMORY);
+                if (!sig_link_value(vm, a, R[rb])) CRASH(R_OUT_OF_MEMORY);
                 R[ra] = T_NIL;
                 break;
             case B_UNLINK:
-                sig_unlink(vm, a, R[rb]);
+                sig_unlink(vm, a, pid_native(vm, a, R[rb]));
                 R[ra] = T_NIL;
                 break;
             case B_TRAP_EXIT:
@@ -1247,8 +1341,9 @@ int interp_run(Vm *vm, Actor *a) {
             case B_KILL: {
                 int32_t c;
                 CHECK(int_val(vm, a, R[rb + 1], &c));
-                if (port_is(vm, R[rb])) port_close(vm, R[rb]);   /* any caller, any code */
-                else if (!sig_kill(vm, a, R[rb], (uint32_t)c)) CRASH(R_OUT_OF_MEMORY);
+                term target = pid_native(vm, a, R[rb]);
+                if (port_is(vm, target)) port_close(vm, target);   /* any caller, any code */
+                else if (!sig_kill(vm, a, target, (uint32_t)c)) CRASH(R_OUT_OF_MEMORY);
                 R[ra] = T_NIL;
                 break;
             }
@@ -1256,11 +1351,11 @@ int interp_run(Vm *vm, Actor *a) {
                 actor_exit(vm, a, (uint32_t)iarg, T_EMPTYSTR);
                 return RUN_EXIT;
             case B_REGISTER: case B_REGISTER_ERR: {
-                CHECK(term_is_pid(R[rb + 1]));
+                CHECK(pid_is_value(vm, a, R[rb + 1]));
                 const uint8_t *name;
                 uint32_t len;
                 CHECK(name_bytes(vm, a, R[rb], &name, &len));
-                r = names_register(vm, a->id, name, len, R[rb + 1]);
+                r = names_register(vm, a->id, name, len, pid_native(vm, a, R[rb + 1]));
                 if (r < 0) CRASH(R_OUT_OF_MEMORY);
                 /* B_REGISTER_ERR (15.7): the shared error code, not ok */
                 R[ra] = ext == B_REGISTER ? term_from_bool(r == GOGO_E_OK) : term_from_int(r);
@@ -1271,6 +1366,11 @@ int interp_run(Vm *vm, Actor *a) {
                 uint32_t len;
                 CHECK(name_bytes(vm, a, R[rb], &name, &len));
                 if (!(ok = names_whereis(vm, name, len, &val))) val = T_ZEROPID;
+                else {
+                    uint32_t why = pid_box(vm, a, val, &val);
+                    if (why) CRASH(why);
+                    RELOAD();
+                }
             two:   /* ra, ra+1 = val, ok */
                 R[ra] = val;
                 R[ra + 1] = term_from_bool(ok);
@@ -1289,15 +1389,21 @@ int interp_run(Vm *vm, Actor *a) {
                       deep_live(vm, a, R[rb + 1], 0, WALK_BUDGET) >= 0);
                 val = port_open(vm, a, R[rb], R[rb + 1]);   /* no GC */
                 if (!(ok = val != T_NIL)) val = T_ZEROPID;   /* failed: the zero PID */
+                else {
+                    term native = val;
+                    uint32_t why = pid_box(vm, a, native, &val);
+                    if (why) { port_close(vm, native); CRASH(why); }
+                    RELOAD();
+                }
                 goto two;
             }
             case B_PORT_CLOSE:
-                port_close(vm, R[rb]);    /* anything but an open port's PID
+                port_close(vm, pid_native(vm, a, R[rb]));    /* anything but an open port's PID
                                            * (e.g. from a failed Open): nothing */
                 R[ra] = T_NIL;
                 break;
             case B_PORT_HANDOFF:
-                R[ra] = term_from_bool(port_handoff(vm, a, R[rb], R[rb + 1]));   /* no GC */
+                R[ra] = term_from_bool(port_handoff(vm, a, pid_native(vm, a, R[rb]), pid_native(vm, a, R[rb + 1])));   /* no GC */
                 break;
             case B_NET_SUBSCRIBE:
                 R[ra] = term_from_bool(port_subscribe(vm, a));   /* no GC */

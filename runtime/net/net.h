@@ -24,6 +24,8 @@
  *    quota, is retried (every 50 ms, with the state current then), so no
  *    subscriber misses an Up or Down for want of memory and none is killed
  *    by one.
+ *    Native wide VMs keep the full Actor incarnation for each subscription;
+ *    lazy removal cannot match a later Actor after private PID wrap.
  *
  *  - "tcp", cfg net.Dial{IP, Port, TimeoutMs}, and "tcp_listen", cfg
  *    net.Listen{Port}: TCP (tcp.c).

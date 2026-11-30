@@ -90,7 +90,8 @@ bool sig_kill(Vm *vm, Actor *from, term pid, uint32_t code);
 
 /* Monitors. Makes a fresh Ref on a's heap and returns it
  * (it may GC: the caller reloads its register pointer); T_NIL if out of
- * memory, and the caller exits with R_OUT_OF_MEMORY. When the actor pid
+ * memory or Ref exhaustion, with *why (if non-NULL) set to R_OUT_OF_MEMORY
+ * or R_SYSTEM_LIMIT; the caller exits with that reason. When the actor pid
  * names exits, for whatever reason (Normal included, never cascaded),
  * a receives a DownMsg{Ref, From: pid, Reason{code, func}}: the block is
  * preallocated here, queued without the quota, and counted in mbox_words.
@@ -104,11 +105,24 @@ bool sig_kill(Vm *vm, Actor *from, term pid, uint32_t code);
  * with either side: neither a watcher that exited nor a target that
  * exited leaves a dangling entry or an unfreed block. Several monitors of
  * one actor deliver newest first. */
-term sig_monitor(Vm *vm, Actor *a, term pid);
+term sig_monitor(Vm *vm, Actor *a, term pid, uint32_t *why);
+
+/* Language PID entries: preserve a complete dead/remote address in the
+ * immediate NoProc/NoConnection notice; may collect a when making a Ref.
+ * The native APIs above remain for synchronous runtime handles. */
+#if GOGO_WIDE_IDENTITY
+bool sig_link_value(Vm *vm, Actor *a, term pid);
+term sig_monitor_value(Vm *vm, Actor *a, term pid, uint32_t *why);
+#else
+#define sig_link_value sig_link
+#define sig_monitor_value sig_monitor
+#endif
 
 /* Drops the monitor whose Ref has this serial, frees its preallocated
  * DownMsg and releases a's charge for it. An
- * unknown, already fired or foreign serial does nothing. A DownMsg already
+ * unknown or already fired serial does nothing. A value-facing caller
+ * must validate the Ref's local origin before passing its serial here.
+ * A DownMsg already
  * queued in a's mailbox stays there (as in Erlang, without the flush
  * option); once Demonitor returns, none is queued for that ref. */
 void sig_demonitor(Vm *vm, Actor *a, uint64_t serial);

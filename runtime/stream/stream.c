@@ -6,6 +6,7 @@
 #include "alloc.h"
 #include "bytes.h"
 #include "opcodes.h"
+#include "wide.h"
 #include <string.h>
 
 /* A driver may keep its StreamOut in Port.state. */
@@ -32,7 +33,7 @@ static term put_int(uint32_t *d, uint32_t *at, int32_t v) {
 Msg *stream_chunk_new(struct Vm *vm, term from, uint32_t seq, uint32_t time_ms, uint32_t dropped,
                       uint32_t len, uint8_t **data) {
     int32_t t = (int32_t)(time_ms & INT31_MAX);
-    uint64_t words = 7u + box_words((int32_t)seq) + box_words(t) + box_words((int32_t)dropped) +
+    uint64_t words = 7u + pid_msg_words(vm, from) + box_words((int32_t)seq) + box_words(t) + box_words((int32_t)dropped) +
                      (len ? 2u + ((uint64_t)len + 3u) / 4u : 0u);
     if (words > 0xFFFFu) return NULL;
     Msg *m = msg_new(vm, words);         /* inline Bytes: no handles */
@@ -40,7 +41,7 @@ Msg *stream_chunk_new(struct Vm *vm, term from, uint32_t seq, uint32_t time_ms, 
     uint32_t *d = m->data, at = 7;
     d[0] = hdr_make(7, K_STRUCT);
     d[1] = TYPE_CHUNK;
-    d[2] = from;
+    if (!pid_msg_put(vm, d, &at, from, &d[2])) { msg_free(vm, m); return NULL; }
     d[3] = put_int(d, &at, (int32_t)seq);
     d[4] = put_int(d, &at, t);
     d[5] = put_int(d, &at, (int32_t)dropped);

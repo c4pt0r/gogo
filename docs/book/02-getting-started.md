@@ -323,7 +323,7 @@ Run it without arguments to see what it can do:
 
 ```text
 $ build/gogo
-usage: gogo build [-path dirs] [-o out.ggb] <dir|file.gg>
+usage: gogo build [-path dirs] [-actor-identity compact|wide] [-o out.ggb] <dir|file.gg>
        gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
        gogo env [-path dirs]
        gogo dis <file.ggb>

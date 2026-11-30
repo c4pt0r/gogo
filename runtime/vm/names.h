@@ -26,7 +26,8 @@ bool names_whereis(Vm *vm, const uint8_t *name, uint32_t len, term *pid);
  * otherwise, or if it is not registered, does nothing. */
 void names_unregister(Vm *vm, term by, const uint8_t *name, uint32_t len);
 
-/* Removes every name pid holds. */
+/* Removes every name pid holds and forgets pid's authority to unregister
+ * names it registered for other actors (which keep those names). */
 void names_drop_actor(Vm *vm, term pid);
 
 #endif

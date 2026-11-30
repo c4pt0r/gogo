@@ -43,7 +43,8 @@ enum { GPIO_EDGE_NONE = 0, GPIO_RISING = 1, GPIO_FALLING = 2, GPIO_BOTH = 3 };
  * writes level, changed_ms and settled while the pin is open. */
 typedef struct GpioPin {
     struct Vm *vm;              /* whose event ring gets the pin's events */
-    uint16_t index, gen;        /* the port's */
+    uint16_t index;
+    PortGeneration gen;        /* captured port incarnation */
     uint16_t debounce_ms;
     uint8_t mode, edge;
     volatile uint8_t open;

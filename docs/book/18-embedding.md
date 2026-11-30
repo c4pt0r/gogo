@@ -607,7 +607,8 @@ driver of the board's. In this version the reserved names are:
 <!-- reserved-port-names: kept equal to runtime/vm/port_names.h by tests/portnames_test.go -->
 `gpio`, `netif`, `udp`, `tcp`, `tcp_listen`, `tls`, `kbd`, `power`,
 `imu`, `ir_tx`, `ir_rx`, `mic`, `speaker`, `screen`, `node`, `ble`,
-`file` (gogo/fs's open files) and `float` (a requirement, not a driver).
+`file` (gogo/fs's open files), `float` and `wide_identity` (runtime
+requirements, not drivers).
 
 A new driver may add a name to this list in any minor release (`ble`
 came in v0.3). A dotted name with a prefix of your own (`acme.ui`) is

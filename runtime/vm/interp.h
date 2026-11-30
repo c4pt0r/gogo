@@ -19,7 +19,8 @@ int interp_run(Vm *vm, Actor *a);
  * link: SpawnLink. Returns R_NORMAL and sets *pid, or the reason the spawn
  * failed (R_OUT_OF_MEMORY, R_BAD_CODE; R_BAD_MSG / R_BAD_CODE when the
  * cross-module rules refuse the copy for module mod, msg_build). The
- * spawner's heap does not move. */
+ * spawner may GC when boxing its result PID; reload its heap pointers.
+ * With src NULL (native bootstrap), *pid is the private native handle. */
 uint32_t vm_spawn_fn(Vm *vm, Actor *src, uint8_t mod, uint32_t f, term val, bool caps,
                      gogo_words_t max_words, bool link, term *pid);
 

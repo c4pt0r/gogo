@@ -61,7 +61,7 @@ var usage = "usage: " + strings.Join([]string{
 }, "\n       ")
 
 const (
-	buildUsage = "usage: gogo build [-path dirs] [-o out" + imageExt + "] <dir|file" + sourceExt + ">"
+	buildUsage = "usage: gogo build [-path dirs] [-actor-identity compact|wide] [-o out" + imageExt + "] <dir|file" + sourceExt + ">"
 	envUsage   = "usage: gogo env [-path dirs]"
 	disUsage   = "usage: gogo dis <file" + imageExt + ">"
 )
@@ -360,6 +360,7 @@ func addPathFlag(fs *flag.FlagSet) (get func() pathFlag) {
 func build(args []string) error {
 	fs := newFlags("build")
 	out := fs.String("o", "", "")
+	identity := fs.String("actor-identity", "compact", "")
 	path := addPathFlag(fs)
 	pos, err := parseFlags(fs, args, buildUsage)
 	if err != nil {
@@ -368,7 +369,10 @@ func build(args []string) error {
 	if len(pos) != 1 {
 		return usageError("build", "want one directory or "+sourceExt+" file", buildUsage)
 	}
-	_, err = buildImage(pos[0], *out, path().path())
+	if *identity != "compact" && *identity != "wide" {
+		return usageError("build", "actor-identity must be compact or wide", buildUsage)
+	}
+	_, err = buildImageWithOptions(pos[0], *out, path().path(), compiler.CompileOptions{WideIdentity: *identity == "wide"})
 	return err
 }
 
@@ -376,6 +380,10 @@ func build(args []string) error {
 // path path to the image file out (default: named after target, in the
 // current directory) and returns out. Warnings go to standard error.
 func buildImage(target, out string, path []string) (string, error) {
+	return buildImageWithOptions(target, out, path, compiler.CompileOptions{})
+}
+
+func buildImageWithOptions(target, out string, path []string, options compiler.CompileOptions) (string, error) {
 	if out == "" {
 		abs, err := filepath.Abs(target)
 		if err != nil {
@@ -387,7 +395,7 @@ func buildImage(target, out string, path []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	img, err := compiler.Compile(prog)
+	img, err := compiler.CompileWithOptions(prog, options)
 	if err != nil {
 		return "", err
 	}

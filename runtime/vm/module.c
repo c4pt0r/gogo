@@ -7,6 +7,7 @@
 #include "interp.h"
 #include "opcodes.h"
 #include "port_names.h"
+#include "wide.h"
 #include <string.h>
 
 /* Words of a loaded image, header to the end of the exports. */
@@ -61,13 +62,24 @@ static void drop(Vm *vm, uint32_t s, uint16_t who) {
 
 /* The first requirement of img the Vm lacks (image.h): a name that is
  * neither a driver in its driver list nor a mount prefix in its board's
- * mounts, nor "float" in a VM built with GOGO_FLOAT. Its name's const offset, or UINT32_MAX if nothing is missing.
+ * mounts, nor a supported runtime capability. Its name's const offset,
+ * or UINT32_MAX if nothing is missing. wide_identity cannot be supplied by
+ * a driver or mount, and native wide identities exclude the v1 node.
  * The check of every load, the boot image's included. */
 static uint32_t missing_req(const Vm *vm, const Image *img) {
     const uint32_t *r = image_requires(img);
     for (uint32_t i = 1; i <= r[0]; i++) {
         const uint32_t *s = img->consts + r[i];
         const uint8_t *n = (const uint8_t *)(s + 2);
+        if (s[1] == sizeof PORT_REQ_WIDE_IDENTITY - 1u && !memcmp(n, PORT_REQ_WIDE_IDENTITY, s[1])) {
+#if GOGO_WIDE_IDENTITY
+            if (wide_state(vm)) continue;
+#endif
+            return r[i];
+        }
+#if GOGO_WIDE_IDENTITY
+        if (wide_state(vm) && s[1] == sizeof PORT_NAME_NODE - 1u && !memcmp(n, PORT_NAME_NODE, s[1])) return r[i];
+#endif
 #if GOGO_FLOAT
         if (s[1] == sizeof PORT_REQ_FLOAT - 1u && memcmp(n, PORT_REQ_FLOAT, s[1]) == 0) continue;
 #endif
@@ -317,6 +329,7 @@ uint32_t module_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t rc,
         res = term_from_int(vm->mod_mem > (uint32_t)TERM_INT_MAX ? TERM_INT_MAX : (int32_t)vm->mod_mem);
         break;
     }
+    R = (term *)a->mem + a->fp; /* spawning may box a PID and collect */
     if (op <= CODE_OP_SPAWN_OPT) R[ra + 1] = term_from_int(err);
     R[ra] = res;
     return R_NORMAL;

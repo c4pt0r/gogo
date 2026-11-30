@@ -89,6 +89,35 @@ jobs:
           mdbook --version
       - name: make test
         run: make test
+      - name: Reactor distribution regression (native epoll or kqueue)
+        run: make test-dist-reactor
+      - name: Server transport memory checks
+        run: make test-server-san test-hostnet-san
+      - name: Server transport thread checks
+        run: make CC=clang test-server-tsan test-hostnet-tsan
+      - name: Fixed domain workers
+        run: make test-server-workers
+      - name: Fixed domain memory checks
+        run: make test-workers-san
+      - name: Fixed domain thread checks
+        run: make CC=clang test-workers-tsan
+      - name: Peer protocol and VM codec memory checks
+        run: |
+          make test-peer-san
+          make test-peer-session-san
+          make test-peer-dispatch-san
+          tools/globals.sh --allow /dev/null runtime/dist/peer/protocol.c runtime/dist/peer/registry.c runtime/dist/peer/value.c runtime/dist/peer/vm.c
+          tools/globals.sh --allow /dev/null runtime/dist/peer/session.c
+          GLOBALS_CFLAGS='-std=c99 -DGOGO_WIDE_IDENTITY=1 -DGOGO_WORDS_16=0' tools/globals.sh --allow /dev/null runtime/dist/peer/dispatch.c
+      - name: Peer session reactor thread checks
+        run: make CC=clang test-peer-session-tsan test-peer-dispatch-tsan
+      - name: Peer VM codec bounded fuzz
+        if: runner.os == 'Linux'
+        run: make FUZZ_SECONDS=10 fuzz-peer-value fuzz-wide-codec
+      - name: Wide identity value and socket memory checks
+        run: make test-wide-values-san test-wide-hostnet-san test-wide-host-api-san test-wide-codec-san test-wide-net-san test-wide-input-san test-wide-profile-san
+      - name: Wide host poster thread checks
+        run: make CC=clang test-wide-host-api-tsan
       - name: make test-lib
         run: make test-lib
       - name: make test-tls-asan

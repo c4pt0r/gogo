@@ -1,0 +1,580 @@
+#define _POSIX_C_SOURCE 200809L
+#include "reactor.h"
+#include "inbox_posix.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+enum { CONN_UNUSED, CONN_PENDING, CONN_LIVE, CONN_CLOSING, CONN_CLOSED };
+typedef struct Connection {
+    /* Admission/control, protected by reactor.mu. */
+    uint64_t generation;
+    int state, pending_fd;
+    bool resumed, resume_requested;
+    ServerMessage *pending_seed;
+    size_t tx_charge;
+    ServerProducer *events;
+    ServerTag tag;
+    /* All following fields are reactor-thread-owned. */
+    int fd;
+    ServerMessage *tx_head, *tx_tail, *rx, *seed;
+    size_t tx_offset, rx_offset, rx_size, seed_offset;
+    uint32_t header_size;
+    uint8_t header[4];
+    bool rx_blocked;
+} Connection;
+
+struct ServerReactor {
+    pthread_mutex_t mu;
+    pthread_t thread;
+    bool started, stopping;
+    uint64_t probe_request;
+    ServerReactorConfig config;
+    Connection *connections;
+    ServerInbox *commands;
+    ServerProducer *submit;
+    ServerPoller *poller;
+    ServerPollEvent *ready;
+    ServerReactorStats stats;  /* counters atomic, active under mu, backend immutable */
+};
+
+#define COUNT(r, key, n) ((void)__atomic_fetch_add(&(r)->stats.key, (uint64_t)(n), __ATOMIC_RELAXED))
+
+static ssize_t socket_read(void *ctx, int fd, void *data, size_t n) { (void)ctx; return recv(fd, data, n, 0); }
+static ssize_t socket_write(void *ctx, int fd, const void *data, size_t n) {
+    (void)ctx;
+#ifdef MSG_NOSIGNAL
+    return send(fd, data, n, MSG_NOSIGNAL);
+#else
+    return send(fd, data, n, 0); /* SO_NOSIGPIPE installed on macOS */
+#endif
+}
+
+void server_reactor_defaults(ServerReactorConfig *c) {
+    *c = (ServerReactorConfig){ .max_connections = 512, .prefix_bytes = 2, .max_frame_bytes = 4096,
+        .tx_items = 8192, .tx_bytes = 32u * 1024u * 1024u, .per_connection_tx_bytes = 256u * 1024u,
+        .max_write_bytes = 64u * 1024u, .io_bytes_per_pass = 64u * 1024u, .backend = SERVER_POLL_AUTO };
+}
+
+static Connection *lookup(ServerReactor *r, ServerConnection id) {
+    if (id.slot >= r->config.max_connections) return NULL;
+    Connection *c = &r->connections[id.slot];
+    return c->generation == id.generation && id.generation ? c : NULL;
+}
+
+/* Closes admission at once even when the I/O thread is busy. Notifications
+ * use preallocated inbox terminals; no allocation or data-queue slot needed. */
+static void fail_locked(ServerReactor *r, uint32_t slot, int32_t reason) {
+    Connection *c = &r->connections[slot];
+    if (c->state != CONN_PENDING && c->state != CONN_LIVE) return;
+    c->state = CONN_CLOSING;
+    if (c->events) (void)server_producer_terminal(c->events, c->tag.session_slot, c->tag.session_generation, reason);
+    (void)server_producer_terminal(r->submit, slot, c->generation, reason);
+    COUNT(r, failures, reason != SERVER_END_EOF && reason != SERVER_END_LOCAL && reason != SERVER_END_SHUTDOWN);
+    server_inbox_wake(r->commands);
+}
+
+static void fail(ServerReactor *r, uint32_t slot, int32_t reason) {
+    pthread_mutex_lock(&r->mu);
+    fail_locked(r, slot, reason);
+    pthread_mutex_unlock(&r->mu);
+}
+
+ServerResult server_reactor_attach(ServerReactor *r, int fd, ServerProducer *events, const ServerTag *tag,
+                                   ServerConnection *out) {
+    if (fd < 0 || !events || !tag || !out || tag->session_slot == SERVER_NO_SESSION || !tag->session_generation)
+        return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu);
+    if (r->stopping) { pthread_mutex_unlock(&r->mu); return SERVER_CLOSED; }
+    ServerResult result = SERVER_FULL;
+    for (uint32_t i = 0; i < r->config.max_connections; i++) {
+        Connection *c = &r->connections[i];
+        if ((c->state != CONN_UNUSED && c->state != CONN_CLOSED) || c->tx_charge || c->generation == UINT64_MAX) continue;
+        uint64_t generation = c->generation + 1;
+        if (server_inbox_session_open(r->commands, i, generation) != SERVER_OK) continue;
+        c->generation = generation;
+        c->pending_fd = fd;
+        c->events = events;
+        c->tag = *tag;
+        c->tag.kind = SERVER_RX_FRAME;
+        c->resumed = false;
+        c->resume_requested = false;
+        c->state = CONN_PENDING;
+        r->stats.active++;
+        *out = (ServerConnection){ i, generation };
+        COUNT(r, accepted, 1);
+        result = SERVER_OK;
+        server_inbox_wake(r->commands);
+        break;
+    }
+    pthread_mutex_unlock(&r->mu);
+    return result;
+}
+
+static void tx_uncharge(ServerReactor *r, ServerConnection id, size_t cost) {
+    pthread_mutex_lock(&r->mu);
+    Connection *c = lookup(r, id);
+    assert(c && c->tx_charge >= cost);
+    c->tx_charge -= cost;
+    pthread_mutex_unlock(&r->mu);
+}
+
+ServerResult server_reactor_write(ServerReactor *r, ServerConnection id, const void *data, size_t n) {
+    size_t cost = server_message_cost(n);
+    pthread_mutex_lock(&r->mu);
+    Connection *c = lookup(r, id);
+    ServerResult result = SERVER_OK;
+    if (!c) result = SERVER_STALE;
+    else if (r->stopping || (c->state != CONN_LIVE && c->state != CONN_PENDING)) result = SERVER_CLOSED;
+    else if (!data || !n || n > r->config.max_write_bytes || cost == SIZE_MAX) result = SERVER_INVALID;
+    else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
+    if (result == SERVER_OK) c->tx_charge += cost;
+    else if (c && result != SERVER_STALE && result != SERVER_CLOSED) fail_locked(r, id.slot, SERVER_END_FULL);
+    pthread_mutex_unlock(&r->mu);
+    if (result != SERVER_OK) return result;
+    ServerTag tag = { .session_slot = id.slot, .session_generation = id.generation };
+    result = server_inbox_post(r->submit, &tag, data, n);
+    if (result != SERVER_OK) {
+        fail(r, id.slot, result == SERVER_NOMEM ? SERVER_END_NOMEM : SERVER_END_FULL);
+        tx_uncharge(r, id, cost);
+    }
+    return result;
+}
+
+void server_reactor_resume(ServerReactor *r, ServerConnection id) {
+    (void)server_reactor_resume_prefix(r, id, NULL, 0);
+}
+
+ServerResult server_reactor_resume_prefix(ServerReactor *r, ServerConnection id, const void *data, size_t n) {
+    size_t cost = n ? server_message_cost(n) : 0;
+    pthread_mutex_lock(&r->mu);
+    Connection *c = lookup(r, id);
+    ServerResult result = SERVER_OK;
+    if (!c) result = SERVER_STALE;
+    else if (r->stopping || (c->state != CONN_PENDING && c->state != CONN_LIVE)) result = SERVER_CLOSED;
+    else if (n && (!data || n > r->config.max_frame_bytes || c->resume_requested)) result = SERVER_INVALID;
+    else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
+    if (result != SERVER_OK) {
+        if (c && result != SERVER_STALE && result != SERVER_CLOSED) fail_locked(r, id.slot, SERVER_END_FULL);
+        pthread_mutex_unlock(&r->mu);
+        return result;
+    }
+    if (!n) {
+        c->resume_requested = true;
+        server_inbox_wake(r->commands);
+        pthread_mutex_unlock(&r->mu);
+        return SERVER_OK;
+    }
+    c->tx_charge += cost; /* prevents slot reuse while allocation runs */
+    pthread_mutex_unlock(&r->mu);
+    ServerTag tag = { .session_slot = id.slot, .session_generation = id.generation };
+    ServerMessage *seed = NULL;
+    result = server_message_reserve(r->submit, &tag, n, &seed);
+    if (result == SERVER_OK) memcpy(server_message_buffer(seed), data, n);
+    pthread_mutex_lock(&r->mu);
+    c = lookup(r, id);
+    assert(c);
+    if (result == SERVER_OK) {
+        if (c->state != CONN_PENDING && c->state != CONN_LIVE) result = SERVER_CLOSED;
+        else if (c->resume_requested) result = SERVER_INVALID;
+        else {
+            c->pending_seed = seed;
+            c->resume_requested = true;
+            server_inbox_wake(r->commands);
+        }
+    }
+    if (result != SERVER_OK) fail_locked(r, id.slot, result == SERVER_NOMEM ? SERVER_END_NOMEM : SERVER_END_FULL);
+    pthread_mutex_unlock(&r->mu);
+    if (result != SERVER_OK) {
+        if (seed) server_message_cancel(seed);
+        tx_uncharge(r, id, cost);
+    }
+    return result;
+}
+
+void server_reactor_close(ServerReactor *r, ServerConnection id) {
+    pthread_mutex_lock(&r->mu);
+    if (lookup(r, id)) fail_locked(r, id.slot, SERVER_END_LOCAL);
+    pthread_mutex_unlock(&r->mu);
+}
+
+void server_reactor_kick(ServerReactor *r) { server_inbox_wake(r->commands); }
+
+static void release_tx(ServerReactor *r, ServerMessage *m) {
+    ServerTag tag = *server_message_tag(m);
+    size_t cost = server_message_cost(server_message_length(m));
+    server_message_release(m);
+    tx_uncharge(r, (ServerConnection){ tag.session_slot, tag.session_generation }, cost);
+}
+
+static bool alive(ServerReactor *r, uint32_t slot, bool *resumed) {
+    pthread_mutex_lock(&r->mu);
+    Connection *c = &r->connections[slot];
+    bool ok = c->state == CONN_LIVE;
+    if (resumed) *resumed = c->resumed;
+    pthread_mutex_unlock(&r->mu);
+    return ok;
+}
+
+static void release_seed(ServerReactor *r, uint32_t slot, ServerMessage *seed) {
+    if (!seed) return;
+    size_t cost = server_message_cost(server_message_length(seed));
+    server_message_cancel(seed);
+    tx_uncharge(r, (ServerConnection){ slot, r->connections[slot].generation }, cost);
+}
+
+static void close_connection(ServerReactor *r, uint32_t slot) {
+    Connection *c = &r->connections[slot];
+    server_poller_remove(r->poller, slot + 1);
+    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    if (c->rx) { server_message_cancel(c->rx); c->rx = NULL; }
+    release_seed(r, slot, c->seed);
+    c->seed = NULL;
+    c->seed_offset = 0;
+    while (c->tx_head) {
+        ServerMessage *m = c->tx_head;
+        c->tx_head = server_message_next(m);
+        release_tx(r, m);
+    }
+    c->tx_tail = NULL;
+    c->header_size = 0;
+    c->rx_size = c->rx_offset = c->tx_offset = 0;
+    c->rx_blocked = false;
+    pthread_mutex_lock(&r->mu);
+    if (c->pending_fd >= 0) { close(c->pending_fd); c->pending_fd = -1; }
+    ServerProducer *events = c->events;
+    c->events = NULL;
+    ServerMessage *pending_seed = c->pending_seed;
+    c->pending_seed = NULL;
+    c->state = CONN_CLOSED;
+    assert(r->stats.active);
+    r->stats.active--;
+    pthread_mutex_unlock(&r->mu);
+    release_seed(r, slot, pending_seed);
+    server_producer_free(events);
+    COUNT(r, closed, 1);
+}
+
+static void controls(ServerReactor *r) {
+    ServerTerminal terminal;
+    while (server_inbox_terminal_take(r->commands, &terminal)) {} /* already reflected in connection state */
+    for (uint32_t i = 0; i < r->config.max_connections; i++) {
+        Connection *c = &r->connections[i];
+        pthread_mutex_lock(&r->mu);
+        if (c->state == CONN_PENDING) {
+            c->fd = c->pending_fd;
+            c->pending_fd = -1;
+            int flags = fcntl(c->fd, F_GETFL);
+            bool ok = flags >= 0 && fcntl(c->fd, F_SETFL, flags | O_NONBLOCK) >= 0 &&
+                fcntl(c->fd, F_SETFD, FD_CLOEXEC) >= 0;
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            if (setsockopt(c->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) != 0) ok = false;
+#endif
+            if (ok) c->state = CONN_LIVE;
+            else fail_locked(r, i, SERVER_END_IO);
+        }
+        bool closing = c->state == CONN_CLOSING;
+        if (c->state == CONN_LIVE && c->resume_requested && !c->resumed) {
+            c->seed = c->pending_seed;
+            c->pending_seed = NULL;
+            c->resumed = true;
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (closing) close_connection(r, i);
+    }
+    pthread_mutex_lock(&r->mu);
+    r->stats.probe_ack = r->probe_request;
+    pthread_mutex_unlock(&r->mu);
+}
+
+static void take_tx(ServerReactor *r) {
+    ServerMessage *m = server_inbox_take(r->commands, 256, 1024u * 1024u);
+    while (m) {
+        ServerMessage *next = server_message_next(m);
+        server_message_chain(m, NULL);
+        uint32_t slot = server_message_tag(m)->session_slot;
+        Connection *c = &r->connections[slot];
+        /* Attach can arrive after controls() visited this slot. Accepted
+         * writes must wait for activation, not disappear while PENDING. */
+        pthread_mutex_lock(&r->mu);
+        bool admitted = c->state == CONN_PENDING || c->state == CONN_LIVE;
+        pthread_mutex_unlock(&r->mu);
+        if (!server_message_current(m) || !admitted) release_tx(r, m);
+        else {
+            if (c->tx_tail) server_message_chain(c->tx_tail, m);
+            else c->tx_head = m;
+            c->tx_tail = m;
+        }
+        m = next;
+    }
+}
+
+static bool reserve_rx(ServerReactor *r, uint32_t slot) {
+    Connection *c = &r->connections[slot];
+    if (c->rx || c->header_size < r->config.prefix_bytes) return true;
+    ServerResult result = server_message_reserve(c->events, &c->tag, c->rx_size, &c->rx);
+    c->rx_blocked = result == SERVER_FULL;
+    if (result == SERVER_FULL) { COUNT(r, rx_full, 1); return false; }
+    if (result != SERVER_OK) {
+        fail(r, slot, result == SERVER_NOMEM ? SERVER_END_NOMEM : SERVER_END_LOCAL);
+        return false;
+    }
+    memcpy(server_message_buffer(c->rx), c->header, r->config.prefix_bytes);
+    c->rx_offset = r->config.prefix_bytes;
+    return true;
+}
+
+static void read_ready(ServerReactor *r, uint32_t slot) {
+    Connection *c = &r->connections[slot];
+    size_t budget = r->config.io_bytes_per_pass;
+    for (unsigned frames = 0; frames < 16 && budget; ) {
+        bool resumed;
+        if (!alive(r, slot, &resumed) || !resumed || !reserve_rx(r, slot)) return;
+        void *buffer;
+        size_t wanted;
+        if (!c->rx) { buffer = c->header + c->header_size; wanted = r->config.prefix_bytes - c->header_size; }
+        else { buffer = (uint8_t *)server_message_buffer(c->rx) + c->rx_offset; wanted = c->rx_size - c->rx_offset; }
+        if (wanted > budget) wanted = budget;
+        ssize_t n;
+        if (c->seed) {
+            size_t left = server_message_length(c->seed) - c->seed_offset;
+            n = (ssize_t)(left < wanted ? left : wanted);
+            memcpy(buffer, (const uint8_t *)server_message_buffer(c->seed) + c->seed_offset, (size_t)n);
+            c->seed_offset += (size_t)n;
+            if (c->seed_offset == server_message_length(c->seed)) {
+                release_seed(r, slot, c->seed);
+                c->seed = NULL;
+                c->seed_offset = 0;
+            }
+        } else {
+            n = r->config.socket_ops.read(r->config.socket_ops.ctx, c->fd, buffer, wanted);
+            if (n > 0) COUNT(r, rx_bytes, n);
+        }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) fail(r, slot, SERVER_END_IO);
+            return;
+        }
+        if (!n) {
+            fail(r, slot, c->header_size || c->rx ? SERVER_END_PROTOCOL : SERVER_END_EOF);
+            return;
+        }
+        assert((size_t)n <= wanted);
+        budget -= (size_t)n;
+        if (!c->rx) {
+            c->header_size += (uint32_t)n;
+            if (c->header_size == r->config.prefix_bytes) {
+                uint64_t body = 0;
+                for (uint32_t i = 0; i < r->config.prefix_bytes; i++) body |= (uint64_t)c->header[i] << (8u * i);
+                if (!body || body > r->config.max_frame_bytes - r->config.prefix_bytes) {
+                    fail(r, slot, SERVER_END_PROTOCOL);
+                    return;
+                }
+                c->rx_size = (size_t)body + r->config.prefix_bytes;
+            }
+        } else {
+            c->rx_offset += (size_t)n;
+            if (c->rx_offset == c->rx_size) {
+                ServerMessage *m = c->rx;
+                c->rx = NULL;
+                c->header_size = 0;
+                c->rx_offset = c->rx_size = 0;
+                if (server_message_publish(m) != SERVER_OK) { fail(r, slot, SERVER_END_LOCAL); return; }
+                COUNT(r, rx_frames, 1);
+                frames++;
+            }
+        }
+    }
+}
+
+static void write_ready(ServerReactor *r, uint32_t slot) {
+    Connection *c = &r->connections[slot];
+    size_t budget = r->config.io_bytes_per_pass;
+    while (c->tx_head && budget && alive(r, slot, NULL)) {
+        ServerMessage *m = c->tx_head;
+        size_t left = server_message_length(m) - c->tx_offset;
+        size_t wanted = left < budget ? left : budget;
+        ssize_t n = r->config.socket_ops.write(r->config.socket_ops.ctx, c->fd,
+            (const uint8_t *)server_message_data(m) + c->tx_offset, wanted);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) fail(r, slot, SERVER_END_IO);
+            return;
+        }
+        if (!n) { fail(r, slot, SERVER_END_IO); return; }
+        assert((size_t)n <= wanted);
+        if ((size_t)n < left) COUNT(r, partial_writes, 1);
+        COUNT(r, tx_bytes, n);
+        budget -= (size_t)n;
+        c->tx_offset += (size_t)n;
+        if (c->tx_offset == server_message_length(m)) {
+            c->tx_head = server_message_next(m);
+            if (!c->tx_head) c->tx_tail = NULL;
+            c->tx_offset = 0;
+            release_tx(r, m);
+        }
+    }
+}
+
+static void *run(void *ctx) {
+    ServerReactor *r = ctx;
+    for (;;) {
+        /* Consume the external-work latch BEFORE checking control state.
+         * A resume/attach/credit wake after this point survives until poll. */
+        server_inbox_ack(r->commands);
+        controls(r);
+        take_tx(r);
+        for (uint32_t i = 0; i < r->config.max_connections; i++) {
+            Connection *c = &r->connections[i];
+            bool resumed;
+            if (!alive(r, i, &resumed)) continue;
+            if (c->rx_blocked) (void)reserve_rx(r, i);
+            if (c->seed && resumed && !c->rx_blocked) {
+                read_ready(r, i);
+                if (c->seed && !c->rx_blocked) server_inbox_wake(r->commands);
+            }
+            if (!alive(r, i, &resumed)) continue;
+            uint32_t interest = (resumed && !c->rx_blocked ? SERVER_READ : 0) | (c->tx_head ? SERVER_WRITE : 0);
+            if (server_poller_set(r->poller, i + 1, c->fd, c->generation, interest) != SERVER_OK) fail(r, i, SERVER_END_IO);
+        }
+        pthread_mutex_lock(&r->mu);
+        bool stopping = r->stopping;
+        pthread_mutex_unlock(&r->mu);
+        if (stopping) break;
+        int n = server_poller_wait(r->poller, r->ready, r->config.max_connections + 1, -1);
+        if (n < 0) { server_reactor_stop(r); continue; }
+        for (int i = 0; i < n; i++) {
+            ServerPollEvent e = r->ready[i];
+            if (!e.slot) continue; /* commands are drained at the next loop */
+            uint32_t slot = e.slot - 1;
+            Connection *c = &r->connections[slot];
+            pthread_mutex_lock(&r->mu);
+            bool current = c->generation == e.generation && c->state == CONN_LIVE;
+            pthread_mutex_unlock(&r->mu);
+            if (!current) continue;
+            if (e.events & SERVER_WRITE) write_ready(r, slot);
+            if (e.events & (SERVER_READ | SERVER_END)) read_ready(r, slot);
+            if ((e.events & SERVER_END) && alive(r, slot, NULL)) {
+                int error = 0;
+                socklen_t length = sizeof error;
+                if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error)
+                    fail(r, slot, SERVER_END_IO);
+                /* HUP can accompany more than one read budget of bytes.
+                 * Keep draining on later passes until recv returns EOF. */
+            }
+        }
+    }
+    /* stop closes admission before join. All sockets/pending transfers and
+     * already published TX buffers are reclaimed on their owning thread. */
+    controls(r);
+    while (true) {
+        ServerInboxStats s;
+        server_inbox_stats(r->commands, &s);
+        if (!s.queued) break;
+        take_tx(r);
+    }
+    return NULL;
+}
+
+ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor **out) {
+    if (!out) return SERVER_INVALID;
+    *out = NULL;
+    if (!config || !config->max_connections || config->max_connections >= INT_MAX ||
+        (config->prefix_bytes != 2 && config->prefix_bytes != 4) ||
+        config->max_frame_bytes <= config->prefix_bytes || !config->io_bytes_per_pass ||
+        !config->max_write_bytes || config->per_connection_tx_bytes < server_message_cost(1) ||
+        config->per_connection_tx_bytes > config->tx_bytes) return SERVER_INVALID;
+    ServerReactor *r = calloc(1, sizeof *r);
+    if (!r) return SERVER_NOMEM;
+    r->config = *config;
+    r->config.allocator = NULL; /* inbox_new copies the allocator */
+    if (!r->config.socket_ops.read) r->config.socket_ops.read = socket_read;
+    if (!r->config.socket_ops.write) r->config.socket_ops.write = socket_write;
+    if (pthread_mutex_init(&r->mu, NULL) != 0) { free(r); return SERVER_NOMEM; }
+    ServerResult result = SERVER_NOMEM;
+    r->connections = calloc(config->max_connections, sizeof *r->connections);
+    r->ready = calloc((size_t)config->max_connections + 1, sizeof *r->ready);
+    if (!r->connections || !r->ready) goto fail;
+    for (uint32_t i = 0; i < config->max_connections; i++) r->connections[i].fd = r->connections[i].pending_fd = -1;
+    ServerInboxLimits l = { .generation = 1, .max_items = config->tx_items, .max_bytes = config->tx_bytes,
+        .max_payload = config->max_write_bytes > config->max_frame_bytes ? config->max_write_bytes : config->max_frame_bytes,
+        .max_producers = 1, .max_sessions = config->max_connections };
+    result = server_inbox_new(&l, config->allocator, &r->commands);
+    if (result != SERVER_OK) goto fail;
+    result = server_producer_new(r->commands, 1, &r->submit);
+    if (result != SERVER_OK) goto fail;
+    result = server_poller_new(config->max_connections + 1, config->backend, &r->poller);
+    if (result != SERVER_OK) goto fail;
+    result = server_poller_set(r->poller, 0, server_inbox_fd(r->commands), 1, SERVER_READ);
+    if (result != SERVER_OK) goto fail;
+    r->stats.backend = server_poller_backend(r->poller);
+    if (pthread_create(&r->thread, NULL, run, r) != 0) { result = SERVER_NOMEM; goto fail; }
+    r->started = true;
+    *out = r;
+    return SERVER_OK;
+fail:
+    server_poller_free(r->poller);
+    server_producer_free(r->submit);
+    server_inbox_free(r->commands);
+    free(r->connections); free(r->ready);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+    return result;
+}
+
+void server_reactor_stop(ServerReactor *r) {
+    pthread_mutex_lock(&r->mu);
+    if (!r->stopping) {
+        r->stopping = true;
+        for (uint32_t i = 0; i < r->config.max_connections; i++) fail_locked(r, i, SERVER_END_SHUTDOWN);
+        server_inbox_close(r->commands, SERVER_END_SHUTDOWN);
+    }
+    pthread_mutex_unlock(&r->mu);
+}
+
+void server_reactor_stats(ServerReactor *r, ServerReactorStats *out) {
+#define LOAD(k) out->k = __atomic_load_n(&r->stats.k, __ATOMIC_RELAXED)
+    LOAD(accepted); LOAD(closed); LOAD(rx_frames); LOAD(rx_bytes); LOAD(tx_bytes);
+    LOAD(partial_writes); LOAD(rx_full); LOAD(failures);
+#undef LOAD
+    pthread_mutex_lock(&r->mu);
+    out->active = r->stats.active;
+    out->backend = r->stats.backend;
+    out->probe_ack = r->stats.probe_ack;
+    out->tx_held_bytes = 0;
+    for (uint32_t i = 0; i < r->config.max_connections; i++) out->tx_held_bytes += r->connections[i].tx_charge;
+    pthread_mutex_unlock(&r->mu);
+}
+
+ServerResult server_reactor_probe(ServerReactor *r, uint64_t *serial) {
+    if (!serial) return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu);
+    ServerResult result = r->stopping ? SERVER_CLOSED : r->probe_request == UINT64_MAX ? SERVER_FULL : SERVER_OK;
+    if (result == SERVER_OK) {
+        *serial = ++r->probe_request;
+        server_inbox_wake(r->commands);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return result;
+}
+
+bool server_reactor_matches_framing(const ServerReactor *r, uint32_t prefix, uint32_t max_frame) {
+    return r && r->config.prefix_bytes == prefix && r->config.max_frame_bytes == max_frame;
+}
+
+void server_reactor_free(ServerReactor *r) {
+    if (!r) return;
+    server_reactor_stop(r);
+    if (r->started) pthread_join(r->thread, NULL);
+    server_poller_free(r->poller);
+    server_producer_free(r->submit);
+    server_inbox_free(r->commands);
+    free(r->connections); free(r->ready);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+}

@@ -1,0 +1,26 @@
+package main
+
+import "gogo/actor"
+
+type Packet struct {
+	Owner actor.PID
+	Ref   actor.Ref
+	Body  any
+}
+
+func main() {
+	echo := actor.Spawn(func() {
+		req := actor.Receive().(actor.Request)
+		actor.Reply(req, req.Body)
+	})
+	self, ref := actor.Self(), actor.MakeRef()
+	reply, err := actor.Call(echo, Packet{self, ref, 42}, 1000)
+	if err != nil {
+		panic("wide call")
+	}
+	packet := reply.(Packet)
+	if packet.Owner != self || packet.Ref != ref || packet.Body.(int) != 42 {
+		panic("wide identities changed")
+	}
+	println("wide profile ok")
+}

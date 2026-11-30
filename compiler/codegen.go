@@ -13,16 +13,34 @@ import (
 // maxRegs is the register limit of one function: register numbers are 8 bits.
 const maxRegs = 255
 
+// CompileOptions selects runtime semantics that the resulting image requires.
+// Its zero value preserves the compact/default image contract.
+type CompileOptions struct {
+	// WideIdentity requires full Actor/port identities and Ref64. It also
+	// includes own-struct shapes for the peer codec. It does not require or
+	// establish a peer network. The v1 gogo/node API cannot use this profile.
+	WideIdentity bool
+}
+
 // Compile checks p against the gogo subset and compiles it to an image.
 func Compile(p *Program) ([]byte, error) {
+	return CompileWithOptions(p, CompileOptions{})
+}
+
+// CompileWithOptions compiles an image with explicit runtime requirements.
+func CompileWithOptions(p *Program, options CompileOptions) ([]byte, error) {
 	if errs := Check(p); len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 	g := &gen{
-		p:       p,
-		b:       NewImageBuilder(),
-		funcIdx: map[*types.Func]uint32{},
-		typeIdx: map[*types.TypeName]uint32{},
+		p:            p,
+		b:            NewImageBuilder(),
+		wideIdentity: options.WideIdentity,
+		funcIdx:      map[*types.Func]uint32{},
+		typeIdx:      map[*types.TypeName]uint32{},
+	}
+	if options.WideIdentity && g.usesNode() {
+		return nil, fmt.Errorf("gogo: wide Actor identities cannot use the v1 gogo/node API")
 	}
 	if err := g.collectTypes(); err != nil {
 		return nil, err
@@ -104,6 +122,9 @@ func Compile(p *Program) ([]byte, error) {
 		g.b.SetEntry(g.funcIdx[m])
 	}
 	names, _ := Requires(p)
+	if options.WideIdentity {
+		names = append(names, WideIdentityRequirement)
+	}
 	g.b.SetRequires(names)
 	for _, e := range Exports(p) {
 		g.b.AddExport(e.Name, g.funcIdx[e.Fn])
@@ -121,11 +142,12 @@ type funcInfo struct {
 
 // gen holds the package-wide codegen state.
 type gen struct {
-	p       *Program
-	b       *ImageBuilder
-	funcs   []*funcInfo
-	funcIdx map[*types.Func]uint32
-	typeIdx map[*types.TypeName]uint32
+	p            *Program
+	b            *ImageBuilder
+	wideIdentity bool
+	funcs        []*funcInfo
+	funcIdx      map[*types.Func]uint32
+	typeIdx      map[*types.TypeName]uint32
 
 	litNames map[*ast.FuncLit]string // hidden function name of each func literal
 	pending  []closure               // closures still to compile
@@ -448,7 +470,7 @@ func (g *gen) typeIndex(n *types.Named) (uint32, bool) {
 	st := n.Underlying().(*types.Struct)
 	name := g.qualified(n.Obj().Pkg(), n.Obj().Name())
 	var idx uint32
-	if g.usesNode() { // only a program that may send it to a node needs its shape
+	if g.wideIdentity || g.usesNode() { // the peer codec also needs shapes without gogo/node
 		idx = g.b.AddTypeShape(name, uint32(st.NumFields()), g.structShape(st))
 	} else {
 		idx = g.b.AddType(name, uint32(st.NumFields()))

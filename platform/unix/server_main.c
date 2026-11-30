@@ -1,0 +1,257 @@
+/* Explicit fixed-domain host. Does not reuse the single-board CLI globals. */
+#define _POSIX_C_SOURCE 200809L
+#include "../../runtime/server/worker.h"
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum { MAX_DOMAINS = 256, MAX_SETTINGS = 128, MAX_IMAGE = 16 * 1024 * 1024 };
+typedef struct Entry {
+    ServerDomainConfig config;
+    ServerSetting settings[MAX_SETTINGS];
+    const char *path;
+    char lines[2][4096];
+    size_t used[2];
+} Entry;
+typedef struct Output { pthread_mutex_t mu; Entry *entries; uint32_t count; } Output;
+static volatile sig_atomic_t interrupted;
+static void on_signal(int signal) { (void)signal; interrupted = 1; }
+static uint64_t now_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+static void usage(FILE *out) {
+    fputs("Usage: gogoserver --domain ID:IMAGE.ggb [--domain ID:IMAGE.ggb ...]\n"
+          "  --workers N              Must equal the number of explicit domains\n"
+          "  --config ID:FILE         Per-domain key=value configuration (max 128 keys)\n"
+          "  --set ID:KEY=VALUE       Per-domain configuration value\n"
+          "  --cpu-limit ID:PERCENT   CPU time budget, 1..100% of one core (default 100)\n"
+          "  --cpu ID:CPU             Explicit Linux CPU affinity\n"
+          "  --numa ID:NODE           Linux node CPU affinity; first-touch VM memory\n"
+          "  --budget N               Scheduler passes per control check, 1..4096 (default 32)\n"
+          "  --memory-mb N            VM memory limit per domain (default 64)\n"
+          "  --stats-ms N             Report domain and I/O probes every N ms\n"
+          "  --help                   Show this help\n"
+          "One owner thread per domain, one shared v1 socket reactor. Each listed\n"
+          "image runs its own main. This mode does not yet provide peer v2 or\n"
+          "cross-domain Actor addressing. SIGINT/SIGTERM stops all domains.\n", out);
+}
+static bool number(const char *s, uint64_t max, uint64_t *value) {
+    if (!*s || *s < '0' || *s > '9') return false;
+    errno = 0; char *end;
+    unsigned long long n = strtoull(s, &end, 10);
+    if (errno || *end || n > max) return false;
+    *value = n; return true;
+}
+static bool domain_arg(const char *s, uint32_t *id, const char **rest) {
+    const char *sep = strchr(s, ':');
+    if (!sep || sep == s || sep - s > 10 || !sep[1]) return false;
+    char text[11]; memcpy(text, s, (size_t)(sep - s)); text[sep - s] = 0;
+    uint64_t value;
+    if (!number(text, UINT32_MAX, &value)) return false;
+    *id = (uint32_t)value; *rest = sep + 1;
+    return true;
+}
+static Entry *find(Entry *entries, uint32_t count, uint32_t id) {
+    for (uint32_t i = 0; i < count; i++) if (entries[i].config.id == id) return &entries[i];
+    return NULL;
+}
+static bool setting(Entry *entry, const char *text) {
+    const char *eq = strchr(text, '=');
+    size_t n = entry->config.setting_count;
+    if (!eq || eq == text || eq - text > 128 || strlen(eq + 1) > 4096 || n == MAX_SETTINGS) return false;
+    char *key = strndup(text, (size_t)(eq - text)), *value = strdup(eq + 1);
+    if (!key || !value) { free(key); free(value); return false; }
+    entry->settings[n] = (ServerSetting){ key, value };
+    entry->config.setting_count++;
+    return true;
+}
+static bool config_file(Entry *entry, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[4352]; bool ok = true;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        if (n == sizeof line - 1 && line[n - 1] != '\n') { ok = false; break; }
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (!n || line[0] == '#') continue;
+        if (!setting(entry, line)) { ok = false; break; }
+    }
+    if (ferror(f)) ok = false;
+    fclose(f); return ok;
+}
+static bool read_image(Entry *e) {
+    FILE *f = fopen(e->path, "rb");
+    if (!f) return false;
+    bool ok = false;
+    if (fseek(f, 0, SEEK_END)) goto end;
+    long n = ftell(f);
+    if (n <= 0 || n > MAX_IMAGE || n % 4 || fseek(f, 0, SEEK_SET)) goto end;
+    void *data = malloc((size_t)n);
+    if (!data) goto end;
+    if (fread(data, 1, (size_t)n, f) != (size_t)n) { free(data); goto end; }
+    e->config.image = data; e->config.image_bytes = (size_t)n;
+    ok = true;
+end:
+    fclose(f); return ok;
+}
+static void output(void *ctx, uint32_t id, uint64_t boot, int stream, const char *data, size_t n) {
+    Output *o = ctx;
+    Entry *e = find(o->entries, o->count, id);
+    if (!e) return;
+    unsigned s = stream == 2 ? 1 : 0;
+    FILE *out = s ? stderr : stdout;
+    for (size_t i = 0; i < n; i++) {
+        e->lines[s][e->used[s]++] = data[i];
+        if (data[i] == '\n' || e->used[s] == sizeof e->lines[s]) {
+            pthread_mutex_lock(&o->mu);
+            fprintf(out, "[domain %u/%llu] ", id, (unsigned long long)boot);
+            fwrite(e->lines[s], 1, e->used[s], out);
+            if (data[i] != '\n') fputc('\n', out);
+            fflush(out);
+            pthread_mutex_unlock(&o->mu);
+            e->used[s] = 0;
+        }
+    }
+}
+static void report(Output *o, const ServerDomainStats *s) {
+    pthread_mutex_lock(&o->mu);
+    fprintf(stderr, "server domain=%u boot=%llu state=%s error=%d placement_errno=%d steps=%llu cpu_ns=%llu probe_ack=%llu mem_peak=%llu\n",
+        s->id, (unsigned long long)s->boot, server_domain_state_name(s->state), s->error, s->placement_errno,
+        (unsigned long long)s->step_calls, (unsigned long long)s->cpu_ns, (unsigned long long)s->probe_ack,
+        (unsigned long long)s->mem_peak);
+    pthread_mutex_unlock(&o->mu);
+}
+
+int main(int argc, char **argv) {
+    int result = 2;
+    uint32_t count = 0;
+    uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0;
+    if (argc < 2 || argc > 1024) { usage(stderr); return 2; }
+    Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);
+    if (!entries) return 1;
+    for (int i = 1; i < argc; i++) {
+        const char *option = argv[i];
+        if (!strcmp(option, "--help")) { usage(stdout); result = 0; goto cleanup; }
+        if (i + 1 == argc) { fprintf(stderr, "gogoserver: missing value for %s\n", option); goto cleanup; }
+        const char *value = argv[++i];
+        if (!strcmp(option, "--domain")) {
+            uint32_t id; const char *path;
+            if (!domain_arg(value, &id, &path) || count == MAX_DOMAINS || find(entries, count, id)) goto bad;
+            Entry *e = &entries[count++]; server_domain_defaults(&e->config);
+            e->config.id = id; e->config.settings = e->settings; e->path = path;
+        } else if (!strcmp(option, "--workers")) {
+            if (!number(value, MAX_DOMAINS, &workers) || !workers) goto bad;
+        } else if (!strcmp(option, "--budget")) {
+            if (!number(value, 4096, &budget) || !budget) goto bad;
+        } else if (!strcmp(option, "--memory-mb")) {
+            if (!number(value, 1048576, &memory_mb) || !memory_mb) goto bad;
+        } else if (!strcmp(option, "--stats-ms")) {
+            if (!number(value, 60000, &stats_ms) || !stats_ms) goto bad;
+        } else if (strcmp(option, "--set") && strcmp(option, "--config") && strcmp(option, "--cpu-limit") &&
+                   strcmp(option, "--cpu") && strcmp(option, "--numa")) goto bad;
+        continue;
+bad:
+        fprintf(stderr, "gogoserver: invalid %s option\n", option); goto cleanup;
+    }
+    if (!count || (workers && workers != count)) {
+        fputs("gogoserver: worker count must match explicit domains\n", stderr); goto cleanup;
+    }
+    /* Resolve per-domain options after all declarations, independent of order. */
+    for (int i = 1; i < argc; i += 2) {
+        const char *option = argv[i], *value = argv[i + 1];
+        if (strcmp(option, "--set") && strcmp(option, "--config") && strcmp(option, "--cpu-limit") &&
+            strcmp(option, "--cpu") && strcmp(option, "--numa")) continue;
+        uint32_t id; const char *rest; uint64_t num; Entry *e;
+        if (!domain_arg(value, &id, &rest) || !(e = find(entries, count, id))) goto invalid;
+        if (!strcmp(option, "--set")) { if (!setting(e, rest)) goto invalid; }
+        else if (!strcmp(option, "--config")) { if (!config_file(e, rest)) goto invalid; }
+        else if (!strcmp(option, "--cpu-limit")) {
+            if (!number(rest, 100, &num) || !num) goto invalid;
+            e->config.cpu_percent = (uint32_t)num;
+        } else {
+            if (!number(rest, INT_MAX, &num)) goto invalid;
+            if (!strcmp(option, "--cpu")) e->config.cpu = (int)num;
+            else e->config.numa_node = (int)num;
+        }
+        continue;
+invalid:
+        fprintf(stderr, "gogoserver: invalid domain settings for %s\n", option); goto cleanup;
+    }
+    ServerDomainConfig configs[MAX_DOMAINS];
+    size_t image_total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        entries[i].config.step_budget = (uint32_t)budget;
+        entries[i].config.vm.mem_limit = memory_mb * 1024u * 1024u;
+        if (!read_image(&entries[i])) { fprintf(stderr, "gogoserver: cannot load domain %u image\n", entries[i].config.id); goto cleanup; }
+        image_total += entries[i].config.image_bytes;
+        if (image_total > 64u * 1024u * 1024u) { fputs("gogoserver: image total exceeds 64 MiB\n", stderr); goto cleanup; }
+        configs[i] = entries[i].config;
+    }
+    Output out = { .entries = entries, .count = count };
+    if (pthread_mutex_init(&out.mu, NULL)) { result = 1; goto cleanup; }
+    /* Workers inherit blocked termination signals. Only the controller
+     * unblocks them, so the signal flag has one reader/writer thread. */
+    sigset_t signals, old;
+    sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &signals, &old)) { pthread_mutex_destroy(&out.mu); result = 1; goto cleanup; }
+    struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
+    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    config.ctx = &out; config.write = output;
+    ServerRuntime *runtime = NULL;
+    ServerResult rc = server_runtime_new(&config, configs, count, &runtime);
+    if (rc == SERVER_OK) rc = server_runtime_start(runtime);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != SERVER_OK) {
+        fprintf(stderr, "gogoserver: runtime setup failed (%d)\n", rc);
+        server_runtime_free(runtime); pthread_mutex_destroy(&out.mu); result = 1; goto cleanup;
+    }
+    bool reported[MAX_DOMAINS] = {0};
+    uint64_t next_stats = now_ms();
+    result = 0;
+    for (;;) {
+        if (interrupted) server_runtime_stop(runtime);
+        bool all = true, stats = stats_ms && now_ms() >= next_stats;
+        for (uint32_t i = 0; i < count; i++) {
+            ServerDomainStats s; server_domain_stats(runtime, i, &s);
+            bool done = server_domain_terminal(s.state);
+            if (s.state == SERVER_DOMAIN_FAILED) result = 1;
+            if (stats || (done && !reported[i])) report(&out, &s);
+            if (done) reported[i] = true;
+            else {
+                all = false;
+                if (stats) { uint64_t serial; (void)server_domain_probe(runtime, i, s.boot, &serial); }
+            }
+        }
+        if (stats) {
+            uint64_t serial; ServerReactorStats io;
+            (void)server_runtime_io_probe(runtime, &serial); server_runtime_io_stats(runtime, &io);
+            pthread_mutex_lock(&out.mu);
+            fprintf(stderr, "server io_probe_ack=%llu active=%u rx_frames=%llu tx_bytes=%llu\n",
+                (unsigned long long)io.probe_ack, io.active, (unsigned long long)io.rx_frames, (unsigned long long)io.tx_bytes);
+            pthread_mutex_unlock(&out.mu);
+            next_stats = now_ms() + stats_ms;
+        }
+        if (all) break;
+        struct timespec delay = { .tv_nsec = 10000000 }; nanosleep(&delay, NULL);
+    }
+    server_runtime_free(runtime);
+    for (uint32_t i = 0; i < count; i++) for (unsigned s = 0; s < 2; s++) if (entries[i].used[s])
+        output(&out, entries[i].config.id, 1, (int)s + 1, "\n", 1);
+    pthread_mutex_destroy(&out.mu);
+cleanup:
+    for (uint32_t i = 0; i < count; i++) {
+        free((void *)entries[i].config.image);
+        for (size_t j = 0; j < entries[i].config.setting_count; j++) {
+            free((void *)entries[i].settings[j].key); free((void *)entries[i].settings[j].value);
+        }
+    }
+    free(entries);
+    return result;
+}

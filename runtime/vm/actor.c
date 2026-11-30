@@ -5,6 +5,7 @@
 #include "config.h"
 #include "signals.h"
 #include "module.h"
+#include "wide.h"
 #include <string.h>
 
 #define GEN_MASK 0xFFFu
@@ -47,10 +48,27 @@ int vm_init(Vm *vm, const gogo_host *host, void *host_ctx, const VmBoard *board,
 Actor *actor_new(Vm *vm, gogo_words_t initial_words) { return actor_new_in(vm, initial_words, 0); }
 
 Actor *actor_new_in(Vm *vm, gogo_words_t initial_words, uint8_t mod) {
+    return actor_new_in_reason(vm, initial_words, mod, NULL);
+}
+
+Actor *actor_new_in_reason(Vm *vm, gogo_words_t initial_words, uint8_t mod, uint32_t *why) {
+    if (why) *why = R_OUT_OF_MEMORY;
     uint16_t slot = vm->next_free;     /* the lowest free slot, as a scan from 0 finds */
-    while (slot < vm->table_cap && !slot_is_free(vm->table[slot])) slot++;
+    while (slot < vm->table_cap) {
+        if (slot_is_free(vm->table[slot])
+#if GOGO_WIDE_IDENTITY
+            && wide_actor_available(vm, slot)
+#endif
+        ) break;
+        slot++;
+    }
     vm->next_free = slot;
-    if (slot == vm->table_cap) return NULL;
+    if (slot == vm->table_cap) {
+#if GOGO_WIDE_IDENTITY
+        if (why && wide_state(vm)) *why = R_SYSTEM_LIMIT;
+#endif
+        return NULL;
+    }
 
     Actor *a = va_alloc(vm, sizeof(Actor));
     if (!a) return NULL;
@@ -67,6 +85,9 @@ Actor *actor_new_in(Vm *vm, gogo_words_t initial_words, uint8_t mod) {
     a->state = A_RUNNABLE;
     a->max_words = vm->actor_words;          /* the default limit */
     a->mod = mod;
+#if GOGO_WIDE_IDENTITY
+    wide_actor_born(vm, slot);
+#endif
     vm->table[slot] = (uintptr_t)a;
     vm->live++;
     module_actor_enter(vm, a);
@@ -78,6 +99,7 @@ uint32_t actor_max_words(const Actor *a) {
 }
 
 void actor_free(Vm *vm, Actor *a) {
+    if (vm->identity && vm->identity->released) vm->identity->released(vm, a->id);
     while (a->mbox_head) {
         Msg *m = a->mbox_head;
         a->mbox_head = m->next;

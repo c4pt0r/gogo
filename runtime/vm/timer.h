@@ -74,12 +74,15 @@ void timer_cancel_wakeup(Vm *vm, Actor *a);
  * pointer), or T_NIL with *why (if why is not NULL) the caller's exit
  * reason: R_BAD_MSG / R_BAD_CODE when the copy is refused, else
  * R_OUT_OF_MEMORY (out of memory, or the charge would take from past its
- * limit); nothing is left behind. A dead or stale to_pid is allowed: the
- * timer fires into nothing (its copy follows from's own module). */
+ * limit), or R_SYSTEM_LIMIT (Ref exhaustion); nothing is left behind.
+ * A dead, stale or exit-pending to_pid is allowed: the timer permanently
+ * has no target (its copy follows from's own module). Reuse or generation
+ * wrap of that slot cannot give it a new target. */
 term timer_add_send(Vm *vm, Actor *from, uint64_t deadline, term to_pid, term msg, uint32_t *why);
 
-/* Cancels the SendAfter timer whose Ref has this serial and frees its
- * message. False if there is none (fired, cancelled, or never a timer). */
+/* Cancels the SendAfter timer whose local Ref has this serial and frees
+ * its message. The value-facing caller must validate the complete origin.
+ * False if there is none (fired, cancelled, or never a timer). */
 bool timer_cancel(Vm *vm, uint64_t serial);
 
 /* Frees every timer that targets a: its wakeup and SendAfter timers to it.

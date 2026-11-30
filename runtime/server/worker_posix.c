@@ -1,0 +1,446 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include "worker.h"
+#include "inbox_posix.h"
+#include "../embed/embed.h"
+#include "../../platform/unix/hostnet.h"
+#include "interp.h"
+#include "dist.h"
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+typedef struct Domain {
+    struct ServerRuntime *runtime;
+    ServerDomainConfig config;
+    ServerSetting *settings;
+    void *image;
+    ServerInbox *control;
+    pthread_t thread;
+    bool started; /* controller-owned until join */
+    bool stop; /* runtime.mu, like stats and probe */
+    uint64_t probe;
+    ServerDomainStats stats;
+    /* Owner-thread-only, including all gogo calls. */
+    gogo_vm *g;
+    bool main_failed;
+    char error_line[192];
+    size_t error_length;
+} Domain;
+
+struct ServerRuntime {
+    pthread_mutex_t mu;
+    ServerRuntimeConfig config;
+    ServerReactor *reactor;
+    Domain *domains;
+    uint32_t count;
+    bool started, stopping;
+};
+
+static const PortDriver *const ports[] = { &hostnet_tcp_driver, &hostnet_listen_driver, &dist_node_driver, NULL };
+static const VmBoard board = { .ports = ports, .dist_carrier = &hostnet_carrier };
+
+static uint64_t clock_ns(clockid_t clock) {
+    struct timespec ts;
+    if (clock_gettime(clock, &ts)) abort();
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+static uint64_t h_now(void *ctx) { (void)ctx; return clock_ns(CLOCK_MONOTONIC) / 1000000u; }
+static void *h_alloc(void *ctx, size_t n) { (void)ctx; return malloc(n ? n : 1); }
+static void h_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static void h_wake(void *ctx) { Domain *d = ctx; server_inbox_wake(d->control); }
+static int64_t h_unix(void *ctx) { (void)ctx; return (int64_t)(clock_ns(CLOCK_REALTIME) / 1000000u); }
+static int h_set_unix(void *ctx, int64_t ms) { (void)ctx; (void)ms; return GOGO_EINVAL; }
+static uint32_t h_random(void *ctx) {
+    (void)ctx;
+    uint32_t value;
+    if (getentropy(&value, sizeof value)) abort();
+    return value;
+}
+static int32_t config_value(const char *value, uint8_t *out, uint32_t cap) {
+    size_t n = strlen(value);
+    if (out && cap) memcpy(out, value, n < cap ? n : cap);
+    return (int32_t)n;
+}
+static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *out, uint32_t cap) {
+    Domain *d = ctx;
+    char value[32];
+    if (len == 9 && !memcmp(key, "domain.id", len)) {
+        snprintf(value, sizeof value, "%u", d->config.id);
+        return config_value(value, out, cap);
+    }
+    if (len == 11 && !memcmp(key, "domain.boot", len)) {
+        snprintf(value, sizeof value, "%llu", (unsigned long long)d->stats.boot);
+        return config_value(value, out, cap);
+    }
+    if (len == 17 && !memcmp(key, "node.agent_memory", len) && d->g) {
+        snprintf(value, sizeof value, "%u", params_node_agent_bytes(&d->g->params));
+        return config_value(value, out, cap);
+    }
+    for (size_t i = 0; i < d->config.setting_count; i++) {
+        if (strlen(d->settings[i].key) == len && !memcmp(key, d->settings[i].key, len))
+            return config_value(d->settings[i].value, out, cap);
+    }
+    return -1;
+}
+
+static void error_line(Domain *d) {
+    static const char pre[] = "gogo: actor <pid ", mid[] = "> crashed: ";
+    d->error_line[d->error_length] = 0;
+    if (!d->g || strncmp(d->error_line, pre, sizeof pre - 1)) return;
+    char *end;
+    unsigned long slot = strtoul(d->error_line + sizeof pre - 1, &end, 10);
+    if (strncmp(end, mid, sizeof mid - 1) || slot >= d->g->vm.table_cap) return;
+    uintptr_t entry = d->g->vm.table[slot];
+    /* The marker belongs to the live entry Actor, not a saved compact PID:
+     * main may return while its children keep recycling its old slot. */
+    if (!(entry & 1u) && entry && (((const Actor *)entry)->flags & AF_HOST_ENTRY)) d->main_failed = true;
+}
+static void h_write(void *ctx, int stream, const char *data, size_t n) {
+    Domain *d = ctx;
+    if (stream == 2) for (size_t i = 0; i < n; i++) {
+        if (data[i] == '\n') { error_line(d); d->error_length = 0; }
+        else if (d->error_length + 1 < sizeof d->error_line) d->error_line[d->error_length++] = data[i];
+    }
+    if (d->runtime->config.write)
+        d->runtime->config.write(d->runtime->config.ctx, d->config.id, d->stats.boot, stream, data, n);
+}
+static const gogo_host host = { .size = sizeof(gogo_host), .alloc = h_alloc, .free = h_free, .write = h_write,
+    .now_ms = h_now, .wake = h_wake, .random = h_random, .config_get = h_config,
+    .unix_time_ms = h_unix, .set_unix_time_ms = h_set_unix };
+
+void server_runtime_defaults(ServerRuntimeConfig *c) {
+    memset(c, 0, sizeof *c);
+    server_reactor_defaults(&c->reactor);
+    c->reactor.max_write_bytes = 256u * 1024u;
+    c->reactor.per_connection_tx_bytes = server_message_cost(c->reactor.max_write_bytes);
+    c->max_image_bytes = 64u * 1024u * 1024u;
+}
+void server_domain_defaults(ServerDomainConfig *c) {
+    memset(c, 0, sizeof *c);
+    c->vm = (gogo_config)GOGO_CONFIG_INIT;
+    c->vm.max_actors = 16384;
+    c->vm.max_ports = 1024;
+    c->vm.max_links = 512;
+    c->vm.mem_limit = 64u * 1024u * 1024u;
+    c->step_budget = 32;
+    c->cpu_percent = 100;
+    c->cpu = c->numa_node = -1;
+}
+bool server_domain_terminal(ServerDomainState s) {
+    return s == SERVER_DOMAIN_DONE || s == SERVER_DOMAIN_STOPPED || s == SERVER_DOMAIN_FAILED;
+}
+const char *server_domain_state_name(ServerDomainState s) {
+    static const char *const names[] = { "new", "starting", "runnable", "idle", "throttled", "done", "stopped", "failed" };
+    return (unsigned)s < sizeof names / sizeof *names ? names[s] : "invalid";
+}
+
+/* Binding happens before the VM's first allocation. NUMA placement here
+ * restricts CPUs to a node; ordinary first-touch allocation follows it.
+ * It is not a strict memory-node policy or transparent migration. */
+static int place(const ServerDomainConfig *c) {
+    if (c->cpu < 0 && c->numa_node < 0) return 0;
+#ifdef __linux__
+    cpu_set_t allowed, selected;
+    if (sched_getaffinity(0, sizeof allowed, &allowed)) return errno;
+    selected = allowed;
+    if (c->numa_node >= 0) {
+        char path[96], list[8192];
+        snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", c->numa_node);
+        FILE *file = fopen(path, "r");
+        if (!file) return errno;
+        bool ok = fgets(list, sizeof list, file) != NULL && strchr(list, '\n') != NULL;
+        fclose(file);
+        if (!ok) return EINVAL;
+        CPU_ZERO(&selected);
+        char *p = list;
+        while (*p && *p != '\n') {
+            char *end;
+            long lo = strtol(p, &end, 10), hi = lo;
+            if (end == p || lo < 0 || lo >= CPU_SETSIZE) return EINVAL;
+            p = end;
+            if (*p == '-') {
+                p++;
+                hi = strtol(p, &end, 10);
+                if (end == p || hi < lo || hi >= CPU_SETSIZE) return EINVAL;
+                p = end;
+            }
+            for (long i = lo; i <= hi; i++) if (CPU_ISSET(i, &allowed)) CPU_SET(i, &selected);
+            if (*p == ',') p++;
+            else if (*p && *p != '\n') return EINVAL;
+        }
+    }
+    if (c->cpu >= 0) {
+        if (c->cpu >= CPU_SETSIZE || !CPU_ISSET(c->cpu, &selected)) return EINVAL;
+        CPU_ZERO(&selected); CPU_SET(c->cpu, &selected);
+    }
+    if (!CPU_COUNT(&selected)) return EINVAL;
+    return pthread_setaffinity_np(pthread_self(), sizeof selected, &selected);
+#else
+    return ENOTSUP;
+#endif
+}
+
+static bool control(Domain *d) {
+    ServerRuntime *r = d->runtime;
+    pthread_mutex_lock(&r->mu);
+    bool stop = d->stop || r->stopping;
+    d->stats.probe_ack = d->probe;
+    pthread_mutex_unlock(&r->mu);
+    return stop;
+}
+static void state(Domain *d, ServerDomainState s) {
+    pthread_mutex_lock(&d->runtime->mu);
+    d->stats.state = s;
+    pthread_mutex_unlock(&d->runtime->mu);
+}
+static int timeout_ms(uint64_t now, uint64_t until) {
+    if (until <= now) return 0;
+    uint64_t ms = (until - now + 999999u) / 1000000u;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+static void *run_domain(void *ctx) {
+    Domain *d = ctx;
+    ServerRuntime *r = d->runtime;
+    int error = GOGO_OK, placement = 0;
+    bool installed = false, stopped = false;
+    struct pollfd *fds = NULL;
+    uint64_t cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    pthread_mutex_lock(&r->mu);
+    stopped = d->stop || r->stopping;
+    pthread_mutex_unlock(&r->mu);
+    if (stopped) goto end;
+    placement = place(&d->config);
+    if (placement) { error = GOGO_EINVAL; goto end; }
+    error = gogo_new(&host, d, &d->config.vm, &d->g);
+    if (error) goto end;
+    d->g->vm.board = &board;
+    embed_ports_install(&d->g->ports);
+    error = gogo_load(d->g, d->image, d->config.image_bytes, 0);
+    if (error) goto end; /* failed load may reset the VM: no hostnet yet */
+    installed = hostnet_install(&d->g->vm);
+    if (!installed || !hostnet_share_reactor(&d->g->vm, r->reactor, d->config.id, d->stats.boot)) {
+        error = GOGO_ENOMEM; goto end;
+    }
+    size_t capacity = (size_t)d->g->vm.port_max + 2;
+    fds = calloc(capacity, sizeof *fds);
+    if (!fds) { error = GOGO_ENOMEM; goto end; }
+    error = gogo_start(d->g);
+    if (error) goto end;
+    d->g->vm.runq_head->flags |= AF_HOST_ENTRY;
+    uint64_t window = clock_ns(CLOCK_MONOTONIC), window_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    for (;;) {
+        server_inbox_ack(d->control); /* before checking external flags */
+        if (control(d)) { stopped = true; break; }
+        uint64_t now = clock_ns(CLOCK_MONOTONIC), cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (now - window >= 100000000u) { window = now; window_cpu = cpu; }
+        if (d->config.cpu_percent < 100 && cpu - window_cpu >= (uint64_t)d->config.cpu_percent * 1000000u) {
+            state(d, SERVER_DOMAIN_THROTTLED);
+            (void)server_inbox_wait(d->control, timeout_ms(now, window + 100000000u));
+            continue;
+        }
+        int result = gogo_step(d->g, d->config.step_budget);
+        gogo_stats mem = GOGO_STATS_INIT;
+        (void)gogo_get_stats(d->g, &mem);
+        pthread_mutex_lock(&r->mu);
+        d->stats.step_calls++;
+        d->stats.last_step_ns = clock_ns(CLOCK_MONOTONIC);
+        d->stats.cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+        d->stats.mem_used = mem.mem_used;
+        d->stats.mem_peak = mem.mem_peak;
+        d->stats.state = result == GOGO_IDLE ? SERVER_DOMAIN_IDLE : SERVER_DOMAIN_RUNNABLE;
+        pthread_mutex_unlock(&r->mu);
+        if (result < 0 || d->main_failed) { error = result < 0 ? result : GOGO_ESTATE; break; }
+        if (result == GOGO_DONE) break;
+        if (result != GOGO_IDLE) continue;
+        fds[0] = (struct pollfd){ .fd = server_inbox_fd(d->control), .events = POLLIN };
+        int count = hostnet_pollfds(&d->g->vm, fds + 1, (int)capacity - 1);
+        int64_t deadline = gogo_next_deadline(d->g);
+        uint64_t now_ms = h_now(NULL);
+        uint64_t delay = deadline < 0 || (uint64_t)deadline <= now_ms ? 0 : (uint64_t)deadline - now_ms;
+        int wait = deadline == GOGO_NEVER ? -1 : delay > INT_MAX ? INT_MAX : (int)delay;
+        if (poll(fds, (nfds_t)count + 1, wait) < 0 && errno != EINTR) { error = -GOGO_E_IO; break; }
+    }
+end:
+    free(fds);
+    if (d->g) {
+        vm_stop(&d->g->vm);
+        if (installed && !hostnet_uninstall(&d->g->vm)) abort();
+        gogo_free(d->g);
+        d->g = NULL;
+    }
+    pthread_mutex_lock(&r->mu);
+    d->stats.error = error;
+    d->stats.placement_errno = placement;
+    d->stats.cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+    d->stats.mem_used = 0;
+    d->stats.state = error ? SERVER_DOMAIN_FAILED : stopped ? SERVER_DOMAIN_STOPPED : SERVER_DOMAIN_DONE;
+    pthread_mutex_unlock(&r->mu);
+    return NULL;
+}
+
+ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomainConfig *configs,
+                                uint32_t n, ServerRuntime **out) {
+    if (!out) return SERVER_INVALID;
+    *out = NULL;
+    if (!c || !configs || !n || n > 256 || !c->max_image_bytes ||
+        c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const ServerDomainConfig *d = &configs[i];
+        if (!d->image || !d->image_bytes || d->image_bytes % 4 || d->image_bytes > c->max_image_bytes - bytes ||
+            !d->step_budget || d->step_budget > 4096 || !d->cpu_percent || d->cpu_percent > 100 ||
+            d->cpu < -1 || d->numa_node < -1 || d->vm.grant || d->vm.fs_root ||
+            d->setting_count > 128 || (d->setting_count && !d->settings)) return SERVER_INVALID;
+        bytes += d->image_bytes;
+        for (uint32_t j = 0; j < i; j++) if (configs[j].id == d->id) return SERVER_INVALID;
+        for (size_t j = 0; j < d->setting_count; j++) {
+            const ServerSetting *s = &d->settings[j];
+            if (!s->key || !s->value || !*s->key || strlen(s->key) > 128 || strlen(s->value) > 4096 ||
+                !strcmp(s->key, "domain.id") || !strcmp(s->key, "domain.boot")) return SERVER_INVALID;
+            for (size_t k = 0; k < j; k++) if (!strcmp(d->settings[k].key, s->key)) return SERVER_INVALID;
+        }
+    }
+    ServerRuntime *r = calloc(1, sizeof *r);
+    if (!r) return SERVER_NOMEM;
+    if (pthread_mutex_init(&r->mu, NULL)) { free(r); return SERVER_NOMEM; }
+    r->config = *c;
+    r->config.reactor.allocator = NULL; /* reactor_new copies allocator */
+    r->domains = calloc(n, sizeof *r->domains);
+    if (!r->domains) { pthread_mutex_destroy(&r->mu); free(r); return SERVER_NOMEM; }
+    r->count = n;
+    ServerResult result = SERVER_NOMEM;
+    for (uint32_t i = 0; i < n; i++) {
+        Domain *d = &r->domains[i];
+        d->runtime = r; d->config = configs[i];
+        d->stats.id = d->config.id; d->stats.boot = 1;
+        d->image = malloc(d->config.image_bytes);
+        if (!d->image) goto fail;
+        memcpy(d->image, d->config.image, d->config.image_bytes);
+        d->config.image = d->image;
+        d->settings = calloc(d->config.setting_count + 1, sizeof *d->settings);
+        if (!d->settings) goto fail;
+        for (size_t j = 0; j < d->config.setting_count; j++) {
+            d->settings[j].key = strdup(configs[i].settings[j].key);
+            d->settings[j].value = strdup(configs[i].settings[j].value);
+            if (!d->settings[j].key || !d->settings[j].value) goto fail;
+        }
+        d->config.settings = d->settings;
+        ServerInboxLimits limits = { .generation = 1, .max_items = 1, .max_bytes = server_message_cost(1),
+            .max_payload = 1, .max_producers = 1 };
+        result = server_inbox_new(&limits, NULL, &d->control);
+        if (result != SERVER_OK) goto fail;
+        result = SERVER_NOMEM;
+    }
+    result = server_reactor_new(&c->reactor, &r->reactor);
+    if (result != SERVER_OK) goto fail;
+    *out = r;
+    return SERVER_OK;
+fail:
+    server_runtime_free(r);
+    return result;
+}
+
+static void start_domain(Domain *d) {
+    state(d, SERVER_DOMAIN_STARTING);
+    int err = pthread_create(&d->thread, NULL, run_domain, d);
+    d->started = !err;
+    if (err) {
+        pthread_mutex_lock(&d->runtime->mu);
+        d->stats.error = -GOGO_E_IO;
+        d->stats.placement_errno = err;
+        d->stats.state = SERVER_DOMAIN_FAILED;
+        pthread_mutex_unlock(&d->runtime->mu);
+    }
+}
+ServerResult server_runtime_start(ServerRuntime *r) {
+    pthread_mutex_lock(&r->mu);
+    ServerResult result = r->stopping ? SERVER_CLOSED : r->started ? SERVER_BUSY : SERVER_OK;
+    if (result == SERVER_OK) r->started = true;
+    pthread_mutex_unlock(&r->mu);
+    if (result == SERVER_OK) for (uint32_t i = 0; i < r->count; i++) start_domain(&r->domains[i]);
+    return result;
+}
+ServerResult server_runtime_restart(ServerRuntime *r, uint32_t index) {
+    if (index >= r->count) return SERVER_INVALID;
+    Domain *d = &r->domains[index];
+    pthread_mutex_lock(&r->mu);
+    ServerResult result = r->stopping ? SERVER_CLOSED : !server_domain_terminal(d->stats.state) ? SERVER_BUSY :
+        d->stats.boot == UINT64_MAX ? SERVER_FULL : SERVER_OK;
+    pthread_mutex_unlock(&r->mu);
+    if (result != SERVER_OK) return result;
+    if (d->started) { pthread_join(d->thread, NULL); d->started = false; }
+    pthread_mutex_lock(&r->mu);
+    uint64_t boot = d->stats.boot + 1;
+    d->stats = (ServerDomainStats){ .id = d->config.id, .boot = boot };
+    d->stop = false; d->probe = 0;
+    pthread_mutex_unlock(&r->mu);
+    d->main_failed = false; d->error_length = 0;
+    start_domain(d);
+    return SERVER_OK;
+}
+void server_runtime_join(ServerRuntime *r) {
+    for (uint32_t i = 0; i < r->count; i++) {
+        Domain *d = &r->domains[i];
+        if (d->started) { pthread_join(d->thread, NULL); d->started = false; }
+    }
+}
+void server_runtime_stop(ServerRuntime *r) {
+    pthread_mutex_lock(&r->mu);
+    r->stopping = true;
+    for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
+    pthread_mutex_unlock(&r->mu);
+}
+ServerResult server_domain_stop(ServerRuntime *r, uint32_t index, uint64_t boot) {
+    if (index >= r->count) return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu);
+    Domain *d = &r->domains[index];
+    ServerResult result = d->stats.boot == boot ? SERVER_OK : SERVER_STALE;
+    if (result == SERVER_OK) { d->stop = true; server_inbox_wake(d->control); }
+    pthread_mutex_unlock(&r->mu);
+    return result;
+}
+ServerResult server_domain_probe(ServerRuntime *r, uint32_t index, uint64_t boot, uint64_t *serial) {
+    if (index >= r->count || !serial) return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu);
+    Domain *d = &r->domains[index];
+    ServerResult result = d->stats.boot != boot ? SERVER_STALE :
+        r->stopping || server_domain_terminal(d->stats.state) ? SERVER_CLOSED : d->probe == UINT64_MAX ? SERVER_FULL : SERVER_OK;
+    if (result == SERVER_OK) { *serial = ++d->probe; server_inbox_wake(d->control); }
+    pthread_mutex_unlock(&r->mu);
+    return result;
+}
+ServerResult server_domain_stats(ServerRuntime *r, uint32_t index, ServerDomainStats *stats) {
+    if (index >= r->count || !stats) return SERVER_INVALID;
+    pthread_mutex_lock(&r->mu); *stats = r->domains[index].stats; pthread_mutex_unlock(&r->mu);
+    return SERVER_OK;
+}
+ServerResult server_runtime_io_probe(ServerRuntime *r, uint64_t *serial) { return server_reactor_probe(r->reactor, serial); }
+void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) { server_reactor_stats(r->reactor, stats); }
+void server_runtime_free(ServerRuntime *r) {
+    if (!r) return;
+    server_runtime_stop(r);
+    server_runtime_join(r);
+    server_reactor_free(r->reactor);
+    for (uint32_t i = 0; i < r->count; i++) {
+        Domain *d = &r->domains[i];
+        server_inbox_free(d->control);
+        if (d->settings) for (size_t j = 0; j < d->config.setting_count; j++) {
+            free((void *)d->settings[j].key); free((void *)d->settings[j].value);
+        }
+        free(d->settings); free(d->image);
+    }
+    free(r->domains);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+}

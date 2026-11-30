@@ -1,0 +1,54 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/sys"
+)
+
+func main() {
+	id, _ := sys.Config("domain.id")
+	boot, _ := sys.Config("domain.boot")
+	tag, _ := sys.Config("test.tag")
+	mode, _ := sys.Config("test.mode")
+	println("ready", id, boot, tag)
+	if mode == "busy" {
+		n := 0
+		for {
+			n = (n + 1) % 1000003
+		}
+	}
+	if mode == "idle" {
+		actor.Register("idle", actor.Self())
+		for {
+			actor.Receive()
+		}
+	}
+	if mode == "crash" {
+		actor.Exit(123)
+	}
+	if mode == "reuse" {
+		root := actor.Self()
+		actor.Spawn(func() {
+			actor.Monitor(root)
+			actor.Receive()
+			// Slot zero skips generation zero: the 4095th replacement
+			// repeats main's private PID, but remains an ordinary child.
+			for i := 0; i < 4095; i++ {
+				crash := i == 4094
+				pid := actor.Spawn(func() {
+					if crash {
+						actor.Exit(123)
+					}
+				})
+				actor.Monitor(pid)
+				actor.Receive()
+			}
+			println("reuse finished")
+		})
+		return
+	}
+	if mode == "timer" {
+		actor.Sleep(30)
+		println("timer", id)
+	}
+}

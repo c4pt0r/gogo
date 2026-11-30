@@ -6,6 +6,7 @@
 #include "bytes.h"
 #include "opcodes.h"
 #include "host.h"
+#include "wide.h"
 
 #include <string.h>
 
@@ -133,13 +134,14 @@ static term put_int(uint32_t *d, uint32_t *at, int32_t v) {
 static bool deliver(struct Vm *vm, const Port *p, int32_t kind, const uint8_t *data, uint32_t len) {
     Actor *o = port_owner(vm, p);
     if (!o) return true;                  /* nobody to tell: done with it */
-    uint32_t words = 5u + (term_int_fits(kind) ? 0u : 2u) + (len ? 2u + (len + 3u) / 4u : 0u);
+    uint32_t words = 5u + pid_msg_words(vm, p->id) + (term_int_fits(kind) ? 0u : 2u) +
+                     (len ? 2u + (len + 3u) / 4u : 0u);
     Msg *m = msg_new(vm, words);
     if (!m) return false;
     uint32_t *d = m->data, at = 5;
     d[0] = hdr_make(5, K_STRUCT);
     d[1] = TYPE_POST;
-    d[2] = p->id;
+    if (!pid_msg_put(vm, d, &at, p->id, &d[2])) { msg_free(vm, m); return false; }
     d[3] = put_int(d, &at, kind);
     if (len) {
         uint32_t bw = 2u + (len + 3u) / 4u;
@@ -379,7 +381,7 @@ int ble_open(struct Vm *vm, const struct Actor *owner, Port *p, uint16_t index, 
     b->retry_at = 0;
     memset(out_of(p), 0, sizeof(StreamOut));
     /* The largest event, a Written of BLE_VALUE_MAX bytes, must fit. */
-    p->room_64w = (uint8_t)((5u + 2u + 2u + BLE_VALUE_MAX / 4u + 63u) / 64u);
+    p->room_64w = (uint8_t)((5u + pid_msg_words(vm, p->id) + 2u + 2u + BLE_VALUE_MAX / 4u + 63u) / 64u);
     return 0;
 }
 

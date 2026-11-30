@@ -190,6 +190,26 @@ TEST(timer_send_after_dead_target_drops) {
     CHECK_EQ(va_used_bytes(&vm), base);
 }
 
+/* No target existed when this timer was made. It must never acquire one,
+ * even when the old compact PID exactly reappears after generation wrap. */
+TEST(timer_dead_target_stays_dead_after_generation_wrap) {
+    uint32_t w[IMG_WORDS]; Image img; Vm vm;
+    setup(w, &img, &vm);
+    size_t base = va_used_bytes(&vm);
+    Actor *s = actor_new(&vm, 64), *r = actor_new(&vm, 32);
+    term old = r->id; actor_free(&vm, r);
+    CHECK(timer_add_send(&vm, s, 1, old, term_from_int(77), NULL) != T_NIL);
+    for (unsigned i = 0; i < 4095; i++) {
+        r = actor_new(&vm, 32); CHECK(r != NULL); actor_free(&vm, r);
+    }
+    r = actor_new(&vm, 32); CHECK_EQ(r->id, old);
+    timer_fire_due(&vm, 1);
+    CHECK(r->mbox_head == NULL && !timer_pending(&vm));
+    CHECK_EQ(actor_extra_charged(s), 0);
+    actor_free(&vm, s); actor_free(&vm, r);
+    CHECK_EQ(va_used_bytes(&vm), base);
+}
+
 /* actor_exit frees the timers targeting the actor (its wakeup and
  * SendAfters to it); a SendAfter it made for someone else stays. */
 TEST(timer_cancelled_on_exit) {

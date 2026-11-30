@@ -126,7 +126,6 @@
 /* A held reason + 1 must fit the 7 bits above HELD_CONN: every shared code
  * does (C99: a negative array size fails the build otherwise). */
 typedef char tcp_held_reason_fits[((GOGO_E_SHARED_MAX + 1u) << HELD_CL_SHIFT) <= 0xFFu ? 1 : -1];
-#define EVENT_RESERVE TCP_EVENT_RESERVE
 /* Probes are counted in the 8-bit `retries`; deadlines compare as signed
  * 32-bit differences. */
 typedef char tcp_ka_probes_fit[GOGO_NET_KEEPALIVE_PROBES <= 255u ? 1 : -1];
@@ -441,7 +440,7 @@ Msg *tcp_chunk_new(Vm *vm, const TcpPcb *c, uint32_t n, uint8_t **data) {
 
 bool tcp_chunk_send(Vm *vm, TcpPcb *c, Msg *m) {
     Actor *o = owner(vm, c);
-    if (o && net_deliver(vm, o, m, EVENT_RESERVE)) {
+    if (o && net_deliver(vm, o, m, tcp_event_reserve(vm))) {
         c->rx_seq = next_seq(c);
         return true;
     }
@@ -466,7 +465,8 @@ static bool deliver(Vm *vm, TcpPcb *c, const uint8_t *p, uint32_t n) {
  * orphan discards): always. */
 static bool owner_room(Vm *vm, const TcpPcb *c) {
     Actor *o = owner(vm, c);
-    return !c->port || (o && net_room(vm, o, msg_footprint_words(8u + TCP_MSS / 4u), EVENT_RESERVE));
+    return !c->port || (o && net_room(vm, o,
+        msg_footprint_words(8u + pid_msg_words(vm, c->port->id) + TCP_MSS / 4u), tcp_event_reserve(vm)));
 }
 
 /* Closes our window if the owner has no room for another segment (the
@@ -821,12 +821,12 @@ static bool accept(Vm *vm, TcpPcb *c) {
     term pid = port_open_with(vm, o, &net_tcp_driver, NULL, 0);
     ns->accepting = 0;
     if (pid == T_NIL) return false;
-    Msg *m = net_msg_new(vm, 3);
+    Msg *m = net_msg_new(vm, 3u + pid_msg_words(vm, pid));
     if (m) {
         m->data[0] = hdr_make(3, K_STRUCT);
         m->data[1] = TYPE_NET_ACCEPTED;
-        m->data[2] = pid;
-        if (msg_try_enqueue(vm, o, m)) return true;
+        uint32_t at = 3;
+        if (pid_msg_put(vm, m->data, &at, pid, &m->data[2]) && msg_try_enqueue(vm, o, m)) return true;
         msg_free(vm, m);
     }
     port_close(vm, pid);             /* t_close leaves it half-open */

@@ -53,6 +53,7 @@ TEST(hostport_name_rules) {
     static const char *const bad[] = { "a b", "a/b", "/sd", "a,b", ".x", "x.", "a..b", "tab\t", "\xc3\xbc", "a=b", NULL };
     for (const char *const *b = bad; *b; b++) CHECK_EQ(gogo_register_port(g, *b, strlen(*b), &none, NULL), GOGO_EINVAL);
     CHECK_EQ(gogo_register_port(g, "a\0b", 3, &none, NULL), GOGO_EINVAL);
+    CHECK_EQ(gogo_register_port(g, "wide_identity", 13, &none, NULL), GOGO_EEXIST);
     CHECK_EQ(gogo_register_port(g, "abcdefghijklmnopqrstuvwxyz012345", 32, &none, NULL), GOGO_E2BIG);
     CHECK_EQ(gogo_register_port(g, "abcdefghijklmnopqrstuvwxyz01234", 31, &none, NULL), GOGO_OK);
     CHECK_EQ(gogo_register_port(g, "acme.dice", 9, &none, NULL), GOGO_OK);
@@ -60,3 +61,21 @@ TEST(hostport_name_rules) {
     CHECK_EQ(g->ports.n_host_ports, 3);
     gogo_free(g);
 }
+
+#if !GOGO_WIDE_IDENTITY
+TEST(hostport_wide_api_requires_profile_build) {
+    gogo_vm *g = NULL; CHECK_EQ(gogo_new_posix(NULL, &g), GOGO_OK);
+    gogo_port_driver64 d = GOGO_PORT_DRIVER64_INIT;
+    gogo_wide_identity identity = GOGO_WIDE_IDENTITY_INIT;
+    CHECK_EQ(gogo_set_wide_identity(g, &identity), -GOGO_E_UNSUPPORTED);
+    CHECK_EQ(sizeof(gogo_port), 4);
+    CHECK_EQ(sizeof(gogo_port_driver), 8u + 3u*sizeof(void (*)(void)));
+    CHECK_EQ(gogo_register_port64(g, "wide", 4, &d, NULL), -GOGO_E_UNSUPPORTED);
+    CHECK_EQ(gogo_port_emit64(g, UINT64_C(1)<<16, 0, NULL, 0), -GOGO_E_UNSUPPORTED);
+    CHECK_EQ(gogo_port_close64(g, UINT64_C(1)<<16, GOGO_E_IO), -GOGO_E_UNSUPPORTED);
+    gogo_poster *p = gogo_poster_new(g); CHECK(p);
+    CHECK_EQ(gogo_poster_port_post64(p, UINT64_C(1)<<16, 0, NULL, 0), -GOGO_E_UNSUPPORTED);
+    CHECK_EQ(g->ports.n_host_ports, 0); CHECK_EQ(g->ports.inbox.depth, 0);
+    gogo_poster_free(p); gogo_free(g);
+}
+#endif

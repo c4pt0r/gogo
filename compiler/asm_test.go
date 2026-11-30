@@ -122,8 +122,8 @@ func TestReasonCodesMatchC(t *testing.T) {
 			goCodes[upperSnake(name)] = v
 		}
 	}
-	if len(goCodes) != 14 {
-		t.Errorf("gogo/actor has %d constants, want the 13 reason codes and Failed", len(goCodes))
+	if len(goCodes) != 15 {
+		t.Errorf("gogo/actor has %d constants, want the 14 reason codes and Failed", len(goCodes))
 	}
 	for n, v := range goCodes {
 		if cv, ok := cCodes[n]; !ok || cv != v {
@@ -259,7 +259,8 @@ func TestTermsMatchC(t *testing.T) {
 	wantK := map[string]uint32{"K_STRUCT": KStruct, "K_STRING": KString, "K_INT": KInt,
 		"K_CLOSURE": KClosure, "K_REF": KRef, "K_INT64": KInt64, "K_SLICE": KSlice,
 		"K_ARRAY": KArray, "K_BYTEARR": KBytearr, "K_BYTES": KBytes, "K_BUF": KBuf,
-		"K_FLOAT": KFloat, "K_FORWARD": KForward}
+		"K_FLOAT": KFloat, "K_PID": KPID, "K_PORT_PID": KPortPID, "K_WIDE_REF": KWideRef,
+		"K_FORWARD": KForward}
 	if len(kinds) != len(wantK) {
 		t.Errorf("runtime/vm/term.h defines kinds %v, want the twins of %v", kinds, wantK)
 	}
@@ -278,8 +279,8 @@ func TestTermsMatchC(t *testing.T) {
 			t.Errorf("%s in runtime/vm/image.h %v, Go %d", name, m, v)
 		}
 	}
-	if newest := max(floatMinor, sizedMinor, ifaceMinor, distMinor, refMinor, actorMinor, limitMinor); imageMajor != 15 || imageMinor != newest {
-		t.Errorf("image format %d.%d, want 15.%d (the newest of floatMinor, sizedMinor, ifaceMinor, distMinor, refMinor, actorMinor and limitMinor)", imageMajor, imageMinor, newest)
+	if newest := max(floatMinor, sizedMinor, ifaceMinor, distMinor, refMinor, actorMinor, limitMinor, wideIdentityMinor); imageMajor != 15 || imageMinor != newest {
+		t.Errorf("image format %d.%d, want 15.%d (the newest feature minor)", imageMajor, imageMinor, newest)
 	}
 }
 

@@ -23,11 +23,11 @@ const (
 	imageMajor = 15
 	// imageMinor is the newest feature minor. Renumbering a feature's
 	// minor touches its constant here (floatMinor, sizedMinor, ifaceMinor,
-	// distMinor, refMinor, actorMinor, limitMinor),
+	// distMinor, refMinor, actorMinor, limitMinor, wideIdentityMinor),
 	// IMAGE_MINOR in runtime/vm/image.h when it is the newest
 	// (TestTermsMatchC checks both), and the "15.N" in docs and opcodes.h
 	// comments.
-	imageMinor = max(floatMinor, sizedMinor, ifaceMinor, distMinor, refMinor, actorMinor, limitMinor)
+	imageMinor = max(floatMinor, sizedMinor, ifaceMinor, distMinor, refMinor, actorMinor, limitMinor, wideIdentityMinor)
 )
 
 // ImageMajor and ImageMinor are the image format this compiler emits
@@ -48,7 +48,8 @@ const (
 // port's reserved types (distMinor); 15.6 references
 // (refMinor: SETFIELD and the type-row flags, which scan counts apart);
 // 15.7 the actor API's error results (actorMinor: B_CALL_ERR,
-// B_REGISTER_ERR); 15.8 actor.Limit (limitMinor: B_LIMIT).
+// B_REGISTER_ERR); 15.8 actor.Limit (limitMinor: B_LIMIT); 15.9 the
+// wide_identity runtime requirement (wideIdentityMinor).
 // A reserved type is keyed by its image name ("port.Chunk"); its
 // entry is the minor of its current field layout, so an appended field
 // raises it.
@@ -128,6 +129,12 @@ func convMinor(op uint8, c uint8) uint16 {
 // FloatRequirement is the requirement name of an image that uses floating
 // point: a VM built without GOGO_FLOAT lacks it and refuses the image.
 const FloatRequirement = "float"
+
+// WideIdentityRequirement requires a VM configured with full PID/Ref
+// identities. The format minor independently makes older loaders reject it,
+// even if a host registered a port with the same name.
+const WideIdentityRequirement = "wide_identity"
+const wideIdentityMinor = 9
 
 // VersionString renders an image version word as "major.minor".
 func VersionString(w uint32) string { return fmt.Sprintf("%d.%d", w>>16, w&0xFFFF) }
@@ -404,8 +411,8 @@ func (b *ImageBuilder) UseType(idx uint32) {
 	}
 }
 
-// SetRequires sets the names the image requires from the board: port
-// drivers and mount prefixes (see Requires).
+// SetRequires sets port drivers, mount prefixes and runtime capabilities.
+// A WideIdentityRequirement raises the image's format minor to 15.9.
 func (b *ImageBuilder) SetRequires(names []string) {
 	b.requires = nil
 	for _, n := range names {
@@ -460,6 +467,14 @@ func (b *ImageBuilder) Bytes() ([]byte, error) {
 	}
 	if usesFloat {
 		b.requireFloat()
+	}
+	if off, ok := b.strings[WideIdentityRequirement]; ok {
+		for _, req := range b.requires {
+			if req == off {
+				minor = max(minor, wideIdentityMinor)
+				break
+			}
+		}
 	}
 	if minor >= refMinor {
 		b.flagBoxes()

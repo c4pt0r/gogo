@@ -349,7 +349,8 @@ them) are described in chapters 15 and 16.
 | 10 | `actor.Panic` | `panic` | `panic(v)` (which first prints `panic: v` on standard error) |
 | 11 | `actor.NoConnection` | `noconnection` | the node of a linked or monitored remote actor became unreachable (chapter 20) |
 | 12 | `actor.Nil` | `nil` | a nil pointer dereference: a field read or write, or `*p`, of a nil pointer; a write to a nil map |
-| 13..63 | | | kept for the VM |
+| 13 | `actor.SystemLimit` | `system_limit` | a non-reusable identity namespace is exhausted; Ref-producing operations cannot allocate another serial |
+| 14..63 | | | kept for the VM |
 | 64..99 | `actor.Failed` + a shared code | `exit(<code>)` | a library's failure: `actor.Failed` (64) plus a shared code, 1..35 (appendix C); `actor.Fail(code)` gives it; `http.ListenFailed` is 69, `actor.Fail(errors.Busy)` |
 | 100+ | (yours) | `exit(<code>)` | `actor.Exit(code)` or `actor.Kill(p, code)` |
 

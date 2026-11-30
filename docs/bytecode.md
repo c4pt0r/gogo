@@ -7,7 +7,7 @@ This is the per-opcode reference for the gogo VM, generated from the single sour
 `runtime/vm/opcodes.h` (the Go compiler parses the same file, `compiler/opcodes.go` mirrors it and
 `TestOpcodesMatchC` keeps the two equal). The design behind it is in [design.md](design.md) §5.6
 (bytecode, image layout, versioning) and §5.5 (value representation); `gogo dis file.ggb` prints a
-program's bytecode. Image format 15.8.
+program's bytecode. Image format 15.9.
 
 ## Contents
 
@@ -262,6 +262,7 @@ codes are >= 100.
 | 10 | `R_PANIC` | panic(v), a failed type assertion, a method call on a nil interface (15.4) |
 | 11 | `R_NO_CONNECTION` | the node of a linked or monitored remote actor became unreachable (15.5) |
 | 12 | `R_NIL` | a nil pointer dereference, a write to a nil map: GETFIELD or SETFIELD of nil (15.6) |
+| 13 | `R_SYSTEM_LIMIT` | a non-reusable identity namespace is exhausted |
 | 64 | `R_FAILED` | + a GOGO_E_* code: a library failure (no VM code uses it) |
 
 ## Image file layout

@@ -15,13 +15,15 @@
  * until handed off, or after the peer's FIN while nothing is written)
  * reports the failure only once it is polled again (resumed, or an Out).
  * A full mailbox only closes the kernel's window: the connection is kept
- * (no stall limit as on the MCU). One gogovm, one Vm: the state is this
- * file's. */
+ * (no stall limit as on the MCU). Each VM owns its socket state through
+ * its event-source context. All calls for one VM run on its owner thread;
+ * independent VMs may be driven concurrently. */
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 #include "hostnet.h"
 #include "sockopts.h"
-#include "platform_unix.h"
+#include "../../runtime/server/reactor.h"
+#include "../../runtime/server/inbox_posix.h"
 #include "actor.h"
 #include "heap.h"
 #include "msg.h"
@@ -43,6 +45,9 @@
 
 #define CHUNK_MAX 1460u      /* bytes per Chunk, as the MCU stack's segments */
 #define RETRY_MS  50u        /* an owner without room is tried again after this */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* macOS uses SO_NOSIGPIPE in sockopts */
+#endif
 
 enum { K_FREE = 0, K_CONN = 1, K_LISTEN = 2, K_CARRIED = 3 };
 #define CARRY_OUT_MAX (256u * 1024u)   /* bytes a carried link may have unsent */
@@ -69,53 +74,67 @@ typedef struct HConn {
     Port *node;
     uint8_t *out;
     uint32_t out_len, out_cap;
+    ServerConnection async;
+    uint64_t rx_generation;
 } HConn;
 
-/* One HConn per port index (the Vm's port table grows; so does this). */
-static HConn *conns;
-static uint32_t nconns;
-static struct pollfd *pfds;       /* poll_now's scratch, nconns long */
-static uint32_t *pidx;
-static Vm *hvm;
+/* One state per VM, one HConn per port index. Looking it up through the
+ * source list keeps host socket state out of the MCU's Vm layout. */
+typedef struct HostNet {
+    HConn *conns;
+    uint32_t nconns;
+    struct pollfd *pfds;         /* poll_now's scratch, nconns long */
+    uint32_t *pidx;
+    int accept_fd;              /* the next local tcp open takes it */
+    ServerReactor *reactor;
+    ServerInbox *rx;
+    bool owns_reactor;
+    uint32_t domain;
+    uint64_t boot;
+    uint64_t next_session;
+    uint32_t rx_slots;
+} HostNet;
+
+static const PortSource hostnet_source;
+
+static HostNet *hostnet_of(const Vm *vm) {
+    if (vm) {
+        for (const PortSrcSlot *s = vm->sources; s->s; s++) {
+            if (s->s == &hostnet_source) return s->ctx;
+        }
+    }
+    return NULL;
+}
 
 /* Room for port index i; false if out of memory. */
-static bool conns_reach(uint32_t i) {
-    if (i < nconns) return true;
-    uint32_t n = nconns ? nconns : 16u;
+static bool conns_reach(HostNet *h, uint32_t i) {
+    if (i < h->nconns) return true;
+    uint32_t n = h->nconns ? h->nconns : 16u;
     while (n <= i) n *= 2u;
-    HConn *c = realloc(conns, n * sizeof *c);
-    struct pollfd *f = realloc(pfds, n * sizeof *f);
-    uint32_t *x = realloc(pidx, n * sizeof *x);
-    if (c) conns = c;
-    if (f) pfds = f;
-    if (x) pidx = x;
+    HConn *c = realloc(h->conns, n * sizeof *c);
+    struct pollfd *f = realloc(h->pfds, n * sizeof *f);
+    uint32_t *x = realloc(h->pidx, n * sizeof *x);
+    if (c) h->conns = c;
+    if (f) h->pfds = f;
+    if (x) h->pidx = x;
     if (!c || !f || !x) return false;
-    for (uint32_t k = nconns; k < n; k++) {
-        memset(&conns[k], 0, sizeof conns[k]);
-        conns[k].fd = -1;
+    for (uint32_t k = h->nconns; k < n; k++) {
+        memset(&h->conns[k], 0, sizeof h->conns[k]);
+        h->conns[k].fd = -1;
     }
-    nconns = n;
+    h->nconns = n;
     return true;
 }
-static int accept_fd = -1;   /* the socket the next tcp open takes (accept) */
 
 /* The port indexes hostnet may have a socket at. */
-static uint32_t lim(const Vm *vm) { return nconns < vm->port_n ? nconns : vm->port_n; }
+static uint32_t lim(const Vm *vm, const HostNet *h) { return h->nconns < vm->port_n ? h->nconns : vm->port_n; }
 
-static HConn *conn_of(const Vm *vm, const Port *p) { return &conns[port_index(vm, p)]; }
+static HConn *conn_of(const Vm *vm, const Port *p) { return &hostnet_of(vm)->conns[port_index(vm, p)]; }
 
 static bool event_new(Vm *vm, const Port *p, uint32_t type, term a, bool with_reason, int32_t reason) {
-    Actor *o = port_owner(vm, p);
-    uint32_t words = type == TYPE_NET_CONNECTED ? 2u : with_reason ? 4u : 3u;
-    Msg *m = o ? msg_new(vm, words) : NULL;
-    if (!m) return false;
-    m->data[0] = hdr_make(words, K_STRUCT);
-    m->data[1] = type;
-    if (words > 2u) m->data[2] = a;
-    if (words > 3u) m->data[3] = term_from_int(reason);
-    if (msg_try_enqueue(vm, o, m)) return true;
-    msg_free(vm, m);
-    return false;
+    int32_t fields[2] = { (int32_t)a, reason };
+    uint32_t n = type == TYPE_NET_CONNECTED ? 0u : with_reason ? 2u : 1u;
+    return port_deliver_ints(vm, p, type, fields, n, PORT_RAW(0));
 }
 
 static void set_nonblock(int fd) {
@@ -145,14 +164,16 @@ static void end(Vm *vm, Port *p, HConn *c, int32_t reason) {
 /* ---- tcp ---- */
 
 static int t_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32_t n) {
-    if (!conns_reach(index)) return -1;
-    HConn *c = &conns[index];
+    HostNet *h = hostnet_of(vm);
+    if (!h) return GOGO_E_UNSUPPORTED;
+    if (!conns_reach(h, index)) return GOGO_E_NOMEMORY;
+    HConn *c = &h->conns[index];
     memset(c, 0, sizeof *c);
     c->fd = -1;
     if (n == 0u) {                     /* an accepted connection (hostnet's own open) */
-        if (accept_fd < 0) return -1;
-        c->fd = accept_fd;
-        accept_fd = -1;
+        if (h->accept_fd < 0) return -1;
+        c->fd = h->accept_fd;
+        h->accept_fd = -1;
         c->kind = K_CONN;
         c->paused = 1;
         return 0;
@@ -181,7 +202,7 @@ static int t_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, ui
 }
 
 static void t_close(struct Vm *vm, Port *p) {
-    HConn *c = conn_of(vm ? vm : hvm, p);
+    HConn *c = conn_of(vm, p);
     if (c->fd >= 0) {
         if (c->shut != 2) {            /* no Shutdown: reset, as the MCU stack */
             struct linger l = { 1, 0 };
@@ -238,7 +259,7 @@ static bool write_outs(Vm *vm, Port *p, HConn *c) {
         uint32_t len;
         const uint8_t *d = stream_out_head(vm, &c->so, &len);
         if (!d) break;
-        ssize_t w = send(c->fd, d + c->off, len - c->off, 0);
+        ssize_t w = send(c->fd, d + c->off, len - c->off, MSG_NOSIGNAL);
         if (w < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
         c->off += (uint32_t)w;
         if (c->off < len) break;
@@ -315,9 +336,11 @@ static void conn_step(Vm *vm, Port *p, HConn *c, uint64_t now) {
 /* ---- tcp_listen ---- */
 
 static int l_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32_t n) {
-    (void)vm; (void)p;
-    if (!conns_reach(index)) return -1;
-    HConn *c = &conns[index];
+    (void)p;
+    HostNet *h = hostnet_of(vm);
+    if (!h) return GOGO_E_UNSUPPORTED;
+    if (!conns_reach(h, index)) return GOGO_E_NOMEMORY;
+    HConn *c = &h->conns[index];
     memset(c, 0, sizeof *c);
     c->fd = -1;
     if (n < 1u || cfg[0] <= 0 || cfg[0] > 65535) return -1;
@@ -344,7 +367,7 @@ static int l_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, ui
 }
 
 static void l_close(struct Vm *vm, Port *p) {
-    HConn *c = conn_of(vm ? vm : hvm, p);
+    HConn *c = conn_of(vm, p);
     if (c->fd >= 0) close(c->fd);
     memset(c, 0, sizeof *c);
     c->fd = -1;
@@ -353,6 +376,7 @@ static void l_close(struct Vm *vm, Port *p) {
 static bool l_can_event(const struct Vm *vm, const Port *p) { (void)vm; (void)p; return true; }
 
 static void listen_step(Vm *vm, Port *p, HConn *c, uint64_t now) {
+    HostNet *h = hostnet_of(vm);
     if (!(c->revents & POLLIN) || now < c->retry_at) return;
     c->revents = 0;
     Actor *o = port_owner(vm, p);
@@ -361,14 +385,14 @@ static void listen_step(Vm *vm, Port *p, HConn *c, uint64_t now) {
     if (fd < 0) return;
     set_nonblock(fd);
     hostnet_sock_opts(fd);
-    accept_fd = fd;
+    h->accept_fd = fd;
     term conn = port_open_with(vm, o, &hostnet_tcp_driver, NULL, 0);
-    if (accept_fd >= 0) {              /* not taken */
-        close(accept_fd);
-        accept_fd = -1;
+    if (h->accept_fd >= 0) {              /* not taken */
+        close(h->accept_fd);
+        h->accept_fd = -1;
     }
     if (conn == T_NIL) {
-        c = &conns[port_index(vm, p)];   /* the open may have moved conns (conns_reach) */
+        c = &h->conns[port_index(vm, p)];   /* the open may have moved conns (conns_reach) */
         c->retry_at = now + RETRY_MS;
         return;
     }
@@ -390,7 +414,7 @@ const PortDriver hostnet_listen_driver = {
 /* Sends what it can of c's queue; false if the socket failed. */
 static bool carried_flush(HConn *c) {
     while (c->out_len) {
-        ssize_t w = send(c->fd, c->out, c->out_len, 0);
+        ssize_t w = send(c->fd, c->out, c->out_len, MSG_NOSIGNAL);
         if (w < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
         if (!w) return false;
         memmove(c->out, c->out + w, c->out_len - (uint32_t)w);
@@ -437,10 +461,12 @@ static void carried_step(Vm *vm, HConn *c) {
 }
 
 static bool car_take(Vm *vm, term conn, Port *node, void **ctx) {
+    HostNet *h = hostnet_of(vm);
     uint32_t ci = term_pid_slot(conn) - vm->port_base, ni = port_index(vm, node);
-    if (!term_is_pid(conn) || term_pid_slot(conn) < vm->port_base || ci >= lim(vm) || !conns_reach(ni)) return false;
+    if (!h || !term_is_pid(conn) || term_pid_slot(conn) < vm->port_base || ci >= lim(vm, h) || !conns_reach(h, ni))
+        return false;
     Port *cp = port_at(vm, ci);
-    HConn *c = &conns[ci], *n = &conns[ni];
+    HConn *c = &h->conns[ci], *n = &h->conns[ni];
     if (cp->id != conn || cp->drv != &hostnet_tcp_driver || cp->owner != node->owner || c->fd < 0 || c->dead ||
         c->connecting || c->rd_done || c->closed_owed)
         return false;
@@ -460,6 +486,40 @@ static bool car_take(Vm *vm, term conn, Port *node, void **ctx) {
             return false;  /* conn still owns its fd and pending Outs */
         }
     }
+    if (h->reactor) {
+        ServerProducer *events = NULL;
+        bool opened = false;
+        uint64_t generation = h->next_session == UINT64_MAX ? 0 : ++h->next_session;
+        if (generation && ni < h->rx_slots &&
+            server_inbox_session_open(h->rx, ni, generation) == SERVER_OK) {
+            opened = true;
+            if (server_producer_new(h->rx, h->boot, &events) == SERVER_OK) {
+                ServerTag tag = { .session_slot = ni, .session_generation = generation,
+                    .target_domain = h->domain, .target_generation = h->boot };
+                if (server_reactor_attach(h->reactor, c->fd, events, &tag, &n->async) == SERVER_OK) {
+                    n->rx_generation = generation;
+                    n->fd = -1; /* transferred: only the reactor may touch it */
+                    if (n->out_len) (void)server_reactor_write(h->reactor, n->async, n->out, n->out_len);
+                    free(n->out);
+                    n->out = NULL;
+                    n->out_len = n->out_cap = 0;
+                    events = NULL; /* reactor owns this producer */
+                }
+            }
+        }
+        if (!n->rx_generation) {
+            /* Failed before socket transfer: leave conn and its Outs intact.
+             * Close the unused inbox generation without allocation. */
+            if (opened) {
+                (void)server_inbox_session_end(h->rx, ni, generation, SERVER_END_LOCAL);
+            }
+            server_producer_free(events);
+            free(n->out);
+            memset(n, 0, sizeof *n);
+            n->fd = -1;
+            return false;
+        }
+    }
     c->fd = -1;
     port_close(vm, conn);
     *ctx = (void *)(uintptr_t)ni;
@@ -467,10 +527,11 @@ static bool car_take(Vm *vm, term conn, Port *node, void **ctx) {
 }
 
 static bool car_write(Vm *vm, void *ctx, const uint8_t *d, uint32_t n) {
-    (void)vm;
-    HConn *c = &conns[(uintptr_t)ctx];
+    HostNet *h = hostnet_of(vm);
+    HConn *c = &h->conns[(uintptr_t)ctx];
+    if (c->rx_generation) return server_reactor_write(h->reactor, c->async, d, n) == SERVER_OK;
     if (!c->out_len) {                        /* try at once: no wait for a poll */
-        ssize_t w = send(c->fd, d, n, 0);
+        ssize_t w = send(c->fd, d, n, MSG_NOSIGNAL);
         if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
         if (w == 0) return false;
         if (w > 0) {
@@ -483,13 +544,21 @@ static bool car_write(Vm *vm, void *ctx, const uint8_t *d, uint32_t n) {
 }
 
 static void car_resume(Vm *vm, void *ctx) {
-    (void)vm;
-    conns[(uintptr_t)ctx].paused = 0;
+    HostNet *h = hostnet_of(vm);
+    HConn *c = &h->conns[(uintptr_t)ctx];
+    if (!c->paused) return;
+    c->paused = 0;
+    if (c->rx_generation) {
+        uint8_t prefix[DIST_FRAME_MAX];
+        uint32_t n = dist_carried_pending_take(vm, c->node, prefix);
+        (void)server_reactor_resume_prefix(h->reactor, c->async, prefix, n);
+    }
 }
 
 static void car_release(Vm *vm, void *ctx) {
-    (void)vm;
-    HConn *c = &conns[(uintptr_t)ctx];
+    HostNet *h = hostnet_of(vm);
+    HConn *c = &h->conns[(uintptr_t)ctx];
+    if (c->rx_generation) server_reactor_close(h->reactor, c->async);
     if (c->fd >= 0) close(c->fd);
     free(c->out);
     memset(c, 0, sizeof *c);
@@ -501,9 +570,10 @@ const DistCarrier hostnet_carrier = { car_take, car_write, car_resume, car_relea
 /* ---- the event source ---- */
 
 
-static short interest(const Vm *vm, uint32_t i, uint64_t now) {
+static short interest(const Vm *vm, const HostNet *h, uint32_t i, uint64_t now) {
     const Port *p = port_at(vm, i);
-    const HConn *c = &conns[i];
+    const HConn *c = &h->conns[i];
+    if (c->rx_generation) return 0;
     if (c->kind == K_CARRIED) return (short)((c->paused ? 0 : POLLIN) | (c->out_len ? POLLOUT : 0));
     if (!p->drv || c->fd < 0 || (p->drv != &hostnet_tcp_driver && p->drv != &hostnet_listen_driver)) return 0;
     if (now < c->retry_at) return 0;
@@ -517,14 +587,14 @@ static short interest(const Vm *vm, uint32_t i, uint64_t now) {
 }
 
 /* Polls the sockets (no wait); true if any is ready. */
-static bool poll_now(const Vm *vm) {
-    struct pollfd *p = pfds;
-    uint32_t *idx = pidx, n = 0;
+static bool poll_now(const Vm *vm, HostNet *h) {
+    struct pollfd *p = h->pfds;
+    uint32_t *idx = h->pidx, n = 0;
     uint64_t now = vm_now(vm);
-    for (uint32_t i = 0; i < lim(vm); i++) {
-        short e = interest(vm, i, now);
+    for (uint32_t i = 0; i < lim(vm, h); i++) {
+        short e = interest(vm, h, i, now);
         if (!e) continue;
-        p[n].fd = conns[i].fd;
+        p[n].fd = h->conns[i].fd;
         p[n].events = e;
         p[n].revents = 0;
         idx[n++] = i;
@@ -532,35 +602,78 @@ static bool poll_now(const Vm *vm) {
     if (!n || poll(p, n, 0) <= 0) return false;
     bool any = false;
     for (uint32_t k = 0; k < n; k++) {
-        conns[idx[k]].revents |= p[k].revents;
+        h->conns[idx[k]].revents |= p[k].revents;
         any |= p[k].revents != 0;
     }
     return any;
 }
 
-static bool owes(const Vm *vm, uint32_t i, uint64_t now) {
-    if (conns[i].kind == K_CARRIED) return conns[i].revents != 0;
+static bool owes(const Vm *vm, const HostNet *h, uint32_t i, uint64_t now) {
+    if (h->conns[i].kind == K_CARRIED) return h->conns[i].revents != 0;
     const Port *p = port_at(vm, i);
-    const HConn *c = &conns[i];
+    const HConn *c = &h->conns[i];
     if (!p->drv || p->drv != &hostnet_tcp_driver || now < c->retry_at) return false;
     return c->connected_owed || (c->closed_owed && !c->paused) || c->revents ||
            (c->so.owed_n != 0) || (c->connecting && c->deadline && now >= c->deadline);
 }
 
 static bool s_pending(const Vm *vm, void *ctx) {
-    (void)ctx;
+    HostNet *h = ctx;
+    if (h->rx && server_inbox_wait(h->rx, 0) == SERVER_OK) return true;
     uint64_t now = vm_now(vm);
-    for (uint32_t i = 0; i < lim(vm); i++) {
-        if (owes(vm, i, now) || (conns[i].kind == K_LISTEN && conns[i].revents)) return true;
+    for (uint32_t i = 0; i < lim(vm, h); i++) {
+        if (owes(vm, h, i, now) || (h->conns[i].kind == K_LISTEN && h->conns[i].revents)) return true;
     }
-    return poll_now(vm);
+    return poll_now(vm, h);
+}
+
+static void async_terminals(HostNet *h) {
+    ServerTerminal terminal;
+    while (server_inbox_terminal_take(h->rx, &terminal)) {
+        if (terminal.session_slot >= h->nconns) continue;
+        HConn *c = &h->conns[terminal.session_slot];
+        if (c->kind != K_CARRIED || c->rx_generation != terminal.session_generation) continue;
+        c->closed_owed = 1;
+        c->closed_reason = terminal.reason;
+    }
+}
+
+static void async_drain(Vm *vm, HostNet *h) {
+    async_terminals(h);
+    ServerMessage *m = server_inbox_take(h->rx, 64, 256u * 1024u);
+    while (m) {
+        ServerMessage *next = server_message_next(m);
+        const ServerTag *tag = server_message_tag(m);
+        if (!server_message_current(m)) async_terminals(h);
+        if (tag->session_slot < h->nconns) {
+            HConn *c = &h->conns[tag->session_slot];
+            /* Orderly EOF is observed after preceding complete frames, as
+             * in synchronous recv -> codec -> recv(0). Other failures drop
+             * queued frames. No old generation can reach a replacement port. */
+            if (c->kind == K_CARRIED && c->rx_generation == tag->session_generation &&
+                ((!c->closed_owed && server_message_current(m)) ||
+                 (c->closed_owed && c->closed_reason == SERVER_END_EOF)))
+                dist_carried_input(vm, c->node, server_message_data(m), (uint32_t)server_message_length(m));
+        }
+        server_message_release(m);
+        m = next;
+    }
+    for (uint32_t i = 0; i < lim(vm, h); i++) {
+        HConn *c = &h->conns[i];
+        if (c->kind == K_CARRIED && c->rx_generation && c->closed_owed &&
+            (c->closed_reason != SERVER_END_EOF || server_inbox_session_held(h->rx, i, c->rx_generation) == 0))
+            dist_carried_end(vm, c->node);
+    }
+    server_inbox_ack(h->rx);
+    server_reactor_kick(h->reactor);
 }
 
 static void s_drain(Vm *vm, void *ctx, uint64_t now) {
-    (void)ctx;
-    for (uint32_t i = 0; i < lim(vm); i++) {
+    HostNet *h = ctx;
+    if (h->rx) async_drain(vm, h);
+    for (uint32_t i = 0; i < lim(vm, h); i++) {
         Port *p = port_at(vm, i);
-        HConn *c = &conns[i];
+        HConn *c = &h->conns[i];
         if (!p->drv || c->fd < 0) continue;
         if (c->kind == K_CARRIED) carried_step(vm, c);
         else if (p->drv == &hostnet_tcp_driver) conn_step(vm, p, c, now);
@@ -571,11 +684,11 @@ static void s_drain(Vm *vm, void *ctx, uint64_t now) {
 static bool s_any_live(const Vm *vm, void *ctx) { (void)vm; (void)ctx; return false; }
 
 static bool s_next_deadline(const Vm *vm, void *ctx, uint64_t *deadline) {
-    (void)ctx;
+    const HostNet *h = ctx;
     bool have = false;
-    for (uint32_t i = 0; i < lim(vm); i++) {
+    for (uint32_t i = 0; i < lim(vm, h); i++) {
         const Port *p = port_at(vm, i);
-        const HConn *c = &conns[i];
+        const HConn *c = &h->conns[i];
         if (!p->drv || c->fd < 0 || (p->drv != &hostnet_tcp_driver && p->drv != &hostnet_listen_driver)) continue;
         uint64_t d = 0;
         if (c->retry_at) d = c->retry_at;
@@ -590,20 +703,24 @@ static bool s_next_deadline(const Vm *vm, void *ctx, uint64_t *deadline) {
 
 static const PortSource hostnet_source = { s_pending, s_drain, s_any_live, s_next_deadline, NULL };
 
-/* platform_wait's extra fds: every socket with something to wait for
- * (p NULL: how many there are). */
-static int extra_fds(struct pollfd *p, int max) {
+/* The embedding host decides how to wait; no global wait hook here. */
+int hostnet_pollfds(const Vm *vm, struct pollfd *p, int max) {
     int n = 0;
-    if (!hvm) return 0;
-    uint64_t now = vm_now(hvm);
-    for (uint32_t i = 0; i < lim(hvm) && (!p || n < max); i++) {
-        short e = interest(hvm, i, now);
+    const HostNet *h = hostnet_of(vm);
+    if (!h) return 0;
+    if (h->rx && (!p || max > 0)) {
+        if (p) p[n] = (struct pollfd){ .fd = server_inbox_fd(h->rx), .events = POLLIN };
+        n++;
+    }
+    uint64_t now = vm_now(vm);
+    for (uint32_t i = 0; i < lim(vm, h) && (!p || n < max); i++) {
+        short e = interest(vm, h, i, now);
         if (!e) continue;
         if (!p) {
             n++;
             continue;
         }
-        p[n].fd = conns[i].fd;
+        p[n].fd = h->conns[i].fd;
         p[n].events = e;
         p[n].revents = 0;
         n++;
@@ -611,8 +728,86 @@ static int extra_fds(struct pollfd *p, int max) {
     return n;
 }
 
-void hostnet_install(Vm *vm) {
-    hvm = vm;
-    platform_unix_extra_fds = extra_fds;
-    (void)port_add_source(vm, &hostnet_source, NULL);
+bool hostnet_install(Vm *vm) {
+    if (!vm) return false;
+    if (hostnet_of(vm)) return true;
+    HostNet *h = calloc(1, sizeof *h);
+    if (!h) return false;
+    h->accept_fd = -1;
+    if (port_add_source(vm, &hostnet_source, h)) return true;
+    free(h);
+    return false;
+}
+
+bool hostnet_uninstall(Vm *vm) {
+    HostNet *h = hostnet_of(vm);
+    if (!h) return true;
+    if (h->accept_fd >= 0) return false;
+    /* A live tcp/listener/carried port may still call its driver. The
+     * owner closes these (normally vm_stop) before removing the source. */
+    for (uint32_t i = 0; i < h->nconns; i++) {
+        if (h->conns[i].kind != K_FREE) return false;
+    }
+    port_remove_source(vm, &hostnet_source);
+    if (h->owns_reactor) server_reactor_free(h->reactor);
+    server_inbox_free(h->rx);
+    free(h->conns);
+    free(h->pfds);
+    free(h->pidx);
+    free(h);
+    return true;
+}
+
+bool hostnet_enable_reactor(Vm *vm, const ServerReactorConfig *config) {
+    HostNet *h = hostnet_of(vm);
+    if (!h) return false;
+    if (h->reactor) return true;
+    for (uint32_t i = 0; i < h->nconns; i++) if (h->conns[i].kind != K_FREE) return false;
+    ServerReactorConfig c;
+    if (config) c = *config;
+    else {
+        server_reactor_defaults(&c);
+        c.max_connections = vm->max_links ? vm->max_links : DIST_LINKS;
+        c.max_write_bytes = CARRY_OUT_MAX;
+        c.per_connection_tx_bytes = server_message_cost(CARRY_OUT_MAX);
+    }
+    /* This adapter implements v1 framing; v2 will have its own adapter. */
+    if (c.prefix_bytes != 2 || c.max_frame_bytes != DIST_FRAME_MAX) return false;
+    ServerInboxLimits limits = { .generation = 1, .max_items = (size_t)c.max_connections * 4u,
+        .max_bytes = (size_t)c.max_connections * 4u * server_message_cost(DIST_FRAME_MAX),
+        .max_payload = DIST_FRAME_MAX, .max_producers = vm->port_max, .max_sessions = vm->port_max };
+    if (server_inbox_new(&limits, config ? config->allocator : NULL, &h->rx) != SERVER_OK) return false;
+    if (server_reactor_new(&c, &h->reactor) != SERVER_OK) {
+        server_inbox_free(h->rx);
+        h->rx = NULL;
+        return false;
+    }
+    h->rx_slots = vm->port_max;
+    h->owns_reactor = true;
+    h->boot = 1;
+    return true;
+}
+
+bool hostnet_share_reactor(Vm *vm, ServerReactor *reactor, uint32_t domain, uint64_t boot) {
+    HostNet *h = hostnet_of(vm);
+    if (!h || !boot || !server_reactor_matches_framing(reactor, 2, DIST_FRAME_MAX)) return false;
+    if (h->reactor) return h->reactor == reactor && h->domain == domain && h->boot == boot;
+    for (uint32_t i = 0; i < h->nconns; i++) if (h->conns[i].kind != K_FREE) return false;
+    size_t links = vm->max_links ? vm->max_links : DIST_LINKS;
+    ServerInboxLimits limits = { .generation = boot, .max_items = links * 4u,
+        .max_bytes = links * 4u * server_message_cost(DIST_FRAME_MAX), .max_payload = DIST_FRAME_MAX,
+        .max_producers = vm->port_max, .max_sessions = vm->port_max };
+    if (server_inbox_new(&limits, NULL, &h->rx) != SERVER_OK) return false;
+    h->reactor = reactor;
+    h->domain = domain;
+    h->boot = boot;
+    h->rx_slots = vm->port_max;
+    return true;
+}
+
+bool hostnet_reactor_stats(const Vm *vm, ServerReactorStats *out) {
+    HostNet *h = hostnet_of(vm);
+    if (!h || !h->reactor) return false;
+    server_reactor_stats(h->reactor, out);
+    return true;
 }

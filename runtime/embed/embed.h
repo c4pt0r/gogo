@@ -44,6 +44,10 @@ struct gogo_vm {
     void *image_copy;            /* GOGO_LOAD_COPY: the copy (from uh.alloc) */
     size_t image_bytes;
     struct EmbedThread *thread;  /* gogo_run_thread, until gogo_join */
+#if GOGO_WIDE_IDENTITY
+    uint8_t wide_domain[44];     /* retained across failed-load VM resets */
+    bool wide_configured;
+#endif
 };
 
 /* gogo_run's loop stops between steps once the VM is being freed. */

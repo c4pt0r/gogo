@@ -50,13 +50,19 @@ bool names_whereis(Vm *vm, const uint8_t *name, uint32_t len, term *pid) {
 
 void names_unregister(Vm *vm, term by, const uint8_t *name, uint32_t len) {
     Name **p = find(vm, name, len);
-    if (p && (*p)->by == by) unlink_free(vm, p);
+    if (p && (*p)->by != T_NIL && (*p)->by == by) unlink_free(vm, p);
 }
 
 void names_drop_actor(Vm *vm, term pid) {
     Name **p = &vm->names;
     while (*p) {
         if ((*p)->pid == pid) unlink_free(vm, p);
-        else p = &(*p)->next;
+        else {
+            /* A name for another live actor survives its registrant. The
+             * dead registrant's compact handle must not authorize a later
+             * actor after generation wrap. */
+            if ((*p)->by == pid) (*p)->by = T_NIL;
+            p = &(*p)->next;
+        }
     }
 }

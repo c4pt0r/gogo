@@ -7,6 +7,7 @@
 #include "module.h"
 #include "alloc.h"
 #include "image.h"
+#include "wide.h"
 #include <string.h>
 
 /* The handle is the host-port layer's too (ports.h embed_ports). */
@@ -282,10 +283,44 @@ static int vm_setup(gogo_vm *g) {
     g->ports.closed_n = 0;
     if (vm_init(&g->vm, &g->fwd, g, g->fs ? &embed_board_flash : &embed_board, (uint16_t)g->params.max_actors) != 0 ||
         vm_params_apply(&g->vm, &g->params) != 0)   /* mem_limit too: params.memory */
-        return -1;
+        goto fail;
     vfs_init(&g->vm, &g->vfs);       /* no fs_root: no mounts, every gogo/fs call is NotMounted */
     embed_ports_install(&g->ports);
-    return port_add_source(&g->vm, &inbox_source, &g->ports) ? 0 : -1;
+#if GOGO_WIDE_IDENTITY
+    if (g->wide_configured && wide_vm_init(&g->vm, g->wide_domain) != GOGO_E_OK) goto fail;
+#endif
+    if (!port_add_source(&g->vm, &inbox_source, &g->ports)) goto fail;
+    return 0;
+fail:
+    /* A failed rebuild must not leave a table that a retry mistakes for
+     * a fully configured VM (especially an absent wide profile). */
+    blk_free_all(g, &g->blocks, g->uh.free);
+    memset(&g->vm, 0, sizeof g->vm);
+    g->ports.closed_msg = NULL;
+    g->ports.closed_n = 0;
+    return -1;
+}
+
+int gogo_set_wide_identity(gogo_vm *g, const gogo_wide_identity *identity) {
+    if (!g || !identity) return GOGO_EINVAL;
+    if (g->ports.stepping) return GOGO_EBUSY;
+    if (g->ports.loaded) return GOGO_ESTATE;
+    if (identity->size != sizeof *identity || identity->reserved || identity->reserved2) return GOGO_EINVAL;
+#if GOGO_WIDE_IDENTITY
+    if (g->wide_configured || g->vm.identity) return GOGO_ESTATE;
+    uint8_t domain[WIDE_DOMAIN_BYTES];
+    memcpy(domain, identity->peer_id, 16); memcpy(domain+16, identity->peer_boot, 16);
+    for (uint32_t i = 0; i < 4; i++) domain[32+i] = (uint8_t)(identity->domain_id >> (8*i));
+    for (uint32_t i = 0; i < 8; i++) domain[36+i] = (uint8_t)(identity->domain_boot >> (8*i));
+    if (!g->vm.table && vm_setup(g) != 0) return GOGO_ENOMEM;
+    int rc = wide_vm_init(&g->vm, domain);
+    if (rc != GOGO_E_OK) return -rc;
+    memcpy(g->wide_domain, domain, sizeof domain);
+    g->wide_configured = true;
+    return GOGO_OK;
+#else
+    return -GOGO_E_UNSUPPORTED;
+#endif
 }
 
 /* The last reference (the owner's at gogo_free, or a poster's) gives the

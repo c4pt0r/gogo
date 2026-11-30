@@ -7,6 +7,7 @@
 #include "opcodes.h"
 #include "host.h"
 #include "signals.h"
+#include "wide.h"
 #include <string.h>
 
 /* Fixed state within budget, on every target. */
@@ -89,8 +90,16 @@ static Actor *sub_at(Vm *vm, uint32_t i) {
     NetState *ns = vm->net;
     if (!ns->subs[i]) return NULL;
     Actor *a = actor_lookup(vm, ns->subs[i]);
+#if GOGO_WIDE_IDENTITY
+    const VmWide *w = wide_state(vm);
+    if (a && w && w->generations[term_pid_slot(a->id)] != ns->sub_generation[i]) a = NULL;
+#endif
     if (!a || a->state == A_EXITED || (a->flags & AF_EXIT_PENDING)) {
         ns->subs[i] = 0;
+        ns->sub_owed &= (uint8_t)~(1u << i);
+#if GOGO_WIDE_IDENTITY
+        ns->sub_generation[i] = 0;
+#endif
         return NULL;
     }
     return a;
@@ -156,11 +165,16 @@ static bool s_subscribe(Vm *vm, void *ctx, Actor *a) {
     NetState *ns = ctx;
     uint32_t free = GOGO_NET_MAX_SUBS;
     for (uint32_t i = 0; i < GOGO_NET_MAX_SUBS; i++) {
-        if (ns->subs[i] == a->id) return true;
-        if (!sub_at(vm, i) && free == GOGO_NET_MAX_SUBS) free = i;
+        Actor *current = sub_at(vm, i);
+        if (current == a) return true;
+        if (!current && free == GOGO_NET_MAX_SUBS) free = i;
     }
     if (free == GOGO_NET_MAX_SUBS) return false;
     ns->subs[free] = a->id;
+#if GOGO_WIDE_IDENTITY
+    const VmWide *w = wide_state(vm);
+    ns->sub_generation[free] = w ? w->generations[term_pid_slot(a->id)] : 0;
+#endif
     ns->sub_owed &= (uint8_t)~(1u << free);
     if (ns->is_up) notify_sub(vm, free, a);
     return true;

@@ -45,14 +45,18 @@
  *       B_REGISTER_ERR (actor.Call and actor.Register with a shared error
  *       code; B_CALL and B_REGISTER stay for older images).
  *   v15.8 builtin 60 B_LIMIT (actor.Limit: an actor's memory limit).
+ *   v15.9 wide_identity requirement: native full PID/Ref identities. Older
+ *       loaders must refuse even if a driver has this requirement name.
  *
- * Reserved encodings (term.h): heap kinds 13-15, the specials from 0x72
+ * Reserved encodings (term.h): the specials from 0x72
  * up, the TYPEIS ids 0x10009-0x100FF and bits 19-20 of a struct's type
  * word are kept free (15.6 gave bits 16-18 to the type flags). Nothing in
  * a v15 compiler or VM produces them (image_load refuses an unknown heap
  * kind; it does not check the others). Giving one a meaning is a minor:
  * an image that uses it is stamped with that minor, and the version
  * check makes older VMs refuse it.
+ * Heap kinds 13-15 are runtime-only wide PID/port PID/Ref objects. They
+ * are never image constants; image_load continues to reject them.
  *
  * Types: an image's type table holds n_reserved reserved rows (header
  * word 7; at most TYPE_RESERVED_COUNT, else IMG_ERR_VERSION: the image
@@ -91,7 +95,7 @@
 
 #define IMAGE_MAGIC   0x4F474F47u
 #define IMAGE_MAJOR   15u
-#define IMAGE_MINOR   8u
+#define IMAGE_MINOR   9u
 #define IMAGE_VERSION (IMAGE_MAJOR << 16 | IMAGE_MINOR)   /* the newest this VM runs */
 #define IMAGE_HEADER_WORDS 8u
 

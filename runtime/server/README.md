@@ -1,0 +1,326 @@
+# Server runtime primitives
+
+The server runtime uses fixed VM ownership: only a VM's worker accesses its
+Actors, allocator, mailbox, ports and codec. The code in this directory is
+host-only and is not linked into MCU firmware. The implementation roadmap
+is [peer-runtime-plan.md](../../docs/plans/2026-11-29-peer-runtime-plan.md).
+
+The fixed-worker server currently uses v1 networking. Experimental wide
+identity images and the C embedding pre-load configuration are described
+in [the peer runtime](../dist/peer/README.md); they do not yet enable a P2P
+dispatcher in this server. A `wide_identity` image is explicitly refused
+until the VM has the required profile.
+
+## Bounded inbox (implemented)
+
+`inbox.h` defines an MPSC inbox with one consumer. `inbox_posix.c` implements
+publication and lifecycle synchronization with a per-instance pthread mutex,
+and wake readiness with a coalesced nonblocking pipe. It has no VM dependency
+or mutable process-global state. The initial mutex implementation makes
+admission, close and terminal state share one linearization point; changing
+the queue algorithm is a later profile-driven optimization.
+
+Ownership and limits:
+
+1. The owner creates an inbox with an immutable, nonzero domain generation
+   and finite item, byte, payload, producer and session limits.
+2. A producer handle retains the inbox shell. Its creation checks the
+   expected generation. A producer handle cannot be freed during a call
+   through that same handle; separate handles can be used independently.
+3. `server_message_reserve` reserves an item and `server_message_cost(length)`
+   bytes **before** calling the host allocator. This includes the message
+   header and payload, not malloc metadata or the kernel's pipe memory.
+4. The reserving caller fills its exclusive buffer. `publish` always consumes
+   the reservation: on success the queue owns an immutable buffer; on failure
+   it frees the buffer and rolls back the reservation. `cancel` is the other
+   way to relinquish an unpublished buffer. `post` combines these steps and
+   copies the caller's input.
+5. `take` transfers a bounded FIFO batch to the consumer without returning
+   quota. Only `release`, after the allocator has freed the memory, returns
+   item and byte credit. Deferred decoding and partial socket writes remain
+   charged. The first frame may exceed a drain's soft byte budget to prevent
+   starvation; the inbox's hard byte/payload caps always apply.
+
+The configured producer count bounds handle memory. The inbox shell and the
+session terminal array are allocated once; their size is bounded separately
+by `max_sessions`. Allocation callbacks must be thread-safe, independent of
+VM memory, and their context must outlive every reference. Reserve/post are
+nonblocking with respect to queue capacity: `SERVER_FULL` is explicit, and
+there is no unbounded retry or sleeping producer inside the API.
+
+Each registered session slot has a monotonically increasing generation,
+sticky down state and a preallocated terminal record. A down notification
+is available even when the data queue is full or allocation fails. The first
+reason wins. Before reusing a slot, the consumer must take its terminal and
+release **all** old reservations, queued frames and in-flight buffers. A
+generation at `UINT64_MAX` cannot be reused. A late notification with an old
+generation cannot affect a new session.
+
+A consumer loop handles terminals before data, checks `message_current`
+before delivery, releases each message, then acknowledges wake readiness:
+
+```c
+while (server_inbox_terminal_take(in, &terminal)) handle_terminal(terminal);
+for (ServerMessage *m = server_inbox_take(in, 64, 256 * 1024), *next; m; m = next) {
+    next = server_message_next(m);
+    if (server_message_current(m)) deliver_on_owner_thread(m);
+    server_message_release(m);
+}
+server_inbox_ack(in);
+/* Drive a finite VM budget and check shutdown before sleeping. */
+server_inbox_wait(in, timer_timeout_ms);
+```
+
+`ack` holds the same mutex as publication while draining the pipe. Pending
+data, terminals or close rearm readability immediately, so a bounded drain
+cannot strand the remaining work. A publisher arriving after the ack writes
+a new wake byte. `inbox_posix.h` exposes a borrowed read fd for epoll/kqueue;
+the caller must not read or close it directly.
+
+`close` shuts admission and sets a persistent wake signal without allocating.
+An owner can then drain or discard work. `free` discards queued messages and
+relinquishes the owner's reference. Producers and already detached/reserved
+buffers can outlive that call safely; they keep only the host shell alive,
+and subsequent publication is rejected. The last reference destroys it.
+The Unix carrier adapter closes its node ports, stops/joins its reactor,
+then frees its receiving inbox. Multi-worker lifecycle orchestration remains
+the next work package.
+
+Verification:
+
+```sh
+make test-server
+ASAN_OPTIONS=detect_leaks=1 make test-server-san
+make CC=clang-18 test-server-tsan
+```
+
+Tests cover byte and item limits, detached batches, failed-allocation
+rollback, a free blocked before quota return, close during allocation,
+terminal delivery under OOM/full conditions, generation reuse, post-owner
+buffer lifetimes, six concurrent producers with FIFO checks, wake races,
+and concurrent publication versus shutdown.
+
+## Connected-socket reactor (implemented, opt-in)
+
+`reactor.h` provides an independently owned I/O thread, a bounded outgoing
+inbox, per-connection byte limits, and complete length-prefixed incoming
+frames. It has no VM pointers or dependencies. `poller.h` selects native
+level-triggered epoll on Linux or kqueue on macOS; a portable poll backend
+is available for tests. Linux epoll/poll have been exercised locally; the
+macOS branch must also pass the repository's macOS CI job.
+
+```sh
+make vm
+build/gogovm --host-reactor application.ggb
+make test-dist-reactor
+```
+
+`--host-reactor` implies host networking. Listener, dial and v1 handshake
+still run on the VM owner. Once the node carrier takes a connected socket,
+only the reactor reads, writes and closes that fd. `--host-net` keeps the
+existing synchronous carrier; one VM still runs on one scheduler thread.
+This flag does not implement peer v2, multiple workers, or TLS offload.
+
+Ownership protocol:
+
+1. The caller opens the destination inbox session and creates its producer.
+   `attach` transfers the fd and producer on success only. Its connection
+   handle is a slot plus a full 64-bit generation; receive starts paused.
+2. `write` copies all bytes into bounded host storage before accepting them.
+   Writes accepted during pending activation remain queued. Full/OOM and
+   partial-write errors close admission for the whole session immediately;
+   terminal state uses reserved storage. Acceptance does not promise delivery.
+3. `resume_prefix` copies bytes already read by the previous owner, consuming
+   them before reading the socket. The v1 adapter extracts the old VM pump's
+   unfinished frame on its owner thread; no Actor buffer crosses threads.
+   Prefix storage is charged against outgoing limits until consumed.
+4. The reactor checks the 2- or 4-byte little-endian body length, reserves the
+   **entire frame** in the receiving inbox, then reads the body. Quota full
+   pauses socket reads. After releasing frames, the worker calls `kick` to
+   retry credit. OOM, invalid length and truncated EOF fail the session.
+5. The worker drains at most 64 frames/256 KiB per source pass. It alone
+   invokes the dist codec or ends a node port. On orderly EOF it delivers
+   previously completed frames before ending the link, preserving v1's
+   synchronous input-before-EOF order. On other failures it discards queued
+   old-session data. A replacement port cannot receive an older generation.
+6. `stop` closes admission and wakes I/O; `free` stops and joins the thread.
+   External callers must finish before `free`. Shutdown cancels reservations,
+   frees outstanding buffers and closes descriptors; it never cancels a
+   running thread. Inbox producer references protect late destination release.
+
+Detached per-connection write chains remain charged until their last byte
+is sent and storage freed. The default per-pass budget is 64 KiB per
+connection/direction, with at most 16 received frames per pass. Stats expose
+bytes, frames, partial writes, quota pauses, failures, active connections
+and outstanding outgoing allocation charge. Length framing is transport
+only; authenticated v1 sequence checking and value decoding stay on the VM.
+
+The reactor acknowledges its command wake **before** checking external
+attach/resume/credit state; unlike queued data, these flags cannot be rearmed
+by the inbox's own pending predicate. Poller event tokens never repeat, and
+old fd events retain their original connection generation. Current ready
+token lookup and control/interest scans are linear in configured capacity;
+indexing and batching need profile evidence before optimization.
+
+Tests cover poll/native backends, fd reuse, paused reads, all takeover split
+positions with 2/4-byte prefixes, read credit held by detached buffers,
+short writes, partial-write failure, per-connection pressure/fairness,
+receive/transmit/prefix OOM, concurrent close/stop during allocation,
+generation churn, and producer lifetime after destination release. Hostnet
+fixtures also exercise independent VM/reactor pairs on multiple owner
+threads. Test commands above run the reactor as well as the inbox.
+
+The EOF handling follows the documented possibility of hangup with unread
+socket data: [Linux epoll_ctl](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html)
+and [Apple kqueue](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html).
+
+## Fixed domain workers (experimental, implemented)
+
+`worker.h` / `worker_posix.c` provide a controller and one owner thread per
+explicit VM domain. `make server` builds `build/gogoserver`, a separate host
+entry point. It uses one shared v1 carrier reactor and an independent receive
+inbox per VM. The existing `gogovm` and MCU startup paths remain available.
+
+For a runnable example with the test bytecode:
+
+```sh
+GOTOOLCHAIN=go1.27.1 make BUILD=build/peer-runtime server worker-images
+build/peer-runtime/gogoserver \
+  --domain 10:build/peer-runtime/worker/domain.ggb \
+  --domain 20:build/peer-runtime/worker/domain.ggb \
+  --workers 2 --set 10:test.mode=busy --set 20:test.mode=timer \
+  --cpu-limit 10:25 --budget 32 --memory-mb 64 --stats-ms 1000
+# SIGINT/SIGTERM stops the remaining busy domain.
+```
+
+Each listed image runs its own `main`; domain IDs must be unique. `--workers`
+is an optional count assertion, not permission to replicate an entry point.
+Use `--config ID:FILE` for per-domain `key=value` settings or repeat
+`--set ID:KEY=VALUE`. Duplicate keys and attempts to override `domain.id` or
+`domain.boot` are rejected. `sys.Config` exposes those two values to the VM.
+The CLI limits each image to 16 MiB and their total to 64 MiB; the runtime
+copies images and settings before starting workers. It supports 1–256
+domains and at most 128 settings per domain. The default VM allocation limit
+is 64 MiB per domain, excluding host transport buffers, copied images and
+thread stacks. The embedding filesystem grant/root options are not yet
+supported by this host.
+
+The owner alone creates, loads, steps, stops and frees its VM. The default
+step budget is 32 scheduler passes (configurable 1–4096). Idle workers wait
+on control, hostnet readiness and timer deadlines. CPU limits use a 100 ms
+window of thread CPU time, not wall time; after consuming the budget the
+worker waits for the next window while still handling stop/probe requests.
+This is a cooperative soft quota: a batch or blocking native callback can
+overshoot it. It does not preempt arbitrary host code. The output callback
+runs on owners and must return promptly; CLI output to a blocked pipe can
+stall an owner. Asynchronous blocking operations belong to work package 10.
+
+`--cpu ID:CPU` requests Linux thread affinity. `--numa ID:NODE` restricts the
+worker to CPUs of that node, intersected with its allowed CPU set, before
+VM allocation. If both are specified, the CPU must belong to that allowed
+node set. This enables ordinary first-touch placement; it does not set a
+strict NUMA memory policy or migrate pages. No binding is automatic. An
+invalid placement fails only that domain; explicit placement on non-Linux
+hosts currently fails with `ENOTSUP`. See the
+[Linux thread affinity contract](https://man7.org/linux/man-pages/man3/pthread_setaffinity_np.3.html)
+and the [kernel NUMA policy documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/numa_memory_policy.html).
+
+Runtime lifecycle and observability:
+
+- `new/start/restart/join/free` belong to one controller. Stop, stats and
+  probe APIs are thread-safe until `free` begins. Their domain argument is
+  the configuration **array index**, while emitted `id` is the configured ID.
+- A terminal domain may restart with the same immutable image/config via
+  the C API. Its boot increases without wrapping; old stop/probe requests
+  return `SERVER_STALE`. The CLI does not yet expose a restart command.
+- A load failure, placement failure or main Actor crash marks that domain
+  failed and leaves other owners running. A normal main return permits its
+  remaining Actors to finish. The CLI reports each terminal domain and exits
+  nonzero if any domain failed, once all domains stop.
+  The entry marker lives on that Actor and is not inherited by Spawn;
+  recycling its compact PID cannot turn a later child's crash into a main
+  failure. The current host still adapts the VM's textual crash report.
+- Worker `probe_ack` means its control loop responded; it does not promise
+  business readiness or an Actor's progress. `step_calls`, `last_step_ns`,
+  `cpu_ns`, memory use/peak and state give separate observations. Reactor
+  `probe_ack` is acknowledged only by the I/O thread. A deliberately stalled
+  owner is tested while the reactor and another owner continue responding.
+- Stop wakes owners; each closes its own ports and releases its receive
+  inbox. A borrowed reactor survives an individual owner's exit. Whole
+  shutdown joins all owners before joining/freeing the reactor. There is no
+  forced thread cancellation.
+
+This mode still uses v1 connections. Peer v2 identities, one inter-peer
+connection multiplexing domains, in-process cross-domain Actor delivery and
+placement APIs are later work packages; shared I/O alone does not provide
+them. The worker API is internal and experimental, not a new public libgogo
+ABI commitment.
+
+```sh
+GOTOOLCHAIN=go1.27.1 make BUILD=build/peer-runtime test-server-workers
+GOTOOLCHAIN=go1.27.1 make test-workers-san       # includes detect_leaks=1
+GOTOOLCHAIN=go1.27.1 make CC=clang-18 test-workers-tsan
+```
+
+The seven worker test groups cover multiple real VMs, timer/busy/idle isolation,
+configuration, stop/restart generations, local failures, CPU throttling,
+independent probes, repeated startup/shutdown, 4095 entry-slot reuses after
+main returns, and Linux affinity. Go tests
+run two TCP Actor servers and a busy VM in one process, plus CLI rejection
+and lifecycle cases. Hostnet tests verify that releasing one owner of a
+shared reactor preserves another owner's connection. Linux normal,
+ASan/UBSan/LSan and Clang TSan runs pass; macOS execution remains pending CI.
+
+## Runtime baselines
+
+```sh
+GOTOOLCHAIN=go1.27.1 make BUILD=build/peer-runtime bench-runtime \
+  BENCH_ARGS='-duration 3s -warmup 500ms -actors 32 -out build/peer-runtime/baseline.jsonl'
+```
+
+The output is JSONL: environment, bytecode fixture hash, then one result per
+case. It records the compiler flags, executable hashes, Go version, CPU,
+kernel, CPU set/quota observations, duration, warmup and workload parameters.
+Missing platform measurements are marked unavailable. Keep the result file
+with a comparison run; an exit failure invalidates the run, even when earlier
+cases were recorded successfully.
+
+| Case | Measured operation |
+|---|---|
+| `clock_overhead` | Empty operation plus the per-sample clock measurement; not subtracted |
+| `scheduler_uniform` | One finite `vm_step` pass, with N compiled busy-loop Actors |
+| `scheduler_hot` | One busy Actor and N−1 Actors repeatedly sleeping for 1 ms |
+| `scheduler_sleepers` | N Actors sleeping for 1 ms, with real deadline waits and wake lateness |
+| `local_send` | Local Send plus Receive of a 64-byte heap string, including allocation/copy |
+| `codec_encode` | The v1 codec's sizing pass and write pass for that string |
+| `codec_decode` | The v1 codec's sizing pass, Msg allocation, decode and Msg release |
+| `remote_call` | Go wire client → gogo server echo Actor → client, authenticated TCP |
+| `star_relay_call` | Go wire client → gogo relay → gogo leaf echo Actor → relay → client |
+
+Core cases run the real VM/codec in a dedicated process, using a host allocator
+that tracks allocations. Codec access is private to the benchmark build; no
+production entry point was added. Network cases reuse the distribution test
+launcher but propagate socket failures into counters. They include reference
+client framing, HMAC and Go scheduling; they do not measure gogo caller-side
+`actor.Call` library overhead. Payloads, transport and route lengths are
+recorded, so comparisons must preserve these settings.
+
+These are **closed-loop service baselines**: offered rate is the observed
+attempt rate, with one outstanding operation, not an independently scheduled
+arrival rate or a saturation test. A failure/timeout remains in both the
+throughput denominator and the latency histogram. Timeouts do not reveal
+whether a request or reply was dropped, so transport drops are unknown rather
+than claimed zero. Open-loop overload/SLO tests remain part of final server
+acceptance.
+
+Histograms use constant memory with 32 subdivisions per power of two;
+p50/p99/p99.9 are upper bucket bounds with at most 3.125% bucket width. Core
+CPU time uses `CLOCK_THREAD_CPUTIME_ID` for its sole VM thread. Network cases
+record Linux `/proc` per-thread CPU tick deltas for each VM and the client;
+`CLK_TCK` is in the environment record. Threads exiting before the final
+snapshot are listed as missing final samples. RSS is the process lifetime
+high-water mark (including startup/warmup), not incremental VM memory.
+
+No CPU pinning, power-management policy or exclusive machine access is
+silently assumed. Short runs verify the fixture and provide a sample only;
+they do not establish production throughput or tail-latency guarantees.

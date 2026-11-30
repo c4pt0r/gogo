@@ -238,15 +238,30 @@ static void set_wall_clock(Vm *vm, void *ctx) {
 }
 
 /* BoardRun.ready with --host-net: the sockets' event source. */
+static bool host_net_failed;
+static bool host_net_reactor;
+static int host_net_fds(struct pollfd *p, int max) { return hostnet_pollfds(main_vm, p, max); }
+
 static void host_net_ready(Vm *vm, void *ctx) {
     (void)ctx;
-    hostnet_install(vm);
+    host_net_failed = !hostnet_install(vm);
+    if (!host_net_failed && host_net_reactor) host_net_failed = !hostnet_enable_reactor(vm, NULL);
+    if (host_net_failed) {
+        fprintf(stderr, "gogovm: cannot initialize host sockets/reactor (memory or event sources)\n");
+        (void)hostnet_uninstall(vm);
+    }
+    else platform_unix_extra_fds = host_net_fds;   /* the single-VM CLI's wait adapter */
 }
 
 static int run_main(Vm *vm, void *ctx) {
     (void)ctx;
+    if (host_net_failed) return EXIT_USAGE;
     platform_set_links(vm->max_links);   /* gogo/node's handshake slots ("\0links") */
-    if (vm_start(vm)) return EXIT_USAGE;   /* said on stream 2: no main, or no memory */
+    if (vm_start(vm)) {   /* said on stream 2: no main, or no memory */
+        (void)hostnet_uninstall(vm);
+        platform_unix_extra_fds = NULL;
+        return EXIT_USAGE;
+    }
     for (uint16_t i = 0; i < vm->table_cap && !main_pid; i++) {
         if (!(vm->table[i] & 1u)) main_pid = ((const Actor *)vm->table[i])->id;
     }
@@ -265,6 +280,8 @@ static int run_main(Vm *vm, void *ctx) {
         }
     }
     vm_stop(vm);
+    (void)hostnet_uninstall(vm);
+    platform_unix_extra_fds = NULL;
     return main_status;
 }
 
@@ -368,6 +385,7 @@ static int usage(FILE *f, int rc) {
           "  --bytes-handles N[/M] off-heap Bytes handles, VM-wide and per actor (default 4096/256; key vm.handles)\n"
           "  (SIZE: bytes, or with a K, M or G suffix; a flag beats the config key, which beats the default)\n"
           "  --host-net           tcp and tcp_listen on the host's sockets ($GOGO_NET=host)\n"
+          "  --host-reactor       host sockets; carried node I/O on a separate reactor thread\n"
           "  --net-fd N           fd N is the simulated network link (a socketpair end)\n"
           "  --sim-clock          time moves only by the peer simulator (needs --net-fd)\n"
           "  --fs-root DIR        serve DIR/flash as /flash and DIR/sd (if there) as /sd\n"
@@ -424,6 +442,13 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[1], "--host-net") == 0) {
             host_net = 1;
+            argv++;
+            argc--;
+            continue;
+        }
+        if (strcmp(argv[1], "--host-reactor") == 0) {
+            host_net = 1;
+            host_net_reactor = true;
             argv++;
             argc--;
             continue;

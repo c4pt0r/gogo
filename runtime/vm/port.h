@@ -4,13 +4,15 @@
  * (vm->port_max, vm_set_max_ports). A port PID is an ordinary PID term
  * whose slot is vm->port_base + index (port_base = PORT_SLOT_TOP - cap)
  * and whose generation is the entry's 12-bit generation, bumped on every
- * close, so a stale PID never names a newer port. The actor table stays
+ * close. This private native handle can wrap. Wide language PIDs and
+ * async PortEvent tokens use a separate, never-reused incarnation. The actor table stays
  * below port_base, so actor_lookup returns NULL for a port PID (Link and
  * Monitor treat it as dead).
  *
  * Drivers never see terms: the VM decodes the int fields of the cfg and
  * command structs into an int32 array, and a driver reports input by
- * pushing PortEvent{index, gen, a, b, time_ms} to the VM's event ring (evq.h)
+ * pushing PortEvent{index, gen, a, b, time_ms} to the VM's event ring (evq.h),
+ * with gen captured using port_event_generation during open,
  * and waking it (the board's wake, or vm_wake). time_ms is the low 32 bits
  * of the host's clock (host->now_ms, not vm_now: a driver's event hook
  * converts, if it needs the time). The scheduler drains the ring
@@ -149,7 +151,8 @@ term port_open_with(struct Vm *vm, struct Actor *owner, const PortDriver *drv,
 bool port_is(const struct Vm *vm, term pid);
 /* Sets vm's most ports open at once (0: GOGO_MAX_PORTS): before any port
  * opens. -1 if n is above PORT_MAX_CEILING, a port was opened already, or
- * the actor table reaches into the slots the ports would take. */
+ * the actor table reaches into the slots the ports would take, or an
+ * installed VM identity policy fixes a different port cap. */
 int vm_set_max_ports(struct Vm *vm, uint32_t n);
 /* Hands the struct msg (read in place on `from`'s heap: no copy, no
  * mailbox, no quota) to the port's driver: raw to command_term if the
@@ -161,6 +164,16 @@ void port_close(struct Vm *vm, term pid);                /* stale ignored */
 void port_close_owned(struct Vm *vm, term owner);        /* O(1) when owner has no ports */
 void port_close_all(struct Vm *vm);                      /* VM shutdown: close every open port */
 void port_drain(struct Vm *vm, uint64_t now);            /* ring -> messages, then the sources */
+/* Owner thread, while p is open: capture once for an async producer.
+ * Wide VMs use the complete, never-reused slot incarnation. The private
+ * p->gen remains a compact native handle and is not an async token. */
+#if GOGO_WIDE_IDENTITY
+PortGeneration port_event_generation(const struct Vm *vm, const Port *p);
+#else
+static inline PortGeneration port_event_generation(const struct Vm *vm, const Port *p) {
+    (void)vm; return p->gen;
+}
+#endif
 bool port_next_deadline(const struct Vm *vm, uint64_t *deadline);   /* the sources' earliest */
 bool port_any_live(const struct Vm *vm);
 /* port_set_drivers(vm, list): NULL = board->ports; after vm_init. Inline in actor.h. */
@@ -235,9 +248,10 @@ void port_remove_source(struct Vm *vm, const PortSource *s);   /* unknown is ign
 
 /* Sends p's owner struct `type` with n <= PORT_MAX_FIELDS fields, ints
  * unless bit i of raw_mask (PORT_RAW(i)) is set: then v[i] is a term cast
- * to int32, put as it is (PORT_BOOL(b) for a bool, p->id for an event's
- * From). Immediates only (bools, PIDs, small ints): a heap ref put raw
- * would point into nothing. Non-fatal: false, nothing charged, when the owner is gone or
+ * to int32 (PORT_BOOL(b) for a bool, p->id for an event's From). PIDs
+ * become complete objects in a wide VM; other immediates stay as they
+ * are. No language heap refs: they would point into nothing. Build while
+ * the native source is still present. Non-fatal: false, nothing charged, when the owner is gone or
  * exiting, memory is out, or its quota is full. */
 #define PORT_RAW(i) (1u << (i))
 #define PORT_BOOL(b) ((int32_t)((b) ? T_TRUE : T_FALSE))

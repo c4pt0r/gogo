@@ -23,3 +23,6 @@ _Static_assert(sizeof(Actor) == 60, "a host Actor is 60 bytes on 32-bit (32-bit 
 _Static_assert(sizeof(ModEntry) == 64, "ModEntry is 64 bytes on 32-bit");
 /* Port table entry (port.h). */
 _Static_assert(sizeof(Port) == 44, "Port is 44 bytes on 32-bit");
+#if !GOGO_WIDE_IDENTITY
+_Static_assert(sizeof(PortEvent) == 16, "compact event ring entries stay 16 bytes");
+#endif

@@ -32,12 +32,13 @@
  * (GOGO_FLOAT; module.c). No host port may take it, or it would satisfy
  * the requirement on a VM without floats. */
 #define PORT_REQ_FLOAT       "float"
+#define PORT_REQ_WIDE_IDENTITY "wide_identity"
 
 /* Every name above, for a table of them. */
 #define PORT_RESERVED_NAMES                                                            \
     PORT_NAME_GPIO, PORT_NAME_NETIF, PORT_NAME_UDP, PORT_NAME_TCP, PORT_NAME_TCP_LISTEN, \
     PORT_NAME_TLS, PORT_NAME_KBD, PORT_NAME_POWER, PORT_NAME_IMU, PORT_NAME_IR_TX,      \
     PORT_NAME_IR_RX, PORT_NAME_MIC, PORT_NAME_SPEAKER, PORT_NAME_SCREEN, PORT_NAME_NODE, PORT_NAME_BLE, PORT_PRIVATE_FILE, \
-    PORT_REQ_FLOAT
+    PORT_REQ_FLOAT, PORT_REQ_WIDE_IDENTITY
 
 #endif

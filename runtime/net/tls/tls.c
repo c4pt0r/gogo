@@ -69,7 +69,8 @@ typedef struct TlsConn TlsConn;
 /* Room for one Chunk (DATA_MAX bytes; Seq and TimeMs may need boxes) and
  * the control events after it. */
 #define DATA_WORDS (7u + 4u + 2u + (DATA_MAX + 3u) / 4u)
-#define ROOM_64W ((uint8_t)((msg_footprint_words(DATA_WORDS) + TCP_EVENT_RESERVE + 63u) / 64u))
+#define ROOM_64W(vm, p) ((uint8_t)((msg_footprint_words(DATA_WORDS + pid_msg_words(vm, (p)->id)) + \
+                                   tcp_event_reserve(vm) + 63u) / 64u))
 
 /* mbedTLS's platform hooks are process-global and get no context: the
  * state the port keeps outside the Vm (tls.h: every Vm of a process shares
@@ -423,7 +424,7 @@ static int pump_read(Vm *vm, TlsConn *t) {
         uint8_t *w;
         Msg *m = tcp_chunk_new(vm, t->c, n, &w);
         if (!m) return 1;
-        if (!net_room(vm, o, msg_charge_words(vm, m), TCP_EVENT_RESERVE)) {
+        if (!net_room(vm, o, msg_charge_words(vm, m), tcp_event_reserve(vm))) {
             msg_free(vm, m);
             return 1;
         }
@@ -628,7 +629,7 @@ static int t_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg)
     ns->tls.conn = t;
     c->flags |= TF_UPPER;
     p->charge_words = (uint16_t)(p->charge_words + TLS_CHARGE_WORDS);
-    p->room_64w = ROOM_64W;
+    p->room_64w = ROOM_64W(vm, p);
     ns->tls.st.opens++;
     ns->tls.st.live = 1;
     return 0;

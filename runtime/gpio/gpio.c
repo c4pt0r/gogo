@@ -78,7 +78,7 @@ int gpio_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32
     p->state[1] = (uint32_t)mode << 4 | (uint32_t)edge << 6 | (uint32_t)deb << 16;   /* deb: gpio_event */
     s->vm = vm;
     s->index = index;
-    s->gen = p->gen;
+    s->gen = port_event_generation(vm, p);
     s->debounce_ms = h->raw_edges ? 0 : deb;   /* the bounce filter's window */
     s->mode = (uint8_t)mode;
     s->edge = (uint8_t)edge;

@@ -27,38 +27,45 @@ static void *test_realloc(void *p, size_t n) {
 #undef send
 #undef realloc
 
+static Vm carrier_vm;
+static HostNet *carrier_state;
+
 static void reset(void) {
     realloc_fails = false;
-    for (uint32_t i = 0; i < nconns; i++) free(conns[i].out);
-    free(conns); free(pfds); free(pidx);
-    conns = NULL; pfds = NULL; pidx = NULL; nconns = 0;
-    CHECK(conns_reach(1));
+    if (carrier_state) {
+        for (uint32_t i = 0; i < carrier_state->nconns; i++) free(carrier_state->conns[i].out);
+        CHECK(hostnet_uninstall(&carrier_vm));
+    }
+    memset(&carrier_vm, 0, sizeof carrier_vm);
+    CHECK(hostnet_install(&carrier_vm));
+    carrier_state = hostnet_of(&carrier_vm);
+    CHECK(conns_reach(carrier_state, 1));
     send_calls = write_errno = 0;
 }
 
 TEST(carrier_full_write) {
     reset();
     write_result = 4;
-    CHECK(car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
+    CHECK(car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
     CHECK_EQ(send_calls, 1);
-    CHECK_EQ(conns[0].out_len, 0);
+    CHECK_EQ(carrier_state->conns[0].out_len, 0);
 }
 
 TEST(carrier_partial_write_oom) {
     reset();
     write_result = 2;
     realloc_fails = true;
-    CHECK(!car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
+    CHECK(!car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
     CHECK_EQ(send_calls, 1);
-    CHECK_EQ(conns[0].out_len, 0);
+    CHECK_EQ(carrier_state->conns[0].out_len, 0);
 }
 
 TEST(carrier_partial_write_queued) {
     reset();
     write_result = 2;
-    CHECK(car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
-    CHECK_EQ(conns[0].out_len, 2);
-    CHECK(memcmp(conns[0].out, "cd", 2) == 0);
+    CHECK(car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
+    CHECK_EQ(carrier_state->conns[0].out_len, 2);
+    CHECK(memcmp(carrier_state->conns[0].out, "cd", 2) == 0);
 }
 
 TEST(carrier_send_errors) {
@@ -66,33 +73,33 @@ TEST(carrier_send_errors) {
     for (uint32_t i = 0; i < sizeof retryable / sizeof retryable[0]; i++) {
         reset();
         write_result = -1; write_errno = retryable[i];
-        CHECK(car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
-        CHECK_EQ(conns[0].out_len, 4);
-        CHECK(memcmp(conns[0].out, "abcd", 4) == 0);
+        CHECK(car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
+        CHECK_EQ(carrier_state->conns[0].out_len, 4);
+        CHECK(memcmp(carrier_state->conns[0].out, "abcd", 4) == 0);
     }
     reset();
     write_result = -1; write_errno = EPIPE;
-    CHECK(!car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
-    CHECK_EQ(conns[0].out_len, 0);
+    CHECK(!car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
+    CHECK_EQ(carrier_state->conns[0].out_len, 0);
 }
 
 TEST(carrier_zero_write) {
     reset();
     write_result = 0;
-    CHECK(!car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
-    CHECK(carried_queue(&conns[0], (const uint8_t *)"abcd", 4));
-    CHECK(!carried_flush(&conns[0]));
-    CHECK_EQ(conns[0].out_len, 4);
+    CHECK(!car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
+    CHECK(carried_queue(&carrier_state->conns[0], (const uint8_t *)"abcd", 4));
+    CHECK(!carried_flush(&carrier_state->conns[0]));
+    CHECK_EQ(carrier_state->conns[0].out_len, 4);
 }
 
 TEST(carrier_queue_full) {
     reset();
-    conns[0].out = calloc(1, CARRY_OUT_MAX);
-    CHECK(conns[0].out != NULL);
-    conns[0].out_cap = conns[0].out_len = CARRY_OUT_MAX;
-    CHECK(!car_write(NULL, NULL, (const uint8_t *)"abcd", 4));
+    carrier_state->conns[0].out = calloc(1, CARRY_OUT_MAX);
+    CHECK(carrier_state->conns[0].out != NULL);
+    carrier_state->conns[0].out_cap = carrier_state->conns[0].out_len = CARRY_OUT_MAX;
+    CHECK(!car_write(&carrier_vm, NULL, (const uint8_t *)"abcd", 4));
     CHECK_EQ(send_calls, 0);
-    CHECK_EQ(conns[0].out_len, CARRY_OUT_MAX);
+    CHECK_EQ(carrier_state->conns[0].out_len, CARRY_OUT_MAX);
 }
 
 static int node_open(Vm *vm, Port *p, uint16_t i, const int32_t *cfg, uint32_t n) {
@@ -109,7 +116,8 @@ TEST(carrier_take_rollback) {
     CHECK(owner != NULL);
     int sockets[2];
     CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
-    accept_fd = sockets[0];
+    CHECK(hostnet_install(&vm));
+    hostnet_of(&vm)->accept_fd = sockets[0];
     term conn = port_open_with(&vm, owner, &hostnet_tcp_driver, NULL, 0);
     term np = port_open_with(&vm, owner, &node_driver, NULL, 0);
     CHECK(conn != T_NIL && np != T_NIL);
@@ -136,5 +144,6 @@ TEST(carrier_take_rollback) {
     car_release(&vm, ctx);
     actor_exit(&vm, owner, R_NORMAL, T_EMPTYSTR);
     vm_reserve_release(&vm);
+    CHECK(hostnet_uninstall(&vm));
     close(sockets[1]);
 }

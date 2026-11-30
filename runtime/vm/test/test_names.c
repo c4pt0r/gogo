@@ -127,6 +127,26 @@ TEST(names_unregister_owner) {
     CHECK(vm.names == NULL);
 }
 
+TEST(names_dead_registrant_cannot_authorize_reused_pid) {
+    uint32_t w[IMG_WORDS]; Image img; Vm vm;
+    setup(w, &img, &vm);
+    size_t base = va_used_bytes(&vm);
+    Actor *target = actor_new(&vm, 32), *by = actor_new(&vm, 32);
+    term old = by->id, found;
+    CHECK_EQ(names_register(&vm, old, NAME("svc"), target->id), GOGO_E_OK);
+    actor_exit(&vm, by, R_NORMAL, T_EMPTYSTR);
+    for (unsigned i = 0; i < 4096; i++) {
+        by = actor_new(&vm, 32); CHECK(by != NULL);
+        if (i != 4095) actor_free(&vm, by);
+    }
+    CHECK_EQ(by->id, old);
+    names_unregister(&vm, by->id, NAME("svc"));
+    names_unregister(&vm, T_NIL, NAME("svc"));
+    CHECK(names_whereis(&vm, NAME("svc"), &found) && found == target->id);
+    actor_exit(&vm, target, R_NORMAL, T_EMPTYSTR); actor_free(&vm, by);
+    CHECK_EQ(va_used_bytes(&vm), base);
+}
+
 /* B_REGISTER (images before 15.7: a bool) and B_REGISTER_ERR (15.7,
  * actor.Register: the shared error code), run by the interpreter:
  *   r2 = Self(); r1 = ""; r3 = REGISTER_ERR(r1, r2) (OK); r4 = the same

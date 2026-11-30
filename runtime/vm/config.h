@@ -142,6 +142,16 @@ typedef uint32_t gogo_words_t;
 #define GOGO_FLOAT 1
 #endif
 
+/* Internal host wide-identity/local-operation support. Off in shipped
+ * profiles until port/host event boundaries and the peer dispatcher also
+ * use these identities. Not a complete wide server runtime profile. */
+#ifndef GOGO_WIDE_IDENTITY
+#define GOGO_WIDE_IDENTITY 0
+#endif
+#if GOGO_WIDE_IDENTITY && GOGO_WORDS_16
+#error "wide identity values require the host word-count profile"
+#endif
+
 /* 1: debug build (the sanitizer test builds, host only). GOGO_ASSERT checks
  * internal invariants and aborts with the failed expression on stderr;
  * va_alloc keeps each block's size in front of it for va_free to check.

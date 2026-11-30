@@ -1,0 +1,126 @@
+package disttest
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"gogotools/compiler"
+)
+
+func workerImage(t *testing.T) string {
+	t.Helper()
+	p, err := compiler.Load("../../runtime/server/test/progs/domain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := compiler.Compile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "domain.ggb")
+	if err := os.WriteFile(path, image, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestServerWorkerTransport(t *testing.T) {
+	server := os.Getenv("GOGO_SERVER")
+	if server == "" {
+		t.Skip("make test-server-workers")
+	}
+	image := build(t, "server")
+	ports := []int{freePort(t), freePort(t)}
+	args := []string{"--workers", "3", "--stats-ms", "20"}
+	for i, port := range ports {
+		id := i + 1
+		config := filepath.Join(t.TempDir(), "config")
+		if err := os.WriteFile(config, []byte(fmt.Sprintf("node.token=%s\ntest.port=%d\n", token, port)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--domain", fmt.Sprintf("%d:%s", id, image), "--config", fmt.Sprintf("%d:%s", id, config))
+	}
+	args = append(args, "--domain", "3:"+workerImage(t), "--set", "3:test.mode=busy")
+	n := launch(t, "gogoserver", exec.Command(server, args...))
+	n.waitLine("[domain 1/1] listening")
+	n.waitLine("[domain 2/1] listening")
+	peers := make([]*peer, 2)
+	pids := make([]uint32, 2)
+	for i, port := range ports {
+		p, err := dial(t, port, fmt.Sprintf("client-%d", i), token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.c.Close()
+		peers[i] = p
+		pids[i] = baselineWhereis(t, p, p.server)
+	}
+	for round := 0; round < 20; round++ {
+		for i, p := range peers {
+			payload := tStr(fmt.Sprintf("domain-%d-round-%d", i, round))
+			got, err := baselineCall(p, p.server, pids[i], payload)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("domain %d call: %v, %x", i, err, got)
+			}
+		}
+	}
+	// Give the controller a stats interval with both carriers active.
+	time.Sleep(50 * time.Millisecond)
+	peers[0].c.Close()
+	p := peers[1]
+	payload := tStr("neighbour survived")
+	got, err := baselineCall(p, p.server, pids[1], payload)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("after neighbour close: %v, %x", err, got)
+	}
+	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	n.wait()
+	if n.err != nil {
+		t.Fatalf("shutdown: %v\n%s", n.err, n.errs)
+	}
+	if !strings.Contains(n.errs, "active=2") {
+		t.Fatalf("shared reactor did not report both connections:\n%s", n.errs)
+	}
+	for id := 1; id <= 3; id++ {
+		if !strings.Contains(n.errs, fmt.Sprintf("domain=%d boot=1 state=stopped", id)) {
+			t.Errorf("missing clean shutdown for domain %d", id)
+		}
+	}
+}
+
+func TestServerWorkerCLI(t *testing.T) {
+	server := os.Getenv("GOGO_SERVER")
+	if server == "" {
+		t.Skip("make test-server-workers")
+	}
+	image := workerImage(t)
+	for _, args := range [][]string{
+		{"--workers", "2", "--domain", "1:" + image},
+		{"--domain", "1:" + image, "--domain", "1:" + image},
+		{"--domain", "1:" + image, "--cpu-limit", "1:0"},
+		{"--domain", "1:" + image, "--set", "2:wrong=domain"},
+		{"--domain", "1:" + image, "--set", "1:domain.boot=9"},
+	} {
+		out, err := exec.Command(server, args...).CombinedOutput()
+		if err == nil {
+			t.Errorf("accepted invalid arguments %q: %s", args, out)
+		}
+		if bytes.Contains(out, []byte("Sanitizer")) || bytes.Contains(out, []byte("runtime error:")) {
+			t.Errorf("invalid arguments triggered a sanitizer: %s", out)
+		}
+	}
+	n := launch(t, "worker-cli", exec.Command(server, "--set", "9:test.tag=explicit-entry", "--domain", "9:"+image))
+	n.finish("[domain 9/1] ready 9 1 explicit-entry\n")
+	if n.err != nil {
+		t.Fatalf("clean exit: %v\n%s", n.err, n.errs)
+	}
+}

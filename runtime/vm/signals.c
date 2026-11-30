@@ -9,6 +9,7 @@
 #include "timer.h"
 #include "names.h"
 #include "bytes.h"
+#include "wide.h"
 #include <string.h>
 
 /* One side of a link or of a monitor: a node on one of the three lists of
@@ -154,18 +155,37 @@ void actor_extra_free(Vm *vm, Actor *a) {
  * copy it, refs relative to data; `at` is the struct's size and tells
  * them apart. ExitMsg (at 4, NOTE_WORDS): [0..3] ExitMsg{From, Reason ->
  * 4}. DownMsg (at 5, DOWN_WORDS): [0..4] DownMsg{Ref -> 11, From, Reason
- * -> 5}, [11..13] the K_REF. Both: [at..at+3] Reason{Code, Func},
+ * -> 5}, [11..13] the compact K_REF, or [11..24] a wide Ref. Both:
+ * [at..at+3] Reason{Code, Func},
  * [at+4..at+5] a K_INT box Code points at when the code does not fit a
  * small int (unused otherwise). Fixed size, so it can be preallocated;
- * From, the Reason and the Ref are filled in when it is sent. */
+ * From, the Reason and the Ref are filled in when it is sent. Wide mode
+ * appends From at offset 10 (Exit) / 25 (Down), making 24 / 39 words. */
 #define AT_EXIT 4u
 #define AT_DOWN 5u
 #define NOTE_WORDS 10u
 #define DOWN_WORDS 14u
 
+/* Wide Down keeps the same Ref offset, with a larger raw object. Its
+ * storage is reserved and charged when establishing the monitor. */
+static inline uint32_t down_extra(const Vm *vm) {
+#if GOGO_WIDE_IDENTITY
+    return wide_state(vm) ? WIDE_ID_WORDS - 3u : 0u;
+#else
+    (void)vm; return 0;
+#endif
+}
+static inline uint32_t from_extra(const Vm *vm) {
+#if GOGO_WIDE_IDENTITY
+    return wide_state(vm) ? WIDE_ID_WORDS : 0u;
+#else
+    (void)vm; return 0;
+#endif
+}
+
 static inline Msg *note_new(Vm *vm, uint32_t at) {
-    uint32_t words = at == AT_EXIT ? NOTE_WORDS : DOWN_WORDS;
-    Msg *m = msg_new(vm, words);
+    uint32_t words = at == AT_EXIT ? NOTE_WORDS : DOWN_WORDS + down_extra(vm);
+    Msg *m = msg_new(vm, words+from_extra(vm));
     if (!m) return NULL;
     uint32_t *d = m->data, *r = d + at;
     d[0] = hdr_make(at, K_STRUCT);
@@ -176,7 +196,7 @@ static inline Msg *note_new(Vm *vm, uint32_t at) {
         d[1] = TYPE_DOWNMSG;
         d[2] = term_from_ref(11);
         d[3] = T_NIL;
-        d[11] = hdr_make(3, K_REF);
+        d[11] = down_extra(vm) ? hdr_make(WIDE_ID_WORDS, K_WIDE_REF) : hdr_make(3, K_REF);
     }
     r[-1] = term_from_ref(at);
     r[0] = hdr_make(4, K_STRUCT);
@@ -185,6 +205,12 @@ static inline Msg *note_new(Vm *vm, uint32_t at) {
     r[3] = T_EMPTYSTR;
     r[4] = hdr_make(2, K_INT);
     r[5] = 0;
+    if (from_extra(vm)) {
+        /* The zero PID needs no object; keep unused reserved words a valid
+         * raw heap object so message/GC walkers can still scan the block. */
+        memset(d+words, 0, WIDE_ID_WORDS*4u);
+        d[words] = hdr_make(WIDE_ID_WORDS, K_STRING);
+    }
     return m;
 }
 
@@ -198,11 +224,23 @@ static term func_for(const Vm *vm, const Actor *to, term f) {
 
 /* Fills notice m (From, Reason) and queues it for `to`: with quota as an
  * ordinary message, without as a preallocated one (guaranteed). */
-static void note_send(Vm *vm, Actor *to, Msg *m, uint32_t at, term from, uint32_t code, term func_name,
+static void note_send(Vm *vm, Actor *to, Msg *m, uint32_t at, term from, const uint32_t *from_obj,
+                      uint32_t code, term func_name,
                       bool quota) {
     uint32_t *d = m->data;
     int32_t c = (int32_t)code;
     d[at - 2] = from;
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(vm)) {
+        uint32_t off = at == AT_EXIT ? NOTE_WORDS : DOWN_WORDS+down_extra(vm);
+        bool has = from_obj != NULL;
+        if (has) memcpy(d+off, from_obj, WIDE_ID_WORDS*4u);
+        else has = wide_pid_native_object(vm, from, d+off);
+        d[at-2] = has ? term_from_ref(off) : T_ZEROPID;
+    }
+#else
+    (void)from_obj;
+#endif
     d[at + 2] = term_int_fits(c) ? term_from_int(c) : term_from_ref(at + 4);
     d[at + 3] = func_for(vm, to, func_name);
     d[at + 5] = code;
@@ -210,7 +248,16 @@ static void note_send(Vm *vm, Actor *to, Msg *m, uint32_t at, term from, uint32_
 }
 
 /* The Ref of a DownMsg, known when the monitor is made. */
-static void down_set_ref(Msg *m, uint64_t serial) {
+static void down_set_ref(Vm *vm, Msg *m, uint64_t serial) {
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(vm)) {
+        bool ok = wide_ref_address(vm, serial, (uint8_t *)(m->data+12));
+        GOGO_ASSERT(ok); (void)ok;
+        return;
+    }
+#else
+    (void)vm;
+#endif
     m->data[12] = (uint32_t)serial;
     m->data[13] = (uint32_t)(serial >> 32);
 }
@@ -226,7 +273,7 @@ static const uint8_t node_words_of[L_LISTS] = {
     WORDS_OF(Link) + FOOTPRINT(NOTE_WORDS), 0u, 2u * WORDS_OF(Monitor) + FOOTPRINT(DOWN_WORDS)
 };
 static const uint8_t node_size_of[L_LISTS] = { sizeof(Link), sizeof(Monitor), sizeof(Monitor) };
-#define node_words(which) ((uint32_t)node_words_of[which])
+#define node_words(vm, which) ((uint32_t)node_words_of[which] + ((which) == L_WATCHING ? down_extra(vm) : 0u) + ((which) != L_MONITORS ? from_extra(vm) : 0u))
 #define node_size(which) ((size_t)node_size_of[which])
 
 /* ---- crash report ---- */
@@ -245,6 +292,7 @@ static const char *kind_name(uint32_t code) {
     case R_PANIC:            return "panic";
     case R_NIL:              return "nil";
     case R_NO_CONNECTION:    return "noconnection";
+    case R_SYSTEM_LIMIT:     return "system_limit";
     default:                 return NULL;
     }
 }
@@ -309,7 +357,7 @@ static void node_remove(Vm *vm, Actor *a, uint32_t which, term pid, uint64_t ser
     Link *l = *pl;
     *pl = l->next;
     node_free(vm, l, which);
-    if (which != L_MONITORS) actor_uncharge(a, node_words(which));   /* L_MONITORS: 0 */
+    if (which != L_MONITORS) actor_uncharge(a, node_words(vm, which));   /* L_MONITORS: 0 */
 }
 
 /* A node for list `which`, with its preallocated notice if the list holds
@@ -327,15 +375,15 @@ static inline Link *node_new(Vm *vm, uint32_t which, term peer, uint64_t serial)
             va_free(vm, l, node_size(which));
             return NULL;
         }
-        if (which == L_MONITORS) down_set_ref(l->note, serial);
+        if (which == L_MONITORS) down_set_ref(vm, l->note, serial);
     }
     return l;
 }
 
-static inline void node_push(ActorExtra *x, uint32_t which, Link *l) {
+static inline void node_push(Vm *vm, ActorExtra *x, uint32_t which, Link *l) {
     l->next = x->list[which];
     x->list[which] = l;
-    x->n[AX_CHARGED] += node_words(which);
+    x->n[AX_CHARGED] += node_words(vm, which);
 }
 
 bool sig_is_linked(const Actor *a, term pid) {
@@ -343,12 +391,12 @@ bool sig_is_linked(const Actor *a, term pid) {
 }
 
 /* Exit signal `code` (no function name) from `from` reaching t. */
-static bool exit_signal(Vm *vm, Actor *t, term from, uint32_t code) {
+static bool exit_signal(Vm *vm, Actor *t, term from, const uint32_t *from_obj, uint32_t code) {
     if (t->flags & AF_EXIT_PENDING) return true;
     if ((t->flags & AF_TRAP_EXIT) && code != R_KILLED) {
         Msg *m = note_new(vm, AT_EXIT);
         if (!m) return false;
-        note_send(vm, t, m, AT_EXIT, from, code, T_EMPTYSTR, true);
+        note_send(vm, t, m, AT_EXIT, from, from_obj, code, T_EMPTYSTR, true);
         return true;
     }
     actor_mark_exit(vm, t, code, T_EMPTYSTR);
@@ -359,7 +407,7 @@ static bool exit_signal(Vm *vm, Actor *t, term from, uint32_t code) {
  * (charged to a, which must fit it), wp on p's. False, with nothing made
  * or charged, if out of memory or over a's limit. */
 static bool pair_new(Vm *vm, Actor *a, uint32_t wa, Actor *p, uint32_t wp, uint64_t serial) {
-    if (!actor_fits(a, node_words(wa))) return false;
+    if (!actor_fits(a, node_words(vm, wa))) return false;
     Link *la = node_new(vm, wa, p->id, serial), *lp = node_new(vm, wp, a->id, serial);
     ActorExtra *xa = extra_get(vm, a, false), *xp = extra_get(vm, p, false);
     if (!la || !lp || !xa || !xp) {
@@ -367,19 +415,29 @@ static bool pair_new(Vm *vm, Actor *a, uint32_t wa, Actor *p, uint32_t wp, uint6
         node_free(vm, lp, wp);
         return false;     /* an extra allocated here stays; freed with its actor */
     }
-    node_push(xa, wa, la);
-    node_push(xp, wp, lp);   /* a link: even past p's limit, see signals.h */
+    node_push(vm, xa, wa, la);
+    node_push(vm, xp, wp, lp);   /* a link: even past p's limit, see signals.h */
     return true;
 }
 
-bool sig_link(Vm *vm, Actor *a, term pid) {
+static bool link_to(Vm *vm, Actor *a, term pid, const uint32_t *from_obj, uint32_t missing) {
     if (pid == a->id || sig_is_linked(a, pid)) return true;
     Actor *p = actor_lookup(vm, pid);
     const VmDist *d = p ? NULL : vm_dist_of(vm, pid);
     if (d) return d->link(vm, a, pid, true);
-    if (!p || p->state == A_EXITED) return exit_signal(vm, a, pid, R_NO_PROC);
+    if (!p || p->state == A_EXITED) return exit_signal(vm, a, pid, from_obj, missing);
     return pair_new(vm, a, L_LINKS, p, L_LINKS, 0);
 }
+bool sig_link(Vm *vm, Actor *a, term pid) { return link_to(vm, a, pid, NULL, R_NO_PROC); }
+#if GOGO_WIDE_IDENTITY
+bool sig_link_value(Vm *vm, Actor *a, term pid) {
+    if (!wide_state(vm)) return sig_link(vm, a, pid);
+    uint32_t object[WIDE_ID_WORDS];
+    bool has = wide_pid_snapshot(vm, a, pid, object);
+    return link_to(vm, a, pid_native(vm, a, pid), has ? object : NULL,
+                   pid_is_remote(vm, a, pid) ? R_NO_CONNECTION : R_NO_PROC);
+}
+#endif
 
 void sig_unlink(Vm *vm, Actor *a, term pid) {
     node_remove(vm, a, L_LINKS, pid, 0);
@@ -394,12 +452,12 @@ bool sig_kill(Vm *vm, Actor *from, term pid, uint32_t code) {
     if (d) return d->kill(vm, from, pid, code);
     if (!t || t->state == A_EXITED) return true;
     if (code == R_NORMAL && t != from && !(t->flags & AF_TRAP_EXIT)) return true;
-    return exit_signal(vm, t, from->id, code);
+    return exit_signal(vm, t, from->id, NULL, code);
 }
 
-term sig_monitor(Vm *vm, Actor *a, term pid) {
+static term monitor_to(Vm *vm, Actor *a, term pid, const uint32_t *from_obj, uint32_t missing, uint32_t *why) {
     uint64_t serial = vm->next_ref;
-    term ref = heap_new_ref(vm, a);
+    term ref = heap_new_ref(vm, a, why);
     if (ref == T_NIL) return T_NIL;
     Actor *t = actor_lookup(vm, pid);
     if (t == a) return ref;
@@ -408,13 +466,24 @@ term sig_monitor(Vm *vm, Actor *a, term pid) {
     if (!t || t->state == A_EXITED) {
         Msg *m = note_new(vm, AT_DOWN);
         if (!m) return T_NIL;
-        down_set_ref(m, serial);
+        down_set_ref(vm, m, serial);
         if (a->flags & AF_EXIT_PENDING) msg_free(vm, m);
-        else note_send(vm, a, m, AT_DOWN, pid, R_NO_PROC, T_EMPTYSTR, true);
+        else note_send(vm, a, m, AT_DOWN, pid, from_obj, missing, T_EMPTYSTR, true);
         return ref;
     }
     return pair_new(vm, a, L_WATCHING, t, L_MONITORS, serial) ? ref : T_NIL;
 }
+term sig_monitor(Vm *vm, Actor *a, term pid, uint32_t *why) { return monitor_to(vm, a, pid, NULL, R_NO_PROC, why); }
+#if GOGO_WIDE_IDENTITY
+term sig_monitor_value(Vm *vm, Actor *a, term pid, uint32_t *why) {
+    if (!wide_state(vm)) return sig_monitor(vm, a, pid, why);
+    uint32_t object[WIDE_ID_WORDS];
+    bool has = wide_pid_snapshot(vm, a, pid, object);
+    /* Snapshot and resolve before monitor_to's Ref allocation can GC. */
+    return monitor_to(vm, a, pid_native(vm, a, pid), has ? object : NULL,
+                      pid_is_remote(vm, a, pid) ? R_NO_CONNECTION : R_NO_PROC, why);
+}
+#endif
 
 void sig_demonitor(Vm *vm, Actor *a, uint64_t serial) {
     if (vm->dist) vm->dist->demonitor(vm, a, serial);
@@ -424,7 +493,7 @@ void sig_demonitor(Vm *vm, Actor *a, uint64_t serial) {
     node_remove(vm, actor_lookup(vm, l->peer), L_MONITORS, 0, serial);
     *pl = l->next;
     va_free(vm, l, sizeof(Monitor));
-    actor_uncharge(a, node_words(L_WATCHING));
+    actor_uncharge(a, node_words(vm, L_WATCHING));
 }
 
 /* Empties a's three lists, in this order: links, watchers, watched. Each
@@ -451,10 +520,10 @@ static void unwind(Vm *vm, Actor *a, uint32_t code, term func_name, bool notify)
             Actor *p = actor_lookup(vm, l->peer);
             node_remove(vm, p, other, a->id, which == L_LINKS ? 0 : ((Monitor *)l)->serial);
             va_free(vm, l, node_size(which));
-            actor_uncharge(a, node_words(which));
+            actor_uncharge(a, node_words(vm, which));
             bool cascade = which == L_LINKS && !(p && (p->flags & AF_TRAP_EXIT));
             if (note && notify && p && !cascade && !(p->flags & AF_EXIT_PENDING)) {
-                note_send(vm, p, note, which == L_LINKS ? AT_EXIT : AT_DOWN, a->id, code, func_name, false);
+                note_send(vm, p, note, which == L_LINKS ? AT_EXIT : AT_DOWN, a->id, NULL, code, func_name, false);
             } else {
                 if (note) msg_free(vm, note);
                 /* The cascade keeps a's func_name, possibly of another module

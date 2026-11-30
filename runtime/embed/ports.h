@@ -40,7 +40,15 @@ typedef struct EmbedPorts EmbedPorts;
  * back to its HostPort, and the HostPort to its EmbedPorts. */
 typedef struct HostPort {
     PortDriver base;
-    gogo_port_driver pub;
+    union {
+        gogo_port_driver compact;
+#if GOGO_WIDE_IDENTITY
+        gogo_port_driver64 wide;
+#endif
+    } pub;
+#if GOGO_WIDE_IDENTITY
+    bool wide;
+#endif
     void *ctx;
     EmbedPorts *ep;
     char name[GOGO_PORT_NAME_MAX + 1u];
@@ -121,12 +129,16 @@ bool embed_name_reserved(const PortDriver *const *board, const char *name);
 /* hostport.c: sends host port `port` (an inbox node's encoding) a post as
  * gogo_port_emit does: 0, or a GOGO_E* error. VM thread. */
 int embed_port_send(EmbedPorts *ep, uint32_t port, int32_t kind, const uint8_t *data, uint32_t len);
+#if GOGO_WIDE_IDENTITY
+int embed_port_send64(EmbedPorts *ep, gogo_port64 port, int32_t kind, const uint8_t *data, uint32_t len);
+#endif
 /* gogo_port_close's largest reason: an immediate int. */
 #define EMBED_REASON_MAX TERM_INT_MAX
 
 /* hostport.c: whether port can name a port slot at all (nonzero, its
  * index in range). */
 bool embed_port_valid(gogo_port port);
+bool embed_port_valid64(gogo_port64 port);
 
 /* gogo_port_driver's first size (v0.2), which never changes. */
 #define EMBED_DRIVER_SIZE_V1 (offsetof(gogo_port_driver, close) + sizeof(void (*)(void)))

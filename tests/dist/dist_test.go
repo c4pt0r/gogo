@@ -90,13 +90,21 @@ func startOn(t *testing.T, env, prog string, flags, args []string, cfg ...string
 	if err := os.WriteFile(conf, []byte(strings.Join(append(cfg, "node.token="+token), "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n := &node{t: t, name: filepath.Base(prog), more: make(chan struct{}, 1), done: make(chan struct{})}
 	argv := append(append([]string{"--host-net"}, flags...), build(t, prog))
+	if os.Getenv("GOGO_DIST_REACTOR") == "1" {
+		argv = append([]string{"--host-reactor"}, argv...)
+	}
 	if len(flags) > 0 && flags[0] == "--no-host-net" { // the simulated stack, with no network
 		argv = append(append([]string{}, flags[1:]...), build(t, prog))
 	}
-	n.cmd = exec.Command(vm, append(argv, args...)...)
-	n.cmd.Env = append(os.Environ(), "GOGO_CONFIG="+conf)
+	cmd := exec.Command(vm, append(argv, args...)...)
+	cmd.Env = append(os.Environ(), "GOGO_CONFIG="+conf)
+	return launch(t, filepath.Base(prog), cmd)
+}
+
+func launch(t *testing.T, name string, cmd *exec.Cmd) *node {
+	t.Helper()
+	n := &node{t: t, name: name, cmd: cmd, more: make(chan struct{}, 1), done: make(chan struct{})}
 	out, err := n.cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +132,12 @@ func startOn(t *testing.T, env, prog string, flags, args []string, cfg ...string
 	t.Cleanup(func() {
 		n.cmd.Process.Kill()
 		<-n.done
+		for _, diagnostic := range []string{"AddressSanitizer", "LeakSanitizer", "ThreadSanitizer", "UndefinedBehaviorSanitizer", "runtime error:"} {
+			if strings.Contains(n.errs, diagnostic) {
+				t.Errorf("%s sanitizer diagnostic: %s", n.name, n.errs)
+				break
+			}
+		}
 		if t.Failed() {
 			t.Logf("--- %s ---\n%s\n--- %s stderr ---\n%s", n.name, strings.Join(n.output(), "\n"), n.name, n.errs)
 		}

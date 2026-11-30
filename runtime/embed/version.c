@@ -16,7 +16,9 @@
     typedef char T##_no_tail_pad[sizeof(T) == offsetof(T, last) + sizeof(((T *)0)->last) ? 1 : -1]
 GOGO_NO_TAIL_PAD(gogo_host, destroy);
 GOGO_NO_TAIL_PAD(gogo_config, reserved2);
+GOGO_NO_TAIL_PAD(gogo_wide_identity, domain_boot);
 GOGO_NO_TAIL_PAD(gogo_port_driver, close);
+GOGO_NO_TAIL_PAD(gogo_port_driver64, close);
 GOGO_NO_TAIL_PAD(gogo_board_port, ctx);
 GOGO_NO_TAIL_PAD(gogo_stats, mem_peak);
 GOGO_NO_TAIL_PAD(gogo_image_info, n_exports);

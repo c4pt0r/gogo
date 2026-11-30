@@ -18,9 +18,19 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "config.h"
+
+/* Captured on the owner thread when the port opens. Producers copy this
+ * token; they must never read the VM's mutable incarnation table. */
+#if GOGO_WIDE_IDENTITY
+typedef uint64_t PortGeneration;
+#else
+typedef uint16_t PortGeneration;
+#endif
 
 typedef struct PortEvent {
-    uint16_t port, gen;
+    uint16_t port;
+    PortGeneration gen;
     int32_t a, b;
     uint32_t time_ms;
 } PortEvent;

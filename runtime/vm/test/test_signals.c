@@ -66,6 +66,7 @@ TEST(exit_report_kinds) {
         { R_NORMAL, "" }, { R_SHUTDOWN, "" },
         { R_KILLED, "gogo: actor <pid 0> crashed: killed\n" },
         { R_OUT_OF_MEMORY, "gogo: actor <pid 0> crashed: oom\n" },
+        { R_SYSTEM_LIMIT, "gogo: actor <pid 0> crashed: system_limit\n" },
         { R_MAILBOX_OVERFLOW, "gogo: actor <pid 0> crashed: mailbox_overflow\n" },
         { R_NO_PROC, "gogo: actor <pid 0> crashed: noproc\n" },
         { R_DIV_ZERO, "gogo: actor <pid 0> crashed: divzero\n" },
@@ -585,7 +586,7 @@ TEST(monitor_delivers_on_any_exit) {
     for (int round = 0; round < 2; round++) {
         Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
         term tid = t->id;
-        term r1 = sig_monitor(&vm, w, tid), r2 = sig_monitor(&vm, w, tid);
+        term r1 = sig_monitor(&vm, w, tid, NULL), r2 = sig_monitor(&vm, w, tid, NULL);
         CHECK(r1 != T_NIL && r2 != T_NIL);
         uint64_t s1 = ref_serial_in(w, r1), s2 = ref_serial_in(w, r2);
         CHECK(s1 != s2);
@@ -618,7 +619,7 @@ TEST(monitor_big_code) {
     CHECK_EQ(test_vm_init(&vm, NULL, 4), 0);
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
     term tid = t->id;
-    CHECK(sig_monitor(&vm, w, tid) != T_NIL);
+    CHECK(sig_monitor(&vm, w, tid, NULL) != T_NIL);
     capture_start();
     actor_exit(&vm, t, 0x7fffff00u, T_EMPTYSTR);
     capture_stop();
@@ -639,7 +640,7 @@ TEST(demonitor_frees_and_is_idempotent) {
     CHECK_EQ(test_vm_init(&vm, NULL, 4), 0);
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
     size_t base = va_used_bytes(&vm);
-    term r = sig_monitor(&vm, w, t->id);
+    term r = sig_monitor(&vm, w, t->id, NULL);
     CHECK(r != T_NIL);
     size_t held = va_used_bytes(&vm);
     CHECK(held > base);
@@ -663,7 +664,7 @@ TEST(demonitor_after_fire) {
     CHECK_EQ(test_vm_init(&vm, NULL, 4), 0);
     size_t base = va_used_bytes(&vm);
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
-    term r = sig_monitor(&vm, w, t->id);
+    term r = sig_monitor(&vm, w, t->id, NULL);
     actor_exit(&vm, t, R_NORMAL, T_EMPTYSTR);
     sig_demonitor(&vm, w, ref_serial_in(w, r));
     CHECK_EQ(mbox_len(w), 1);
@@ -678,8 +679,8 @@ TEST(monitor_watcher_exits_first) {
     CHECK_EQ(test_vm_init(&vm, NULL, 4), 0);
     size_t base = va_used_bytes(&vm);
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
-    CHECK(sig_monitor(&vm, w, t->id) != T_NIL);
-    CHECK(sig_monitor(&vm, w, t->id) != T_NIL);
+    CHECK(sig_monitor(&vm, w, t->id, NULL) != T_NIL);
+    CHECK(sig_monitor(&vm, w, t->id, NULL) != T_NIL);
     actor_exit(&vm, w, R_NORMAL, T_EMPTYSTR);
     actor_exit(&vm, t, R_NORMAL, T_EMPTYSTR);
     CHECK_EQ(vm.live, 0);
@@ -694,8 +695,8 @@ TEST(monitor_marked_watcher_and_mutual) {
     CHECK_EQ(test_vm_init(&vm, NULL, 4), 0);
     size_t base = va_used_bytes(&vm);
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
-    CHECK(sig_monitor(&vm, w, t->id) != T_NIL);
-    CHECK(sig_monitor(&vm, t, w->id) != T_NIL);
+    CHECK(sig_monitor(&vm, w, t->id, NULL) != T_NIL);
+    CHECK(sig_monitor(&vm, t, w->id, NULL) != T_NIL);
     w->state = t->state = A_WAITING;            /* marking queues each */
     actor_mark_exit(&vm, w, R_KILLED, T_EMPTYSTR);
     actor_mark_exit(&vm, t, R_KILLED, T_EMPTYSTR);
@@ -721,7 +722,7 @@ TEST(monitor_dead_pid_and_self) {
     Actor *w = actor_new(&vm, 32), *d = actor_new(&vm, 24);
     term dead = d->id;
     actor_exit(&vm, d, R_NORMAL, T_EMPTYSTR);
-    term r = sig_monitor(&vm, w, dead);
+    term r = sig_monitor(&vm, w, dead, NULL);
     CHECK(r != T_NIL);
     CHECK_EQ(mbox_len(w), 1);
     uint64_t sn; int32_t c; term f;
@@ -729,10 +730,10 @@ TEST(monitor_dead_pid_and_self) {
     CHECK_EQ(c, R_NO_PROC);
     CHECK_EQ(f, T_EMPTYSTR);
     CHECK_EQ(sn, ref_serial_in(w, r));
-    term r2 = sig_monitor(&vm, w, term_make_pid(3, 0));   /* never used slot */
+    term r2 = sig_monitor(&vm, w, term_make_pid(3, 0), NULL);   /* never used slot */
     CHECK(r2 != T_NIL && ref_serial_in(w, r2) != sn);
     size_t held = va_used_bytes(&vm);
-    term rs = sig_monitor(&vm, w, w->id);
+    term rs = sig_monitor(&vm, w, w->id, NULL);
     CHECK(rs != T_NIL);
     CHECK_EQ(va_used_bytes(&vm), held);                      /* no entry, no block */
     sig_demonitor(&vm, w, ref_serial_in(w, rs));
@@ -750,7 +751,7 @@ TEST(monitor_prealloc_oom) {
     for (size_t extra = 0; extra <= 384; extra += 8) {   /* past the full cost */
         Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24);
         va_set_limit(&vm, va_used_bytes(&vm) + extra);
-        term r = sig_monitor(&vm, w, t->id);
+        term r = sig_monitor(&vm, w, t->id, NULL);
         va_set_limit(&vm, 0);
         if (r == T_NIL) failed++; else ok++;
         actor_exit(&vm, t, R_NORMAL, T_EMPTYSTR);
@@ -763,7 +764,7 @@ TEST(monitor_prealloc_oom) {
     term dead = d->id;
     actor_exit(&vm, d, R_NORMAL, T_EMPTYSTR);
     va_set_limit(&vm, va_used_bytes(&vm));
-    CHECK(sig_monitor(&vm, w, dead) == T_NIL);
+    CHECK(sig_monitor(&vm, w, dead, NULL) == T_NIL);
     va_set_limit(&vm, 0);
     actor_exit(&vm, w, R_NORMAL, T_EMPTYSTR);
     CHECK_EQ(va_used_bytes(&vm), base);
@@ -823,7 +824,7 @@ TEST(monitor_charged_to_watcher) {
     Actor *w = actor_new(&vm, 32), *t = actor_new(&vm, 24), *u = actor_new(&vm, 24);
     term tid = t->id;
     CHECK_EQ(actor_extra_charged(w), 0);
-    term r = sig_monitor(&vm, w, tid);
+    term r = sig_monitor(&vm, w, tid, NULL);
     CHECK(r != T_NIL);
     uint32_t per = actor_extra_charged(w);
     CHECK(per > 14u);                       /* entries + the DownMsg block */
@@ -836,13 +837,13 @@ TEST(monitor_charged_to_watcher) {
     w->max_words = (gogo_words_t)(mem + w->mbox_words + 3u * per + per / 2u);
     term refs[3];
     for (int i = 0; i < 3; i++) {
-        refs[i] = sig_monitor(&vm, w, tid);
+        refs[i] = sig_monitor(&vm, w, tid, NULL);
         CHECK(refs[i] != T_NIL);
     }
     CHECK_EQ(w->mem_words, mem);
     CHECK_EQ(actor_extra_charged(w), 3u * per);
     size_t held = va_used_bytes(&vm);
-    CHECK(sig_monitor(&vm, w, tid) == T_NIL);
+    CHECK(sig_monitor(&vm, w, tid, NULL) == T_NIL);
     CHECK_EQ(actor_extra_charged(w), 3u * per);
     CHECK_EQ(va_used_bytes(&vm), held);        /* no entries, no block */
     CHECK_EQ(actor_extra_charged(u), 0);    /* unrelated actor untouched */
@@ -859,15 +860,15 @@ TEST(monitor_charged_to_watcher) {
      * leaves no entry on the target. */
     Actor *t2 = actor_new(&vm, 24);
     w->max_words = 0;
-    CHECK(sig_monitor(&vm, w, t2->id) != T_NIL);
-    CHECK(sig_monitor(&vm, w, t2->id) != T_NIL);
+    CHECK(sig_monitor(&vm, w, t2->id, NULL) != T_NIL);
+    CHECK(sig_monitor(&vm, w, t2->id, NULL) != T_NIL);
     CHECK_EQ(actor_extra_charged(w), 2u * per);
     actor_exit(&vm, w, R_NORMAL, T_EMPTYSTR);
     actor_exit(&vm, t2, R_NORMAL, T_EMPTYSTR);
     /* An actor freed without exiting (never ran) releases its watchers'
      * charges too. */
     Actor *w3 = actor_new(&vm, 32), *n = actor_new(&vm, 24);
-    CHECK(sig_monitor(&vm, w3, n->id) != T_NIL);
+    CHECK(sig_monitor(&vm, w3, n->id, NULL) != T_NIL);
     CHECK_EQ(actor_extra_charged(w3), per);
     actor_free(&vm, n);
     CHECK_EQ(actor_extra_charged(w3), 0);

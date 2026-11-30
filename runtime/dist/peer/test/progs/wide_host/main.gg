@@ -1,0 +1,55 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+)
+
+func main() {
+	p, err := port.Open("wide.test", port.Host{Arg: 7})
+	if err != nil {
+		panic("wide host open")
+	}
+	actor.Send(p, port.Post{Kind: 23})
+	seen := 0
+	for seen != 7 {
+		switch e := actor.Receive().(type) {
+		case port.Post:
+			if e.From != p {
+				panic("wide From")
+			}
+			switch e.Kind {
+			case 11:
+				if e.Data.String() != "open" {
+					panic("open data")
+				}
+				seen |= 1
+			case 12:
+				if e.Data.String() != "queued" {
+					panic("post data")
+				}
+				seen |= 2
+			case 24:
+				if e.Data.String() != "command" {
+					panic("command data")
+				}
+				seen |= 4
+			default:
+				panic("unexpected event")
+			}
+		default:
+			panic("unexpected message")
+		}
+	}
+	actor.Send(p, port.Post{Kind: 99})
+	switch e := actor.Receive().(type) {
+	case port.Closed:
+		if e.From != p || e.Reason != int(errors.IO) {
+			panic("wide Closed")
+		}
+	default:
+		panic("missing Closed")
+	}
+	port.Close(p)
+}

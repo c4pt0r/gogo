@@ -1,0 +1,443 @@
+#define _POSIX_C_SOURCE 200809L
+#include "reactor.h"
+#include "inbox_posix.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
+static uint64_t now_ms(void) {
+    struct timespec t; CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+static void pause_short(void) { struct timespec t = { .tv_nsec = 1000000 }; nanosleep(&t, NULL); }
+static void pair(int fd[2]) { CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0); }
+static void write_all(int fd, const void *bytes, size_t n) {
+    const char *p = bytes;
+    while (n) { ssize_t k = write(fd, p, n); CHECK(k > 0); p += k; n -= (size_t)k; }
+}
+static void read_exact(int fd, void *bytes, size_t n) {
+    char *p = bytes;
+    uint64_t until = now_ms() + 3000;
+    while (n) {
+        struct pollfd f = { .fd = fd, .events = POLLIN };
+        CHECK(now_ms() < until && poll(&f, 1, 100) >= 0);
+        if (!(f.revents & (POLLIN | POLLHUP))) continue;
+        ssize_t k = read(fd, p, n); CHECK(k > 0); p += k; n -= (size_t)k;
+    }
+}
+
+static void poller_test(ServerPollBackend backend) {
+    ServerPoller *p;
+    CHECK(server_poller_new(3, backend, &p) == SERVER_OK);
+    int fd[2]; pair(fd);
+    uint64_t generation = (uint64_t)1 << 50;
+    CHECK(server_poller_set(p, 1, fd[0], generation, SERVER_READ) == SERVER_OK);
+    ServerPollEvent e[3];
+    CHECK(server_poller_wait(p, e, 3, 0) == 0);
+    write_all(fd[1], "x", 1);
+    CHECK(server_poller_wait(p, e, 3, 1000) >= 1);
+    CHECK(e[0].slot == 1 && e[0].generation == generation && (e[0].events & SERVER_READ));
+    /* Replace a registration while the old one is still readable. */
+    server_poller_remove(p, 1);
+    int old = fd[0]; close(fd[0]); close(fd[1]);
+    pair(fd);
+    CHECK(fd[0] == old); /* lowest descriptor reused by this single-threaded test */
+    CHECK(server_poller_set(p, 1, fd[0], generation + 1, SERVER_READ) == SERVER_OK);
+    CHECK(server_poller_wait(p, e, 3, 0) == 0);
+    write_all(fd[1], "y", 1);
+    CHECK(server_poller_wait(p, e, 3, 1000) >= 1);
+    CHECK(e[0].generation == generation + 1);
+    CHECK(server_poller_set(p, 1, fd[0], generation + 1, 0) == SERVER_OK);
+    CHECK(server_poller_wait(p, e, 3, 0) == 0);
+    server_poller_free(p); close(fd[0]); close(fd[1]);
+}
+
+typedef struct Fault { int fail_alloc, bad_fd, stall, fail_write; size_t max_write, fail_after, written; } Fault;
+static void *allocate(void *ctx, size_t n) {
+    Fault *f = ctx;
+    return __atomic_exchange_n(&f->fail_alloc, 0, __ATOMIC_RELAXED) ? NULL : malloc(n);
+}
+static void deallocate(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static ssize_t short_write(void *ctx, int fd, const void *data, size_t n) {
+    Fault *f = ctx;
+    if (fd == __atomic_load_n(&f->bad_fd, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&f->stall, __ATOMIC_RELAXED)) { errno = EAGAIN; return -1; }
+        if (__atomic_exchange_n(&f->fail_write, 0, __ATOMIC_RELAXED)) { errno = EPIPE; return -1; }
+        if (f->fail_after && f->written >= f->fail_after) { errno = EPIPE; return -1; }
+        if (f->fail_after && n > f->fail_after - f->written) n = f->fail_after - f->written;
+        if (f->max_write && n > f->max_write) n = f->max_write;
+        f->written += n;
+    }
+#ifdef MSG_NOSIGNAL
+    return send(fd, data, n, MSG_NOSIGNAL);
+#else
+    return send(fd, data, n, 0);
+#endif
+}
+
+typedef struct Fixture { ServerInbox *in; ServerReactor *r; } Fixture;
+static Fixture fixture_config(ServerPollBackend backend, size_t items, Fault *fault, size_t tx_cap,
+                               uint32_t prefix, uint32_t budget) {
+    ServerInboxLimits l = { .generation = 7, .max_items = items, .max_bytes = 128 * 1024,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8 };
+    ServerAllocator a = { fault, allocate, deallocate };
+    Fixture f;
+    CHECK(server_inbox_new(&l, fault ? &a : NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig c;
+    server_reactor_defaults(&c);
+    c.max_connections = 4;
+    c.backend = backend;
+    c.prefix_bytes = prefix;
+    c.io_bytes_per_pass = budget;
+    if (tx_cap) c.per_connection_tx_bytes = tx_cap;
+    if (fault) {
+        c.socket_ops = (ServerSocketOps){ .ctx = fault, .write = short_write };
+        c.allocator = &a;
+    }
+    CHECK(server_reactor_new(&c, &f.r) == SERVER_OK);
+    return f;
+}
+static Fixture fixture(ServerPollBackend backend, size_t items, Fault *fault, size_t tx_cap) {
+    return fixture_config(backend, items, fault, tx_cap, 2, 65536);
+}
+static ServerConnection attach(Fixture *f, int fd, uint32_t slot, uint64_t generation) {
+    CHECK(server_inbox_session_open(f->in, slot, generation) == SERVER_OK);
+    ServerProducer *p;
+    CHECK(server_producer_new(f->in, 7, &p) == SERVER_OK);
+    ServerTag tag = { .session_slot = slot, .session_generation = generation, .target_domain = 9,
+        .target_generation = 7 };
+    ServerConnection conn;
+    CHECK(server_reactor_attach(f->r, fd, p, &tag, &conn) == SERVER_OK);
+    return conn;
+}
+static ServerMessage *message(Fixture *f) {
+    uint64_t until = now_ms() + 3000;
+    ServerMessage *m;
+    while (!(m = server_inbox_take(f->in, 1, SIZE_MAX))) {
+        CHECK(now_ms() < until);
+        server_inbox_ack(f->in);
+        ServerResult r = server_inbox_wait(f->in, 20);
+        CHECK(r == SERVER_OK || r == SERVER_TIMEOUT);
+    }
+    return m;
+}
+static ServerTerminal terminal(Fixture *f) {
+    ServerTerminal t;
+    uint64_t until = now_ms() + 3000;
+    while (!server_inbox_terminal_take(f->in, &t)) {
+        CHECK(now_ms() < until);
+        server_inbox_ack(f->in);
+        CHECK(server_inbox_wait(f->in, 20) != SERVER_IO);
+    }
+    return t;
+}
+static ServerReactorStats rstats(Fixture *f) { ServerReactorStats s; server_reactor_stats(f->r, &s); return s; }
+static void finish(Fixture *f) { server_reactor_free(f->r); server_inbox_free(f->in); }
+
+static void framing_and_eof(ServerPollBackend backend) {
+    Fixture f = fixture(backend, 16, NULL, 0);
+    int fd[2]; pair(fd);
+    ServerConnection c = attach(&f, fd[0], 0, 123);
+    const uint8_t frame[] = { 3, 0, 'a', 'b', 'c' };
+    write_all(fd[1], frame, sizeof frame);
+    CHECK(server_inbox_wait(f.in, 10) == SERVER_TIMEOUT); /* receive paused */
+    server_reactor_resume(f.r, c);
+    ServerMessage *m = message(&f);
+    CHECK(server_message_current(m));
+    CHECK(server_message_length(m) == sizeof frame && !memcmp(server_message_data(m), frame, sizeof frame));
+    CHECK(server_message_tag(m)->target_domain == 9);
+    CHECK(server_message_tag(m)->session_generation == 123);
+    server_message_release(m);
+    server_reactor_kick(f.r);
+    CHECK(server_reactor_write(f.r, c, frame, sizeof frame) == SERVER_OK);
+    uint8_t got[sizeof frame]; read_exact(fd[1], got, sizeof got);
+    CHECK(!memcmp(got, frame, sizeof frame));
+    write_all(fd[1], frame, 1);
+    server_inbox_ack(f.in);
+    CHECK(server_inbox_wait(f.in, 10) == SERVER_TIMEOUT); /* partial prefix not published */
+    write_all(fd[1], frame + 1, 2);
+    CHECK(server_inbox_wait(f.in, 10) == SERVER_TIMEOUT); /* partial body not published */
+    write_all(fd[1], frame + 3, 2);
+    m = message(&f);
+    CHECK(!memcmp(server_message_data(m), frame, sizeof frame));
+    server_message_release(m);
+    CHECK(shutdown(fd[1], SHUT_WR) == 0);
+    CHECK(terminal(&f).reason == SERVER_END_EOF);
+    CHECK(server_reactor_write(f.r, c, frame, sizeof frame) == SERVER_CLOSED);
+    close(fd[1]); finish(&f);
+}
+
+static void backpressure(void) {
+    Fixture f = fixture(SERVER_POLL_AUTO, 1, NULL, 0);
+    int fd[2]; pair(fd);
+    ServerConnection c = attach(&f, fd[0], 0, 1);
+    server_reactor_resume(f.r, c);
+    const uint8_t frames[] = { 1, 0, 'a', 1, 0, 'b' };
+    write_all(fd[1], frames, sizeof frames);
+    ServerMessage *first = message(&f);
+    uint64_t until = now_ms() + 3000;
+    while (!rstats(&f).rx_full) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(server_inbox_take(f.in, 1, SIZE_MAX) == NULL);
+    CHECK(server_message_current(first));
+    server_message_release(first);
+    server_reactor_kick(f.r);
+    ServerMessage *second = message(&f);
+    CHECK(((const uint8_t *)server_message_data(second))[2] == 'b');
+    server_message_release(second);
+    close(fd[1]); finish(&f);
+}
+
+static void write_fairness_and_fail_close(void) {
+    Fault fault = { .bad_fd = -1, .max_write = 3 };
+    Fixture f = fixture(SERVER_POLL_AUTO, 8, &fault, server_message_cost(16) * 2);
+    int a[2], b[2]; pair(a); pair(b);
+    __atomic_store_n(&fault.bad_fd, a[0], __ATOMIC_RELAXED);
+    ServerConnection ca = attach(&f, a[0], 0, 1), cb = attach(&f, b[0], 1, 1);
+    uint8_t data[16]; memset(data, 'x', sizeof data);
+    CHECK(server_reactor_write(f.r, ca, data, sizeof data) == SERVER_OK);
+    uint8_t got[16]; read_exact(a[1], got, sizeof got);
+    CHECK(!memcmp(data, got, sizeof got) && rstats(&f).partial_writes >= 1);
+    uint64_t until = now_ms() + 3000;
+    while (rstats(&f).tx_held_bytes) { CHECK(now_ms() < until); pause_short(); }
+    __atomic_store_n(&fault.stall, 1, __ATOMIC_RELAXED);
+    CHECK(server_reactor_write(f.r, ca, data, sizeof data) == SERVER_OK);
+    CHECK(server_reactor_write(f.r, ca, data, sizeof data) == SERVER_OK);
+    CHECK(server_reactor_write(f.r, cb, data, sizeof data) == SERVER_OK);
+    read_exact(b[1], got, sizeof got); /* blocked connection does not stop its neighbour */
+    CHECK(server_reactor_write(f.r, ca, data, sizeof data) == SERVER_FULL);
+    ServerTerminal end = terminal(&f);
+    CHECK(end.session_slot == 0 && end.reason == SERVER_END_FULL);
+    CHECK(server_reactor_write(f.r, ca, data, sizeof data) == SERVER_CLOSED);
+    CHECK(server_reactor_write(f.r, cb, data, sizeof data) == SERVER_OK);
+    read_exact(b[1], got, sizeof got);
+    close(a[1]); close(b[1]); finish(&f);
+}
+
+static void io_error_and_oom(void) {
+    Fault fault = { .bad_fd = -1 };
+    Fixture f = fixture(SERVER_POLL_AUTO, 4, &fault, 0);
+    int fd[2]; pair(fd);
+    __atomic_store_n(&fault.bad_fd, fd[0], __ATOMIC_RELAXED);
+    ServerConnection c = attach(&f, fd[0], 0, 1);
+    __atomic_store_n(&fault.fail_write, 1, __ATOMIC_RELAXED);
+    CHECK(server_reactor_write(f.r, c, "boom", 4) == SERVER_OK);
+    CHECK(terminal(&f).reason == SERVER_END_IO);
+    close(fd[1]); finish(&f);
+    f = fixture(SERVER_POLL_AUTO, 4, &fault, 0);
+    pair(fd); c = attach(&f, fd[0], 0, 1);
+    server_reactor_resume(f.r, c);
+    __atomic_store_n(&fault.fail_alloc, 1, __ATOMIC_RELAXED);
+    const uint8_t frame[] = { 1, 0, 'x' }; write_all(fd[1], frame, sizeof frame);
+    CHECK(terminal(&f).reason == SERVER_END_NOMEM);
+    CHECK(server_reactor_write(f.r, c, "no", 2) == SERVER_CLOSED);
+    close(fd[1]); finish(&f);
+}
+
+static void malformed_and_truncated(void) {
+    for (int i = 0; i < 2; i++) {
+        Fixture f = fixture(SERVER_POLL_AUTO, 4, NULL, 0);
+        int fd[2]; pair(fd);
+        ServerConnection c = attach(&f, fd[0], 0, 1);
+        server_reactor_resume(f.r, c);
+        const uint8_t frame[] = { i ? 3 : 255, i ? 0 : 255, 'x' };
+        write_all(fd[1], frame, sizeof frame);
+        CHECK(shutdown(fd[1], SHUT_WR) == 0);
+        CHECK(terminal(&f).reason == SERVER_END_PROTOCOL);
+        close(fd[1]); finish(&f);
+    }
+}
+
+static void takeover_prefix(void) {
+    for (unsigned prefix = 2; prefix <= 4; prefix += 2) {
+        uint8_t frame[12] = {0};
+        frame[0] = sizeof frame - prefix;
+        memset(frame + prefix, 's', sizeof frame - prefix);
+        for (size_t split = 1; split <= sizeof frame; split++) {
+            /* One-byte budget also proves pending seed work cannot sleep
+             * forever when the socket has no new readable data. */
+            Fixture f = fixture_config(SERVER_POLL_AUTO, 2, NULL, 0, prefix, 1);
+            int fd[2]; pair(fd);
+            ServerConnection c = attach(&f, fd[0], 0, 1);
+            CHECK(server_reactor_resume_prefix(f.r, c, frame, split) == SERVER_OK);
+            server_reactor_resume(f.r, c); /* repeated empty resume is harmless */
+            if (split < sizeof frame) write_all(fd[1], frame + split, sizeof frame - split);
+            ServerMessage *m = message(&f);
+            CHECK(server_message_length(m) == sizeof frame);
+            CHECK(!memcmp(server_message_data(m), frame, sizeof frame));
+            server_message_release(m);
+            CHECK(rstats(&f).rx_bytes == sizeof frame - split);
+            close(fd[1]); finish(&f);
+        }
+    }
+    Fault fault = { .bad_fd = -1 };
+    for (unsigned seed = 0; seed < 2; seed++) {
+        Fixture f = fixture(SERVER_POLL_AUTO, 4, &fault, 0);
+        int fd[2]; pair(fd);
+        ServerConnection c = attach(&f, fd[0], 0, 1);
+        __atomic_store_n(&fault.fail_alloc, 1, __ATOMIC_RELAXED);
+        ServerResult result = seed ? server_reactor_resume_prefix(f.r, c, "x", 1) :
+                                     server_reactor_write(f.r, c, "x", 1);
+        CHECK(result == SERVER_NOMEM);
+        CHECK(terminal(&f).reason == SERVER_END_NOMEM);
+        CHECK(server_reactor_write(f.r, c, "late", 4) == SERVER_CLOSED);
+        close(fd[1]); finish(&f);
+    }
+}
+
+static void partial_write_error(void) {
+    Fault fault = { .bad_fd = -1, .fail_after = 2 };
+    Fixture f = fixture(SERVER_POLL_AUTO, 4, &fault, 0);
+    int fd[2]; pair(fd);
+    __atomic_store_n(&fault.bad_fd, fd[0], __ATOMIC_RELAXED);
+    ServerConnection c = attach(&f, fd[0], 0, 1);
+    CHECK(server_reactor_write(f.r, c, "hello", 5) == SERVER_OK);
+    char got[2]; read_exact(fd[1], got, sizeof got);
+    CHECK(!memcmp(got, "he", 2));
+    CHECK(terminal(&f).reason == SERVER_END_IO);
+    CHECK(server_reactor_write(f.r, c, "next", 4) == SERVER_CLOSED);
+    CHECK(rstats(&f).tx_bytes == 2);
+    close(fd[1]); finish(&f);
+}
+
+typedef struct Gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool armed, entered, released, seed;
+    ServerReactor *r;
+    ServerConnection c;
+    ServerResult result;
+} Gate;
+static void *gated_alloc(void *ctx, size_t n) {
+    Gate *g = ctx;
+    pthread_mutex_lock(&g->mu);
+    if (!g->armed) { pthread_mutex_unlock(&g->mu); return malloc(n); }
+    g->entered = true;
+    pthread_cond_signal(&g->cv);
+    struct timespec until; CHECK(clock_gettime(CLOCK_REALTIME, &until) == 0); until.tv_sec += 3;
+    while (!g->released) CHECK(pthread_cond_timedwait(&g->cv, &g->mu, &until) == 0);
+    pthread_mutex_unlock(&g->mu);
+    return malloc(n);
+}
+static void *late_submit(void *ctx) {
+    Gate *g = ctx;
+    g->result = g->seed ? server_reactor_resume_prefix(g->r, g->c, "x", 1) :
+                         server_reactor_write(g->r, g->c, "x", 1);
+    return NULL;
+}
+static void close_during_submission(void) {
+    for (unsigned seed = 0; seed < 2; seed++) for (unsigned stop = 0; stop < 2; stop++) {
+        Fixture f = fixture(SERVER_POLL_AUTO, 4, NULL, 0);
+        server_reactor_free(f.r);
+        Gate g = { .seed = seed };
+        CHECK(pthread_mutex_init(&g.mu, NULL) == 0);
+        CHECK(pthread_cond_init(&g.cv, NULL) == 0);
+        ServerAllocator a = { &g, gated_alloc, deallocate };
+        ServerReactorConfig config; server_reactor_defaults(&config);
+        config.allocator = &a;
+        CHECK(server_reactor_new(&config, &f.r) == SERVER_OK);
+        int fd[2]; pair(fd);
+        g.r = f.r; g.c = attach(&f, fd[0], 0, 1);
+        g.armed = true;
+        pthread_t sender;
+        CHECK(pthread_create(&sender, NULL, late_submit, &g) == 0);
+        pthread_mutex_lock(&g.mu);
+        struct timespec until; CHECK(clock_gettime(CLOCK_REALTIME, &until) == 0); until.tv_sec += 3;
+        while (!g.entered) CHECK(pthread_cond_timedwait(&g.cv, &g.mu, &until) == 0);
+        pthread_mutex_unlock(&g.mu);
+        if (stop) server_reactor_stop(f.r);
+        else server_reactor_close(f.r, g.c);
+        CHECK(terminal(&f).reason == (stop ? SERVER_END_SHUTDOWN : SERVER_END_LOCAL));
+        pthread_mutex_lock(&g.mu);
+        g.released = true;
+        pthread_cond_signal(&g.cv);
+        pthread_mutex_unlock(&g.mu);
+        CHECK(pthread_join(sender, NULL) == 0);
+        CHECK(g.result == SERVER_CLOSED || g.result == SERVER_STALE);
+        CHECK(server_reactor_write(f.r, g.c, "late", 4) == SERVER_CLOSED);
+        finish(&f); close(fd[1]);
+        CHECK(pthread_cond_destroy(&g.cv) == 0);
+        CHECK(pthread_mutex_destroy(&g.mu) == 0);
+    }
+}
+
+static void reuse_and_shutdown(void) {
+    Fixture f = fixture(SERVER_POLL_AUTO, 8, NULL, 0);
+    ServerConnection old = {0};
+    for (uint64_t generation = 1; generation <= 100; generation++) {
+        int fd[2]; pair(fd);
+        ServerConnection c = attach(&f, fd[0], 0, generation);
+        if (old.generation) {
+            server_reactor_close(f.r, old); /* never terminates the new generation */
+            CHECK(server_reactor_write(f.r, old, "old", 3) != SERVER_OK);
+        }
+        CHECK(server_reactor_write(f.r, c, "new", 3) == SERVER_OK);
+        char got[3]; read_exact(fd[1], got, sizeof got);
+        CHECK(!memcmp(got, "new", 3));
+        server_reactor_close(f.r, c);
+        CHECK(terminal(&f).session_generation == generation);
+        uint64_t until = now_ms() + 3000;
+        while (rstats(&f).active) { CHECK(now_ms() < until); pause_short(); }
+        close(fd[1]); old = c;
+    }
+    int fd[2]; pair(fd);
+    ServerConnection c = attach(&f, fd[0], 0, 101);
+    server_reactor_resume(f.r, c);
+    server_inbox_free(f.in); /* event producer keeps its host shell alive */
+    const uint8_t frame[] = {1, 0, 'x'}; write_all(fd[1], frame, sizeof frame);
+    server_reactor_stop(f.r);
+    CHECK(server_reactor_write(f.r, c, "end", 3) == SERVER_CLOSED);
+    server_reactor_free(f.r);
+    close(fd[1]);
+}
+
+static void attach_refusal_keeps_ownership(void) {
+    Fixture f = fixture(SERVER_POLL_AUTO, 8, NULL, 0);
+    int peers[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        int fd[2]; pair(fd);
+        (void)attach(&f, fd[0], i, 1);
+        peers[i] = fd[1];
+    }
+    int fd[2]; pair(fd);
+    CHECK(server_inbox_session_open(f.in, 4, 1) == SERVER_OK);
+    ServerProducer *events;
+    CHECK(server_producer_new(f.in, 7, &events) == SERVER_OK);
+    ServerTag tag = { .session_slot = 4, .session_generation = 1 };
+    ServerConnection out;
+    CHECK(server_reactor_attach(f.r, fd[0], events, &tag, &out) == SERVER_FULL);
+    write_all(fd[0], "owned", 5);
+    char got[5]; read_exact(fd[1], got, sizeof got);
+    CHECK(!memcmp(got, "owned", sizeof got));
+    CHECK(server_producer_terminal(events, 4, 1, SERVER_END_LOCAL) == SERVER_OK);
+    CHECK(terminal(&f).session_slot == 4);
+    server_producer_free(events);
+    close(fd[0]); close(fd[1]);
+    finish(&f);
+    for (unsigned i = 0; i < 4; i++) close(peers[i]);
+}
+
+int main(void) {
+    poller_test(SERVER_POLL_PORTABLE);
+    poller_test(SERVER_POLL_AUTO);
+    framing_and_eof(SERVER_POLL_PORTABLE);
+    framing_and_eof(SERVER_POLL_AUTO);
+    backpressure();
+    write_fairness_and_fail_close();
+    io_error_and_oom();
+    malformed_and_truncated();
+    reuse_and_shutdown();
+    takeover_prefix();
+    partial_write_error();
+    close_during_submission();
+    attach_refusal_keeps_ownership();
+    puts("server reactor: 13 passed, 0 failed");
+    return 0;
+}

@@ -1,0 +1,74 @@
+/* Connected-socket transport. The reactor owns descriptors and stream
+ * buffers; its thread never receives a Vm, Actor, Port or codec pointer. */
+#ifndef GOGO_SERVER_REACTOR_H
+#define GOGO_SERVER_REACTOR_H
+#include "poller.h"
+#include <sys/types.h>
+
+typedef struct ServerReactor ServerReactor;
+typedef struct ServerConnection { uint32_t slot; uint64_t generation; } ServerConnection;
+enum { SERVER_RX_FRAME = 1 };
+enum { SERVER_END_EOF = 1, SERVER_END_IO, SERVER_END_PROTOCOL, SERVER_END_FULL,
+       SERVER_END_NOMEM, SERVER_END_LOCAL, SERVER_END_SHUTDOWN };
+
+typedef struct ServerSocketOps {
+    void *ctx;
+    ssize_t (*read)(void *ctx, int fd, void *data, size_t size);
+    ssize_t (*write)(void *ctx, int fd, const void *data, size_t size);
+} ServerSocketOps;
+
+typedef struct ServerReactorConfig {
+    uint32_t max_connections;
+    uint32_t prefix_bytes;              /* 2 (v1) or 4 (v2), little endian body length */
+    uint32_t max_frame_bytes;           /* prefix included; checked before allocation */
+    size_t tx_items, tx_bytes, per_connection_tx_bytes;
+    size_t max_write_bytes;             /* max accepted write; may contain handshake bytes */
+    uint32_t io_bytes_per_pass;         /* per-connection read AND write budgets */
+    ServerPollBackend backend;
+    const ServerAllocator *allocator;   /* optional TX buffer allocator, copied; thread-safe */
+    ServerSocketOps socket_ops;         /* optional test/backend callbacks, reactor thread only */
+} ServerReactorConfig;
+
+typedef struct ServerReactorStats {
+    uint64_t accepted, closed, rx_frames, rx_bytes, tx_bytes, partial_writes, rx_full, failures;
+    uint64_t tx_held_bytes; /* accepted/reserved data still charged, including takeover prefix */
+    uint64_t probe_ack; /* advanced only by the I/O thread */
+    uint32_t active;
+    ServerPollBackend backend;
+} ServerReactorStats;
+
+void server_reactor_defaults(ServerReactorConfig *config);
+ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor **out);
+
+/* On success transfers fd AND events producer to the reactor. On failure
+ * transfers neither. Caller has already opened tag's session on its inbox.
+ * Sockets are connected, not listeners; accepted ownership is asynchronous.
+ * Initially receive-paused; writes are accepted before resume (handshake).
+ * tag contains the destination's session/domain generations, not VM pointers. */
+ServerResult server_reactor_attach(ServerReactor *reactor, int fd, ServerProducer *events,
+                                   const ServerTag *tag, ServerConnection *out);
+/* Accept all bytes for ordered delivery or fail the whole connection.
+ * The input is copied before returning. Successful acceptance is not an ACK.
+ * Full/OOM/invalid write cannot leave a healthy session with a missing frame. */
+ServerResult server_reactor_write(ServerReactor *reactor, ServerConnection conn, const void *data, size_t size);
+void server_reactor_resume(ServerReactor *reactor, ServerConnection conn);
+/* One-time resume with stream bytes already read by the previous owner.
+ * Copies before returning; charged against TX limits until consumed. Reads
+ * this prefix before the socket, still publishing only complete RX frames.
+ * Failure closes the connection. A repeated empty resume is idempotent. */
+ServerResult server_reactor_resume_prefix(ServerReactor *reactor, ServerConnection conn,
+                                          const void *data, size_t size);
+void server_reactor_close(ServerReactor *reactor, ServerConnection conn);
+/* Consumer calls after releasing RX frames: retries sockets paused on quota. */
+void server_reactor_kick(ServerReactor *reactor);
+void server_reactor_stats(ServerReactor *reactor, ServerReactorStats *stats);
+ServerResult server_reactor_probe(ServerReactor *reactor, uint64_t *serial);
+bool server_reactor_matches_framing(const ServerReactor *reactor, uint32_t prefix, uint32_t max_frame);
+
+/* stop is thread-safe, closes admission immediately, emits reliable terminal
+ * state and wakes the reactor. free stops and joins; external callers must
+ * have stopped using reactor before free. Never cancels a running thread.
+ * Event producers keep inbox shells alive after their owners leave. */
+void server_reactor_stop(ServerReactor *reactor);
+void server_reactor_free(ServerReactor *reactor);
+#endif

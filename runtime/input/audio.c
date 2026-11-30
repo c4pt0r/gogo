@@ -50,6 +50,7 @@
  *
  * Delivery never kills the owner (stream/). */
 #include "input_int.h"
+#include "wide.h"
 #include "host.h"
 #include "stream.h"
 #include "alloc.h"
@@ -98,7 +99,7 @@ int input_mic_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, u
     au->more = true;                            /* the hardware may hold data from the start */
     au->mic = p;
     p->charge_words = (uint16_t)(cap / 4u);    /* the owner pays; port_open refuses one that cannot */
-    p->room_64w = (uint8_t)((cap / 4u + MIC_CHUNK_EXTRA + 63u) / 64u);   /* ... or that could never take a Chunk */
+    p->room_64w = (uint8_t)((cap / 4u + MIC_CHUNK_EXTRA + pid_msg_words(vm, p->id) + 63u) / 64u);
     return 0;
 }
 

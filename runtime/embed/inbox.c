@@ -5,14 +5,17 @@
 #include "names.h"
 #include "opcodes.h"
 #include "bytes.h"
+#include "wide.h"
 #include <string.h>
 
-/* The largest post is one message block: the struct (4 words), a Kind box
- * (2), the K_BYTES header (2) and the data. */
-typedef char post_fits_block[4u + 2u + 2u + (GOGO_POST_DATA_MAX + 3u) / 4u <= 0xFFFFu ? 1 : -1];
+/* Named posts have zero From and may inline the whole public maximum.
+ * Host-port posts use a Bytes handle above GOGO_BYTES_INLINE. */
+typedef char post_fits_block[5u + 2u + 2u + (GOGO_POST_DATA_MAX + 3u) / 4u <= 0xFFFFu ? 1 : -1];
+typedef char port_post_fits_block[5u + GOGO_WIDE_IDENTITY * WIDE_ID_WORDS + 2u + 2u +
+                                 (GOGO_BYTES_INLINE + 3u) / 4u <= 0xFFFFu ? 1 : -1];
 
 int inbox_push(Inbox *in, const gogo_host *h, void *hctx, const char *name, size_t name_len,
-               uint32_t port, int32_t kind, const void *data, size_t len) {
+               InboxPort port, bool wide_port, int32_t kind, const void *data, size_t len) {
     size_t bytes = sizeof(InboxNode) + name_len + len;
     if (in->cap_bytes && bytes > in->cap_bytes) return GOGO_E2BIG;   /* never fits, not even an empty inbox */
     if (__atomic_fetch_add(&in->depth, 1, __ATOMIC_RELAXED) >= GOGO_POST_MAX) {
@@ -33,6 +36,11 @@ int inbox_push(Inbox *in, const gogo_host *h, void *hctx, const char *name, size
     n->bytes = bytes;
     n->kind = kind;
     n->port = port;
+#if GOGO_WIDE_IDENTITY
+    n->wide_port = wide_port;
+#else
+    (void)wide_port;
+#endif
     n->name_len = (uint32_t)name_len;
     n->data_len = (uint32_t)len;
     memcpy(n->text, name, name_len);
@@ -87,13 +95,15 @@ static term put_int(uint32_t *d, uint32_t *at, int32_t v) {
  * port's PID, T_ZEROPID for a gogo_post. NULL if memory is out. */
 static Msg *post_msg(Vm *vm, term from, int32_t kind, const uint8_t *data, uint32_t len, term h) {
     bool in = h == T_NIL && len;
-    uint32_t words = 5u + (term_int_fits(kind) ? 0u : 2u) + (in ? 2u + (len + 3u) / 4u : 0u);
+    uint64_t words = 5u + pid_msg_words(vm, from) + (term_int_fits(kind) ? 0u : 2u) +
+                     (in ? 2u + ((uint64_t)len + 3u) / 4u : 0u);
+    if (words > 0xFFFFu) return NULL;
     Msg *m = msg_new(vm, words);
     if (!m) return NULL;
     uint32_t *d = m->data, at = 5;
     d[0] = hdr_make(5, K_STRUCT);
     d[1] = TYPE_POST;
-    d[2] = from;
+    if (!pid_msg_put(vm, d, &at, from, &d[2])) { msg_free(vm, m); return NULL; }
     d[3] = put_int(d, &at, kind);
     if (h != T_NIL) {
         d[4] = h;
@@ -117,11 +127,12 @@ Msg *embed_post_msg(Vm *vm, term from, int32_t kind, const uint8_t *data, uint32
 }
 
 Msg *embed_closed_msg(Vm *vm, term from) {
-    Msg *m = msg_new(vm, 4u);
+    Msg *m = msg_new(vm, 4u + pid_msg_words(vm, from));
     if (!m) return NULL;
     m->data[0] = hdr_make(4, K_STRUCT);
     m->data[1] = TYPE_CLOSED;
-    m->data[2] = from;
+    uint32_t at = 4;
+    if (!pid_msg_put(vm, m->data, &at, from, &m->data[2])) { msg_free(vm, m); return NULL; }
     m->data[3] = term_from_int(0);   /* the reason, set when it is sent */
     return m;
 }
@@ -141,6 +152,9 @@ int embed_enqueue_post(Vm *vm, Actor *to, Msg *m) {
 /* Delivers one post; false if it was dropped. */
 static bool deliver(EmbedPorts *g, const InboxNode *n) {
     const uint8_t *data = n->text + n->name_len;
+#if GOGO_WIDE_IDENTITY
+    if (n->wide_port) return embed_port_send64(g, n->port, n->kind, data, n->data_len) == 0;
+#endif
     if (n->port) return embed_port_send(g, n->port, n->kind, data, n->data_len) == 0;
     term pid;
     if (!names_whereis(g->vm, n->text, n->name_len, &pid)) return false;

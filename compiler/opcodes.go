@@ -312,6 +312,11 @@ const (
 	KBytes   uint32 = 10 // [hdr][nbytes][bytes], immutable: a heap bytes.Bytes
 	KBuf     uint32 = 11 // [hdr][len][array]: a bytes.Buffer
 	KFloat   uint32 = 12 // 15.2: [hdr][bits] float32, [hdr][lo][hi] float64
+	// Host runtime-only identity objects. Never emitted in image constants;
+	// full wide actor/profile support is a separate runtime feature contract.
+	KPID     uint32 = 13
+	KPortPID uint32 = 14
+	KWideRef uint32 = 15
 	KForward uint32 = 63
 )
 

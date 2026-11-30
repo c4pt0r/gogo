@@ -1,0 +1,32 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/node"
+	"gogo/sys"
+)
+
+func echo() {
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			actor.Reply(m, m.Body)
+		}
+	}
+}
+
+func main() {
+	addr, _ := sys.Config("test.server")
+	if node.Register("echo", actor.Spawn(echo)) != nil {
+		println("register failed")
+		return
+	}
+	if node.Connect(addr, "bench-leaf") != nil {
+		println("connect failed")
+		return
+	}
+	println("ready")
+	for {
+		actor.Receive()
+	}
+}

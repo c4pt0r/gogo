@@ -17,7 +17,7 @@ $(FLAGS_STAMP): FORCE
 .PHONY: FORCE
 FORCE:
 
-TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c runtime/vm/test/test_term.c runtime/vm/test/test_alloc.c runtime/vm/test/test_image.c runtime/vm/test/test_heap.c runtime/vm/test/test_msg.c runtime/vm/test/test_interp.c runtime/vm/test/test_signals.c runtime/vm/test/test_timer.c runtime/vm/test/test_call.c runtime/vm/test/test_names.c runtime/vm/test/test_out.c runtime/vm/test/test_evq.c runtime/vm/test/test_port.c runtime/vm/test/test_strs.c runtime/vm/test/test_slices.c runtime/vm/test/test_bytes.c runtime/vm/test/test_netlink.c runtime/vm/test/test_module.c runtime/vm/test/test_walltime.c runtime/vm/test/test_step.c runtime/vm/test/test_float.c runtime/vm/test/test_params.c $(PARAMS_SRCS)
+TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c runtime/vm/test/test_term.c runtime/vm/test/test_alloc.c runtime/vm/test/test_image.c runtime/vm/test/test_heap.c runtime/vm/test/test_identity.c runtime/vm/test/test_msg.c runtime/vm/test/test_interp.c runtime/vm/test/test_signals.c runtime/vm/test/test_timer.c runtime/vm/test/test_call.c runtime/vm/test/test_names.c runtime/vm/test/test_out.c runtime/vm/test/test_evq.c runtime/vm/test/test_port.c runtime/vm/test/test_strs.c runtime/vm/test/test_slices.c runtime/vm/test/test_bytes.c runtime/vm/test/test_netlink.c runtime/vm/test/test_module.c runtime/vm/test/test_walltime.c runtime/vm/test/test_step.c runtime/vm/test/test_float.c runtime/vm/test/test_params.c $(PARAMS_SRCS)
 # The VM's parameters (runtime/board/params.c: resolution, keys, checks; not
 # VM core): every platform that boots a VM links it.
 PARAMS_SRCS = runtime/board/params.c
@@ -43,6 +43,17 @@ SCREEN_SRCS = runtime/screen/screen.c runtime/screen/screen_port.c runtime/conso
 # the "tcp" and "tcp_listen" ports on host sockets (gogovm --host-net),
 # their socket options in sockopts.c.
 DIST_SRCS = $(wildcard runtime/dist/*.c)
+# Independent host peer protocol. Kept out of v1/MCU source wildcards.
+PEER_SRCS = runtime/dist/peer/protocol.c runtime/dist/peer/registry.c runtime/dist/hmac.c
+PEER_SESSION_SRCS = runtime/dist/peer/session.c runtime/dist/peer/protocol.c runtime/dist/hmac.c
+PEER_VALUE_SRCS = runtime/dist/peer/value.c runtime/dist/peer/vm.c
+PEER_DISPATCH_SRCS = runtime/dist/peer/dispatch.c
+PEER_HDRS = $(wildcard runtime/dist/peer/*.h) runtime/dist/hmac.h runtime/vm/term.h
+# Host-only transport. Define before executable prerequisites are expanded;
+# MCU firmware uses its own source list and does not link these files.
+SERVER_INBOX_SRCS = runtime/server/inbox_posix.c
+SERVER_REACTOR_SRCS = $(SERVER_INBOX_SRCS) runtime/server/poller_posix.c runtime/server/reactor_posix.c
+SERVER_HDRS = $(wildcard runtime/server/*.h)
 # Board ports (runtime/board/board_ports.c, gogo.h GOGO_BOARD_PORT): every
 # gogovm has the host-port layer (runtime/embed's hostport.c, inbox.c and
 # poster.c), idle unless a driver of the build registers a port: with up to
@@ -50,7 +61,7 @@ DIST_SRCS = $(wildcard runtime/dist/*.c)
 # event source for the post inbox when DRIVERS are given.
 BOARD_PORTS_SRCS = runtime/board/board_ports.c runtime/embed/hostport.c runtime/embed/inbox.c runtime/embed/poster.c runtime/embed/version.c
 BOARD_PORTS_FLAGS = -DGOGO_BOARD_PORTS=1 -DEMBED_HOST_PORTS=8 -DEMBED_BOARD_PORTS_MAX=32 -DGOGO_BOARD_POST_BYTES=1048576u -Iruntime/include
-MAIN_SRCS = platform/unix/main.c platform/unix/screen_unix.c platform/unix/hostnet.c platform/unix/sockopts.c $(BLE_SRCS) platform/unix/ble_unix.c runtime/board/board_main.c $(PARAMS_SRCS) runtime/embed/fs_dir.c $(wildcard runtime/vfs/*.c) $(wildcard runtime/input/*.c) $(SCREEN_SRCS) $(DIST_SRCS) $(BOARD_PORTS_SRCS)
+MAIN_SRCS = platform/unix/main.c platform/unix/screen_unix.c platform/unix/hostnet.c platform/unix/sockopts.c $(BLE_SRCS) platform/unix/ble_unix.c runtime/board/board_main.c $(PARAMS_SRCS) runtime/embed/fs_dir.c $(wildcard runtime/vfs/*.c) $(wildcard runtime/input/*.c) $(SCREEN_SRCS) $(DIST_SRCS) $(BOARD_PORTS_SRCS) $(SERVER_REACTOR_SRCS)
 # runtime/ble/ (BLE_SRCS, pure C99): the "ble" port; ble_unix.c: its radio,
 # a Unix-domain socket a test client plays the phone on (a thread: -pthread).
 # Its event source, taken while the port is open, is one more than the
@@ -71,6 +82,7 @@ $(DRIVERS_STAMP): FORCE
 	@mkdir -p $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != '$(DRIVER_SRCS)' ]; then echo '$(DRIVER_SRCS)' > $@; fi
 PLAT_HDRS = $(wildcard runtime/ble/*.h) $(wildcard runtime/dist/*.h) $(wildcard platform/unix/*.h) runtime/gpio/gpio.h runtime/board/board_main.h runtime/board/board_ports.h runtime/embed/ports.h runtime/embed/inbox.h runtime/include/gogo.h runtime/embed/fs_dir.h $(wildcard runtime/net/*.h) $(wildcard runtime/vfs/*.h) $(wildcard runtime/input/*.h) $(wildcard runtime/stream/*.h) $(wildcard runtime/screen/*.h) $(wildcard runtime/console/*.h)
+PLAT_HDRS += $(SERVER_HDRS)
 
 # The "tls" port (runtime/net/tls/, spec HTTPS): mbedTLS 4.x from ESP-IDF's source tree,
 # built here with runtime/net/tls/config (gogo_*_config.h) into its own static library,
@@ -200,6 +212,11 @@ $(BUILD)/test_net: $(NET_TEST_SRCS) $(VM_SRCS) $(wildcard runtime/vm/*.h) $(wild
 # The "tls" port's per-stack state (two Vms, two connections), against the
 # mbedTLS library; skipped without the mbedTLS source tree.
 TLS_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c runtime/net/tls/test/test_tls.c
+# GCC warns, as an error under -Werror, that TSan does not model
+# atomic_thread_fence (vm_barrier, which orders the event ring); clang has
+# no such warning. TSan still checks every other access. This is shared
+# by the hostnet/embed tests even when mbedTLS is not configured.
+TSAN_WNO := $(shell $(CC) -Werror -Wno-tsan -E -x c /dev/null >/dev/null 2>&1 && echo -Wno-tsan)
 ifneq ($(TLS_CFLAGS),)
 test-tls-c: $(BUILD)/test_tls
 	$(BUILD)/test_tls
@@ -209,11 +226,6 @@ test-tls-c: $(BUILD)/test_tls
 # ThreadSanitizer with test-tls-tsan.
 test-tls-threads: $(BUILD)/test_tls_threads
 	GOGO_TLS_THREADS=$(CURDIR)/$(BUILD)/test_tls_threads go test -count=1 -run '^TestTLSThreads$$' ./tests/net/
-# GCC warns, as an error under -Werror, that TSan does not model
-# atomic_thread_fence (vm_barrier, which orders the event ring); clang has
-# no such warning. TSan still checks every other access.
-TSAN_WNO := $(shell $(CC) -Werror -Wno-tsan -E -x c /dev/null >/dev/null 2>&1 && echo -Wno-tsan)
-
 test-tls-tsan:
 	$(MAKE) BUILD=build/tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/tsan/test_tls_threads
 	TSAN_OPTIONS="halt_on_error=1 suppressions=$(CURDIR)/runtime/net/tls/test/tsan.supp" \
@@ -745,10 +757,254 @@ test-dist-c: $(BUILD)/test_hmac $(BUILD)/test_dist_failure $(BUILD)/test_dist_fa
 	$(BUILD)/test_dist_failure_mcu
 	$(BUILD)/test_carrier
 
-CARRIER_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_carrier.c platform/unix/sockopts.c $(DIST_SRCS)
+CARRIER_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_carrier.c platform/unix/sockopts.c $(DIST_SRCS) $(SERVER_REACTOR_SRCS)
 $(BUILD)/test_carrier: $(CARRIER_TEST_SRCS) platform/unix/hostnet.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(CARRIER_TEST_SRCS) $(VM_SRCS)
+
+.PHONY: test-hostnet test-hostnet-san test-hostnet-tsan
+# Host socket instance isolation is part of the standard regression.
+test: test-hostnet
+
+.PHONY: bench-runtime
+bench-runtime: $(BUILD)/bench_vm vm
+	GOGO_VM=$(CURDIR)/$(BUILD)/gogovm go run ./tools/runtimebench -core $(BUILD)/bench_vm $(BENCH_ARGS)
+
+$(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/dist/hmac.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ runtime/server/bench/bench_vm.c runtime/dist/hmac.c $(VM_SRCS)
+
+.PHONY: test-server test-server-san test-server-tsan test-dist-reactor
+
+test-dist-reactor: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
+	GOGO_DIST_REACTOR=1 GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
+test: test-server
+
+test-server: $(BUILD)/test_server_inbox $(BUILD)/test_server_reactor
+	$(BUILD)/test_server_inbox
+	$(BUILD)/test_server_reactor
+
+$(BUILD)/test_server_reactor: runtime/server/test/test_reactor.c $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_reactor.c $(SERVER_REACTOR_SRCS)
+
+$(BUILD)/test_server_inbox: runtime/server/test/test_inbox.c $(SERVER_INBOX_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_inbox.c $(SERVER_INBOX_SRCS)
+
+test-server-san:
+	$(MAKE) BUILD=build/server-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server
+
+test-server-tsan:
+	$(MAKE) BUILD=build/server-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/server-tsan/test_server_inbox build/server-tsan/test_server_reactor
+	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_inbox
+	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_reactor
+
+test-hostnet: $(BUILD)/test_hostnet
+	$(BUILD)/test_hostnet
+
+.PHONY: test-peer-c test-peer-san fuzz-peer
+test: test-peer-c test-peer-session
+.PHONY: test-peer-session test-peer-session-san test-peer-session-tsan
+$(BUILD)/test_peer_session: runtime/dist/peer/test/test_session.c runtime/dist/peer/test/session_fixture.h $(PEER_SESSION_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_session.c $(PEER_SESSION_SRCS)
+$(BUILD)/test_peer_session_net: runtime/dist/peer/test/test_session_net.c runtime/dist/peer/test/session_fixture.h $(PEER_SESSION_SRCS) $(PEER_HDRS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/dist/peer -Iruntime/server -pthread -o $@ runtime/dist/peer/test/test_session_net.c $(PEER_SESSION_SRCS) $(SERVER_REACTOR_SRCS)
+test-peer-session: $(BUILD)/test_peer_session $(BUILD)/test_peer_session_net
+	$(BUILD)/test_peer_session
+	$(BUILD)/test_peer_session_net
+test-peer-session-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-session-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-session
+test-peer-session-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-session-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-session
+test-peer-c: $(BUILD)/test_peer
+	$(BUILD)/test_peer
+
+$(BUILD)/test_peer: runtime/dist/peer/test/test_peer.c $(PEER_SRCS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_peer.c $(PEER_SRCS)
+
+test-peer-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-c test-peer-value
+
+.PHONY: peer-value-image test-peer-value
+test: test-peer-value
+peer-value-image: gogo-cmd
+	@mkdir -p $(BUILD)/peer
+	$(BUILD)/gogo build runtime/dist/peer/test/progs/value -o $(BUILD)/peer/value.ggb
+
+$(BUILD)/test_peer_value: runtime/dist/peer/test/test_value.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_value.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+
+test-peer-value: $(BUILD)/test_peer_value peer-value-image
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_value
+
+.PHONY: test-wide-values test-wide-values-san test-wide-codec test-wide-codec-san
+test: test-wide-values test-wide-hostnet test-wide-host-api test-wide-codec test-wide-net test-wide-input test-wide-profile
+$(BUILD)/test_wide_values: runtime/dist/peer/test/test_wide.c runtime/dist/peer/test/value_fixture.h runtime/gpio/gpio.c runtime/gpio/gpio.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide.c runtime/gpio/gpio.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+test-wide-values: $(BUILD)/test_wide_values
+	$(BUILD)/test_wide_values
+test-wide-values-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-values
+
+$(BUILD)/test_wide_codec: runtime/dist/peer/test/test_wide_codec.c runtime/dist/peer/test/wide_value_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_codec.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+test-wide-codec: $(BUILD)/test_wide_codec peer-value-image
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_wide_codec
+test-wide-codec-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-codec-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-codec
+
+.PHONY: test-peer-dispatch test-peer-dispatch-san test-peer-dispatch-tsan peer-dispatch-image
+test: test-peer-dispatch
+$(BUILD)/test_peer_dispatch: runtime/dist/peer/test/test_dispatch.c runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_dispatch.c $(PEER_DISPATCH_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+$(BUILD)/test_peer_dispatch_net: runtime/dist/peer/test/test_dispatch_net.c runtime/dist/peer/test/value_fixture.h $(PEER_DISPATCH_SRCS) $(PEER_SESSION_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_dispatch_net.c $(PEER_DISPATCH_SRCS) runtime/dist/peer/session.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(SERVER_REACTOR_SRCS)
+peer-dispatch-image: gogo-cmd
+	@mkdir -p $(BUILD)/peer
+	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/dispatch -o $(BUILD)/peer/dispatch.ggb
+test-peer-dispatch: $(BUILD)/test_peer_dispatch $(BUILD)/test_peer_dispatch_net peer-value-image peer-dispatch-image
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_dispatch
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/dispatch.ggb $(BUILD)/test_peer_dispatch_net
+test-peer-dispatch-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-dispatch-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-dispatch
+test-peer-dispatch-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-dispatch-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-dispatch
+
+.PHONY: test-wide-net test-wide-net-san
+$(BUILD)/test_wide_net: runtime/dist/peer/test/test_wide_net.c runtime/dist/peer/test/value_fixture.h $(NET_SRCS) $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(wildcard runtime/net/*.h) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_net.c $(NET_SRCS) $(PEER_SRCS) $(LIB_SRCS)
+test-wide-net: $(BUILD)/test_wide_net
+	$(BUILD)/test_wide_net
+test-wide-net-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-net-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-net
+
+.PHONY: test-wide-input test-wide-input-san
+$(BUILD)/test_wide_input: runtime/dist/peer/test/test_wide_input.c runtime/dist/peer/test/value_fixture.h $(INPUT_SRCS) $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(wildcard runtime/input/*.h) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_input.c $(INPUT_SRCS) $(PEER_SRCS) $(LIB_SRCS)
+test-wide-input: $(BUILD)/test_wide_input
+	$(BUILD)/test_wide_input
+test-wide-input-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-input-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-input
+
+.PHONY: test-wide-hostnet test-wide-hostnet-san
+.PHONY: test-wide-profile test-wide-profile-san wide-profile-image
+$(BUILD)/test_wide_profile: runtime/dist/peer/test/test_wide_profile.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_profile.c $(PEER_SRCS) $(LIB_SRCS)
+$(BUILD)/test_compact_profile: runtime/dist/peer/test/test_wide_profile.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_profile.c $(PEER_SRCS) $(LIB_SRCS)
+wide-profile-image: gogo-cmd
+	@mkdir -p $(BUILD)/peer
+	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/wide_profile -o $(BUILD)/peer/wide-profile.ggb
+test-wide-profile: $(BUILD)/test_wide_profile $(BUILD)/test_compact_profile wide-profile-image
+	GOGO_WIDE_PROFILE_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-profile.ggb $(BUILD)/test_wide_profile
+	$(BUILD)/test_compact_profile
+test-wide-profile-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-profile-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-profile
+
+test-wide-hostnet:
+	$(MAKE) BUILD=$(BUILD)/wide-hostnet EXTRA_CFLAGS="$(EXTRA_CFLAGS) -DGOGO_WIDE_IDENTITY=1" test-hostnet
+test-wide-hostnet-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-io-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-hostnet
+
+.PHONY: test-wide-host-api test-wide-host-api-san test-wide-host-api-tsan wide-host-image
+$(BUILD)/test_wide_host: runtime/dist/peer/test/test_wide_host.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_host.c $(PEER_SRCS) $(LIB_SRCS)
+wide-host-image: gogo-cmd
+	@mkdir -p $(BUILD)/peer
+	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/wide_host -o $(BUILD)/peer/wide-host.ggb
+test-wide-host-api: $(BUILD)/test_wide_host wide-host-image
+	GOGO_WIDE_HOST_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-host.ggb $(BUILD)/test_wide_host
+test-wide-host-api-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/wide-host-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-wide-host-api
+test-wide-host-api-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/wide-host-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-wide-host-api
+
+FUZZ_CC ?= clang
+FUZZ_SECONDS ?= 10
+$(BUILD)/fuzz_peer: runtime/dist/peer/test/fuzz_peer.c $(PEER_SRCS) $(PEER_HDRS)
+	@mkdir -p $(BUILD)
+	$(FUZZ_CC) -std=c99 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -Iruntime/dist/peer -o $@ runtime/dist/peer/test/fuzz_peer.c $(PEER_SRCS)
+
+fuzz-peer: $(BUILD)/fuzz_peer
+	@mkdir -p $(BUILD)/peer-corpus
+	python3 runtime/dist/peer/test/vectors.py $(BUILD)/peer-corpus
+	$(BUILD)/fuzz_peer -max_len=4097 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/peer-corpus
+
+.PHONY: fuzz-peer-value
+$(BUILD)/fuzz_peer_value: runtime/dist/peer/test/fuzz_value.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS)
+	@mkdir -p $(BUILD)
+	$(FUZZ_CC) -std=c99 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined $(SERVER_WORKER_FLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/fuzz_value.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+
+fuzz-peer-value: $(BUILD)/fuzz_peer_value peer-value-image
+	python3 runtime/dist/peer/test/vectors.py $(BUILD)/peer-value-corpus values
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/fuzz_peer_value -max_len=4097 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/peer-value-corpus
+
+.PHONY: fuzz-wide-codec
+$(BUILD)/fuzz_wide_codec: runtime/dist/peer/test/fuzz_wide_value.c runtime/dist/peer/test/wide_value_fixture.h runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS)
+	@mkdir -p $(BUILD)
+	$(FUZZ_CC) -std=c99 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/fuzz_wide_value.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS)
+fuzz-wide-codec: $(BUILD)/fuzz_wide_codec peer-value-image
+	python3 runtime/dist/peer/test/vectors.py $(BUILD)/wide-value-corpus wide-values
+	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/fuzz_wide_codec -max_len=4097 -max_total_time=$(FUZZ_SECONDS) $(BUILD)/wide-value-corpus
+
+test-hostnet-san:
+	$(MAKE) BUILD=build/hostnet-san EXTRA_CFLAGS="$(SAN_FLAGS)" build/hostnet-san/test_hostnet
+	ASAN_OPTIONS="detect_leaks=1" build/hostnet-san/test_hostnet
+
+test-hostnet-tsan:
+	$(MAKE) BUILD=build/hostnet-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/hostnet-tsan/test_hostnet
+	TSAN_OPTIONS="halt_on_error=1" build/hostnet-tsan/test_hostnet
+
+HOSTNET_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_hostnet.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(SERVER_REACTOR_SRCS)
+
+SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
+SERVER_WORKER_FLAGS = -DGOGO_EMBED -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
+
+$(BUILD)/gogoserver: platform/unix/server_main.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -o $@ platform/unix/server_main.c $(SERVER_WORKER_SRCS)
+
+.PHONY: server
+server: $(BUILD)/gogoserver
+
+.PHONY: test-workers worker-images
+worker-images: gogo-cmd
+	@mkdir -p $(BUILD)/worker
+	$(BUILD)/gogo build runtime/server/test/progs/domain -o $(BUILD)/worker/domain.ggb
+
+$(BUILD)/test_server_worker: runtime/server/test/test_worker.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -o $@ runtime/server/test/test_worker.c $(SERVER_WORKER_SRCS)
+
+test-workers: $(BUILD)/test_server_worker worker-images
+	GOGO_WORKER_IMAGE=$(CURDIR)/$(BUILD)/worker/domain.ggb $(BUILD)/test_server_worker
+
+.PHONY: test-server-workers test-workers-san test-workers-tsan
+test-server-workers: server test-workers
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogoserver go test -count=1 -run '^TestServerWorker' ./tests/dist/
+
+test-workers-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-workers
+
+test-workers-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-workers
+$(BUILD)/test_hostnet: $(HOSTNET_TEST_SRCS) $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(HOSTNET_TEST_SRCS) $(VM_SRCS)
 
 $(BUILD)/test_dist_failure: $(DIST_FAILURE_SRCS) runtime/dist/dist.c $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h)
 	@mkdir -p $(BUILD)

@@ -35,6 +35,7 @@
 #include "strs.h"
 #include "floats.h"
 #include "heap.h"
+#include "wide.h"
 #include "opcodes.h"
 #include "bytes.h"
 #include "config.h"
@@ -643,6 +644,12 @@ static void cmp_key(const Vm *vm, const Actor *a, term t, CmpKey *k) {
     } else if (kind == K_INT64 || kind == K_REF) {
         k->hi = (int32_t)o[2];
         k->lo = o[1];
+#if GOGO_WIDE_IDENTITY
+    } else if (wide_kind(kind)) {
+        k->p = wide_body(o);
+        if (!k->p) k->ty = UINT32_MAX;
+        else k->n = WIDE_ID_BYTES;
+#endif
     } else if (seq_bytes(vm, a, t, &k->p, &k->n)) k->ty = t == T_EMPTYSTR || kind == K_STRING ? K_STRING : K_BYTES;
     else if (kind == K_STRUCT && !(o[1] & STRUCT_MUT)) {   /* a mutable one: by identity (15.6) */
         k->ty = struct_type(t, o) + 64u;
@@ -689,12 +696,18 @@ static int cmp_terms(const Vm *vm, const Actor *a, term x, term y, int depth, in
         cmp_key(vm, a, x, &kx);
         cmp_key(vm, a, y, &ky);
         uint32_t u = kx.ty, v = ky.ty;
+#if GOGO_WIDE_IDENTITY
+        if (u == UINT32_MAX || v == UINT32_MAX) return R_BAD_CODE;
+#endif
         /* total (maps): a func, a Buffer or a mutable struct (a pointer, a
          * map), at any depth, is unordered (-2): its identity moves */
         if (total && (u == K_CLOSURE || u == K_BUF || u == K_STRUCT || v == K_CLOSURE || v == K_BUF || v == K_STRUCT))
             return -2;
         if (u == v) {
             if (u == K_STRING || u == K_BYTES || u == K_BYTEARR) return strs_order(kx.p, kx.n, ky.p, ky.n);
+#if GOGO_WIDE_IDENTITY
+            if (wide_kind(u)) return strs_order(kx.p, kx.n, ky.p, ky.n);
+#endif
 #if GOGO_FLOAT
             if (u == K_FLOAT || u == K_FLOAT + 32u) {   /* a NaN (2) equals nothing */
                 const uint32_t *fx = (const uint32_t *)(const void *)kx.p, *fy = (const uint32_t *)(const void *)ky.p;

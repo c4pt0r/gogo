@@ -1,0 +1,19 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/node"
+)
+
+type Packet struct {
+	Owner actor.PID
+	Ref   actor.Ref
+	Body  any
+}
+
+func main() {
+	// Importing node enables the existing compiler's distribution shape metadata.
+	node.Register("value", actor.Self())
+	actor.Send(actor.Self(), Packet{actor.Self(), actor.MakeRef(), []any{1, "peer"}})
+	actor.Receive()
+}

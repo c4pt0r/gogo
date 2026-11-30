@@ -1,0 +1,629 @@
+# 固定分片与对等 Actor：开发拆分与进度
+
+创建：2026-11-29。开发基线：`e3c625a`。设计依据：[对等 Actor 与多核运行时](2026-11-29-peer-runtime-design.md)。
+
+## 已确定的边界
+
+- 固定 VM 分片是长期架构。Actor 所有权固定，创建时的放置策略可优化，不做共享 VM work stealing。
+- 一个 worker 独占一个 VM；所有跨线程访问通过有界、带 generation 的宿主消息。MCU 继续使用现有单线程路径。
+- I/O 层和执行层分离。初始后端为独立 reactor，但接口不绑定线程数量、NUMA 布局或具体 poller。
+- 服务器进程之间对等直连；物理连接按进程复用，domain 不组成 W×W socket 网格。
+- v1 和 v2 独立版本、独立入口。P1 的 fail-close、OOM fail-stop 和 at-most-once 是回归基线。
+- 每个任务交付可测试结果；底层组件通过不等于 peer/multicore 产品完成。API/CLI 只有实现后才进入使用手册。
+
+## 依赖图
+
+```mermaid
+flowchart TD
+    S00[00 架构与基线] --> S01[01 hostnet 每 VM 状态]
+    S00 --> S02[02 性能与观测基线]
+    S01 --> S03[03 宿主 buffer 与有界 inbox]
+    S03 --> S04[04 异步 transport 与 reactor]
+    S04 --> S05[05 固定分片执行器]
+    S00 --> S06[06 v2 身份与帧 codec]
+    S06 --> S07[07 静态 peer / 远程 Actor 操作]
+    S07 --> S08[08 认证、发现与会话恢复]
+    S05 --> S09[09 domain 复用与进程内 transport]
+    S08 --> S09
+    S09 --> S10[10 放置、配额与服务生命周期]
+    S10 --> S11[11 故障、性能与兼容验收]
+    S02 --> S11
+```
+
+两条依赖线可以独立验证，但每次只宣称已经完成的任务。实现顺序先 00/01，再推进 02 性能基线与 03 线程边界；两者均验收后接入 reactor。允许先完成一个最小垂直链路，避免长期维护尚未接入的底层框架。
+
+## 工作包
+
+### 00 — 架构冻结与已有修复验收
+
+- [x] 固定分片定位为长期架构，更新设计文档。
+- [x] 确认 P1 已提交为 `e3c625a`；[既有记录](2026-11-29-dist-p1.md)包含 host/MCU、sanitizer、Go 与 Cardputer 实测。
+- [x] 确认仓库要求的 Go 1.27.1 本地可运行。
+- [x] 建立本轮变更范围与验证记录，见文末。
+
+已有记录是前序工作的证据；本轮不把它标成重新执行的测试。
+
+### 01 — hostnet 每 VM 状态与生命周期（首个实现任务）
+
+涉及 `platform/unix/hostnet.{c,h}`、CLI 的 wait adapter、hostnet/carrier 测试、Makefile。
+
+- [x] 去掉连接表、poll scratch、accept handoff 与 VM 指针的进程级可变状态。
+- [x] 状态通过 VM 的 source context 归属实例，不增加 MCU VM 字段。
+- [x] 明确 install 失败、重复 install、shutdown 和资源释放契约。
+- [x] 将单 CLI 的 `platform_wait` 适配留在 CLI；hostnet 提供显式 VM 参数的 fd 枚举。
+- [x] 覆盖同进程两个 VM 同槽位 TCP/监听/carrier 不串数据、关闭互不影响。
+- [x] 覆盖不同 owner 线程驱动各自 VM；保留现有 7 个 carrier 故障回归。
+
+验收：实例隔离测试、分布式 C/Go 回归和内存检查通过；线程检查报告真实结果。此任务仍是同步 owner-thread hostnet，不能称为已经有 reactor 或多核 CLI。
+
+### 02 — 可重复的性能与观测基线
+
+涉及独立 benchmark fixture、运行脚本与结果格式，不修改语言行为。
+
+- [x] 单 VM CPU/Actor 调度：均匀 runnable Actor、sleeper/timer、热点分布。
+- [x] 本地 Send、远程 Request/Reply、codec、当前 star relay 分开测量；网络调用使用 Go 参考客户端，口径见记录。
+- [x] 报告实际发起率、完成率、失败/超时、p50/p99/p99.9、RSS、每线程 CPU；不可区分的网络丢弃显式记为 unknown。
+- [x] 明确样本硬件、工具链、编译参数、预热与测试时长；JSONL 结果与两轮样本已保存。
+
+验收：同配置可重复运行，失败请求不被统计遗漏；只建立比较基线，不先承诺性能倍数。
+
+### 03 — 宿主 buffer、有界 inbox 与关闭协议
+
+拟新增 `runtime/server/` 的平台中立接口及 POSIX 实现；参考现有 embed inbox/poster。
+
+- [x] buffer 生命周期不依赖 Actor heap、VM allocator 或 Bytes handle。
+- [x] inbox 同时限制条目与字节，处理中 batch 仍计费。
+- [x] 入队发布、失败回滚、消费归还完整定义；owner 不被外线程直接修改。
+- [x] wake latch，无丢唤醒；SessionDown/Shutdown 预留可靠终止状态。
+- [x] generation、停止接收、producer 引用归零与最终释放契约。
+
+验收：多 producer 顺序、额度、OOM、publish/close 竞争、sleep/wake 竞争；TSan 与 ASan/UBSan；无无限等待。
+
+### 04 — 异步 transport 与独立 reactor
+
+涉及 host transport 接口、POSIX poller 与 carrier adapter。
+
+- [x] worker 提交 TxFrame；reactor 返回 RxFrame/terminal，禁止直接调用 VM codec/heap/port_close。
+- [x] fd、收发 buffer、partial write 与连接 generation 归 reactor。
+- [x] 保留完整帧接收契约；队列拒收/partial write 后失败立即使 session 不可发送。
+- [x] 初始一个 reactor + 一个 VM 的端到端链路；实现可替换的 poller 接口。
+- [x] 实现 Linux epoll/macOS kqueue 与简单 poll 后端。epoll/poll 已在本机执行；kqueue 真机验证待 macOS CI，不计为已通过。
+
+验收：真实 socket echo/Call、半关闭、慢读、短写、OOM、fd 复用与关闭竞态；测出额外线程交接成本。此阶段只完成 I/O 分离。
+
+### 05 — 固定分片执行器
+
+新增 `runtime/server/worker.h` / `worker_posix.c` 与 `platform/unix/server_main.c`，独立 `gogoserver` 启动模式。
+
+- [x] N worker 独占 N VM；有限 vm_step budget，inbox/timer/Actor 时间片公平推进。
+- [x] 每 domain 明确入口与配置，禁止无说明地重复执行原 main。
+- [x] domain boot generation、启动成功/失败、局部退出与进程 shutdown。
+- [x] CPU 软配额、可配置 worker 数、Linux 绑核/NUMA CPU 亲和性接口；不自动绑定，不承诺严格内存绑定。
+- [x] 独立 domain 调度探针，区分 reactor 存活与 worker 进展。
+
+验收：多个真实 VM 同时执行任务；一个 CPU 忙 domain 不阻止其他 domain；shutdown 与异常路径无串状态、悬空指针。
+
+### 06 — v2 身份、能力与帧编解码
+
+涉及 `runtime/dist/` 中独立 v2 模块与协议测试；v1 格式保持。
+
+- [x] PeerID/PeerBoot、DomainID/DomainBoot、64 位 ActorID/RefSerial、SessionID 的 wire 类型与边界。
+- [x] 独立 magic/version、双方能力交集、固定长度上限、64 位序号的 codec；认证与 READY 状态机仍属于 07/08。
+- [x] 独立 VM codec 中完整实例贯穿嵌套 PID/Ref；door ActorID 0；registry 导出 ID 不复用。
+- [x] 独立紧凑 proxy/origin 表的容量、generation 退休与耗尽行为。
+- [x] 真实 VM 生命周期绑定：Actor 释放自动清 export/door、分配时 Ref48 耗尽保护、重连保留 origin；尚未接入 server 的 peer dispatcher。
+- [x] 容量决策：大型、长期运行的 server 生产模式要求宽 PID/Ref；已拆出 06-W 对象/GC/ABI 子任务，紧凑模式只用于容量明确的实验。
+
+验收：确定性 wire vectors、跨节点 PID round-trip、第三方引用、伪造 Ref、错版本、截断、超长与 fuzz；计数边界明确。
+
+#### 06-W — 服务器宽 PID/Ref 与强实例身份（生产准入）
+
+- [x] 审计现有 `actor_lookup(Vm *, term)`、Actor.id、消息系统和内建操作；选定完整身份的不可变堆对象，解析必须携带所属 Actor 上下文。见[表示决策与接口审计](2026-11-29-peer-wide-identity-audit.md)。
+- [x] 宽 PID/port PID/Ref 值层：TYPEIS、EQ/NE、B_CMP、打印、raw 对象扫描、GC、跨模块 Msg/Reply 复制；默认关闭的实验构建开关，完整 server profile 未启用。
+- [x] 本地完整地址与生命周期基础：Actor/port 每槽 48-bit incarnation、满额退休、上下文查找、door 不重绑；完整来源 Ref64 构造/校验。
+- [x] 本地宽 Ref 消费链路：MakeRef、Monitor/Down、SendAfter/CancelTimer、Demonitor、Call/CallErr/Reply 的 Ref64 处理与来源检查。
+- [x] 本地 PID 内建边界：Self/Spawn/code.Spawn、Send/Call、名称、信号、port 内建入口；Request/Down/Exit 的完整 From、GC 与 boxing OOM 回滚。
+- [x] PortEvent/GPIO 完整代次与 driver 消息完整 PID：port int 事件、stream、hostnet/TCP、BLE、embedding Post/预留 Closed。
+- [x] 公开宿主 token 兼容扩展：独立 experimental driver64 / emit64 / close64 / poster_post64；完整代次、队列 namespace、失败回滚、Handoff/预留 Closed 计费；编译器生成程序全链路和 poster/free 并发回归。
+- [x] native 宽 codec：直接读写完整身份；可回滚的准入 policy、VM 级重入保护、Ref48/64 边界和 compact 互操作；真实网络认证与路由实现仍待 dispatcher。
+- [x] 现有 native 保存者审计：module/Bytes/信号/timer/names/port/driver 的寿命约束；修复网络订阅和 worker main 判断的内部 PID 回绕，补齐 mic Chunk 的宽身份预算。硬件验证和新增 dispatcher 保存者另行验收。
+- [x] 将宽值贯通 Actor/port 查找、内建操作、信号、timer、names 和 embedding 边界；完成 `wide_identity` / 格式 15.9 / build CLI / C embedding 预加载配置契约，默认与 MCU 保持 compact。
+- [x] 对外本地 Actor/port 身份、Ref64 serial、导出 ID 有不回绕/耗尽策略；内部 private PID 仅在存活实体寿命内使用，需跨寿命保存的入口改用完整代次或实体内标记。
+- [ ] 与紧凑 profile 的显式能力协商和拒绝行为；MCU/v1 保留原表示和构建路径。
+- [ ] 大量远程 Actor、来源 churn、counter 边界和跨 VM/跨 peer 回归；验证容量和新增内存成本。
+
+该项不能以当前紧凑表单测通过代替。07 可以先验证容量受控的协议垂直链路；宽身份完成前不能宣布目标 server 生产模式或 11 最终验收完成。
+
+### 07 — 静态 peer 垂直切片
+
+先在单 VM host 上完成三节点真实直连，再接入异步后端。
+
+- [ ] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。
+- [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；真实 TCP/reactor 与三 VM 消息已验证。尚待接入生产 server 控制器。
+- [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
+- [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。Monitor/Link 等关系仍待实现。
+- [ ] Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限。
+- [ ] 路由、代理、watch、pending 以精确实例和 session generation 索引。
+- [ ] 断链仅清理受影响 peer；最后一个连接断开仍保留本地 node 身份。
+
+验收：A/B/C 业务直连，移除 B 后 A/C 正常；重启 B 不复活旧 PID；旧 reply/控制帧无法影响新实例。
+
+### 08 — 认证、发现与会话恢复
+
+- [ ] 系统 CSPRNG、持久 PeerID、安全文件创建、证书/身份绑定。
+- [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
+- [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
+- [ ] transport 心跳、退避+jitter、domain 探针；旧 session 清理确认后才给新流量 credit。
+
+验收：冷启动、seed 全断、黑洞、分区恢复、误报、错证书/cluster、重连风暴与过载；任何状态都不暗示业务共识。
+
+### 09 — domain 复用与进程内 transport
+
+- [ ] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。
+- [ ] 同进程跨 VM 用内存 transport，复用可序列化值规则，不走 loopback TCP。
+- [ ] 每 channel 的 credit、预算、公平出队与有序 Actor 信号。
+- [ ] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。
+- [ ] worker 串行处理解码/邮箱；reactor 只处理边界、安全与传输。
+
+验收：跨分片与跨主机执行相同语义测试；慢 domain、队列满与 domain 重启时故障范围符合文档。
+
+### 10 — 放置、配额与服务生命周期
+
+- [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
+- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。
+- [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
+- [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
+- [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
+
+验收：示例程序能按业务 key 分布工作，观测到热点；所有内存与等待有界；业务能区分执行结果不明与确定成功。
+
+### 11 — 发布验收与基于证据的优化
+
+- [ ] v1 全量回归、MCU 编译/体积门槛、host 单 worker 回退。
+- [ ] 1/2/4/8/16 worker 与多 reactor 配置；同机/跨机、TLS、真实业务任务。
+- [ ] 24 小时混合负载、节点/domain churn、OOM、慢消费者、重连与 shutdown。
+- [ ] 容量审核：proxy、Ref origin、ActorID、channel 与内核 socket buffer。
+- [ ] 根据 profile 做 hash 索引、batching、buffer pool、partial write offset 优化。
+- [ ] 更新已实现 API、配置、错误、运维指标和迁移说明。
+
+验收：发布说明给出实际验证环境和能力，不把短时微基准当作生产性能保证。
+
+## 不纳入当前开发范围
+
+共享 VM work stealing、透明 Actor 迁移、全局唯一 actor/自动状态复制、设备 v1↔v2 透明 PID/Ref 桥接、任意多跳路由、透明重放和 exactly-once。稀疏连接、多 lane、不可变大 buffer 共享由规模/性能证据单独立项。
+
+## 当前执行记录
+
+| 工作包 | 状态 | 本轮证据 |
+|---|---|---|
+| 00 | 完成 | `e3c625a`，Go 1.27.1，固定分片长期决策 |
+| 01 | 完成，随消息闭环里程碑提交 | 7 个 hostnet 回归、ASan/UBSan/LSan、Clang TSan、C/Go 分布式回归通过 |
+| 02 | 完成，随消息闭环里程碑提交 | 9 个场景，两轮 3 秒基线；JSONL 与测量口径已保存 |
+| 03 | 完成，随消息闭环里程碑提交 | 10 个 inbox 测试；ASan/UBSan/LSan、Clang TSan、无可变全局状态检查通过 |
+| 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
+| 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
+| 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
+| 07 | 进行中：会话与 Send/Call/Reply 里程碑完成并提交 | session 6 组；dispatcher 5 组、真实三 VM Actor TCP epoll/poll 2 组，ASan/UBSan/LSan/TSan；配置/监听入口、远程 watch/control 未完成 |
+| 08–11 | 待开发；HMAC 实验会话已有基础 | mTLS、发现恢复、domain 消息复用和最终性能验收尚未完成 |
+
+本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
+
+### 01 实现与验证记录（2026-11-29）
+
+实现：`HostNet` 私有状态挂在现有 `PortSource.ctx`，所有 carrier 操作由显式 VM 找到自己的连接表。`hostnet_install` 幂等并返回失败；`hostnet_uninstall` 拒绝释放仍有活跃连接的实例，关闭端口后移除 source 并释放宿主内存。`hostnet_pollfds(vm, ...)` 提供 owner-thread fd 枚举，进程级 wait hook 由单 VM CLI 安装和清理。
+
+先运行双 VM 同槽位 TCP 回归，旧实现出现两次数据归属断言失败（`0 passed, 1 failed`）；重构后通过。最终 7 个测试覆盖 TCP/监听/carrier 隔离、一个 VM 关闭后另一 VM 继续收发、重复安装/卸载、source 槽位耗尽后的恢复、连接表增长、poll 输出边界，以及 4 个 owner 线程各 32 轮真实 socket/VM 生命周期。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/peer-runtime test-hostnet` | 7 passed，0 failed |
+| `make BUILD=build/peer-runtime test-dist-c` | HMAC vectors；host 15、MCU 配置 15、carrier 7 全部通过 |
+| `make test-hostnet-san` | 7 passed；ASan/UBSan，`detect_leaks=1` |
+| `make test-hostnet-tsan`（GCC 13） | 编译通过，运行时启动失败：`unexpected memory mapping`，不能记为测试通过 |
+| Clang 18 TSan，命令见下 | 7 passed，无 TSan 报告 |
+| host 与 MCU 配置 `gogovm` 构建 | `-Wall -Wextra -Werror` 通过 |
+| `go test -count=1 ./tests/dist/`，显式使用本轮两种 VM | 通过，42.265 秒；未启用 `GOGO_DIST_SCALE=1` 的可选容量极限测试 |
+
+本轮发现原 Makefile 的 `TSAN_WNO` 位于 mbedTLS 条件分支内，无 TLS 构建无法使用已有的 GCC 原子栅栏警告兼容选项；已将该定义移到条件外。没有禁用数据竞争报告，也未改动 VM 栅栏。TSan 不建模独立原子栅栏，本测试的跨线程同步由 pthread mutex/condition/join 完成，各 VM 的事件状态由各自 owner 独占。
+
+复现线程检查与 CLI 回归：
+
+```sh
+make CC=clang-18 BUILD=build/hostnet-tsan-clang \
+  EXTRA_CFLAGS='-fsanitize=thread -fno-omit-frame-pointer' \
+  build/hostnet-tsan-clang/test_hostnet
+TSAN_OPTIONS=halt_on_error=1 build/hostnet-tsan-clang/test_hostnet
+
+make -j2 BUILD=build/peer-runtime vm build/peer-runtime/gogovm_mcu
+GOTOOLCHAIN=go1.27.1 \
+  GOGO_VM="$PWD/build/peer-runtime/gogovm" \
+  GOGO_VM_MCU="$PWD/build/peer-runtime/gogovm_mcu" \
+  go test -count=1 ./tests/dist/
+```
+
+范围限制：这里只验证独立 VM 的 hostnet 实例可由不同线程驱动；同一个 VM 仍必须单线程访问。reactor、多分片 CLI、v2 peer 协议和 TLS 连接尚未实现。本轮 MCU 配置验证在 Unix 上运行，没有重新烧录硬件，也没有把既有 P1 的硬件记录算成本轮结果。
+
+### 02 实现与验证记录（2026-11-29）
+
+`make bench-runtime` 编译实际 gogo 字节码，运行 7 个 C 核心场景与 2 个真实 TCP 网络场景；`tools/runtimebench` 统一生成 JSONL。统计代码在 `internal/runtimebench`，网络基线在 `tests/dist/baseline_test.go`，普通回归默认跳过性能运行。每个失败或超时都计入尝试数和延迟分布，测试/子进程出错会使工具失败并保留已经产生的结果。
+
+首批样本环境：Linux amd64、AMD Ryzen 9 9950X、GCC 13、Go 1.27.1、`-O2 -g`、32 个调度 Actor，每场景预热 500 ms、测量 3 s。连续两轮每轮 9 个场景全部执行，无失败/超时。数据与解释见[基线记录](../benchmarks/2026-11-29-runtime-baseline.md)，原始 JSONL 包含硬件、内核、编译 flags、二进制和字节码 hash、内存和 CPU。
+
+验证：统计的失败计数与直方图边界单测、Go race 检查和相关包 `go vet` 通过；C 基准在 ASan/UBSan/LSan 下完成全部 7 个核心场景；正常构建完成 500 ms smoke 和两轮正式样本。
+
+口径限制：这些是 closed-loop 基线，不把发起率当独立输入到达率，不用于证明过载 SLO。网络场景由 Go wire client 向真实 gogo echo Actor 发起 Request/Reply，包含参考客户端开销，不包含 gogo 调用端 `actor.Call` 的库开销。无法从超时判断请求/回复是否丢弃，因此网络 drop 数为 unknown。Linux 提供按线程 CPU tick 差值，其他平台缺失的观测明确标记 unavailable。第 11 项仍须覆盖多分片、真实应用、TLS、负载与长时间验证；没有删去这些要求。
+
+### 03 实现与验证记录（2026-11-29）
+
+新增 `runtime/server/inbox.h` 与 POSIX 实现，接口不包含 VM 指针。采用每实例 mutex 保护发布/关闭和计费，非阻塞 pipe 提供 poller 可用的唤醒；没有共享 VM 加锁或 work stealing。为什么不用现有 embed inbox：后者批量取出就归还额度，新队列必须覆盖 detached/in-flight buffer 的整个寿命。
+
+约束已落实：
+
+- 数据按 header+payload 和条目双重计费，先预留再分配；失败回滚、消费后释放都归还额度，free 完成前不归还。
+- producer 和 reservation 独立持有宿主引用；owner 退出后拒收新发布，最后一个引用释放时销毁 shell，不等待/取消正在运行的线程。
+- 每 session 预分配 terminal，队列满/OOM 仍可设置；首次原因保留，旧 generation 不能关闭新会话。
+- slot 复用要求旧 terminal 已取出且所有旧 buffer 已释放，generation 严格增加；`UINT64_MAX` 耗尽不回绕。
+- 有界 batch 之后 ack readiness，若仍有数据/terminal/关闭标记则重新唤醒；发布与 ack 共用锁，避免空检查与休眠之间丢唤醒。
+
+10 个测试包含 6 producer × 2000 条消息的顺序与完整性验证，100 轮多 producer 关闭竞争，以及在 allocator 回调处用条件变量精确停住的分配/关闭和释放/归还额度竞争。结果：
+
+```text
+make BUILD=build/peer-runtime test-server                10 passed
+ASAN_OPTIONS=detect_leaks=1 make test-server-san         10 passed
+make CC=clang-18 test-server-tsan                        10 passed
+tools/globals.sh --allow /dev/null runtime/server/inbox_posix.c
+                                                       0 mutable globals
+make BUILD=build/peer-runtime test-hostnet test-dist-c   既有回归通过
+```
+
+本轮再次用 `build/peer-runtime/gogovm` 和 `gogovm_mcu` 运行 `GOTOOLCHAIN=go1.27.1 go test -count=1 ./tests/dist/`：通过，42.296 秒。性能基线测试默认 skip，单独显式运行的两轮基线记录在 02；没有把 skip 计为性能验收。
+
+完整接口契约、消费循环、资源边界和复现命令见 [`runtime/server/README.md`](../../runtime/server/README.md)。这一步仅建立宿主传输所需的队列/关闭原语，没有宣称 VM/reactor 的整体关闭流程已经接通。
+
+后续工作包继续在目标范围内；下面记录 04 的实际接入。
+
+### 04 实现与验证记录（2026-11-29）
+
+实现位于 `runtime/server/reactor.h`、`reactor_posix.c`、`poller.h`、`poller_posix.c`和 Unix hostnet adapter。`--host-reactor` 隐含 `--host-net`，使一个 VM 使用一个独立 reactor；原来的同步 `--host-net` 仍可用。v1 listen/dial/握手留在 owner，连接接管后 fd 与 partial read/write 仅由 reactor 操作。此阶段没有多核 Actor 执行器、peer v2 或 TLS offload。
+
+接入时补齐了两处时序边界：
+
+- 旧 pump 可能已经读到下一帧的一部分。owner 在 resume 时取出并清空 VM 的半帧，复制到计费的宿主 reservation，reactor 先消费这些字节再读取 socket。2/4 字节长度前缀的逐位置切分、整帧 seed、1-byte I/O budget 均覆盖。
+- `attach` 可能恰好落在 reactor 本轮 control 扫描之后。PENDING 状态下接受的发送必须保留到激活，不能当作已关闭连接丢弃。多 owner 压测发现并修复此问题，随后 reactor+hostnet 连续 50 轮通过。
+
+完整帧接收前先预留 header+payload 额度，满则暂停读，释放后显式 kick；发送在全局和每连接两级计费，detached buffer 到最后释放仍占额度。正常 EOF 在 owner 消费既有完整帧后交付；错误、OOM、队列满立即禁用发送并产生预留 terminal。fd readiness token 和会话 generation 分开，均不回绕；外部控制 wake 在检查状态前 ack，防止丢唤醒。
+
+| 本轮执行 | 结果 |
+|---|---|
+| C inbox / reactor / hostnet | 10 / 13 / 9 组通过；包括 attach 拒收时 fd/producer 所有权保留 |
+| `test-dist-c` | HMAC；host 16、MCU 配置 16、carrier 7 通过 |
+| reactor + hostnet 重复运行 | 50 轮通过，包含 4 owner × 32 轮/组的实例创建、收发、关闭 |
+| `test-server-san test-hostnet-san` | ASan/UBSan/LSan，`detect_leaks=1`，通过 |
+| `CC=clang-18 test-server-tsan test-hostnet-tsan` | 通过，无 TSan 报告 |
+| 新 CLI，reactor `tests/dist` | 41.992 秒，通过，host 与 MCU 配置；包括 512 连接、70/300 节点场景 |
+| 新 CLI，ASan/UBSan `tests/dist` | 45.749 秒，通过 |
+| 新 CLI，Clang 18 TSan `tests/dist` | 47.894 秒，通过；未提供 MCU TSan 二进制，对应项跳过 |
+| 同步 carrier `tests/dist` | 42.626 秒，通过 |
+| 三个 server 实现的 global-state guard | 0 mutable globals，0 weak symbols |
+
+检查范围说明：完整 CLI 沿用现有 `detect_leaks=0`，因为现有 board CLI 退出时保留 VM actor table/module 等进程寿命分配；先以 `detect_leaks=1` 实跑确认，non-carrier pump 也报告该已存在路径。新 inbox/reactor/hostnet 生命周期在 C fixture 中使用 `detect_leaks=1` 验证，不把 CLI 的 LSan 关闭说成无泄漏。Go launcher 现在会把子进程 sanitizer 诊断判为失败；pump 测试失败时也输出 stderr。
+
+构建依赖已显式覆盖 server 源文件与头文件，防止只修改 reactor 后复用旧 VM 二进制。CI 新增 `make test-dist-reactor` 及 server/hostnet sanitizer 步骤，覆盖 Linux/macOS；本地只有 Linux，macOS 不能提前记为通过。
+
+四轮同二进制性能对照已完成，见[交接成本记录](../benchmarks/2026-11-29-reactor-comparison.md)：direct 同步约 99k 次/秒、reactor 约 35k 次/秒；单请求 p50 从 9.47 μs 增至 28.67 μs，server CPU/完成数也明显上升。保留 opt-in，不宣称性能提升；后续需 profile 与多分片/并发负载验证。本地仍是工作树变更，未提交。
+
+### 05 实现与验证记录（2026-11-29）
+
+`worker_posix.c` 复用 embedding 层的分配跟踪和 VM 生命周期，由各 owner 创建、加载、执行、停止和释放自己的 VM。controller 只读宿主统计、发布 stop/probe；有限 `gogo_step` 默认每批 32 passes。空闲 worker 在 control wake、hostnet readiness 和 timer deadline 上等待；CPU 限额按每线程 CPU 时间的 100 ms 窗口计费，达到预算时仍可响应 stop/probe。它是协作式软配额，不能抢占阻塞的 native callback。
+
+`hostnet_share_reactor` 为各 VM 建立独立 RX inbox、domain/boot 标签，并借用进程级 reactor。释放一个 VM 不停止共享 I/O；整体退出先关闭并 join 全部 owner，再 join/free reactor。新增真实 socket 测试释放第一个 owner 后继续通过第二个 owner 的连接发送。boot 严格递增；C API 支持终态 domain 用相同入口和配置重启，旧 stop/probe 返回 stale。
+
+`make server` 构建独立 `gogoserver`。通过重复 `--domain ID:IMAGE.ggb` 明确入口，`--workers` 必须匹配显式 domain 数；`--config` / `--set` 配置各自业务，保留只读 `domain.id` / `domain.boot`。支持 CPU 限额、step budget、VM 内存上限、Linux CPU/NUMA CPU 亲和性；默认不绑核。NUMA 接口仅在 VM 分配前限制 CPU 集合、利用普通 first-touch，不设置严格内存策略。无效亲和性只使对应 domain 失败，非 Linux 显式绑定返回 `ENOTSUP`。
+
+独立 probe 验证了“reactor 存活，但某个 worker 的宿主回调停住”的情况。worker ACK 代表控制循环响应，与业务 ready、Actor 进展分开；step 次数、最近 step 时间、CPU 时间、VM 内存峰值单独观测。CLI 输出带 domain/boot，并响应 SIGINT/SIGTERM。一个 domain 启动失败或 main crash 不会结束其他 domain。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/peer-runtime test-server-workers` | 6 组 C 测试、2 组 Go 集成测试通过；包含 Linux 显式 CPU 绑定 |
+| `make test-workers-san` | 相同 C/Go 路径通过 ASan/UBSan/LSan，完整新 server 使用 `detect_leaks=1` |
+| `make CC=clang-18 test-workers-tsan` | 相同 C/Go 路径通过，无 TSan 报告 |
+| `test-hostnet`、`test-hostnet-san`、Clang 18 `test-hostnet-tsan` | 10 组均通过，包含共享 reactor 局部 owner 退出 |
+| C dist / carrier / inbox / reactor | host 16、MCU 配置 16、carrier 7、inbox 10、reactor 13 通过 |
+| classic `tests/dist`，同时提供新 server | 42.302 秒，通过 |
+| reactor `tests/dist`，同时提供新 server | 43.051 秒，通过 |
+| worker global-state guard / Go vet / diff whitespace | 通过；worker 无可变全局状态、无 weak symbols |
+
+Go 集成在同一进程启动两个真实 TCP Actor 服务和一个 CPU 忙循环 VM，两个服务经共享 reactor 分别完成 Request/Reply；关闭一个连接后另一个继续服务，整体关闭没有悬空引用。C 测试覆盖 busy/timer/idle、公平性与配置隔离、boot 重启、局部坏字节码/绑核失败/main crash、20% CPU 限额、停滞 owner 探针，以及 32 轮快速启动/退出。CI 已增加 worker 正常/sanitizer/TSan 步骤；macOS 尚未实际执行。
+
+另做了无网络、每 VM 一个忙 Actor 的 1/2/4 worker 短时测量：每秒 step 调用 2075/4219/8029，对应 owner 合计约 1/2/4 核 CPU 时间，证明独立 VM 确实可并行执行。它不包含 TLS、网络、跨分片消息或业务吞吐，不能替代 11 的性能验收；[测量口径和原始数据](../benchmarks/2026-11-29-worker-smoke.md)已保存。
+
+构建与使用命令见 [`runtime/server/README.md`](../../runtime/server/README.md)。这一阶段实现多 VM 执行，但通信仍是 v1；跨 domain Actor 地址、进程内消息 transport、单 peer 连接承载多 domain 仍属于 06–09。CLI 输出回调可能受慢管道阻塞，异步 blocking pool 与全进程综合预算属于 10。代码仍在工作树中，未提交。
+
+### 06 当前实现与验证（2026-11-29，未完成整阶段）
+
+新增 `runtime/dist/peer/protocol.{c,h}`：显式 little-endian 44-byte DomainInstance、52-byte PID/Ref 身份，固定 112-byte `GGP2` HELLO、能力交集、Ref48/64 协商、4096-byte 最大整帧、40-byte 帧头和 64 位连续序号。SessionID 绑定按拨号/接受角色排序的完整 HELLO transcript。HMAC 模式绑定长度、session、方向、序号和全部内容；TLS 模式留给已认证 TLS 的 application data，不再叠加 MAC。此模块不提供握手认证、证书或 READY，不把 transcript hash 当身份认证。
+
+新增 `registry.{c,h}`：worker 单 owner、调用方预分配有界数组。导出 ID 从 1 单调增加，0 仅表示 door；proxy 绑定完整实例和 session，不做 LRU，generation 4095 后永久退休；Ref origin handle 在整个 VM 生命周期内不复用，普通值禁止导入本 domain 的 Ref。第三方 PID 需要自身精确实例的已认证 direct route。返回本地的 PID 必须有存活 export；未知/已退出 export 不变成另一个 Actor。
+
+新增 `value.{c,h}`，读取真实 Actor heap/模块常量，解码为真实 Msg 并按邮箱配额入队；嵌套 PID/Ref 使用完整 52-byte 身份，支持整数、float、字符串、Bytes、切片和 struct。own struct 必须匹配编译器的名字、字段数和 shape；不接受旧的无 shape 表示，fixture 显式导入 `gogo/node` 以启用现有编译器的 shape 元数据。Bytes handle 转成独立字节，源 VM 释放后目标仍能读取。跨 VM 接收、GC、再转交均已验证。
+
+新增有界 `PeerTransaction`，最多记录 77 个新身份对应的旧槽内容。大小/语法/类型检查期间只保留 owner 内的暂存状态，整条值成功编码或 Msg 成功入队才提交；截断、尾随字节、代理/origin 满额、内存失败和邮箱拒收均恢复 slot、generation 与 counter。事务期间普通变更 API 拒绝重入。既不复制整张表，也不为每个身份单独分配；失败输入不消耗永久 origin handle 或退休代理槽。
+
+新增 `vm.{c,h}` 与 core 的可选 `VmIdentity` 生命周期策略。`peer_vm_attach` 在接收 peer 值之前绑定新 registry，codec 拒绝未绑定/错配的 VM。Actor 正常退出及低层释放都会在槽位可复用之前清 export；door 一旦退出，其 ActorID 0 在该 domain 实例内永久失效。实测真实 VM 槽位完整回绕 4096 次（slot 0 为 4095 次）后，旧 wire ID 仍不能返回新 Actor。绑定不可随 node agent/session 重建或替换，断线保留 Ref origin；它必须与 VM 一起存活和销毁。
+
+`heap_new_ref` 在分配前检查 Ref48 上限，最后一个有效序号可用，之后返回 `actor.SystemLimit`（13、`system_limit`），不递增、不侵入 origin handle。MakeRef、Call 两个 builtin、Monitor 和 SendAfter 均传播该原因；OOM 不消耗序号。未绑定的普通 VM 在 u64 用尽后也永久停止，不重用 0/1。绑定与 v1 node 打开互斥，并冻结 port cap，防止 proxy/port 槽范围改变。只增加每 VM 一个可选策略指针，不增加每 Actor 字段，不改变现有 term/字节码对象格式；MCU 真正固件的体积门槛仍待工具链验证。
+
+容量审计结果：默认 1024 ports 时，当前 term 仅剩 3072 个远程 proxy 槽；即使没有 ports 也无法超过 4096。Ref 高 16 位最多容纳 65535 个历史来源；以 1024 个远程 domain 每日重建且持续导入 Ref 为例，约 64 天耗尽。Ref48 分配边界已经修复，但当前 VM 本地 PID 的 12 位 generation 仍可回绕，旧本地 PID 仍可能别名。因此宽身份仍是 server 生产准入的 06-W 子任务；紧凑生命周期保护没有解决全部容量与本地身份问题。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/peer-runtime test-peer-c` | 9 组通过，增加事务 commit/abort、重入拒绝和 journal 上限 |
+| `make BUILD=build/peer-lifetime-values test-peer-value` | 10 组通过，新增真实 Actor 退出/槽回绕、Ref48 耗尽与绑定/重连边界 |
+| `make test-peer-san` | 9 + 10 组通过，ASan/UBSan/LSan，`detect_leaks=1` |
+| `make BUILD=build/peer-lifetime test-c test-c-mcu` | host/MCU 配置各 342 项通过；含 u64 耗尽、OOM 不消耗序号、5 种实际 builtin 传播 SystemLimit |
+| `make test-c-asan` | host/MCU 配置各 342 项通过；沿用 core 测试现有 `detect_leaks=0`，不等同于全 VM LSan |
+| Python stdlib 独立 golden vectors | HELLO、SessionID、HMAC frame 与 C 固定预期一致，可重复生成 fuzz seeds |
+| Clang 18 `fuzz-peer`，30 s 配置 | 实际 31 s，6,590,762 输入，无 sanitizer/fuzzer finding；cov 174、feature 322 |
+| Clang 18 `fuzz-peer-value`，30 s 配置 | 实际 31 s，1,116,665 输入；每次创建/释放真实 VM，拒收状态回滚、接收/GC/编解码往返；cov 599、feature 1671，无 finding |
+| 生命周期绑定后的 `fuzz-peer-value`，10 s 配置 | 实际 11 s，394,918 输入；cov 605、feature 1477，无 finding；短时回归不能代替长期验收 |
+| protocol/registry/value/vm global-state guard、全 runtime globals、check32 | 通过；无可变全局状态、无 weak symbols；32 位语法/结构检查通过 |
+| v1 `test-dist-c` | HMAC、host 16、MCU 配置 16、carrier 7 通过 |
+| `test-server-workers` | 6 组 C + 2 组 Go 通过 |
+| 全量 `make test-go`，无 TLS / 带 mbedTLS 两种构建 | 均通过；带 TLS 构建 `tests/net` 6.743 s、`tests/dist` 42.436 s；独立确认 `--has-tls` 成功 |
+| `distsize` | 跳过：当前 PATH 无 `xtensa-esp32s3-elf-gcc`；没有记为体积验收通过 |
+
+新文件在独立子目录，未加入现有 v1/MCU 的源文件 wildcard，也未接入 `gogoserver`。当前已验证真实 VM 值、邮箱和 GC 路径，但还没有真实 peer 网络会话；reply Msg 的构造测试不代表已经验证远端 reply 的权限和 pending/session 匹配。协议字段、约束与复现命令见 [peer README](../../runtime/dist/peer/README.md)。新增测试加入标准 `make test`，sanitizer/global guard 及 Linux 短时 codec fuzz 已加入 CI；远程 CI/macOS 尚未执行。
+
+全量回归同时补齐了新 reason 的编译器常量一致性检查，并修复 `TestTLSEchoECDSA` 的跳过顺序：无 TLS 构建先检查能力，再注册握手结果的 defer 断言，避免 Skip 后被断言误报失败。带 TLS 回归使用仓库已有的 `build/p1-deps/mbedtls` 源码，实际握手测试通过；这仍是既有 TLS 的回归，不代表 v2 peer 认证已经实现。
+
+下一步依次推进：
+
+1. **06-W 宽身份**：完成上述表示审计和对象/GC/ABI 改动，验证生产容量门槛。
+2. **07 垂直链路**：把已验证的 wire/registry/codec/VM 生命周期策略接入静态 peer 会话状态机和真实 Actor 操作；双向 READY、reply/watch 权限与旧 session fencing 均需实际实现。
+
+### 06-W 当前实现与验证（值层完成，完整宽 runtime 未完成）
+
+已记录[宽身份表示与接口审计](2026-11-29-peer-wide-identity-audit.md)，选择 32-bit heap ref 指向 56-byte 的完整身份对象。新增 `runtime/vm/wide.{c,h}`，PID、port PID 和 Ref 分别使用 runtime-only kind 13/14/15。身份 raw bytes 不参与 GC 扫描，也不保存 origin/proxy 索引；比较包含完整实例，打印保留全部数字位。compiler 的 kind 常量同步，但不生成这些镜像常量；loader 在宽/普通构建下仍拒绝它们。
+
+`GOGO_WIDE_IDENTITY` 默认关闭，只有专门测试显式打开；MCU word-count profile 拒绝开启。当前 `Actor.id`、native lookup/port/watch/timer、Self/Spawn/Send/Call 及 codec 仍有紧凑路径，`gogoserver` 没有启用宽模式。这个中间状态只证明值层可正确保存和搬运完整身份，不能宣称已解决完整 Actor 生命周期、宿主句柄或远程投递。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/wide-values test-wide-values` | 5 组通过：验证/GC 源视图/OOM、实际 EQ/NE/TYPEIS/B_CMP/打印、跨模块 Msg/Reply/GC、容量、镜像拒绝 |
+| `make test-wide-values-san` | 5 组通过，ASan/UBSan/LSan，`detect_leaks=1` |
+| 宽值容量 | 5000 个同时存活 PID 值、65537 个不同来源实例 Ref 值；GC 后逐个核对，均不消耗 compact registry 的槽位/origin；不是网络吞吐测试 |
+| `make BUILD=build/wide-core EXTRA_CFLAGS=-DGOGO_WIDE_IDENTITY=1 test-c test-peer-value` | 宽值开关打开时，342 项原 VM core 和 10 组既有 compact peer VM 测试通过 |
+| 默认 host / MCU 配置 `test-c test-c-mcu` | 各 342 项通过 |
+| `check32`、全 runtime globals、开启宽开关的 wide/interp/strs objects guard | 通过；无新增可变全局状态或 weak symbols |
+| `go test ./compiler ./tools/bcdoc ./tools/mdbooklinks` | 通过；新增 kind 的 C/Go 常量一致性检查已覆盖 |
+
+CI 已增加宽值 sanitizer，标准 `make test` 包含宽值测试；远程 CI/macOS 未执行。接下来贯通稳定内部身份、完整目标解析及所有 PID/Ref 生产和消费入口，再启用宽 server profile。
+
+### 06-W 本地完整地址与生命周期基础（继续推进）
+
+`wide_vm_init` 现在可在尚未启动应用、没有存活 Actor/已分配 port/已发出 Ref 的 VM 中安装 owner 独占的身份状态。domain 实例固定，借用已有 `Vm.identity`，不新增 MCU 的 Vm/Actor 字段。初始化分配失败不安装半成品；与紧凑 peer/v1 identity 策略互斥，安装后冻结 port 槽位范围。状态随 VM 存活，不随网络断线重置。
+
+本地 Actor/port 的完整 64-bit ID 使用 `incarnation << 16 | slot`，incarnation 为每槽保留的 48-bit 单调计数，达到最大值后永久退休。完整地址查找先检查全部 domain 字段，再以 slot 和完整 incarnation 做 O(1) 验证；语言值入口还要带所属 Actor 的 heap 上下文。紧凑 PID 不会作为解析失败后的 fallback。door 必须在任何本地地址发布前绑定，只能发布为 ID 0；退出后同实例不再绑定新 Actor。
+
+Actor 分配失败不消耗 incarnation；port 在调用 driver.open 前消耗 incarnation，因为 open 失败前也可能发布异步 completion。耗尽时 Actor 创建/Spawn helper 返回 `SystemLimit`，port 返回 `TooMany`。Ref64 helper 验证完整本地来源，最后一个 `UINT64_MAX` 序号有效，随后拒绝创建；GC/OOM 不消耗序号。
+
+额外 native 元数据为 `sizeof(VmWide) + 8 * (max_actors + max_ports)` bytes，计入 VM allocator 配额；默认 16384 Actor + 1024 port 配置的计数数组为 136 KiB，不含头和 allocator 开销。每槽计数与活动 Actor 数量无关；现有每 VM table 上限仍然存在。
+
+**仍未贯通：** `Actor.id`、watch/timer/names、port owner/events、宿主保存的紧凑 PID 仍须转换或证明生命周期。完整地址查找通过不代表所有异步消费者已经安全。本地 Ref 和 PID 内建边界随后接入，见下两节；I/O event/宿主边界、宽 codec 和 server profile 尚未完成。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/wide-native test-wide-values` | 10 组通过（原 5 组值层 + 初始化/Actor churn/Actor 耗尽/port churn/Ref64 来源与耗尽） |
+| `make test-wide-values-san` | 10 组通过，ASan/UBSan/LSan，`detect_leaks=1` |
+| 实际创建/销毁循环 | Actor 4095 次、port 4096 次后紧凑 PID 确实相等，但保留并 GC 后的旧宽 PID 仍无法解析；计数最大值用故障注入覆盖 |
+| 默认 `test-c test-c-mcu check32` | host / MCU 配置各 342 项通过，32-bit 编译检查通过 |
+| 宽开关 `test-c test-peer-value` | 342 项 core + 10 组紧凑 peer VM 通过；首次 peer image 编译因裸 `go1.27` 工具链不可用中止，显式 `GOTOOLCHAIN=go1.27.1` 重跑 peer 目标通过 |
+| 宽开关 actor/port/wide/interp object globals guard | 通过，无新增可变全局状态或 weak symbols |
+
+验证日志：`/tmp/gogo-wide-native{,-san,-default,-core,-peer,-globals}.log`。代码和文档仍在工作树，尚未提交；这一步不改变 07–11 未完成的状态。
+
+### 06-W 本地 Ref64 操作（已贯通 Ref 部分）
+
+`heap_new_ref` 在安装 native 宽身份策略的 VM 中生成完整来源 Ref64；未安装该策略的 compact/v1 VM 继续用原表示。MakeRef、Monitor、SendAfter、Call/CallErr 统一经过此入口。timer 保存分配前的单调 serial，不再从返回对象的固定 word 偏移读取。
+
+Ref 迁移使 Down 通知从 14 words 扩为 25 words，完整 Ref 仍在 offset 11。增加的 11 words 在建立 Monitor 时一起预留并计入 watcher 配额，Demonitor/退出/投递时对应释放；该 VM 的身份策略不可替换，所以建立和释放的计费一致。随后 From PID 迁移再增加 14 words，当前 Down 共 39 words，详见下节。退出发送通知不需要分配宽对象。
+
+本地 Demonitor、CancelTimer 和 Reply 提取 serial 前验证完整来源。合法 foreign Ref 是无效果的操作：不会取消本地 Monitor，CancelTimer 返回 false，Reply 不投递本地回复；本地真实 Ref 可以复制给另一个 Actor 后取消 timer。Call 等待期间保留完整 Ref，恢复时再次校验来源；MSG_REPLY 内部仍保存 u64 serial，因为这里只处理同一 VM 的本地调用。跨 peer 的 caller/pending/session 授权尚未实现，不能把这项本地验证当作网络准入。
+
+同时修复一个原有 timer 生命周期边界：SendAfter 创建时目标已死亡、stale 或 exit-pending，就固定保存无目标，消息按发送者自身模块检查。不能等待旧紧凑 PID 回绕后再命中新 Actor。新 core 回归实际复用了同一槽位 4096 次，确认 PID 相等后仍不投递。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/wide-refs test-wide-values` | 14 组通过；新增 Monitor/Down、timer、实际 Call/Reply 指令及五种 Ref 生产操作的耗尽测试 |
+| `make test-wide-values-san` | 同 14 组通过，ASan/UBSan/LSan，`detect_leaks=1` |
+| `make BUILD=build/wide-refs-default test-c test-c-mcu check32` | host / MCU 配置各 343 项；32-bit 编译检查通过 |
+| `make test-c-asan` | host / MCU core 各 343 项，ASan/UBSan；沿用 core harness 的 `detect_leaks=0`，独立宽测试启用 LSan |
+| `GOTOOLCHAIN=go1.27.1 make BUILD=build/wide-refs-core EXTRA_CFLAGS=-DGOGO_WIDE_IDENTITY=1 test-c test-peer-value` | 343 项 core + 10 组紧凑 peer VM 通过 |
+| 宽开关 heap/signals/timer/wide/interp object globals guard | 通过 |
+
+测试包含：高 64-bit serial、最后一个 `UINT64_MAX`、GC 后的 Ref 与 Request、阻塞 Call 不重复发送、完整来源不匹配的取消/回复、allocator 无空余且 watcher 超配额时的预留 Down 投递、失败 timer 的配额回滚。MakeRef/Monitor/SendAfter/Call/CallErr 耗尽后的 `system_limit` crash 输出是预期断言，共五次，最终 0 failed。
+
+日志：`/tmp/gogo-wide-refs{,-san,-default,-core,-core-san,-globals}.log`。下一步贯通宽 PID 值、目标投递和 native 异步边界；完整 server profile 及 07–11 仍未完成。
+
+### 06-W 本地 PID 内建边界（已接入，I/O/宿主仍待完成）
+
+`pid_is_value` / `pid_native` / `pid_box` 将语言值与 owner 本地的 native 句柄分开。native 宽 VM 接受完整 PID/port PID 或零 PID，拒绝把紧凑即时 PID 当成语言地址；完整 domain、incarnation 和 namespace 都参与目标解析。非宽 VM 沿用原行为。未知本地实例按 NoProc 处理，外部 domain 暂无路由时 Call 返回 NoConnection；不暗中导入紧凑 proxy 或自动拨号。
+
+Self、Spawn/SpawnLink/SpawnOpt 以及 code.Spawn 的共同创建路径返回调用者 heap 上的 PID。Spawn 先复制参数、构造 child 和返回 PID，再建立 link/发布 run queue；boxing OOM 则销毁尚未发布的 child，输出不变。调用者 heap 可能 GC，解释器及 module builtin 都重新加载寄存器指针。没有 caller 的 native bootstrap 保留私有 native 返回句柄，不能把它传给语言。
+
+Send、Call/Reply、SendAfter、Memory/Limit、Register/WhereIs、Link/Unlink/Monitor/Kill 和 port.Open/Close/Handoff 已接入本地值解析。Request.From 与 Request 一次分配，Ref 作为 root 跨分配保留；port.Open 在 driver 成功后构造 PID，若 boxing 失败则关闭已打开的 port。这里验证的是 port 内建入口，driver 产生的事件与宿主队列尚未转换。
+
+Exit 通知预留 24 words（From 在 10），Down 预留 39 words（Ref 在 11、From 在 25），均包含完整身份及对应配额。目标已死亡或不可路由时，Monitor/Link 在可能 GC 前复制目标对象到栈上，再构造携带原地址的 NoProc/NoConnection 通知；普通退出在释放 Actor 前填充预留 From。零 PID 不制造伪造的全零身份对象。
+
+名称表继续保存 native 句柄、复制 name bytes；WhereIs 在读取者 heap 上重新构造值。修复注册者退出后的权限回绕：注册者为其他存活 Actor 创建的名称继续存在，但退出时清掉其注销权限，后来复用同一紧凑 PID 的 Actor 无权注销。
+
+| 本轮执行 | 结果 |
+|---|---|
+| `make BUILD=build/wide-pids test-wide-values` | 19 组通过；新增投递/名称、Spawn/回滚、跨 module Spawn/GC、完整信号通知、port 内建入口/回滚 |
+| `make test-wide-values-san` | 同 19 组通过，ASan/UBSan/LSan，`detect_leaks=1` |
+| 默认 `test-c test-c-mcu check32` | host / MCU core 各 344 项；32-bit 编译检查通过 |
+| `make test-c-asan` | host / MCU core 各 344 项，ASan/UBSan（core harness `detect_leaks=0`） |
+| 宽开关 `test-c test-peer-value`，`GOTOOLCHAIN=go1.27.1` | 344 项 core + 10 组 compact peer VM 通过 |
+| 宽开关 wide/interp/module/signals/names object globals guard | 通过 |
+
+旧语言 PID 经 GC 和 4096 次实际槽位复用后 Send 不投递、Call 返回 NoProc；跨 domain 地址返回 NoConnection；同数值 native PID 也不会成为宽值 fallback。新名称回归实际回绕 4096 次，确认旧注册者权限不复活。预期 OOM/SystemLimit crash 的测试均验证对应通知与资源清理，不计为失败。
+
+日志：`/tmp/gogo-wide-pids{,-san,-default,-core,-core-san,-globals}.log`。接下来处理 PortEvent/driver 输出、poster/embedding 的异步身份边界，再接宽 codec、能力契约与真实 peer 会话。完整 server profile 仍默认关闭，07–11 尚未完成，工作树尚未提交。
+
+### 06-W I/O 事件与 driver 消息（公开宿主 token 待扩展）
+
+`PortEvent` 在宽构建中携带 u64 generation，native 宽 VM 使用完整 48-bit port incarnation。GPIO 在 owner 的 open 回调中捕获代次，producer 只复制快照；drain 核对完整值。默认/MCU 仍是 16-byte 事件，`Port.gen` 和私有 PID 布局未改。真实 GPIO 与通用事件测试复用同一槽位 4096 次后，旧 completion 仍被拒绝；也验证失败 open、最后一个 incarnation 和退休槽位。HAL 的 close/ISR 排空约定仍适用。
+
+消息构造公共 helper 在 owner 上将当前 native PID 写成自包含对象，接入 port int 事件、stream Chunk/Done、hostnet/TCP Accepted/Closed、BLE Post 和 embedding Post/预留 Closed。身份所占字数进入消息/Actor 额度及 TCP/TLS/BLE 的余量。预留 Closed 即使在私有 handle 回绕后投递，From 也仍指向旧实例。inline Post 在分配前检查完整长度，避免超过消息 u16 字数；命名 Post 的公开最大 payload 不变，host port 大 payload 继续使用 Bytes handle。
+
+新增 `test-wide-hostnet` 与 sanitizer target，并加入标准 test 和 CI。新宽 fixture 用两个不同 domain 的真实 TCP 连接检查 Accepted、Chunk、Done 和 Closed；这是本地 port 事件验证，不是 v2 peer Actor transport。
+
+| 检查 | 结果 |
+|---|---|
+| `make BUILD=build/wide-io test-wide-values`、`make test-wide-values-san` | 22 组通过；ASan/UBSan/LSan，包含最大消息边界、GC、OOM、quota 与迟到事件 |
+| `make BUILD=build/wide-io test-wide-hostnet`、`make test-wide-hostnet-san` | 11 项通过；含 1 项 native wide TCP fixture，其余保持 compact fixture；泄漏检查开启 |
+| 默认 host/MCU core、stream、net、BLE、GPIO、hostnet、check32 | core 各 344；stream 各 19；net 各 63；BLE 各 19；GPIO 9；hostnet 10；均通过 |
+| embedding 默认回归 | 52 项通过 |
+| 宽构建中的 core / compact peer codec / net / BLE | 344 / 10 / 63 / 19 项通过；后两项现有 fixture 仍为 compact VM |
+| 宽构建 + 本地 mbedTLS 依赖，`test-tls-c` | 1 项通过：端口初始化/状态隔离测试，未执行 native wide TLS 握手 |
+| 变更对象 globals guard | 无新增可变全局或 weak symbol |
+
+最终成功日志为 `/tmp/gogo-wide-io{,-san,-hostnet,-hostnet-san,-default-final,-embed,-core-final,-net,-ble,-tls,-globals}.log`。默认 TLS 路径最初未找到依赖，随后使用已有 `build/p1-deps/mbedtls` 完成上述编译和 C 测试。宽构建明确拒绝 MCU word-count profile，相关回归使用独立 host 目标；未放宽该限制。
+
+**下一步是公开宿主接口**：`gogo_port`、driver callback 和 poster/inbox 中的 32-bit token 仍会随 private generation 回绕。完整 From 输出不修复目标 token 的查找，需要兼容 ABI 扩展和迟到 post/close 回归。随后继续 native 保存者审计、完整宽 codec、capability、peer 会话和 07–11。宽 server profile 保持默认关闭。
+
+### 06-W 宿主 64-bit token 与 poster（兼容扩展已接入）
+
+在 `gogo.h` 增加独立 experimental `gogo_port64` / `gogo_port_driver64`，以及 `gogo_register_port64`、`gogo_port_emit64`、`gogo_port_close64`、`gogo_poster_port_post64`。保留旧 32-bit 类型、结构体大小及函数签名，默认/MCU 构建对新接口返回 Unsupported。宽 VM 拒绝旧式 driver 打开；64-bit driver 在 compact VM 也拒绝打开，不能静默降级。
+
+token 保存完整 48-bit incarnation 和 port index，在所属 VM/poster 内解析。它不是跨 VM 地址；caller 必须保持配对，poster 则引用固定 VM shell，旧 shell 销毁后不会指向新 VM。宽 InboxNode 保存完整 token 和显式 namespace：宽 token 可能恰好等于 `0x80000000`，不能凭数值大小判断是否为旧 token。producer 不读取 VM/port 表，owner 按类型、完整代次及 driver 类别查找。
+
+宽宿主端口的预留 Closed 计入 Actor/VM 额度，open callback 与 held-event 投递期间先占住预留空间，再交给通用 port 层记账。这样普通事件不能挤占 terminal 预算；Handoff 转移，失败/关闭归还。保留 open 失败丢弃 held events、迟到 post 丢弃、外部 close 先 drain 后发 Closed、嵌套 close 只调用一次 callback 等既有语义。
+
+新增 6 组测试与 `test-wide-host-api{,-san,-tsan}`，覆盖注册/profile、inline/Bytes handle、Handoff、失败 open、OOM、普通与嵌套 close、4096 次复用、32/64 token 数值相同、最大代次入队/退休、精确额度、24 轮 poster/free 并发，以及旧 poster 与新 VM 的相同数值 token 隔离。真实编译器生成的 `wide_host/main.gg` 通过 Open/Send/Receive/Closed，验证语言 PID 与事件 From 相等。
+
+| 检查 | 结果 |
+|---|---|
+| `test-wide-host-api` / `test-wide-host-api-san` / Clang `test-wide-host-api-tsan` | 6 组通过；ASan/UBSan/LSan/TSan，无泄漏或数据竞争报告 |
+| 既有 `test-wide-values` | 22 组通过 |
+| 默认 embedding | 53 项通过，新增默认构建拒绝宽 API 的检查 |
+| 默认及宽构建的 libgogo | 33 个符号与声明/allowlist 一致；无可变全局、无 weak symbol |
+| 稳定 C API 链接冲突测试、Go binding vet/test/race、board ports | 通过；Go binding 保持 compact API，尚无完整宽 profile 配置 |
+| check32、lint | 通过；lint 的 shellcheck 因未安装而跳过 |
+
+日志：`/tmp/gogo-wide-host-api-{native,san,tsan,default,compat,lib,globals,lint}.log`。lint 同时整理了此前两个测试程序的 gofmt 格式，未改变语义。新接口仍是开发扩展，没有提供启用完整宽 VM 的公开配置；不据此启用 server profile，也不缩减 07–11。下一步完成剩余 native 保存者生命周期审计并实现宽 codec，然后接 capability、真实 peer 会话和跨 domain 路由。
+
+### 06-W 完整身份 codec 与事务准入（已接入）
+
+`peer/value.c` 在 native 宽 VM 中直接读取/生成 52-byte 身份对象，不再分配 compact proxy/origin 槽。compact codec 和 v1 表示保持原路径。宽路径要求 `registry == NULL` 和完整 `PeerValuePolicy` 三个 hook；身份准入可暂存 export/route 权限，成功编码/入队后提交，解析、长度、能力、OOM、配额或权限失败时回滚。相同 kind/address 每条值仅检查一次，77 项缓存受 4096 B 帧大小约束，不积累来源历史。`VmWide.codec_busy` 防止通过另一个 codec 实例绕过重入保护。
+
+完整本地 PID 在 policy 前验证实例和当前 Actor incarnation；死亡 Actor、非 canonical door 和 private compact PID 不可绕过。port PID 保持本地。Ref64 与 Ref48 按协商宽度检查，过大值及 reply serial 明确拒绝，不截断。Ref 分配器耗尽不妨碍转发已有值；普通 self Ref 仍拒绝，包含显式 reply 的 payload。外层 reply 必须先由 dispatcher 验证 caller/pending/session。
+
+policy hook 是后续 dispatcher 的接口，当前只有测试替身，**没有实现网络认证、READY 或生产权限表**。dispatcher 必须先预留 signal/transport 预算；成功编码不等于 socket 发送成功。此阶段仍不打开 server 宽模式。
+
+| 检查 | 结果 |
+|---|---|
+| `make BUILD=build/wide-codec test-wide-codec` / `make test-wide-codec-san` | 8 组通过；ASan/UBSan/LSan，无报告 |
+| PID 与 Ref 边界 | A→B→C→A、实际 4096 次槽位复用、door 退出、Ref64 最后序号、Ref48 拒绝、compact 双向转发 |
+| 事务与预算 | 编译器 own struct/GC、重复身份只准入一次、截断/尾随/OOM/quota/policy 失败回滚、跨 codec 重入、77 项和较小帧预算 |
+| 容量 | 经 codec 导入并同时保留 5000 PID / 65537 来源 Ref，经 GC 后逐个重新编码，无 proxy/origin 表；不代表网络吞吐 |
+| 宽构建的 compact 回归与宿主 API | 协议 9、compact VM 10、host API 6 组通过；默认 check32 通过 |
+| `fuzz-wide-codec` | Clang ASan/UBSan，21 秒 390,931 次输入，无发现；coverage 608 / features 1706 |
+| globals guard | 无新增可变全局或 weak symbol |
+
+正常测试已加入 `make test`；sanitizer 和宽 codec fuzz 已加入 CI。日志为 `/tmp/gogo-wide-codec-{base,native,san,compat,fuzz,globals}.log`。剩余 native 保存者审计、公开能力契约以及 07–11 继续执行，完整 P2P 链路和最终性能验收尚未完成。
+
+### 06-W 现有 native 保存者审计与补漏
+
+逐项核对 core、module/Bytes、信号、timer、名称、port、网络/Input/BLE/GPIO、embedding 与 worker 保存的 Actor/port 身份。具体释放顺序和异步边界见[审计清单](2026-11-29-peer-wide-identity-audit.md#现有-native-保存者的生命周期证明)。没有把 private 12-bit PID 当成永久身份。
+
+修复两项实际复现的回绕错误：
+
+- 网络订阅延迟清理，旧 PID 可跨 Actor 寿命。native 宽 NetState 现在为每项保留完整 48-bit incarnation；通知、重复 Subscribe 和 OOM 重试都先验证。失效项同时清除 owed 位。默认四项增加 32 B，仅宽构建，固定状态仍小于 4096 B；默认/MCU 布局不变。
+- worker 不再保存 main 的 private PID 判断崩溃。改为初始 Actor 自身的 `AF_HOST_ENTRY` 标记，随实体释放，Spawn 不继承。真实程序在 main 正常返回后复用 slot 0 共 4095 次，最后一个 child 崩溃仍允许其余 Actor 完成。原 main 崩溃继续使 domain Failed。原有文本 crash-report 适配仍在使用，后续生命周期/观测接口可替换它。
+
+另补齐 mic open 的 Chunk 预算：完整 From 多 14 words，计入 `room_64w`。27 ms/8 kHz 的用例验证 compact 的 128-word 余量不足以承载宽 Chunk，宽模式须有 192 words；拒绝 open 会关闭 HAL、释放 buffer/charge，成功路径收到完整 From。
+
+| 检查 | 结果 |
+|---|---|
+| 订阅修复前回归 | 实际 4096 次复用后，通知/重试误投递、重新订阅漏初始 Up；`63 passed, 1 failed` |
+| `test-wide-net` / `test-wide-net-san` | 3 场景通过；跟踪 embedding allocator，ASan/UBSan/LSan |
+| main 修复前 worker 回归 | 新复用程序被误判为 Failed，期望 Done 的断言失败 |
+| `test-server-workers` / `test-workers-san` / Clang `test-workers-tsan` | worker 7 组及 Go 集成通过，无 sanitizer/TSan 报告 |
+| `test-wide-input` / `test-wide-input-san` | compact/native wide 两场景通过，ASan/UBSan/LSan |
+| 默认 host/MCU 回归 | net 各 63、input 各 112、core 各 344，通过；check32 通过 |
+| 宽构建对象 globals guard / diff 检查 | value/wide/net ports/audio/worker 无可变全局或 weak symbol；通过 |
+
+最初直接对旧 net 测试 harness 启用 LSan，发现它有意遗留 test arena 的既有泄漏，不能据此记为通过。随后把新增 native 订阅场景放入独立、计数并释放全部分配的 embedding fixture；保留泄漏检测，最终 3 场景干净通过。旧全套 net 回归单独执行。
+
+日志：`/tmp/gogo-wide-native-net-before.log`、`/tmp/gogo-wide-native-net.log`、`/tmp/gogo-wide-native-net-san-final.log`、`/tmp/gogo-native-main{,-before,-san,-tsan}.log`、`/tmp/gogo-wide-native-input{,-san}.log`、`/tmp/gogo-wide-native-{default,final-regress,globals}.log`。新增普通/sanitizer 目标已加入 test/CI。此审计覆盖当前内置保存者；07–09 的 peer pending/watch/export/session 字段仍需按完整实例新增并验证。下一步是 capability/loader/embedding 契约与真实 peer 垂直链路，未开启生产宽 server profile。
+
+### 06-W 镜像 capability 与 C embedding 预加载配置（已接入）
+
+新增 `compiler.CompileWithOptions` 和 `gogo build -actor-identity compact|wide`，默认输出不变。宽编译声明 `wide_identity`，最低格式 15.9，始终带 own struct shape，并拒绝 v1 `gogo/node`。提升 minor 用于让旧 loader 明确拒绝新语义；新 boot/hot loader 验证实际安装的 native profile，同名 driver/mount 无法绕过。最初草拟的 `actor.wide` 违反项目对第三方 dotted 名称的保留保证，已改为无点的 `wide_identity`，保留原命名兼容性检查。
+
+新增独立 experimental `gogo_set_wide_identity`，不改 `gogo_config` ABI。host 在成功加载前一次性提供 PeerID/PeerBoot/DomainID/DomainBoot；PeerID、PeerBoot 和 DomainBoot 必须非零，DomainID 可为零。身份配置复制到 VM shell，分配失败不安装部分状态，加载失败重建 VM 时恢复，不能替换或降级。`vm_setup` 的失败路径清理分配并清空 VM，防止重试误把半初始化 table 当作已配置。实例唯一性仍由 caller 负责；这不提供认证、发现或 peer READY。
+
+宿主 64-bit API 的 6 组测试也改用公开预加载配置，实际程序以宽模式编译。默认/MCU 继续 compact，默认库中的新增函数返回 Unsupported。`gogoserver` 尚未开启宽 profile，Go VM binding 仍是 compact 配置。
+
+| 检查 | 结果 |
+|---|---|
+| `test-wide-profile` / `test-wide-profile-san` | 宽 5 组、compact 3 组；配置/两个 loader/driver 与 mount 绕过/24 个分配失败位置/恢复/真实 Spawn-Call-Reply；ASan/UBSan/LSan 无报告 |
+| 已有路径 | 宿主 6、宽 codec 8、compact VM codec 10，通过；宿主 ASan/UBSan/LSan 6 组重验通过 |
+| 默认 embedding / core | 53 项、host/MCU 各 344，通过；check32 的 ARM/i386 ABI 与布局检查通过 |
+| 编译器、CLI、镜像/保留名称契约 | 通过；compact 默认输出相同、宽 own struct shape、格式上限和固件拒绝检查 |
+| `make BUILD=build/wide-profile-default test-go` | 配套 host/MCU/nofloat VM 构建后 `go test ./...` 通过；含 golden、分布式和网络回归；可选容量/TLS 依赖仍按现有规则跳过 |
+| 默认与宽 libgogo | 34 个公开符号匹配 header/allowlist；无新增可变全局或 weak symbol；默认库链接冲突回归通过 |
+
+初次直接执行 `go test ./tests` 未设置必需的 VM 环境，且命名检查指出 dotted capability 冲突，不能记为通过；改正命名、补齐文档列表后，使用 Makefile 提供完整 VM 环境，最终全套 Go 检查通过。测试/CI 已加入 profile 目标，生成的 bytecode 文档已同步到 15.9。
+
+日志：`/tmp/gogo-wide-profile-{go,contracts,native,san-final,compat-final,default,go-full,lib}.log`。当前 06-W 还欠真实 dispatcher、跨 peer 宽度协商/权限与容量验收；07–11 保持原范围，下一步进入静态 peer 会话和远程消息闭环。
+
+### 07 认证会话核心与三 peer TCP/reactor 验证
+
+新增 `runtime/dist/peer/session.{h,c}`，无 VM 指针或动态分配。按 PeerID 固定方向，同一 peer 的 dialer 在认证前即保留唯一 outbound attempt；acceptor 在完整证明通过后竞争业务 lease，CLAIMED/ACTIVE 存在时拒绝其他连接，不按 boot 大小替换。完整 HELLO 通过 HKDF-SHA256 派生独立 auth/frame key，AUTH 验证双方角色/会话，READY 是第一个序号帧。只有本地 READY 已交给 transport 且远端 READY 验证通过才 ACTIVE；准备 output 不算提交，失败不能回滚序号重发。
+
+该后端仅为显式 HMAC 实验模式，不加密、没有前向保密，共享密钥成员可冒充身份。拒绝把 TLS 模式标记直接当作已认证 channel。host 仍需提供每次新 CSPRNG nonce、随机 PSK 与独立持久身份；这些配置和 mTLS 按 08 继续实现。HKDF/HMAC 规范与准确 wire/KDF 公式见 [peer README](../../runtime/dist/peer/README.md#authenticated-session-lifecycle)。
+
+每个远端 PeerID 的 `PeerSessionLease` 在 controller 生命周期内保留。session generation 和 outbound attempt counter 不回绕；故障立即 fence 精确 session，只有显式、匹配的 cleanup ack 可释放。新的 socket 可以先认证，但旧状态未清理不能发 READY。旧 close/ack 不影响新 session。本轮实现的是清理屏障 API；VM pending/watch/export 的实际清理尚待 dispatcher，不能把网络测试当作 Actor 语义完成。
+
+| 检查 | 结果 |
+|---|---|
+| `test_peer_session` | 6 组：独立 Python AUTH/READY 向量、HELLO/AUTH 每字节篡改、reflection/replay、提前业务帧、重复 READY、双向提交、重复拨号/boot 冲突、清理屏障、deadline、计数耗尽、Ref48 协商、序号与重放拒绝 |
+| `test_peer_session_net` | 2 后端组，Linux epoll/poll；真实 loopback TCP、7-byte partial writes 和 17-byte I/O budgets，A/B/C 直接收发帧、B 断开后 A-C 正常、B 新 boot 等待旧清理、迟到回调、重复连接和错误 key 不替换健康连接 |
+| `test-peer-session-san` | 两个测试通过；ASan/UBSan/LSan，无报告 |
+| Clang 18 `test-peer-session-tsan` | 两个测试通过，无线程报告 |
+| 既有协议/registry、global guard、diff | 原 9 组通过；session 无 mutable global/weak symbol；diff 检查通过 |
+
+新目标纳入 `make test` 和 CI。网络测试的 session/controller 在 owner 上处理，reactor 只负责真实 socket、partial I/O 和有界全帧队列；最终将安全处理和 domain 分发接入 reactor 的工作仍在 09。没有新增独立旁路调度器或共享 VM。
+
+日志：`/tmp/gogo-peer-session-{unit,native,san,tsan,compat,globals}.log`，独立向量 `/tmp/gogo-peer-session-vectors.json`（源码为 `session_vectors.py`）。下一步安装宽 VM 的远程 Actor hooks，增加精确实例/session 的路由、export、Call pending 与 watch，再接实际配置/监听/拨号入口。07–11 整体验收保持未完成。
+
+### 07 原生宽 Actor 消息闭环里程碑
+
+新增 `peer/dispatch.{h,c}`，VM 通过宽身份 sidecar 安装 owner-local Send/Call/Reply、call_done 和 released hooks，默认/MCU/v1 不安装这些 hook。Call 指令显式传入原始 body 与新 serial，接收端 `peer_value_request` 一次构建包含完整 From/Ref 的 Request，避免从普通 Send 的任意 Request 外形猜测调用权限。Reply 指令验证 From/Ref 来源一致；接收端在 codec 前匹配完整 caller incarnation、serial 和 route generation，后者绑定准确远端 DomainInstance、connection incarnation、SessionID。跨远端 domain 转交 Request 不授予第三方 reply 权限。
+
+路由、pending 和 export 数量有界，所有长期内存走 VM allocator；slot 的 route generation 不回绕，晚到事件不能指向重连后的替代 route。发送先取得 transport reservation，再编码并暂存 export，完整 frame 被有界 transport 接受才提交。发送 Call 时为失败 Reply 预分配消息并向 caller 计费，断链即使无内存仍可返回 NoConnection；reply、超时、非正 timeout、actor 退出及提交失败及时释放 pending，不依赖之后的 Call 懒清理。
+
+native export 的权限沿用可转交的 cluster 内 Actor 能力：发布本地 PID 或 Call.From 后，其他已认证节点可经准确直连使用它；单纯猜测或返回本地原始 PID 不形成授权。export 随 Actor release 撤销，保留完整 incarnation；无连接期间不清空本地身份。native PID 本身没有 SessionID：同一个仍存活的 domain 实例重连可再次路由原 PID，但旧 pending 不恢复；新 boot 不能匹配旧 PID。compact proxy 的 session 失效规则继续独立适用。该差异已写回设计与 peer README。
+
+真实程序测试发现所有 Actor 等待网络时 VM 会提前 Done。dispatcher 现在注册外部输入源，在仍有 Actor 且 controller 接受流量时保持 VM Idle；`peer_dispatch_stop` 终止准入、清理 pending，并释放 keepalive，让 VM 正常结束。不存在后台共享 VM 或新调度线程。
+
+| 检查 | 结果 |
+|---|---|
+| `test_peer_dispatch` | 5 组：完整 caller/Ref64、返回 PID、未发布目标/返回 PID 拒绝、第三方 PID、4096 次真实 slot 复用、预算/OOM/quota/提交失败回滚、pending 耗尽、自身 Ref reply 拒绝、精确路由清理、无分配断链通知 |
+| `test_peer_dispatch_net` | 2 后端组，Linux epoll/poll；3 VM 加载真实宽 gogo 程序，认证会话与真实 TCP，7-byte partial writes/17-byte I/O budgets；door→worker Call、PID round trip、结构体 Send、正/零 timeout、B 断链 NoConnection、A-C 继续收发、stop 后 Done |
+| `test-peer-dispatch-san` | 5+2 组通过；ASan/UBSan/LSan，无报告 |
+| Clang 18 `test-peer-dispatch-tsan` | 5+2 组通过，无线程报告 |
+| 默认 core / MCU / check32 | host 344、MCU 344，通过；ARM/i386 ABI 和 core 布局检查通过 |
+| 宽与 compact 兼容 | 宽值 22、宽 codec 8、compact VM codec 10；profile 宽 5 / compact 3，通过 |
+| embedding / v1 分布式 | embedding 53；HMAC known answers、host/MCU failure 各 16、carrier 7，通过 |
+| 默认全套 Go | `make BUILD=build/peer-milestone-default test-go`，配套 host/MCU/nofloat VM 后 `go test ./...` 通过；dist 43.414 秒，未开启可选容量/TLS 依赖 |
+| lint / globals / diff | gofmt 146 个 `.go` / 482 个 `.gg`；go vet；wide dispatcher 无 mutable global/weak symbol；diff 通过。shellcheck 未安装，按原规则跳过 |
+
+日志：`/tmp/gogo-peer-dispatch-{unit,net,san,tsan,compat,globals,lint,embed-dist}.log`、`/tmp/gogo-peer-milestone-go.log`。普通、内存和线程检查均已加入 Makefile/CI。
+
+这个里程碑完成 Send/Call/Reply 的真实 Actor 垂直链路，不代表 07 整体完成。网络测试中 controller/transport adapter 是测试 glue；生产配置、listener/static dial、远程 Monitor/Link/Unlink/Demonitor/Kill/GONE、共享连接下的 domain control/credit 仍未接入。HMAC 为实验认证，测试 nonce/PSK 固定，仅测试使用；mTLS、CSPRNG、发现恢复按 08 继续。现有 `gogoserver` 仍运行 v1。09–11 以及此前记录的性能退化和 macOS/硬件验证维持原验收要求。
+
+用户已要求此后每个验收里程碑完成即提交。本次提交包含此前累积的固定分片、独立 I/O、宽身份/codec/会话基础与消息闭环；后续 watch/control 和生产 peer controller 分阶段提交，不再长期积压整个计划。

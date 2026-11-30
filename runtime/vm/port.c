@@ -1,4 +1,5 @@
 #include "port.h"
+#include "wide.h"
 #include "actor.h"
 #include "heap.h"
 #include "msg.h"
@@ -51,6 +52,7 @@ bool port_is(const Vm *vm, term pid) {
 
 int vm_set_max_ports(Vm *vm, uint32_t n) {
     if (!n) n = GOGO_MAX_PORTS;
+    if (vm->identity && n != vm->port_max) return -1; /* identity routing owns these slot ranges */
     if (n > PORT_MAX_CEILING || vm->port_n || vm->table_cap > PORT_SLOT_TOP - n) return -1;
     vm->port_max = (uint16_t)n;
     vm->port_base = (uint16_t)(PORT_SLOT_TOP - n);
@@ -116,7 +118,11 @@ static bool int_struct(const Vm *vm, const Actor *a, term t, uint32_t *type,
  * through drv->open_term with the raw cfg when cfg is not T_NIL. */
 static term open_in(Vm *vm, Actor *owner, const PortDriver *drv, const int32_t *f, uint32_t n, term cfg) {
     uint16_t i = 0;
-    while (i < vm->port_n && port_at(vm, i)->drv) i++;
+    while (i < vm->port_n && (port_at(vm, i)->drv
+#if GOGO_WIDE_IDENTITY
+           || !wide_port_available(vm, i)
+#endif
+    )) i++;
     vm->open_err = GOGO_E_TOOMANY;
     if (i == vm->port_n && (i >= vm->port_max || !ports_grow(vm))) {
         if (i < vm->port_max) vm->open_err = GOGO_E_NOMEMORY;
@@ -132,6 +138,11 @@ static term open_in(Vm *vm, Actor *owner, const PortDriver *drv, const int32_t *
     p->owner = owner->id;
     p->gen = gen;
     p->id = term_make_pid((uint16_t)(vm->port_base + i), gen);
+#if GOGO_WIDE_IDENTITY
+    /* A driver can publish completions even when open later fails. Consume
+     * the incarnation before entering it; never reuse a failed attempt. */
+    wide_port_born(vm, i);
+#endif
     int rc = cfg != T_NIL ? drv->open_term(vm, owner, p, i, cfg) : drv->open(vm, p, i, f, n);
     bool ok = rc == 0;
     if (ok && (p->charge_words || p->room_64w)) {
@@ -260,13 +271,15 @@ bool port_next_deadline(const Vm *vm, uint64_t *deadline) {
 /* ---- delivery ---- */
 
 /* A message holding struct `type` with n fields: ints, but where bit i of
- * raw_mask is set v[i] is a term put as it is (a bool's T_TRUE or
- * T_FALSE, a PID): [hdr][type][f0..fn-1], then a K_INT box for each int
- * that does not fit a small int. NULL when out of memory. */
+ * raw_mask is set v[i] is an immediate native term (bool or PID).
+ * Wide PID objects and large int boxes follow [hdr][type][f0..fn-1].
+ * NULL when memory is out or a wide PID source is no longer present. */
 static Msg *ints_msg(Vm *vm, uint32_t type, const int32_t *v, uint32_t n, uint32_t raw_mask) {
     uint32_t words = 2u + n, i;
     for (i = 0; i < n; i++) {
-        if (!(raw_mask >> i & 1u) && !term_int_fits(v[i])) words += 2u;
+        if (raw_mask >> i & 1u) {
+            if (term_is_pid((term)v[i])) words += pid_msg_words(vm, (term)v[i]);
+        } else if (!term_int_fits(v[i])) words += 2u;
     }
     Msg *m = msg_new(vm, words);
     if (!m) return NULL;
@@ -275,7 +288,11 @@ static Msg *ints_msg(Vm *vm, uint32_t type, const int32_t *v, uint32_t n, uint32
     words = 2u + n;                          /* where the next box goes */
     for (i = 0; i < n; i++) {
         term t = (term)v[i];
-        if (!(raw_mask >> i & 1u)) {
+        if (raw_mask >> i & 1u) {
+            if (term_is_pid(t) && !pid_msg_put(vm, m->data, &words, t, &t)) {
+                msg_free(vm, m); return NULL;
+            }
+        } else {
             t = term_from_int(v[i]);
             if (!term_int_fits(v[i])) {
                 m->data[words] = hdr_make(2, K_INT);
@@ -314,7 +331,7 @@ void port_drain(Vm *vm, uint64_t now) {
     for (uint32_t n = 0; n < GOGO_EVQ_CAP && evq_pop(vm, &e); n++) {
         if (e.port >= vm->port_n) continue;
         Port *p = port_at(vm, e.port);
-        if (!p->drv || p->gen != e.gen) continue;   /* closed since: stale */
+        if (!p->drv || port_event_generation(vm, p) != e.gen) continue; /* stale */
         if (p->drv->event) p->drv->event(vm, p, &e, now);
         else port_deliver(vm, p, e.a, e.b);
     }
@@ -322,6 +339,13 @@ void port_drain(Vm *vm, uint64_t now) {
         if (q->s->pending(vm, q->ctx)) q->s->drain(vm, q->ctx, now);
     }
 }
+
+#if GOGO_WIDE_IDENTITY
+PortGeneration port_event_generation(const Vm *vm, const Port *p) {
+    const VmWide *w = wide_state(vm);
+    return w ? w->generations[w->actors + port_index(vm, p)] : p->gen;
+}
+#endif
 
 /* ---- ownership (M5) ---- */
 

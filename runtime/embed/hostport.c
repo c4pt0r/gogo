@@ -14,6 +14,7 @@
 #include "msg.h"
 #include "opcodes.h"
 #include "alloc.h"
+#include "wide.h"
 #include <string.h>
 
 
@@ -21,6 +22,11 @@
 #define PORT_ENC(i, g) (0x80000000u | (uint32_t)(i) << 16 | (uint32_t)(g))
 
 static gogo_port port_val(const Vm *vm, const Port *p) { return PORT_ENC(port_index(vm, p), p->gen); }
+#if GOGO_WIDE_IDENTITY
+static gogo_port64 port_val64(const Vm *vm, const Port *p) {
+    return port_event_generation(vm, p) << 16 | port_index(vm, p);
+}
+#endif
 
 static const HostPort *host_of(const Port *p) { return (const HostPort *)(const void *)p->drv; }
 
@@ -75,6 +81,9 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
     (void)index;
     const HostPort *hp = host_of(p);
     EmbedPorts *g = hp->ep;
+#if GOGO_WIDE_IDENTITY
+    if (hp->wide != (wide_state(vm) != NULL)) return GOGO_E_UNSUPPORTED;
+#endif
     const uint32_t *o = obj_of(vm, owner, cfg);   /* a port.Host: port_open checked */
     int32_t arg;
     const uint8_t *d;
@@ -100,14 +109,37 @@ static int hp_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg
     }
     Msg **closed = &g->closed_msg[i];
     if (!(*closed = embed_closed_msg(vm, p->id))) return GOGO_E_NOMEMORY;
-    int r = 0;
-    if (hp->pub.open) {
-        g->opening = p;
-        r = open_result(hp->pub.open(hp->ctx, embed_handle(g), port_val(vm, p), arg, d, len));
-        g->opening = NULL;
-        /* A host port has no charge or room: open_in accepts it when r is 0. */
-        flush_held(g, actor_lookup(vm, owner->id), r == 0);
+    /* The wide terminal is a reserved resource owned by this Actor. Hold
+     * its charge across the callback and held-event delivery, so those
+     * events cannot consume the space open_in will commit afterwards.
+     * The port layer then transfers/releases it on Handoff/Close. */
+#if GOGO_WIDE_IDENTITY
+    Actor *charged = NULL;
+    if (hp->wide) {
+        p->charge_words = (uint16_t)msg_footprint_words((*closed)->words);
+        charged = actor_lookup(vm, owner->id);
+        if (!actor_fits(charged, p->charge_words) || !actor_charge(vm, charged, p->charge_words)) {
+            msg_free(vm, *closed); *closed = NULL; return GOGO_E_NOMEMORY;
+        }
     }
+#endif
+    int r = 0;
+    g->opening = p;
+#if GOGO_WIDE_IDENTITY
+    if (hp->wide) {
+        if (hp->pub.wide.open)
+            r = open_result(hp->pub.wide.open(hp->ctx, embed_handle(g), port_val64(vm, p), arg, d, len));
+    } else
+#endif
+    if (hp->pub.compact.open) {
+        r = open_result(hp->pub.compact.open(hp->ctx, embed_handle(g), port_val(vm, p), arg, d, len));
+    }
+    g->opening = NULL;
+    /* The wide terminal's space remains unavailable to these events. */
+    flush_held(g, actor_lookup(vm, owner->id), r == 0);
+#if GOGO_WIDE_IDENTITY
+    if (charged) actor_uncharge(charged, p->charge_words);
+#endif
     if (r) {
         msg_free(vm, *closed);
         *closed = NULL;
@@ -121,10 +153,18 @@ static void hp_command(Vm *vm, const Actor *from, Port *p, term msg) {
     int32_t kind;
     const uint8_t *d;
     uint32_t len;
-    if (!hp->pub.command || !o || hdr_kind(o[0]) != K_STRUCT || o[1] != TYPE_POST || hdr_words(o[0]) != 5u ||
+    if (!o || hdr_kind(o[0]) != K_STRUCT || o[1] != TYPE_POST || hdr_words(o[0]) != 5u ||
         !int_val(vm, from, o[3], &kind) || !bytes_view(vm, from, o[4], &d, &len))
         return;
-    hp->pub.command(hp->ctx, embed_handle(hp->ep), port_val(vm, p), kind, d, len);
+#if GOGO_WIDE_IDENTITY
+    if (hp->wide) {
+        if (hp->pub.wide.command)
+            hp->pub.wide.command(hp->ctx, embed_handle(hp->ep), port_val64(vm, p), kind, d, len);
+        return;
+    }
+#endif
+    if (hp->pub.compact.command)
+        hp->pub.compact.command(hp->ctx, embed_handle(hp->ep), port_val(vm, p), kind, d, len);
 }
 
 /* Whether host port p's close has begun: its Closed message is there
@@ -143,7 +183,13 @@ static void hp_close(Vm *vm, Port *p) {
     Msg **closed = &g->closed_msg[port_index(vm, p)];
     if (*closed) msg_free(vm, *closed);   /* not sent: an ordinary close */
     *closed = NULL;                       /* closing from here on (hp_closing) */
-    if (hp->pub.close) hp->pub.close(hp->ctx, embed_handle(g), port_val(vm, p));
+#if GOGO_WIDE_IDENTITY
+    if (hp->wide) {
+        if (hp->pub.wide.close) hp->pub.wide.close(hp->ctx, embed_handle(g), port_val64(vm, p));
+        return;
+    }
+#endif
+    if (hp->pub.compact.close) hp->pub.compact.close(hp->ctx, embed_handle(g), port_val(vm, p));
 }
 
 /* Events may still come while posts are open (gogo_poster_port_post). */
@@ -211,11 +257,20 @@ static uint32_t board_count(const EmbedPorts *g) {
     return n;
 }
 
-int gogo_register_port(gogo_vm *vm, const char *name, size_t nl, const gogo_port_driver *drv, void *ctx) {
+static int register_port(gogo_vm *vm, const char *name, size_t nl, const void *drv, uint32_t size,
+                         bool wide, void *ctx) {
     if (!vm || !name || !nl || !drv) return GOGO_EINVAL;
     EmbedPorts *g = embed_ports(vm);
-    gogo_port_driver d;
-    if (!embed_copy_sized(&d, sizeof d, drv, drv->size, EMBED_DRIVER_SIZE_V1) || d.reserved) return GOGO_EINVAL;
+    gogo_port_driver d = {0};
+#if GOGO_WIDE_IDENTITY
+    gogo_port_driver64 d64 = {0};
+    if (wide) {
+        if (!embed_copy_sized(&d64, sizeof d64, drv, size, sizeof d64) || d64.reserved) return GOGO_EINVAL;
+    } else
+#else
+    if (wide) return -GOGO_E_UNSUPPORTED;
+#endif
+    if (!embed_copy_sized(&d, sizeof d, drv, size, EMBED_DRIVER_SIZE_V1) || d.reserved) return GOGO_EINVAL;
     if (g->stepping) return GOGO_EBUSY;
     if (g->loaded) return GOGO_ESTATE;    /* registered ports count as the image's requirements */
     int nc = embed_name_check(name, nl, false);
@@ -228,7 +283,12 @@ int gogo_register_port(gogo_vm *vm, const char *name, size_t nl, const gogo_port
     HostPort *hp = &g->host_ports[g->n_host_ports++];
     memset(hp, 0, sizeof *hp);
     memcpy(hp->name, z, nl + 1u);
-    hp->pub = d;
+#if GOGO_WIDE_IDENTITY
+    hp->wide = wide;
+    if (wide) hp->pub.wide = d64;
+    else
+#endif
+    hp->pub.compact = d;
     hp->ctx = ctx;
     hp->ep = g;
     hp->base.name = hp->name;
@@ -242,10 +302,21 @@ int gogo_register_port(gogo_vm *vm, const char *name, size_t nl, const gogo_port
     return GOGO_OK;
 }
 
+int gogo_register_port(gogo_vm *vm, const char *name, size_t nl, const gogo_port_driver *drv, void *ctx) {
+    return register_port(vm, name, nl, drv, drv ? drv->size : 0, false, ctx);
+}
+int gogo_register_port64(gogo_vm *vm, const char *name, size_t nl, const gogo_port_driver64 *drv, void *ctx) {
+    return register_port(vm, name, nl, drv, drv ? drv->size : 0, true, ctx);
+}
+
 bool embed_port_valid(gogo_port port) { return (port & 0x80000000u) && (port >> 16 & 0x7FFFu) < PORT_MAX_CEILING; }
+bool embed_port_valid64(gogo_port64 port) { return port >> 16 && (uint16_t)port < PORT_MAX_CEILING; }
 
 /* The open host port a gogo_port names, or NULL. */
 static Port *host_port(EmbedPorts *g, gogo_port port) {
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(g->vm)) return NULL;
+#endif
     if (!embed_port_valid(port) || (port >> 16 & 0x7FFFu) >= g->vm->port_n) return NULL;
     Port *p = port_at(g->vm, port >> 16 & 0x7FFFu);
     for (uint32_t k = 0; k < g->n_host_ports; k++)
@@ -253,9 +324,21 @@ static Port *host_port(EmbedPorts *g, gogo_port port) {
     return NULL;
 }
 
-int embed_port_send(EmbedPorts *g, uint32_t port, int32_t kind, const uint8_t *data, uint32_t len) {
+#if GOGO_WIDE_IDENTITY
+static Port *host_port64(EmbedPorts *g, gogo_port64 port) {
+    if (!wide_state(g->vm) || !embed_port_valid64(port) || (uint16_t)port >= g->vm->port_n) return NULL;
+    Port *p = port_at(g->vm, (uint16_t)port);
+    for (uint32_t k = 0; k < g->n_host_ports; k++) {
+        const HostPort *hp = &g->host_ports[k];
+        if (hp->wide && p->drv == &hp->base)
+            return port_event_generation(g->vm, p) == port >> 16 ? p : NULL;
+    }
+    return NULL;
+}
+#endif
+
+static int port_send(EmbedPorts *g, Port *p, int32_t kind, const uint8_t *data, uint32_t len) {
     Vm *vm = g->vm;
-    Port *p = host_port(g, port);
     Actor *o = p && !hp_closing(g, p) ? port_owner(vm, p) : NULL;
     if (!o) return GOGO_ECLOSED;
     Msg *m;
@@ -284,11 +367,29 @@ int embed_port_send(EmbedPorts *g, uint32_t port, int32_t kind, const uint8_t *d
     }
     return embed_enqueue_post(vm, o, m);
 }
+int embed_port_send(EmbedPorts *g, uint32_t port, int32_t kind, const uint8_t *data, uint32_t len) {
+    return port_send(g, host_port(g, port), kind, data, len);
+}
+#if GOGO_WIDE_IDENTITY
+int embed_port_send64(EmbedPorts *g, gogo_port64 port, int32_t kind, const uint8_t *data, uint32_t len) {
+    return port_send(g, host_port64(g, port), kind, data, len);
+}
+#endif
 
 int gogo_port_emit(gogo_vm *g, gogo_port port, int32_t kind, const void *data, size_t len) {
     if (!g || (len && !data) || !embed_port_valid(port)) return GOGO_EINVAL;
     if (len > GOGO_POST_DATA_MAX) return GOGO_E2BIG;
     return embed_port_send(embed_ports(g), port, kind, data, (uint32_t)len);
+}
+
+int gogo_port_emit64(gogo_vm *g, gogo_port64 port, int32_t kind, const void *data, size_t len) {
+    if (!g || (len && !data) || !embed_port_valid64(port)) return GOGO_EINVAL;
+    if (len > GOGO_POST_DATA_MAX) return GOGO_E2BIG;
+#if GOGO_WIDE_IDENTITY
+    return embed_port_send64(embed_ports(g), port, kind, data, (uint32_t)len);
+#else
+    (void)kind; return -GOGO_E_UNSUPPORTED;
+#endif
 }
 
 /* Posts queued for the port first (delivered in order, as the next step
@@ -297,11 +398,8 @@ int gogo_port_emit(gogo_vm *g, gogo_port port, int32_t kind, const void *data, s
  * dropped), then the ordinary close (the driver's close runs, the owner's
  * charges go back, the PID goes stale: the program's own port.Close of it
  * later does nothing). */
-int gogo_port_close(gogo_vm *h, gogo_port port, int32_t reason) {
-    if (!h || !embed_port_valid(port) || reason <= 0 || reason > EMBED_REASON_MAX) return GOGO_EINVAL;
-    EmbedPorts *g = embed_ports(h);
+static int port_end(EmbedPorts *g, Port *p, int32_t reason) {
     Vm *vm = g->vm;
-    Port *p = host_port(g, port);
     if (p && p == g->opening) return GOGO_EBUSY;
     if (!p || hp_closing(g, p) || !port_owner(vm, p)) return GOGO_ECLOSED;
     embed_inbox_drain(g);
@@ -317,4 +415,18 @@ int gogo_port_close(gogo_vm *h, gogo_port port, int32_t reason) {
     port_close(vm, p->id);
     g->stepping = was;
     return GOGO_OK;
+}
+int gogo_port_close(gogo_vm *h, gogo_port port, int32_t reason) {
+    if (!h || !embed_port_valid(port) || reason <= 0 || reason > EMBED_REASON_MAX) return GOGO_EINVAL;
+    EmbedPorts *g = embed_ports(h);
+    return port_end(g, host_port(g, port), reason);
+}
+int gogo_port_close64(gogo_vm *h, gogo_port64 port, int32_t reason) {
+    if (!h || !embed_port_valid64(port) || reason <= 0 || reason > EMBED_REASON_MAX) return GOGO_EINVAL;
+#if GOGO_WIDE_IDENTITY
+    EmbedPorts *g = embed_ports(h);
+    return port_end(g, host_port64(g, port), reason);
+#else
+    return -GOGO_E_UNSUPPORTED;
+#endif
 }

@@ -8,6 +8,7 @@
 #include "net.h"
 #include "actor.h"
 #include "msg.h"
+#include "wide.h"
 #include "stream.h"
 #include "tls/tls.h"
 #include "../include/gogo_errors.h"
@@ -164,6 +165,12 @@ struct NetState {
     struct Vm *vm;          /* the attached Vm (net_install) */
     const NetIf *nif;       /* its board's netif */
     term subs[GOGO_NET_MAX_SUBS];
+#if GOGO_WIDE_IDENTITY
+    /* Subscribers are reaped lazily, so a private PID can outlive its
+     * Actor and wrap. Keep the full incarnation in native wide VMs.
+     * This NetState belongs to one VM lifetime; no domain bytes needed. */
+    uint64_t sub_generation[GOGO_NET_MAX_SUBS];
+#endif
     ArpEntry arp[GOGO_NET_ARP];
     UdpPcb udp[GOGO_NET_MAX_UDP];
     TcpPcb tcp[GOGO_NET_MAX_TCP];
@@ -250,6 +257,14 @@ void tcp_down(struct Vm *vm);
  * Closed (each a 4-word struct; a Seq from 2^30 up takes a 2-word box
  * more, and such an event is then held and retried instead). */
 #define TCP_EVENT_RESERVE (4u * msg_footprint_words(4))
+static inline uint32_t tcp_event_reserve(const Vm *vm) {
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(vm)) return 4u * msg_footprint_words(4u + WIDE_ID_WORDS);
+#else
+    (void)vm;
+#endif
+    return TCP_EVENT_RESERVE;
+}
 
 /* A "tcp" (or upper layer's) port's Outs: Port.state[0..3]. */
 static inline StreamOut *tcp_stream(Port *p) { return (StreamOut *)(void *)p->state; }

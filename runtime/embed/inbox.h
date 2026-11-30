@@ -15,11 +15,20 @@
 
 struct Vm;
 
+#if GOGO_WIDE_IDENTITY
+typedef uint64_t InboxPort;
+#else
+typedef uint32_t InboxPort;
+#endif
+
 typedef struct InboxNode {
     struct InboxNode *next;
     size_t bytes;                /* the allocation's size (host free) */
     int32_t kind;
-    uint32_t port;               /* 0: to the name; else a host port (hostport.c) */
+#if GOGO_WIDE_IDENTITY
+    bool wide_port;              /* explicit namespace: legacy tokens can overlap */
+#endif
+    InboxPort port;              /* 0: to the name; else a host port (hostport.c) */
     uint32_t name_len, data_len;
     uint8_t text[];              /* the name, then the data */
 } InboxNode;
@@ -42,16 +51,19 @@ extern const PortSource inbox_source;
  * posts queued, or with cap_bytes their bytes, are at their most),
  * GOGO_ENOMEM. Any thread. Does not wake. */
 int inbox_push(Inbox *in, const gogo_host *h, void *hctx, const char *name, size_t name_len,
-               uint32_t port, int32_t kind, const void *data, size_t len);
+               InboxPort port, bool wide_port, int32_t kind, const void *data, size_t len);
 
 /* port.Post{from, kind, Data} as a message block (from: the sending port,
  * T_ZEROPID for a gogo_post), Data being the handle h (the
  * block takes a reference of its own) or, for T_NIL, data[0..len) copied
- * inline; NULL if memory is out. VM thread. */
+ * inline; NULL if memory is out, the block is too large or the native
+ * source is gone. VM thread, while the sending port is still open;
+ * wide VMs store its complete identity in the message. */
 struct Msg *embed_post_msg(struct Vm *vm, term from, int32_t kind, const uint8_t *data, uint32_t len, term h);
 
 /* port.Closed{from, Reason 0} as a message block, its reason (word 3, an
- * immediate int) to be set when it is sent; NULL if memory is out. */
+ * immediate int) to be set when it is sent; NULL if memory is out or the
+ * native source is gone. Create before closing the source port. */
 struct Msg *embed_closed_msg(struct Vm *vm, term from);
 
 /* Delivers every queued post now, oldest first, as the VM's next step

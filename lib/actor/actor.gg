@@ -96,6 +96,7 @@ const (
 	Panic           = 10 // panic(v), a failed type assertion or a method call on a nil interface
 	NoConnection    = 11 // a remote actor's node became unreachable (gogo/node): in DownMsg and link signals
 	Nil             = 12 // a nil pointer dereference or a write to a nil map
+	SystemLimit     = 13 // a non-reusable identity namespace (such as Ref serials) is exhausted
 	Failed          = 64 // the base of library failures: Failed + a shared error code (1..35, gogo/errors)
 )
 

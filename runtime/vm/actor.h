@@ -54,7 +54,8 @@ enum {
     AF_TRAP_EXIT = 2,     /* exit signals arrive as ExitMsg (sig_set_trap) */
     AF_WAKEUP_ARMED = 4,  /* a ReceiveTimeout/Sleep wakeup is pending (timer.h) */
     AF_TIMED_OUT = 8,     /* that wakeup fired; the builtin has not seen it yet */
-    AF_CALL_PENDING = 16  /* a Call sent its request and awaits the reply (interp.c) */
+    AF_CALL_PENDING = 16, /* a Call sent its request and awaits the reply (interp.c) */
+    AF_HOST_ENTRY = 32    /* host marks its entry Actor; dies with it, never inherited by Spawn */
 };
 
 struct Out;
@@ -82,6 +83,17 @@ typedef struct VmDist {
     void (*print)(struct Out *o, const struct Vm *vm, term pid);
     bool (*kill)(struct Vm *vm, struct Actor *from, term pid, uint32_t code);
 } VmDist;
+
+/* Optional VM-lifetime identity policy, independent of a network session.
+ * Installed by the owner before admitting distributed values; never detached
+ * or replaced while VM terms survive. The policy and its context outlive the
+ * VM. released runs before a slot is reusable, after exit notifications; it
+ * must not allocate, yield, reenter the VM or fail. NULL keeps local/v1 policy.
+ * ref_max is inclusive and nonzero; next_ref == 0 means u64 exhaustion. */
+typedef struct VmIdentity {
+    uint64_t ref_max;
+    void (*released)(struct Vm *vm, term pid);
+} VmIdentity;
 
 /* vm->dist if pid is a remote (proxy) PID and the VM has distribution,
  * else NULL: the one test before every hook call but exited (actor.c). */
@@ -111,7 +123,7 @@ typedef struct Vm {
     uint32_t live;            /* actors currently allocated */
     gogo_words_t actor_words; /* an actor's default memory limit (config vm.actor_memory, vm_params_apply) */
     uint16_t bytes_cap;       /* off-heap Bytes table entries (vm.handles; bytes.h) */
-    uint64_t next_ref;        /* serial of the next Ref, from 1 */
+    uint64_t next_ref;        /* serial of the next Ref, from 1; 0 = exhausted */
     Timer **timers;           /* min-heap of pending timers, by (deadline, seq) (timer.h) */
     uint32_t ntimers;         /* entries in use */
     uint32_t timers_cap;      /* entries allocated; the array is freed when empty */
@@ -136,6 +148,7 @@ typedef struct Vm {
     struct InputState *input; /* input port state (input_install); NULL = none */
     struct NetState *net;     /* the net stack (net_install, runtime/net/); NULL = none */
     const VmDist *dist;       /* distribution hooks (runtime/dist/); NULL = none */
+    const VmIdentity *identity; /* optional lifetime policy; not session-owned */
     VaHeap va;                /* allocator (alloc.h): scalars, then its free lists */
     /* The port table (port.h), in chunks of PORT_CHUNK that never move
      * (drivers keep Port pointers): port_n ports exist (none until the
@@ -180,6 +193,9 @@ int vm_init(Vm *vm, const gogo_host *host, void *host_ctx, const VmBoard *board,
  * code (counted in that module's live actors). NULL if the table is full
  * or memory runs out. */
 Actor *actor_new_in(Vm *vm, gogo_words_t initial_words, uint8_t mod);
+/* As above, but reports R_OUT_OF_MEMORY or R_SYSTEM_LIMIT when a wide
+ * identity namespace/table has no reusable slot. why may be NULL. */
+Actor *actor_new_in_reason(Vm *vm, gogo_words_t initial_words, uint8_t mod, uint32_t *why);
 
 /* actor_new_in(vm, initial_words, 0): an actor of module 0 (tests, C
  * helpers); actors spawned by code inherit their spawner's module. */

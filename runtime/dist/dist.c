@@ -1588,6 +1588,23 @@ void dist_carried_input(Vm *vm, Port *node, const uint8_t *d, uint32_t n) {
 
 void dist_carried_end(Vm *vm, Port *node) { link_ended(vm, node, GOGO_E_RESET); }
 
+uint32_t dist_carried_pending_take(Vm *vm, Port *node, uint8_t *buffer) {
+    DistState *ds = vm->dist ? state(vm) : NULL;
+    Link *l = ds ? link_of(ds, node) : NULL;
+    if (!l) return 0;
+    uint32_t n = l->hb_n;
+    memcpy(buffer, l->hb, n);
+    if (l->rx) {
+        memcpy(buffer + n, l->rx, l->rx_have);
+        n += l->rx_have;
+        va_free(vm, l->rx, l->rx_need);
+        l->rx = NULL;
+    }
+    l->hb_n = 0;
+    l->rx_need = l->rx_have = 0;
+    return n;
+}
+
 /* Hello's bytes to l's peer as they are (no frame): through the carrier,
  * or as a Chunk the owner writes first. */
 static void hello(Vm *vm, Link *l, const uint8_t *d, uint32_t n) {
@@ -1612,6 +1629,7 @@ static void hello(Vm *vm, Link *l, const uint8_t *d, uint32_t n) {
  * Conn PID; Hello Bytes}. */
 static int n_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg) {
     (void)index;
+    if (vm->identity) return GOGO_E_BUSY; /* a different identity policy owns this VM */
     const uint32_t *o = obj_of(vm, owner, cfg);
     int32_t self, peer, relay;
     const uint8_t *name, *key, *hb;

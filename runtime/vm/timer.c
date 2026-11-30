@@ -158,19 +158,21 @@ void timer_cancel_wakeup(Vm *vm, Actor *a) {
 term timer_add_send(Vm *vm, Actor *from, uint64_t deadline, term to_pid, term msg, uint32_t *why) {
     /* Copy first: msg_build leaves from's heap unchanged, while
      * heap_new_ref may GC and move msg. */
-    const Actor *dst = actor_lookup(vm, to_pid);
+    const Actor *dst = actor_lookup_live(vm, to_pid);
     Msg *m = msg_build(vm, from, msg, (dst ? dst : from)->mod, why);
     if (!m) return T_NIL;
     uint32_t charge = send_charge(vm, m);
     /* The pending timer counts against the creator's limit, like a queued
      * message against the receiver's. Everything that can fail but the
      * Ref comes first, so inserting cannot fail afterwards. */
-    Timer *t = actor_fits(from, charge) ? timer_new(vm, deadline, to_pid, m) : NULL;
+    /* A target already gone at creation must stay gone, including after
+     * compact generations wrap. Only live targets have an exit cleanup. */
+    Timer *t = actor_fits(from, charge) ? timer_new(vm, deadline, dst ? to_pid : T_NIL, m) : NULL;
     if (!t) {
         msg_free(vm, m);
         return T_NIL;
     }
-    Actor *to = actor_lookup(vm, to_pid);
+    Actor *to = actor_lookup(vm, t->pid);
     if (to && to->state != A_EXITED) {
         if (!actor_timer_ref(vm, to)) goto fail;
         t->counted = true;
@@ -179,10 +181,10 @@ term timer_add_send(Vm *vm, Actor *from, uint64_t deadline, term to_pid, term ms
     (void)actor_timer_own(vm, from);   /* from has its extra now: cannot fail */
     t->owner = from->id;
     t->charge = charge;
-    term ref = heap_new_ref(vm, from);     /* the block may only use what is left */
+    uint64_t serial = vm->next_ref;       /* representation-independent; owner cannot reenter */
+    term ref = heap_new_ref(vm, from, why); /* the block may only use what is left */
     if (ref == T_NIL) goto fail;           /* timer_free releases the charge */
-    const uint32_t *obj = from->mem + term_ref_off(ref);
-    t->serial = (uint64_t)obj[1] | ((uint64_t)obj[2] << 32);
+    t->serial = serial;
     timer_insert(vm, t);
     return ref;
 fail:

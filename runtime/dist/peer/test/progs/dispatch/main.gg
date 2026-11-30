@@ -1,0 +1,83 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+)
+
+type Packet struct {
+	To   actor.PID
+	Body any
+}
+
+func worker() {
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			actor.Reply(m, m.Body)
+		case Packet:
+			actor.Send(m.To, m.Body)
+		}
+	}
+}
+
+func client(target actor.PID, mode int) {
+	if mode == 1 {
+		_, err := actor.Call(target, "hold", 60000)
+		if err != errors.NoConnection {
+			panic("disconnect result")
+		}
+		println("disconnect ok")
+		return
+	}
+	if mode == 2 || mode == 3 {
+		timeout := 2
+		if mode == 3 {
+			timeout = 0
+		}
+		_, err := actor.Call(target, "hold", timeout)
+		if err != errors.Timeout {
+			panic("timeout result")
+		}
+		println("timeout ok")
+		return
+	}
+	if mode == 4 {
+		_, err := actor.Call(target, "worker", 60000)
+		if err != errors.NoConnection {
+			panic("stale domain result")
+		}
+		println("stale domain ok")
+		return
+	}
+	reply, err := actor.Call(target, "worker", 5000)
+	if err != nil {
+		panic("remote door call")
+	}
+	echo := reply.(actor.PID)
+	self := actor.Self()
+	reply, err = actor.Call(echo, self, 5000)
+	if err != nil || reply.(actor.PID) != self {
+		panic("remote PID round trip")
+	}
+	actor.Send(echo, Packet{self, 42})
+	msg, ok := actor.ReceiveTimeout(5000)
+	if !ok || msg.(int) != 42 {
+		panic("remote Send")
+	}
+	println("round trip ok")
+}
+
+func main() {
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			if m.Body.(string) == "worker" {
+				actor.Reply(m, actor.Spawn(worker))
+			}
+		case actor.PID:
+			mode := actor.Receive().(int)
+			actor.Spawn(func() { client(m, mode) })
+		}
+	}
+}

@@ -642,7 +642,8 @@ Reason codes: `Normal`, `Killed`, `OutOfMemory`, `MailboxOverflow`,
 `NoProc`, `DivZero`, `BadCode`, `Shutdown`, `BadShift`, `BadMsg` (a value
 that may not cross modules or nodes was sent, §5.4.4, §5.13), `Panic`
 (`panic(v)`), `NoConnection` (the node of a linked or monitored remote
-actor became unreachable, §5.13); user codes start at 100.
+actor became unreachable, §5.13), `SystemLimit` (a non-reusable identity
+namespace is exhausted); user codes start at 100.
 
 A type switch takes the place of Erlang's pattern matching on receive:
 
@@ -2240,6 +2241,13 @@ together with `mbox_words` through `actor_charged_words`).
   stamped on every program that calls `actor.Info` (the compiler emits the
   whole `ProcInfo` row), so programs that only read `Memory` would stop
   running on 15.7 firmware; the builtin is stamped only where it is used.
+  15.9 adds the `wide_identity` runtime requirement, explicitly selected by
+  `compiler.CompileWithOptions` or `gogo build -actor-identity wide`. It
+  requires installed full PID/Ref semantics, not just a wide-capable build,
+  and also emits own-struct wire shapes without importing `gogo/node`.
+  The minor independently excludes older loaders; a port or mount cannot
+  supply this capability. Compact images keep their previous minimum minor.
+  This requirement does not promise peer connectivity or authentication.
   The versioning policy:
   - **Minor (additive):** a new builtin number, opcode, reserved type, or
     an int field appended to a reserved type (0 means the default). Old
@@ -2252,8 +2260,8 @@ together with `mbox_words` through `actor_charged_words`).
   - `gogo version` and the device's boot banner print the format
     (`image format 15.<minor>`).
   - **Reserved term encodings.** So that later additions need only a
-    minor, v15 keeps encodings free (`runtime/vm/term.h`): heap kinds 13-15
-    (15.2 gave 12 to `K_FLOAT`), the special immediates from `0x72` up, the
+    minor, v15 keeps encodings free (`runtime/vm/term.h`):
+    the special immediates from `0x72` up, the
     `TYPEIS` ids `0x10009` to `0x100FF` beside `TY_*` (15.2 gave `0x10007`
     and `0x10008` to `float32` and `float64`), and bits 19-20 of a struct's
     type word (15.6 gave bits 16-18 to the type flags). Nothing in a v15
@@ -2261,7 +2269,11 @@ together with `mbox_words` through `actor_charged_words`).
     does not check the others. What keeps them from an older VM is the
     version check: an image that uses one is stamped with the minor that
     gave it a meaning, so an older VM refuses it rather than misreading
-    it.
+    it. Heap kinds 13-15 are now allocated to experimental host runtime-only
+    wide Actor/port/Ref identity values (06-W); they are immutable raw heap
+    objects and remain forbidden in image constants. This does not yet
+    enable a wide actor runtime or define its final feature requirement;
+    see the [wide identity audit](plans/2026-11-29-peer-wide-identity-audit.md).
 - **Builtins** (`B_*` in `runtime/vm/opcodes.h`, called with
   `OP_BUILTIN`): 0-27 actors and ports (`println`, `Spawn`, ... ,
   `port.Open` 26, `port.Close` 27), 28-45 strings, slices, `Bytes` and
@@ -2338,9 +2350,10 @@ together with `mbox_words` through `actor_charged_words`).
   `MailboxOverflow`, `NoProc`, `DivZero`, `BadCode`, `Shutdown`,
   `BadShift`, `BadMsg`, `Panic` (10), `NoConnection` (11, 15.5: the node
   of a linked or monitored remote actor became unreachable, §5.13), `Nil`
-  (12, 15.6: a nil pointer or map dereference), a library failure (64..99:
+  (12, 15.6: a nil pointer or map dereference), `SystemLimit` (13: identity
+  exhaustion), a library failure (64..99:
   `actor.Failed` (64) plus a shared error code, `actor.Fail(code)`, such as
-  `http.ListenFailed`; 13..63 are kept for the VM), or a user code (100
+  `http.ListenFailed`; 14..63 are kept for the VM), or a user code (100
   or more, from
   `actor.Exit(code)` / `actor.Kill(p, code)`); `Func` is the name of the
   function where a run-time error happened, else empty.
@@ -2353,7 +2366,8 @@ together with `mbox_words` through `actor_charged_words`).
   trapped.
 - Crash reports go to stderr: `gogo: actor <pid N> crashed: <kind>[ in
   <func>]`, where `<kind>` is `killed`, `oom`, `mailbox_overflow`,
-  `noproc`, `divzero`, `badcode`, `badshift`, `badmsg`, `panic`, `nil` or
+  `noproc`, `divzero`, `badcode`, `badshift`, `badmsg`, `panic`, `nil`,
+  `noconnection`, `system_limit` or
   `exit(<code>)`; `Normal` and `Shutdown` are not reported. There are no
   line numbers yet.
 - **`panic(v)`** (builtin 56 `B_PANIC`, 15.4) prints `panic: ` and `v`

@@ -673,6 +673,7 @@ func TestTLSNoTime(t *testing.T) {
 // restartable ECC), echo, Shutdown (close_notify; the server closes), and
 // a second open while one is up is refused (GOGO_TLS_MAX 1).
 func TestTLSEchoECDSA(t *testing.T) {
+	needTLS(t) // Skip before installing handshake assertions in defers.
 	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
 	var curve tls.CurveID
 	var mu sync.Mutex

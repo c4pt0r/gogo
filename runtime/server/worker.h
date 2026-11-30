@@ -1,0 +1,63 @@
+/* Fixed VM domains. Controller APIs never inspect live VM memory. */
+#ifndef GOGO_SERVER_WORKER_H
+#define GOGO_SERVER_WORKER_H
+#include "reactor.h"
+#include "../include/gogo.h"
+
+typedef struct ServerRuntime ServerRuntime;
+typedef struct ServerSetting { const char *key, *value; } ServerSetting;
+typedef struct ServerDomainConfig {
+    uint32_t id;
+    const void *image;
+    size_t image_bytes;
+    const ServerSetting *settings;
+    size_t setting_count;
+    gogo_config vm;
+    uint32_t step_budget, cpu_percent; /* 1..4096 passes; 1..100% of one core */
+    int cpu, numa_node; /* -1: OS placement; explicit binding supported on Linux */
+} ServerDomainConfig;
+typedef struct ServerRuntimeConfig {
+    ServerReactorConfig reactor;
+    size_t max_image_bytes; /* sum of copied images */
+    void *ctx;
+    /* Called on domain owners, possibly concurrently; must return promptly.
+     * Bytes are borrowed for this call. No VM pointer is exposed. */
+    void (*write)(void *ctx, uint32_t domain, uint64_t boot, int stream, const char *data, size_t size);
+} ServerRuntimeConfig;
+typedef enum ServerDomainState {
+    SERVER_DOMAIN_NEW, SERVER_DOMAIN_STARTING, SERVER_DOMAIN_RUNNABLE,
+    SERVER_DOMAIN_IDLE, SERVER_DOMAIN_THROTTLED, SERVER_DOMAIN_DONE,
+    SERVER_DOMAIN_STOPPED, SERVER_DOMAIN_FAILED
+} ServerDomainState;
+typedef struct ServerDomainStats {
+    uint32_t id;
+    uint64_t boot;
+    ServerDomainState state;
+    int error, placement_errno;
+    uint64_t step_calls, last_step_ns, cpu_ns, probe_ack, mem_used, mem_peak;
+} ServerDomainStats;
+
+void server_runtime_defaults(ServerRuntimeConfig *config);
+void server_domain_defaults(ServerDomainConfig *config);
+/* Copies images and settings; 1..256 explicit domains, unique IDs.
+ * vm.grant/fs_root are currently unsupported: no shared filesystem roots.
+ * new/start/restart/join/free belong to one controller thread. */
+ServerResult server_runtime_new(const ServerRuntimeConfig *config, const ServerDomainConfig *domains,
+                                uint32_t count, ServerRuntime **out);
+ServerResult server_runtime_start(ServerRuntime *runtime);
+/* A terminal domain can restart with the same immutable entry/config and a
+ * strictly larger boot. Old stop/probe requests return STALE. */
+ServerResult server_runtime_restart(ServerRuntime *runtime, uint32_t index);
+void server_runtime_join(ServerRuntime *runtime);
+void server_runtime_free(ServerRuntime *runtime); /* stop, join, reactor join, free */
+
+/* Thread-safe until free begins. Stop/probe only publish control state. */
+void server_runtime_stop(ServerRuntime *runtime);
+ServerResult server_domain_stop(ServerRuntime *runtime, uint32_t index, uint64_t boot);
+ServerResult server_domain_probe(ServerRuntime *runtime, uint32_t index, uint64_t boot, uint64_t *serial);
+ServerResult server_domain_stats(ServerRuntime *runtime, uint32_t index, ServerDomainStats *stats);
+ServerResult server_runtime_io_probe(ServerRuntime *runtime, uint64_t *serial);
+void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
+bool server_domain_terminal(ServerDomainState state);
+const char *server_domain_state_name(ServerDomainState state);
+#endif

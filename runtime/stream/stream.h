@@ -79,7 +79,9 @@ bool stream_deliver_chunk(struct Vm *vm, const Port *p, StreamIn *s, uint32_t ti
 /* A Chunk{From: from, Seq, TimeMs: the low 31 bits of time_ms, Dropped}
  * message block with room for len Data bytes, which the caller writes at
  * *data (NULL when len is 0: the empty Bytes), or NULL (too big for a
- * message, out of memory). Seq and dropped must be at most 2^31 - 1. The
+ * message, out of memory, or the native source is gone). from is a current
+ * native PID (or zero), converted to a complete object in wide VMs.
+ * Seq and dropped must be at most 2^31 - 1. The
  * caller queues it (msg_try_enqueue) or frees it. */
 struct Msg *stream_chunk_new(struct Vm *vm, term from, uint32_t seq, uint32_t time_ms, uint32_t dropped,
                              uint32_t len, uint8_t **data);

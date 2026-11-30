@@ -62,6 +62,9 @@ func TestPumpTransportFailure(t *testing.T) {
 			cmd := exec.CommandContext(ctx, vm, img)
 			out, err := cmd.Output()
 			if err != nil {
+				if exit, ok := err.(*exec.ExitError); ok {
+					t.Logf("pump stderr: %s", exit.Stderr)
+				}
 				t.Fatalf("pump: %v: %s", err, out)
 			}
 			if string(out) != "pump failed explicitly\npump failed explicitly\n" {

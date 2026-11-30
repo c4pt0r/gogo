@@ -88,6 +88,26 @@ static void failed(void) {
     CHECK_EQ(closes, 0);           /* never close recursively in a send */
 }
 
+TEST(dist_carrier_pending_handoff) {
+    uint8_t frame[66] = {64, 0}, prefix[DIST_FRAME_MAX];
+    memset(frame + 2, 'p', sizeof frame - 2);
+    setup(true);
+    for (uint32_t cut = 1; cut < sizeof frame; cut++) {
+        CHECK(feed(&v, &ds, &link, frame, cut));
+        CHECK_EQ(dist_carried_pending_take(&v, link.port, prefix), cut);
+        CHECK(memcmp(prefix, frame, cut) == 0);
+        CHECK_EQ(link.hb_n, 0);
+        CHECK(link.rx == NULL);
+        CHECK_EQ(dist_carried_pending_take(&v, link.port, prefix), 0);
+        /* The VM parser is reset: a future complete reactor frame starts
+         * at its own length prefix, not the old partial body. */
+        CHECK(feed(&v, &ds, &link, frame, 1));
+        CHECK_EQ(link.hb_n, 1);
+        CHECK_EQ(dist_carried_pending_take(&v, link.port, prefix), 1);
+    }
+    finish();
+}
+
 TEST(dist_control_carrier_refusal) {
     setup(true);
     accepts = false;

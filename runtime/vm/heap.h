@@ -27,10 +27,14 @@
  * fill in the object before the next allocation. */
 uint32_t heap_alloc(Vm *vm, Actor *a, uint32_t words, term *roots, int n_roots);
 
-/* Allocates a K_REF with the next serial of the VM-global counter and
- * returns it as a term; T_NIL if out of memory. May GC (like heap_alloc), so
- * the caller reloads pointers into the heap. */
-term heap_new_ref(Vm *vm, Actor *a);
+/* Allocates a Ref with the next serial of the VM-global counter and
+ * returns it as a term; T_NIL on failure, with *why (if non-NULL) set to
+ * R_OUT_OF_MEMORY or R_SYSTEM_LIMIT (serial namespace exhausted). Checks the
+ * identity policy before allocating; never reuses a serial, including at u64
+ * exhaustion. Native wide identity uses K_WIDE_REF with full origin;
+ * compact profiles use K_REF. Consumers must not assume the object layout.
+ * OOM consumes no serial. May GC: reload heap pointers. */
+term heap_new_ref(Vm *vm, Actor *a, uint32_t *why);
 
 /* Copies everything reachable from the stack and `roots` into a new block
  * sized so that `need_words` more words fit if the limit allows (see
@@ -68,7 +72,8 @@ bool heap_push_frame(Vm *vm, Actor *a, uint16_t n_regs, int32_t ret_pc);
 /* Which words of the heap object at `obj` hold terms: [*first, *end) as
  * indexes into the object. *end is always the object's size (a kind's
  * terms run to its last word); the range is empty (*first = *end) for
- * K_STRING, K_INT, K_REF, K_INT64, K_BYTEARR, K_BYTES and K_FLOAT, whose
+ * K_STRING, K_INT, K_REF, K_INT64, K_BYTEARR, K_BYTES, K_FLOAT and the wide
+ * identity kinds (K_PID, K_PORT_PID, K_WIDE_REF), whose
  * contents are raw. A K_SLICE's starts at word 4, so it must have at least
  * 5 words (every slice made at run time has exactly 5, and image_load
  * refuses a const slice of any other size): one shorter would give

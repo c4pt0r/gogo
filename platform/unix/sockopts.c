@@ -13,6 +13,9 @@ static int secs(unsigned long ms) { return ms < 1000u ? 1 : (int)(ms / 1000u); }
 
 void hostnet_sock_opts(int fd) {
     int one = 1;
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!GOGO_NET_KEEPALIVE_IDLE_MS) return;
     int idle = secs(GOGO_NET_KEEPALIVE_IDLE_MS), intvl = secs(GOGO_NET_KEEPALIVE_INTVL_MS),

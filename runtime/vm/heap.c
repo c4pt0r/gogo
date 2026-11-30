@@ -18,6 +18,7 @@
  *   K_BYTES    [hdr][nbytes][bytes]     raw, not scanned
  *   K_BUF      [hdr][len][array term]
  *   K_FLOAT    [hdr][bits] / [hdr][lo][hi]  raw, not scanned (float32 / float64)
+ *   K_PID, K_PORT_PID, K_WIDE_REF [hdr][52 identity bytes] raw, not scanned
  * Word 1 is never a term (message copy borrows it, see msg.c), and a
  * kind's term words always run to its last word (msg.c's walk resumes a
  * parent with end = its size). Every object has at least two words, so a forwarded object can hold
@@ -28,6 +29,7 @@
  * holder list; after a successful collection the unmarked, unpinned ones
  * are released (bytes_gc_sweep). */
 #include "heap.h"
+#include "wide.h"
 #include "alloc.h"
 #include "signals.h"
 #include "bytes.h"
@@ -243,7 +245,15 @@ bool heap_push_frame(Vm *vm, Actor *a, uint16_t n_regs, int32_t ret_pc) {
     return true;
 }
 
-term heap_new_ref(Vm *vm, Actor *a) {
+term heap_new_ref(Vm *vm, Actor *a, uint32_t *why) {
+    if (!vm->next_ref || (vm->identity && vm->next_ref > vm->identity->ref_max)) {
+        if (why) *why = R_SYSTEM_LIMIT;
+        return T_NIL;
+    }
+    if (why) *why = R_OUT_OF_MEMORY;
+#if GOGO_WIDE_IDENTITY
+    if (wide_state(vm)) return wide_ref_new(vm, a, why);
+#endif
     uint32_t off = heap_alloc(vm, a, 3, NULL, 0);
     if (off == UINT32_MAX) return T_NIL;
     a->mem[off] = hdr_make(3, K_REF);

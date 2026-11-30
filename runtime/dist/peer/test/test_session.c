@@ -1,0 +1,176 @@
+#include "session_fixture.h"
+
+static void handshake(void) {
+    SessionPair p; session_pair(&p); uint8_t out[4096]; size_t n;
+    CHECK(peer_session_sent(&p.a) == PEER_INVALID);
+    PeerSession before = p.a;
+    CHECK(peer_session_output(&p.a, out, 111, &n) == PEER_SIZE && !memcmp(&p.a, &before, sizeof before));
+    session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+    CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK && n == 60);
+    check_hex(out, n, "38000000474741320100000096a8445fbff7a57d92c16768e0604ef07ec8f471f1e5a5e8c2c2d287a990e5578a763bd82bee4866a74bfb1702189fdb");
+    CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_BUSY);
+    session_receive(&p.b, out, n); CHECK(peer_session_sent(&p.a) == PEER_OK);
+    session_transfer(&p.b, &p.a, out);
+    check_hex(out, 60, "38000000474741320200000096a8445fbff7a57d92c16768e0604ef001df6d764fb9b4251613c048f2628512922d0e058ca3066a41850a3dcbaf1bc5");
+    CHECK(peer_session_output(&p.a, out, 71, &n) == PEER_SIZE && p.la.state == PEER_LEASE_FREE);
+    CHECK(session_transfer(&p.a, &p.b, out) == 72);
+    check_hex(out, 72, "4400000010000000000000000000000000000000000000000000000000000000010000000000000096a8445fbff7a57d92c16768e0604ef0730d063e04f0789a945c56577dd11402");
+    CHECK(!peer_session_active(&p.a) && !peer_session_active(&p.b));
+    CHECK(peer_session_output(&p.b, out, sizeof out, &n) == PEER_OK && n == 72);
+    check_hex(out, n, "4400000010000000000000000000000000000000000000000000000000000000010000000000000096a8445fbff7a57d92c16768e0604ef081fd7ccf813e93efa6592d4400fc8002");
+    CHECK(!peer_session_active(&p.b)); // preparing READY is not submitting it
+    session_receive(&p.a, out, n); CHECK(peer_session_active(&p.a));
+    CHECK(peer_session_sent(&p.b) == PEER_OK && peer_session_active(&p.b));
+    CHECK(peer_session_tick(&p.a, UINT64_MAX) == PEER_OK); // handshake timeout no longer applies
+    uint8_t zeros[sizeof(HmacKey)] = {0};
+    CHECK(!memcmp(p.a.psk, zeros, sizeof p.a.psk) && !memcmp(&p.a.auth_key, zeros, sizeof p.a.auth_key));
+    CHECK(peer_lease_cleaned(&p.la, p.a.generation, &p.a.wire.negotiated.session) == PEER_BUSY);
+}
+static void auth_failures(void) {
+    for (size_t i = 0; i < PEER_AUTH_BYTES; i++) {
+        SessionPair p; session_pair(&p); uint8_t out[4096]; size_t n;
+        session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+        CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK); out[i] ^= 1;
+        PeerFrame frame = {.type = 0xab}; bool has = true;
+        CHECK(peer_session_receive(&p.b, out, n, &frame, &has) == PEER_AUTH);
+        CHECK(has && frame.type == 0xab && p.b.phase == PEER_SESSION_FAILED && p.lb.state == PEER_LEASE_FREE);
+        CHECK(peer_session_receive(&p.b, out, n, &frame, &has) == PEER_CLOSED);
+    }
+    /* Every changed HELLO byte either fails validation/negotiation or makes
+     * the complete-transcript AUTH disagree, including unknown capability bits. */
+    for (size_t i = 0; i < PEER_HELLO_BYTES; i++) {
+        SessionPair p; session_pair(&p); uint8_t out[4096]; size_t n; PeerFrame frame; bool has;
+        CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK);
+        CHECK(peer_session_sent(&p.a) == PEER_OK); out[i] ^= 1;
+        PeerResult r = peer_session_receive(&p.b, out, n, &frame, &has);
+        if (r == PEER_OK) {
+            session_transfer(&p.b, &p.a, out);
+            CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK);
+            CHECK(peer_session_receive(&p.b, out, n, &frame, &has) == PEER_AUTH);
+        }
+        CHECK(p.b.phase == PEER_SESSION_FAILED);
+    }
+    SessionPair p; session_pair(&p); uint8_t out[4096], replay[60]; size_t n; PeerFrame frame; bool has;
+    session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+    CHECK(peer_session_output(&p.a, replay, sizeof replay, &n) == PEER_OK);
+    CHECK(peer_session_receive(&p.a, replay, n, &frame, &has) == PEER_AUTH); // reflection
+    session_pair(&p); session_init(&p.b, &p.lb, 2, 1, 1);
+    session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+    CHECK(peer_session_receive(&p.b, replay, sizeof replay, &frame, &has) == PEER_AUTH);
+    session_pair(&p); p.b.psk[0] ^= 1;
+    session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+    CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK);
+    CHECK(peer_session_receive(&p.b, out, n, &frame, &has) == PEER_AUTH);
+}
+static void readiness(void) {
+    SessionPair p; session_pair(&p); uint8_t out[4096]; size_t n; PeerFrame f, got; bool has;
+    f = (PeerFrame){.type = PEER_SEND, .source_boot = 1, .target_boot = 2};
+    CHECK(peer_session_write(&p.a, &f, out, sizeof out, &n) == PEER_BUSY);
+    session_authenticated(&p.a, &p.b);
+    /* Even a correctly authenticated early business frame is prohibited. */
+    CHECK(peer_frame_write(&p.a.wire, &f, out, sizeof out, &n) == PEER_OK);
+    CHECK(peer_session_receive(&p.b, out, n, &got, &has) == PEER_INVALID);
+    for (size_t i = 0; i < 72; i++) {
+        session_pair(&p); session_authenticated(&p.a, &p.b);
+        CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_OK); out[i] ^= 1;
+        CHECK(peer_session_receive(&p.b, out, n, &got, &has) != PEER_OK);
+        CHECK(!peer_session_active(&p.b));
+        peer_session_fail(&p.a, PEER_CLOSED); CHECK(p.la.state == PEER_LEASE_FENCED);
+    }
+    session_pair(&p); session_ready(&p.a, &p.b);
+    f = (PeerFrame){.type = PEER_READY, .payload = p.a.wire.negotiated.session.bytes, .payload_bytes = 16};
+    CHECK(peer_session_write(&p.a, &f, out, sizeof out, &n) == PEER_INVALID);
+    CHECK(peer_frame_write(&p.a.wire, &f, out, sizeof out, &n) == PEER_OK);
+    CHECK(peer_session_receive(&p.b, out, n, &got, &has) == PEER_INVALID);
+    CHECK(p.lb.state == PEER_LEASE_FENCED);
+}
+static void duplicate_and_cleanup(void) {
+    SessionPair p; session_pair(&p); session_ready(&p.a, &p.b);
+    uint8_t out[4096]; size_t n; PeerSession a, b;
+    for (unsigned reboot = 0; reboot < 2; reboot++) {
+        /* An uncooperative remote can ignore its own dial lease. The
+         * acceptor still rejects it without displacing its active session. */
+        PeerSessionLease extra; Peer128 id = sid(2); CHECK(peer_lease_init(&extra, &id) == PEER_OK);
+        session_init(&a, &extra, 1, 2, 1); session_init(&b, &p.lb, 2, 1, 1);
+        if (reboot) a.local.boot = sid(3); // neither smaller nor larger boot replaces ACTIVE
+        session_authenticated(&a, &b);
+        CHECK(peer_session_output(&b, out, sizeof out, &n) == PEER_CONFLICT);
+        peer_session_fail(&a, PEER_CLOSED);
+        CHECK(peer_session_active(&p.a) && peer_session_active(&p.b));
+    }
+    Peer128 old = p.a.wire.negotiated.session; uint64_t ag = p.a.generation, bg = p.b.generation;
+    peer_session_fail(&p.a, PEER_CLOSED); peer_session_fail(&p.b, PEER_CLOSED);
+    session_init(&a, &p.la, 1, 2, 2); session_init(&b, &p.lb, 2, 1, 2);
+    session_authenticated(&a, &b);
+    CHECK(peer_session_output(&a, out, sizeof out, &n) == PEER_BUSY && !a.generation);
+    CHECK(peer_session_output(&b, out, sizeof out, &n) == PEER_BUSY && !b.generation);
+    CHECK(peer_lease_cleaned(&p.la, ag+1, &old) == PEER_STALE);
+    CHECK(peer_lease_cleaned(&p.la, ag, &old) == PEER_OK);
+    session_transfer(&a, &b, out); CHECK(!peer_session_active(&b));
+    CHECK(peer_lease_cleaned(&p.lb, bg, &old) == PEER_OK); session_transfer(&b, &a, out);
+    CHECK(peer_session_active(&a) && peer_session_active(&b));
+    CHECK(a.generation == ag+1 && b.generation == bg+1 && !peer128_equal(&old, &a.wire.negotiated.session));
+    CHECK(peer_lease_fence(&p.la, ag, &old) == PEER_STALE);
+    CHECK(peer_lease_cleaned(&p.la, ag, &old) == PEER_STALE);
+    peer_session_fail(&p.a, PEER_AUTH); CHECK(peer_session_active(&a)); // late callback
+    CHECK(peer_lease_fence(&p.la, a.generation, &a.wire.negotiated.session) == PEER_OK);
+    CHECK(!peer_session_active(&a) && peer_session_tick(&a, 101) == PEER_STALE);
+}
+static void limits_and_timeout(void) {
+    SessionPair p; session_pair(&p); uint8_t out[4096], key[32]; memset(key, 1, sizeof key); size_t n;
+    PeerSession untouched; memset(&untouched, 0x88, sizeof untouched); PeerSession copy = untouched;
+    PeerHello h = session_hello(1, 2, 0); h.role = PEER_ACCEPTOR;
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, 0, 1) == PEER_CONFLICT);
+    CHECK(!memcmp(&untouched, &copy, sizeof copy)); h.role = PEER_DIALER; h.auth = PEER_TLS;
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, 0, 1) == PEER_AUTH); h.auth = PEER_HMAC;
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, UINT64_MAX, 1) == PEER_INVALID);
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, 0, 1000) == PEER_BUSY);
+    peer_session_fail(&p.a, PEER_CLOSED); CHECK(!p.la.dial);
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, 0, 1000) == PEER_OK);
+    uint64_t dial = p.la.dial;
+    peer_session_fail(&p.a, PEER_AUTH); CHECK(p.la.dial == dial); // old close cannot release a new attempt
+    peer_session_fail(&untouched, PEER_CLOSED); p.la.next_dial = UINT64_MAX;
+    CHECK(peer_session_init(&untouched, &p.la, &h, key, 0, 1000) == PEER_EXHAUSTED);
+    for (unsigned stage = 0; stage < 3; stage++) {
+        session_pair(&p);
+        if (stage) session_authenticated(&p.a, &p.b);
+        if (stage == 2) session_transfer(&p.a, &p.b, out);
+        CHECK(peer_session_tick(&p.a, 1099) == PEER_OK);
+        CHECK(peer_session_tick(&p.a, 1100) == PEER_TIMEOUT && p.a.phase == PEER_SESSION_FAILED);
+        CHECK(p.la.state == (stage == 2 ? PEER_LEASE_FENCED : PEER_LEASE_FREE));
+    }
+    session_pair(&p); p.la.generation = UINT64_MAX-1; session_ready(&p.a, &p.b);
+    CHECK(p.a.generation == UINT64_MAX);
+    peer_session_fail(&p.a, PEER_CLOSED); peer_session_fail(&p.b, PEER_CLOSED);
+    CHECK(peer_lease_cleaned(&p.la, p.a.generation, &p.a.wire.negotiated.session) == PEER_OK);
+    CHECK(peer_lease_cleaned(&p.lb, p.b.generation, &p.b.wire.negotiated.session) == PEER_OK);
+    session_init(&p.a, &p.la, 1, 2, 1); session_init(&p.b, &p.lb, 2, 1, 1);
+    session_authenticated(&p.a, &p.b);
+    CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_EXHAUSTED && !p.a.generation);
+}
+static void frames_and_capabilities(void) {
+    SessionPair p; session_pair(&p); p.b.local.capabilities = 3; p.b.local.max_frame = 256;
+    session_ready(&p.a, &p.b);
+    CHECK(p.a.wire.negotiated.ref_bits == 48 && p.a.wire.negotiated.max_frame == 256);
+    uint8_t out[4096]; size_t n; PeerFrame got; bool has;
+    for (unsigned i = 1; i <= 22; i++) {
+        if (i > 10 && i <= 16) continue;
+        PeerFrame f = {.type = (uint8_t)i, .source = i <= 10 ? 3 : 0, .target = i <= 10 ? 4 : 0,
+            .source_boot = i <= 10 ? UINT64_MAX : 0, .target_boot = i <= 10 ? 2 : 0,
+            .payload = (const uint8_t *)"value", .payload_bytes = 5};
+        CHECK(peer_session_write(&p.a, &f, out, sizeof out, &n) == PEER_OK);
+        CHECK(peer_session_sent(&p.a) == PEER_OK);
+        CHECK(peer_session_receive(&p.b, out, n, &got, &has) == PEER_OK && has);
+        CHECK(got.type == i && got.payload_bytes == 5 && !memcmp(got.payload, "value", 5));
+    }
+    CHECK(peer_session_receive(&p.b, out, n, &got, &has) == PEER_SEQUENCE && p.lb.state == PEER_LEASE_FENCED);
+    p.a.wire.tx_next = UINT64_MAX; PeerFrame f = {.type = PEER_PING};
+    CHECK(peer_session_write(&p.a, &f, out, sizeof out, &n) == PEER_EXHAUSTED && p.la.state == PEER_LEASE_FENCED);
+    session_pair(&p); p.b.local.capabilities = 3; p.a.local.required = 5;
+    CHECK(peer_session_output(&p.b, out, sizeof out, &n) == PEER_OK);
+    CHECK(peer_session_receive(&p.a, out, n, &got, &has) == PEER_CAPABILITY);
+}
+int main(void) {
+    handshake(); auth_failures(); readiness(); duplicate_and_cleanup(); limits_and_timeout(); frames_and_capabilities();
+    puts("peer sessions: 6 groups passed"); return 0;
+}

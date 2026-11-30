@@ -27,18 +27,17 @@
  * bit for bit the image ref. Every read through a tagged word checks the
  * slot's current generation (module_of_tag); a mismatch is `badcode`.
  *
- * Reserved for the language phases still to come (interfaces, pointers,
- * maps), so that they need an image format minor, not a major (image.h):
- *   - heap kinds 13-15 (K_*, below; image_load refuses a const object of
- *     an unknown kind; 15.2 gave 12 to K_FLOAT);
+ * Runtime-only identities and remaining reserved encodings (image.h):
+ *   - heap kinds 13-15 are host runtime-only wide identities (K_*, below);
+ *     image_load refuses them in constants, including in a wide build;
  *   - the specials from 0x72 up (T_*: only 0x02-0x62 are given);
  *   - the TYPEIS ids 0x10009-0x100FF beside TY_* (opcodes.h; 15.2 gave
  *     0x10007 and 0x10008 to float32 and float64);
  *   - bits 16-20 of a K_STRUCT's type word (0 in every image before
  *     15.6), for per-type flags: 15.6 gave bits 16-18 to STRUCT_MUT,
  *     STRUCT_MAP and STRUCT_BOX.
- * Nothing in a v15 compiler or VM produces any of them; the image
- * version check, not the loader, keeps them from an older VM.
+ * No v15 image produces these runtime-only identity objects. The other
+ * reservations still require an image version/feature contract before use.
  *
  * Residual alias bound: a tag carries 8 generation bits, so a stale term
  * resolves again (to whatever module then sits in its slot) only after
@@ -100,7 +99,11 @@ enum {
     K_FLOAT   = 12,  /* (15.2) [hdr][bits]: a float32; [hdr][lo][hi]: a float64 (the
                       * size tells them apart); raw, not scanned. Every float
                       * value is one (heap or const area), never an immediate */
-    /* 13-15: reserved for interface values, pointers and maps (top). */
+    /* GOGO_WIDE_IDENTITY: [hdr][52 raw identity bytes], 14 words. Immutable,
+     * no terms/pointers/handles inside; never legal in image constants. */
+    K_PID      = 13,
+    K_PORT_PID = 14, /* distinct identity namespace; language type is PID */
+    K_WIDE_REF = 15,
     K_FORWARD = 63
 };
 

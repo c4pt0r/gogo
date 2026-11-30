@@ -97,6 +97,11 @@ typedef struct DistCarrier {
 
 /* The carrier of node port `node` read n bytes of the peer's stream. */
 void dist_carried_input(struct Vm *vm, Port *node, const uint8_t *d, uint32_t n);
+/* Owner-thread handoff at resume: copies and clears any unfinished frame
+ * left by the old stream pump. buffer must hold DIST_FRAME_MAX bytes. A
+ * framed asynchronous carrier must prepend these bytes before new reads;
+ * failure to accept them must end the link. Returns bytes copied. */
+uint32_t dist_carried_pending_take(struct Vm *vm, Port *node, uint8_t *buffer);
 /* Its connection ended (EOF or an error): the owner gets port.Closed and
  * the port closes. */
 void dist_carried_end(struct Vm *vm, Port *node);
