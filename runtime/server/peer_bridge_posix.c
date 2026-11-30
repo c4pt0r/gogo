@@ -1192,6 +1192,21 @@ void server_peer_bridge_event_stats(ServerPeerBridge *b, ServerPeerEventStats *o
 }
 static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
     if (watch_command(e, vm, p, text)) return true;
+    if (!strcmp(text, "load")) {
+        ServerPeerBridge *b = e->bridge; ServerPeerDomainInfo d;
+        pthread_mutex_lock(&b->mu);
+        bool active = !b->stopping && !b->draining && domain_info(b, e->index, &d);
+        pthread_mutex_unlock(&b->mu);
+        if (!active) { port_code(vm, p, GOGO_E_CLOSED); return true; }
+        /* Only this VM's owner traverses its queue. No shared VM pointers,
+         * sampler thread, extra VM fields, or periodic wire announcements. */
+        uint32_t runnable = 0;
+        for (const Actor *a = vm->runq_head; a; a = a->next) runnable++;
+        char domain[192], answer[256]; info_text(&d, domain);
+        snprintf(answer, sizeof answer, "%s|%u/%u/%016llx/%016llx", domain, vm->live, runnable,
+            (unsigned long long)va_used_bytes(vm), (unsigned long long)vm->va.limit);
+        port_text(vm, p, answer); return true;
+    }
     if (!strcmp(text, "directory-bind")) { directory_bind(e, vm, p); return true; }
     if (!strcmp(text, "directory-local")) {
         pthread_mutex_lock(&e->bridge->mu); uint64_t actor = e->directory; pthread_mutex_unlock(&e->bridge->mu);

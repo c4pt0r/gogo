@@ -352,6 +352,26 @@ unexpected underlying observer exit through `node.EventsLost{Error}`. Use
 `peer.Subscribe` when full instance identities or cancellation are required.
 See the [event contract and verification](../../docs/plans/2026-11-29-peer-events.md).
 
+## Actor placement through factories
+
+`peer.StartFactory` publishes locally installed entry functions through the
+domain service directory. `peer.ChooseFactory` probes explicit PeerID/domain
+candidates using stable key hashing, run-queue load, or preferred/required
+affinity. `peer.Create` sends one creation request to that exact factory PID;
+the target VM executes a local SpawnLink and returns the child PID.
+`actor.Spawn` continues to create in the caller's domain.
+
+Selection is not a reservation or a singleton guarantee. The factory checks
+its bounded child capacity and optional application Ready state again.
+`Creation.Uncertain` distinguishes a failed Call that may have created a child
+from an explicit rejection. Creation is never automatically retried or sent
+to a replacement factory. Functions stay in the target VM; only an entry
+identifier and codec-compatible arguments travel between domains.
+
+The API also exposes local scheduler/allocator observations and per-factory
+capacity/admission counters. See the [factory contract and runnable example](../../docs/plans/2026-11-29-peer-factory.md)
+for quotas, load policy, deadlines, lifecycle, and remaining validation.
+
 ## Application entry
 
 The main Actor is bound once as its domain door (ActorID 0), before any

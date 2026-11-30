@@ -177,7 +177,7 @@ flowchart TD
 
 ### 10 — 放置、配额与服务生命周期
 
-- [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
+- [x] 保留 actor.Spawn 当前 domain 行为；factory 支持 key 哈希、VM run queue/子 Actor 占用和软/硬亲和性放置。目标本地 SpawnLink、有界容量、明确结果不明及旧实例隔离已接通；基本同 VM/跨 VM/跨进程验证通过。
 - [x] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。peer 服务目录与 node wide Register/Unregister/Whereis/Self/Nodes 已接通；Listen/Connect 明确拒绝混用。08 的 peer 事件及 node Subscribe 投影已接通。
 - [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
 - [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
@@ -212,7 +212,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：08/09 基本链路与完整实例事件已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录和 node wide facade；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready、服务目录及事件订阅均通过基本验证；候选/重复身份诊断、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：08/09 基本链路与完整实例事件已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录、node wide facade 和 factory 放置；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready、服务目录、事件订阅及 factory 均通过基本验证；候选/重复身份诊断、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -1085,3 +1085,23 @@ Star/NoNetwork、host/MCU identity_profile golden 通过。新增覆盖远端/�
 完整候选/重复身份诊断、factory 放置、统一预算、blocking pool、应用生命周期和
 发布验收继续保留。扩展异常/长稳/性能/跨物理主机测试按最新要求后补，08–11 未宣告完成。
 日志：`/tmp/gogo-peer-events-{feature,regression,compiler,final,v1}.log`。
+
+### 10 factory 放置里程碑与交接（2026-11-29）
+
+新增 StartFactory/ChooseFactory/Create/InspectFactory/LocalLoad：显式部署本地入口，
+按业务 key、VM run queue/子 Actor 占用或软/硬亲和性选择域，目标线程本地 SpawnLink。
+不修改 actor.Spawn，不跨 VM 传 closure。固定容量和 Actor 配额限制状态，监视 child
+回收名额；Create 固定 factory PID、不重试，Call 失败返回明确 Uncertain 标记。
+新增 owner-only load 命令，不增加 VM/MCU 字段，不做周期负载广播。
+
+基本验证：worker 16 组、普通/TLS 跨进程回归（含 HMAC/mTLS factory）、TLS discovery
+2 组、compact worker 7 组及进程/CLI 2 项、compiler/cmd/gogo 全部通过。v1 host
+Star/NoNetwork/NodeHello 和 MCU 配置 Star/NoNetwork 通过。双 domain 的真实
+factory 示例完成 8 个 key 的分布和 RPC，并正常退出。扩展异常、长稳和性能验收未执行。
+详见 [factory 契约](2026-11-29-peer-factory.md)，日志在
+`/tmp/gogo-peer-factory-{feature,regression,compiler,v1,example-run}.log`。
+
+按用户最新要求，在本里程碑提交并创建英文 issue 后停止，由用户接手后续。
+[英文交接计划](2026-11-29-peer-runtime-handoff.md) 保留完整未完成范围：统一预算、
+blocking pool、应用生命周期、候选/重复身份诊断和 06-W/跨主机/多平台/兼容/性能/
+24h 稳定性验收。原总体目标未完成，不把本次里程碑当作整项验收。

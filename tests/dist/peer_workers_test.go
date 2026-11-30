@@ -86,6 +86,10 @@ func TestPeerWorkersEvents(t *testing.T) {
 	runPeerWorkersPair(t, "events-client", "events-server", "events pass")
 }
 
+func TestPeerWorkersFactory(t *testing.T) {
+	runPeerWorkersPair(t, "factory-client", "factory-server", "factory pass")
+}
+
 func TestPeerWorkersNode(t *testing.T) {
 	runPeerWorkersPair(t, "node-client", "node-server", "node facade pass")
 }
@@ -160,8 +164,26 @@ func runPeerWorkersPair(t *testing.T, clientApp, serverApp, pass string) {
 					t.Fatal(err)
 				}
 				n.wait()
-				if n.err != nil || strings.Contains(n.errs, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
-					t.Fatalf("credit shutdown: %v\n%s", n.err, n.errs)
+				diagnostics := n.errs
+				if clientApp == "factory-client" && i == 1 {
+					// This scenario deliberately force-kills one factory and its
+					// four linked children. The CLI reports those exact five exits.
+					var kept []string
+					killed := 0
+					for _, line := range strings.Split(diagnostics, "\n") {
+						if strings.HasPrefix(line, "[domain 2/1] gogo: actor <pid ") && strings.HasSuffix(line, " crashed: killed") {
+							killed++
+						} else {
+							kept = append(kept, line)
+						}
+					}
+					if killed != 5 {
+						t.Fatalf("expected factory and four linked child exits, got %d\n%s", killed, diagnostics)
+					}
+					diagnostics = strings.Join(kept, "\n")
+				}
+				if n.err != nil || strings.Contains(diagnostics, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
+					t.Fatalf("peer pair shutdown: %v\n%s", n.err, n.errs)
 				}
 				checkPeerDrain(t, n)
 				if i == 0 {

@@ -27,6 +27,11 @@ reports explicit gaps; the VM owner delivers events through a waiting port.
 journal bytes, active subscriptions, overrun reads and sequence exhaustion.
 See the [event contract](../../docs/plans/2026-11-29-peer-events.md).
 
+Factories now support key/load/affinity placement across explicit domains.
+The target executes local SpawnLink; no closure or VM pointer crosses threads.
+`peer.LocalLoad` samples the owning VM's queue and allocator on demand.
+See the [factory contract](../../docs/plans/2026-11-29-peer-factory.md).
+
 ## Peer host startup
 
 `peer_config.h` and `peer_host.h` provide process-level inputs for the peer

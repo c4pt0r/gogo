@@ -1,0 +1,68 @@
+// Build with -actor-identity wide. Run as domains 1 and 2 in gogopeer;
+// set 1:example.run=true on exactly one domain to run the coordinator.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+func work(argument any) {
+	key := argument.(string)
+	id, _ := sys.Config("peer.id")
+	domain, _ := sys.Config("domain.id")
+	request := actor.Receive().(actor.Request)
+	actor.Reply(request, key+" handled by "+id+"/"+domain)
+}
+
+func coordinate() {
+	self, _ := sys.Config("peer.id")
+	targets := []peer.FactoryTarget{{PeerID: self, Domain: 1}, {PeerID: self, Domain: 2}}
+	if remote, ok := sys.Config("example.target"); ok {
+		targets = append(targets, peer.FactoryTarget{PeerID: remote, Domain: 1}, peer.FactoryTarget{PeerID: remote, Domain: 2})
+	}
+	for _, target := range targets {
+		if _, err := peer.WaitReady(target.PeerID, target.Domain, 5000); err != nil {
+			panic(err.Error())
+		}
+	}
+	for i := 0; i < 8; i++ {
+		key := "tenant/" + strconv.Itoa(i)
+		choice, err := peer.ChooseFactory(targets, "workers", "demo/work-v1", peer.Placement{Key: key, RequireReady: true}, 3000)
+		if err != nil {
+			panic(err.Error())
+		}
+		created, err := peer.Create(choice, key, 1000)
+		if err != nil {
+			// A timeout/disconnect may leave a child running. The example
+			// reports ambiguity and deliberately does not repeat creation.
+			println("creation error", err.Error(), "uncertain", created.Uncertain)
+			return
+		}
+		answer, err := actor.Call(created.PID, "run", 1000)
+		if err != nil {
+			panic(err.Error())
+		}
+		println(answer.(string), "queued", choice.Stats.Load.Runnable, "active", choice.Stats.Active)
+	}
+	println("factory example complete")
+}
+
+func main() {
+	_, err := peer.StartFactory("workers", []peer.FactoryEntry{{Name: "demo/work-v1", Run: work}}, peer.FactoryOptions{Capacity: 32})
+	if err != nil {
+		panic(err.Error())
+	}
+	if err := peer.SetReady(true); err != nil {
+		panic(err.Error())
+	}
+	if run, _ := sys.Config("example.run"); run == "true" {
+		actor.Spawn(coordinate)
+	}
+	// Keep the configured domain entry alive; factories own their children.
+	for {
+		actor.Receive()
+	}
+}

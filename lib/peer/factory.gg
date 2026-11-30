@@ -1,0 +1,441 @@
+//gogo:ondemand
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/strconv"
+	"gogo/strings"
+	"gogo/sys"
+)
+
+// FactoryEntry binds an application-defined entry identifier to local code.
+// Run must be non-nil. It is the new Actor's body, not a constructor returning another Actor.
+// Only Entry's Name and serializable arguments cross a domain boundary.
+type FactoryEntry struct {
+	Name string
+	Run  func(any)
+}
+
+type FactoryOptions struct {
+	Capacity int // 1..1024 live children; 0 selects 256
+	Memory   int // factory MaxMemory; 0 selects 1 MiB
+}
+
+// DomainLoad is sampled by the VM owner. Runnable counts queued Actors,
+// excluding the currently executing Actor; Actors counts allocated Actors.
+// State is from the reporting domain's perspective (Local is true).
+// MemoryLimit == 0 means unlimited. Samples are advisory, not reservations.
+type DomainLoad struct {
+	State               DomainStatus
+	Actors, Runnable    uint32
+	Memory, MemoryLimit uint64
+}
+
+func parseLoad(text string) (DomainLoad, error) {
+	var load DomainLoad
+	state, metrics, ok := strings.Cut(text, "|")
+	if !ok {
+		return load, errors.BadFormat
+	}
+	d, err := parseStatus(state)
+	if err != nil {
+		return load, err
+	}
+	f := strings.Split(metrics, "/")
+	if len(f) != 4 {
+		return load, errors.BadFormat
+	}
+	a, err := strconv.ParseUint(f[0], 10, 32)
+	if err != nil {
+		return load, err
+	}
+	r, err := strconv.ParseUint(f[1], 10, 32)
+	if err != nil {
+		return load, err
+	}
+	m, err := strconv.ParseUint(f[2], 16, 64)
+	if err != nil {
+		return load, err
+	}
+	limit, err := strconv.ParseUint(f[3], 16, 64)
+	return DomainLoad{State: d, Actors: uint32(a), Runnable: uint32(r), Memory: m, MemoryLimit: limit}, err
+}
+
+func loadAnswer(v any) (DomainLoad, error) {
+	if code, ok := v.(int); ok {
+		return DomainLoad{}, errors.Code(code)
+	}
+	text, ok := v.(string)
+	if !ok {
+		return DomainLoad{}, errors.BadFormat
+	}
+	return parseLoad(text)
+}
+
+// LocalLoad reads this VM's scheduler and allocator on its owner thread.
+func LocalLoad() (DomainLoad, error) {
+	v, err := hostQuery("load", 1000)
+	if err != nil {
+		return DomainLoad{}, err
+	}
+	return loadAnswer(v)
+}
+
+// Rejected counts capacity/Ready admission refusals. Other errors are
+// returned explicitly; Active may include children whose Down is still queued.
+type FactoryStats struct {
+	Load              DomainLoad
+	Active, Capacity  int
+	Created, Rejected uint64
+}
+
+type factoryInspect struct{ Entry string }
+type factoryCreate struct {
+	Entry        string
+	Argument     any
+	RequireReady bool
+}
+type factoryAnswer struct {
+	PID   actor.PID
+	Stats FactoryStats
+	Error errors.Code
+}
+type factoryChild struct {
+	PID actor.PID
+	Ref actor.Ref
+}
+
+func factoryEntry(entries []FactoryEntry, name string) int {
+	for i := 0; i < len(entries); i++ {
+		if entries[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func factoryRun(name string, entries []FactoryEntry, options FactoryOptions) {
+	init := actor.Receive().(actor.Request)
+	actor.TrapExit(true)
+	err := Register(name, actor.Self())
+	if err != nil {
+		actor.Reply(init, result{Err: err})
+		return
+	}
+	children := make([]factoryChild, options.Capacity)
+	stats := FactoryStats{Capacity: options.Capacity}
+	actor.Reply(init, result{PID: actor.Self()})
+	for {
+		switch message := actor.Receive().(type) {
+		case actor.DownMsg:
+			for i := 0; i < len(children); i++ {
+				if children[i].PID != actor.NoPID && children[i].Ref == message.Ref {
+					children[i] = factoryChild{}
+					stats.Active--
+					break
+				}
+			}
+		case actor.Request:
+			entry, create, argument, ready := "", false, any(nil), false
+			switch request := message.Body.(type) {
+			case factoryInspect:
+				entry = request.Entry
+			case factoryCreate:
+				entry, create, argument, ready = request.Entry, true, request.Argument, request.RequireReady
+			default:
+				actor.Reply(message, factoryAnswer{Error: errors.BadArg})
+				continue
+			}
+			index := factoryEntry(entries, entry)
+			if index < 0 {
+				actor.Reply(message, factoryAnswer{Error: errors.NotFound})
+				continue
+			}
+			// The helper isolates its reply from other Calls and child signals.
+			load, e := LocalLoad()
+			if e != nil {
+				code, ok := e.(errors.Code)
+				if !ok {
+					code = errors.BadFormat
+				}
+				actor.Reply(message, factoryAnswer{Error: code})
+				continue
+			}
+			stats.Load = load
+			if !create {
+				actor.Reply(message, factoryAnswer{Stats: stats})
+				continue
+			}
+			if stats.Active == stats.Capacity || ready && !load.State.Ready {
+				stats.Rejected++
+				actor.Reply(message, factoryAnswer{Stats: stats, Error: errors.Busy})
+				continue
+			}
+			fn := entries[index].Run
+			// SpawnLink installs ownership atomically with child publication.
+			child := actor.SpawnLink(func() { fn(argument) })
+			ref := actor.Monitor(child)
+			for i := 0; i < len(children); i++ {
+				if children[i].PID == actor.NoPID {
+					children[i] = factoryChild{PID: child, Ref: ref}
+					break
+				}
+			}
+			stats.Active++
+			stats.Created++
+			actor.Reply(message, factoryAnswer{PID: child, Stats: stats})
+		}
+	}
+}
+
+// StartFactory publishes local entry implementations in this domain's public
+// directory. It persists after the caller exits. Kill it with actor.Killed to
+// force-stop it and its linked children (other exit signals are trapped).
+// Children use the VM's default Actor memory limit. Domain restart requires
+// explicit factory deployment again.
+func StartFactory(name string, entries []FactoryEntry, options FactoryOptions) (actor.PID, error) {
+	if !sys.WideIdentity() {
+		return actor.NoPID, errors.Unsupported
+	}
+	if len(name) < 1 || len(name) > 128 || len(entries) < 1 || len(entries) > 64 ||
+		options.Capacity < 0 || options.Capacity > 1024 || options.Memory < 0 {
+		return actor.NoPID, errors.BadArg
+	}
+	for i := 0; i < len(entries); i++ {
+		if len(entries[i].Name) < 1 || len(entries[i].Name) > 128 {
+			return actor.NoPID, errors.BadArg
+		}
+		for j := 0; j < i; j++ {
+			if entries[j].Name == entries[i].Name {
+				return actor.NoPID, errors.BadArg
+			}
+		}
+	}
+	if options.Capacity == 0 {
+		options.Capacity = 256
+	}
+	if options.Memory == 0 {
+		options.Memory = 1024 * 1024
+	}
+	p := actor.SpawnOpt(func() { factoryRun(name, entries, options) }, actor.Options{MaxMemory: options.Memory})
+	v, err := actor.Call(p, nil, 5000)
+	if err != nil {
+		actor.Kill(p, actor.Killed)
+		return actor.NoPID, err
+	}
+	r := v.(result)
+	return r.PID, r.Err
+}
+
+// InspectFactory queries one pinned factory instance and a supported entry.
+func InspectFactory(p actor.PID, entry string, timeoutMs int) (FactoryStats, error) {
+	if p == actor.NoPID || len(entry) < 1 || len(entry) > 128 || timeoutMs < 1 || timeoutMs > 60000 {
+		return FactoryStats{}, errors.BadArg
+	}
+	v, err := actor.Call(p, factoryInspect{Entry: entry}, timeoutMs)
+	if err != nil {
+		return FactoryStats{}, err
+	}
+	a, ok := v.(factoryAnswer)
+	if !ok {
+		return FactoryStats{}, errors.BadFormat
+	}
+	if a.Error != errors.OK {
+		return a.Stats, a.Error
+	}
+	return a.Stats, nil
+}
+
+type FactoryTarget struct {
+	PeerID string
+	Domain uint32
+}
+
+const (
+	PlaceByKey  = 0
+	PlaceByLoad = 1
+)
+
+type Placement struct {
+	Mode           int
+	Key            string // at most 1024 bytes; also breaks equal-load ties
+	Affinity       FactoryTarget
+	StrictAffinity bool // false: prefer affinity, then fall back
+	RequireReady   bool
+	ProbeTimeoutMs int // per target, shared across lookup and inspect; 0 = 250
+}
+
+type FactoryChoice struct {
+	Target       FactoryTarget
+	PID          actor.PID // exact factory instance; Create never re-resolves it
+	Entry        string
+	Stats        FactoryStats
+	RequireReady bool
+}
+
+func factoryTargetEqual(a, b FactoryTarget) bool { return a.PeerID == b.PeerID && a.Domain == b.Domain }
+func factoryTargetName(t FactoryTarget) string {
+	return t.PeerID + "/" + strconv.FormatUint(uint64(t.Domain), 10)
+}
+
+// Stable rendezvous score: FNV-1a with a final avalanche, independent of
+// candidate ordering and boots. This is placement, not a security hash.
+func factoryScore(key string, target FactoryTarget) uint64 {
+	h := uint64(14695981039346656037)
+	text := key + "\x00" + factoryTargetName(target)
+	for i := 0; i < len(text); i++ {
+		h = (h ^ uint64(text[i])) * 1099511628211
+	}
+	h ^= h >> 30
+	h *= 13787848793156543929
+	h ^= h >> 27
+	h *= 10723151780598845931
+	return h ^ (h >> 31)
+}
+
+func factoryBetter(a, b FactoryChoice, options Placement) bool {
+	af, bf := factoryTargetEqual(a.Target, options.Affinity), factoryTargetEqual(b.Target, options.Affinity)
+	if af != bf {
+		return af
+	}
+	if options.Mode == PlaceByLoad {
+		if a.Stats.Load.Runnable != b.Stats.Load.Runnable {
+			return a.Stats.Load.Runnable < b.Stats.Load.Runnable
+		}
+		x, y := a.Stats.Active*b.Stats.Capacity, b.Stats.Active*a.Stats.Capacity
+		if x != y {
+			return x < y
+		}
+	}
+	aScore, bScore := factoryScore(options.Key, a.Target), factoryScore(options.Key, b.Target)
+	if aScore != bScore {
+		return aScore > bScore
+	}
+	return factoryTargetName(a.Target) < factoryTargetName(b.Target)
+}
+
+// ChooseFactory probes 1..64 explicit targets without side effects. It uses
+// rendezvous hashing or queued-Actor count then child utilization, with optional
+// preferred/required affinity. Only responsive, supported, non-full factories
+// qualify. Ready is optional. The whole query has one deadline; observations
+// are neither atomic nor capacity reservations. Key placement is not a singleton.
+func ChooseFactory(targets []FactoryTarget, service, entry string, options Placement, timeoutMs int) (FactoryChoice, error) {
+	var best FactoryChoice
+	if !sys.WideIdentity() {
+		return best, errors.Unsupported
+	}
+	if len(targets) < 1 || len(targets) > 64 || len(service) < 1 || len(service) > 128 ||
+		len(entry) < 1 || len(entry) > 128 || len(options.Key) > 1024 ||
+		options.Mode < PlaceByKey || options.Mode > PlaceByLoad || timeoutMs < 1 || timeoutMs > 60000 ||
+		options.ProbeTimeoutMs < 0 || options.ProbeTimeoutMs > 60000 {
+		return best, errors.BadArg
+	}
+	if options.Affinity.PeerID != "" {
+		if !validID(options.Affinity.PeerID) {
+			return best, errors.BadArg
+		}
+		options.Affinity.PeerID = strings.ToLower(options.Affinity.PeerID)
+	} else if options.StrictAffinity || options.Affinity.Domain != 0 {
+		return best, errors.BadArg
+	}
+	if options.ProbeTimeoutMs == 0 {
+		options.ProbeTimeoutMs = 250
+	}
+	// Copy instead of modifying the caller's candidate slice.
+	list := make([]FactoryTarget, len(targets))
+	for i := 0; i < len(targets); i++ {
+		if !validID(targets[i].PeerID) {
+			return best, errors.BadArg
+		}
+		list[i] = FactoryTarget{PeerID: strings.ToLower(targets[i].PeerID), Domain: targets[i].Domain}
+		for j := 0; j < i; j++ {
+			if factoryTargetEqual(list[j], list[i]) {
+				return best, errors.BadArg
+			}
+		}
+	}
+	until := actor.Now() + int64(timeoutMs)
+	last := error(errors.NotFound)
+	for i := 0; i < len(list); i++ {
+		target := list[i]
+		if options.StrictAffinity && !factoryTargetEqual(target, options.Affinity) {
+			continue
+		}
+		left := int(until - actor.Now())
+		if left <= 0 {
+			return FactoryChoice{}, errors.Timeout
+		}
+		budget := options.ProbeTimeoutMs
+		if budget > left {
+			budget = left
+		}
+		deadline := actor.Now() + int64(budget)
+		p, err := Whereis(target.PeerID, target.Domain, service, budget)
+		if err != nil {
+			last = err
+			continue
+		}
+		left = int(deadline - actor.Now())
+		if left <= 0 {
+			last = errors.Timeout
+			continue
+		}
+		stats, err := InspectFactory(p, entry, left)
+		if err != nil {
+			last = err
+			continue
+		}
+		if stats.Capacity < 1 || stats.Capacity > 1024 || stats.Active < 0 || stats.Active > stats.Capacity ||
+			stats.Load.State.PeerID != target.PeerID || stats.Load.State.Domain != target.Domain {
+			last = errors.BadFormat
+			continue
+		}
+		if stats.Active == stats.Capacity || options.RequireReady && !stats.Load.State.Ready {
+			last = errors.Busy
+			continue
+		}
+		choice := FactoryChoice{Target: target, PID: p, Entry: entry, Stats: stats, RequireReady: options.RequireReady}
+		if best.PID == actor.NoPID || factoryBetter(choice, best, options) {
+			best = choice
+		}
+	}
+	if actor.Now() >= until {
+		return FactoryChoice{}, errors.Timeout
+	}
+	if best.PID == actor.NoPID {
+		return best, last
+	}
+	return best, nil
+}
+
+type Creation struct {
+	PID       actor.PID
+	Uncertain bool // a failed Call may have created an Actor; do not blindly retry
+}
+
+// Create sends exactly one creation request to the pinned factory. The
+// factory rechecks its capacity and optional Ready state. A successful reply
+// means Spawn succeeded, not that initialization completed or the child is
+// still alive. Entry code/closures stay in the target VM. Cross-domain arguments
+// must obey the peer codec. There is no retry, migration or deduplication.
+func Create(choice FactoryChoice, argument any, timeoutMs int) (Creation, error) {
+	if choice.PID == actor.NoPID || len(choice.Entry) < 1 || len(choice.Entry) > 128 || timeoutMs < 1 || timeoutMs > 60000 {
+		return Creation{}, errors.BadArg
+	}
+	v, err := actor.Call(choice.PID, factoryCreate{Entry: choice.Entry, Argument: argument, RequireReady: choice.RequireReady}, timeoutMs)
+	if err != nil {
+		return Creation{Uncertain: true}, err
+	}
+	a, ok := v.(factoryAnswer)
+	if !ok {
+		return Creation{Uncertain: true}, errors.BadFormat
+	}
+	if a.Error != errors.OK {
+		return Creation{}, a.Error
+	}
+	if a.PID == actor.NoPID {
+		return Creation{Uncertain: true}, errors.BadFormat
+	}
+	return Creation{PID: a.PID}, nil
+}

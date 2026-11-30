@@ -606,6 +606,9 @@ func eventsGap() {
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
+	if mode == "factory-client" || mode == "factory-restart" {
+		actor.Spawn(func() { factoryClient(target, mode == "factory-restart") })
+	}
 	if mode == "events-client" || mode == "events-restart" {
 		actor.Spawn(func() { eventsClient(target, mode == "events-restart") })
 	}
@@ -691,6 +694,9 @@ func main() {
 				count++
 			}
 		case actor.Request:
+			if req.Body.(string) == "factory-start" {
+				actor.Reply(req, startTestFactory())
+			}
 			if req.Body.(string) == "service-start" {
 				require(actor.Register("hidden-service", actor.Spawn(worker)) == nil, "private name setup")
 			}

@@ -34,7 +34,9 @@ static void capture(void *ctx, uint32_t domain, uint64_t boot, int stream, const
     pthread_mutex_unlock(&c->mu);
 }
 static unsigned occurrences(Capture *c, const char *text) {
-    pthread_mutex_lock(&c->mu); CHECK(!strstr(c->text, "FAIL") && !strstr(c->text, "crashed"));
+    pthread_mutex_lock(&c->mu);
+    if (strstr(c->text, "FAIL") || strstr(c->text, "crashed")) fprintf(stderr, "worker output:\n%s\n", c->text);
+    CHECK(!strstr(c->text, "FAIL") && !strstr(c->text, "crashed"));
     unsigned n = 0; for (const char *p = c->text; (p = strstr(p, text)); p += strlen(text)) n++;
     pthread_mutex_unlock(&c->mu); return n;
 }
@@ -263,6 +265,18 @@ static void wait_no_subscribers(Node *n) {
     while (stats.subscriptions);
     CHECK(stats.capacity == 512 && stats.journal_bytes > stats.capacity && !stats.exhausted);
 }
+static void factory_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    start(&nodes[1], image, bytes, "factory-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "factory-restart", &nodes[1].id);
+    wait_text(&nodes[0].capture, "factory restart waiting");
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[1], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    wait_text(&nodes[0].capture, "factory pass");
+    finish(nodes); puts("peer worker: factory key/load/affinity placement, bounded admission, owner cleanup and restart PASS");
+}
 static void events_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes);
     strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
@@ -399,6 +413,7 @@ int main(void) {
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
     events_test(image, (size_t)n); events_gap_test(image, (size_t)n);
+    factory_test(image, (size_t)n);
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
     free(image); return 0;
 }

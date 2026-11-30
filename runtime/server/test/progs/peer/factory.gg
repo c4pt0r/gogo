@@ -1,0 +1,232 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+type factoryArgument struct {
+	Text string
+	PID  actor.PID
+}
+type factoryReport struct {
+	Peer, Domain, Boot string
+	Argument           factoryArgument
+}
+
+func factoryEcho(arg any) {
+	id, _ := sys.Config("peer.id")
+	domain, _ := sys.Config("domain.id")
+	boot, _ := sys.Config("domain.boot")
+	for {
+		if r, ok := actor.Receive().(actor.Request); ok {
+			actor.Reply(r, factoryReport{Peer: id, Domain: domain, Boot: boot, Argument: arg.(factoryArgument)})
+		}
+	}
+}
+func factoryBusy(arg any) {
+	n := 0
+	for {
+		n++
+		if n == 1000000 {
+			n = 0
+		}
+	}
+}
+func startTestFactory() actor.PID {
+	// Start in a temporary Actor: the factory must outlive that caller.
+	p := actor.Spawn(func() {
+		r := actor.Receive().(actor.Request)
+		f, err := peer.StartFactory("factory", []peer.FactoryEntry{
+			{Name: "app/echo-v1", Run: factoryEcho}, {Name: "app/busy-v1", Run: factoryBusy},
+		}, peer.FactoryOptions{Capacity: 4})
+		require(err == nil, "start factory")
+		actor.Reply(r, f)
+	})
+	v, err := actor.Call(p, nil, 6000)
+	require(err == nil, "factory starter")
+	return v.(actor.PID)
+}
+func chooseFactory(targets []peer.FactoryTarget, entry string, options peer.Placement) peer.FactoryChoice {
+	c, err := peer.ChooseFactory(targets, "factory", entry, options, 4000)
+	if err != nil {
+		println("factory selection", err.Error())
+	}
+	require(err == nil, "choose factory")
+	return c
+}
+func sameTarget(a, b peer.FactoryTarget) bool { return a.PeerID == b.PeerID && a.Domain == b.Domain }
+func createFactory(c peer.FactoryChoice) actor.PID {
+	arg := factoryArgument{Text: "factory argument", PID: actor.Self()}
+	r, err := peer.Create(c, arg, 2000)
+	require(err == nil && r.PID != actor.NoPID && !r.Uncertain, "factory creation")
+	if c.Entry == "app/echo-v1" {
+		v, err := actor.Call(r.PID, "report", 2000)
+		require(err == nil, "factory worker call")
+		report := v.(factoryReport)
+		require(report.Peer == c.Target.PeerID && report.Domain == strconv.FormatUint(uint64(c.Target.Domain), 10) &&
+			report.Argument.Text == arg.Text && report.Argument.PID == actor.Self(), "factory owner and argument")
+	}
+	return r.PID
+}
+func waitFactoryActive(p actor.PID, active int) peer.FactoryStats {
+	until := actor.Now() + 3000
+	for {
+		s, err := peer.InspectFactory(p, "app/echo-v1", 1000)
+		require(err == nil, "inspect factory")
+		if s.Active == active {
+			return s
+		}
+		require(actor.Now() < until, "factory child cleanup")
+		actor.Sleep(1)
+	}
+}
+func stopFactoryChild(p actor.PID, owner actor.PID) {
+	ref := actor.Monitor(p)
+	actor.Kill(p, actor.Shutdown)
+	v, ok := actor.ReceiveTimeout(3000)
+	require(ok, "factory child stop")
+	d := v.(actor.DownMsg)
+	require(d.Ref == ref && d.From == p, "factory child identity")
+	waitFactoryActive(owner, 0)
+}
+
+func factoryClient(remote string, restart bool) {
+	self, _ := sys.Config("peer.id")
+	targets := []peer.FactoryTarget{{PeerID: self, Domain: 1}, {PeerID: self, Domain: 2},
+		{PeerID: remote, Domain: 1}, {PeerID: remote, Domain: 2}}
+	for _, t := range targets {
+		_, err := actor.Call(door(t.PeerID, int(t.Domain)), "factory-start", 6000)
+		require(err == nil, "factory deployment")
+	}
+	load, err := peer.LocalLoad()
+	require(err == nil && load.State.PeerID == self && load.State.Domain == 1 && load.Actors > 0 &&
+		load.Memory > 0 && load.MemoryLimit >= load.Memory, "local owner load")
+	_, err = peer.StartFactory("bad", nil, peer.FactoryOptions{})
+	require(err == errors.BadArg, "factory invalid entries")
+	_, err = peer.ChooseFactory([]peer.FactoryTarget{targets[0], targets[0]}, "factory", "app/echo-v1", peer.Placement{}, 1000)
+	require(err == errors.BadArg, "duplicate factory targets")
+	_, err = peer.ChooseFactory(targets, "factory", "missing", peer.Placement{}, 2000)
+	require(err == errors.NotFound, "factory unknown entry")
+	key := peer.Placement{Key: "tenant/17"}
+	choice := chooseFactory(targets, "app/echo-v1", key)
+	reverse := []peer.FactoryTarget{targets[3], targets[2], targets[1], targets[0]}
+	other := chooseFactory(reverse, "app/echo-v1", key)
+	require(sameTarget(choice.Target, other.Target) && choice.PID == other.PID, "stable key and candidate ordering")
+	seen := make([]bool, 4)
+	for i := 0; i < 12; i++ {
+		c := chooseFactory(targets, "app/echo-v1", peer.Placement{Key: "tenant/" + strconv.Itoa(i)})
+		for j := 0; j < 4; j++ {
+			if sameTarget(c.Target, targets[j]) {
+				seen[j] = true
+			}
+		}
+	}
+	distributed := 0
+	for _, yes := range seen {
+		if yes {
+			distributed++
+		}
+	}
+	require(distributed >= 2, "business keys distributed")
+	p := createFactory(choice)
+	stopFactoryChild(p, choice.PID)
+	sameVM := chooseFactory([]peer.FactoryTarget{targets[0]}, "app/echo-v1", peer.Placement{})
+	p = createFactory(sameVM)
+	stopFactoryChild(p, sameVM.PID)
+
+	busy := chooseFactory(targets, "app/busy-v1", peer.Placement{Affinity: targets[1], StrictAffinity: true})
+	require(sameTarget(busy.Target, targets[1]), "strict factory affinity")
+	b1, b2 := createFactory(busy), createFactory(busy)
+	s, err := peer.InspectFactory(busy.PID, "app/busy-v1", 1000)
+	require(err == nil && s.Active == 2 && s.Load.Runnable >= 1, "owner run queue reports hotspot")
+	println("factory hotspot queued", s.Load.Runnable, "active", s.Active)
+	least := chooseFactory([]peer.FactoryTarget{targets[1], targets[2]}, "app/echo-v1", peer.Placement{Mode: peer.PlaceByLoad})
+	require(sameTarget(least.Target, targets[2]), "load placement avoids busy domain")
+	p = createFactory(least)
+	stopFactoryChild(p, least.PID)
+	preferred := chooseFactory(targets, "app/echo-v1", peer.Placement{Mode: peer.PlaceByLoad, Affinity: targets[1]})
+	require(sameTarget(preferred.Target, targets[1]), "soft affinity precedes load")
+	actor.Kill(b1, actor.Shutdown)
+	actor.Kill(b2, actor.Shutdown)
+	waitFactoryActive(busy.PID, 0)
+
+	_, err = peer.ChooseFactory([]peer.FactoryTarget{targets[1]}, "factory", "app/echo-v1", peer.Placement{RequireReady: true}, 1000)
+	require(err == errors.Busy, "factory readiness selection")
+	preferred.RequireReady = true
+	r, err := peer.Create(preferred, factoryArgument{}, 1000)
+	require(err == errors.Busy && !r.Uncertain && r.PID == actor.NoPID, "factory admission rechecks readiness")
+	_, err = actor.Call(door(self, 2), "ready", 1000)
+	require(err == nil, "factory readiness enable")
+	p = createFactory(preferred)
+	stopFactoryChild(p, preferred.PID)
+
+	full := chooseFactory(targets, "app/echo-v1", peer.Placement{Affinity: targets[3], StrictAffinity: true})
+	children := make([]actor.PID, 4)
+	for i := 0; i < 4; i++ {
+		children[i] = createFactory(full)
+	}
+	r, err = peer.Create(full, factoryArgument{}, 1000)
+	require(err == errors.Busy && !r.Uncertain, "factory capacity admission")
+	_, err = peer.ChooseFactory(targets, "factory", "app/echo-v1", peer.Placement{Affinity: targets[3], StrictAffinity: true}, 1000)
+	require(err == errors.Busy, "strict full affinity refuses fallback")
+	fallback := chooseFactory(targets, "app/echo-v1", peer.Placement{Affinity: targets[3]})
+	require(!sameTarget(fallback.Target, targets[3]), "soft full affinity fallback")
+	s, err = peer.InspectFactory(full.PID, "app/echo-v1", 1000)
+	require(err == nil && s.Active == 4 && s.Created >= 4 && s.Rejected >= 1, "factory admission counters")
+	// Killing the factory terminates its linked children and frees the name.
+	refs := make([]actor.Ref, 4)
+	for i := 0; i < 4; i++ {
+		refs[i] = actor.Monitor(children[i])
+	}
+	actor.Kill(full.PID, actor.Killed)
+	for i := 0; i < 4; i++ {
+		v, ok := actor.ReceiveTimeout(3000)
+		require(ok, "factory linked child cleanup")
+		down := v.(actor.DownMsg)
+		found := false
+		for j := 0; j < 4; j++ {
+			if refs[j] == down.Ref && children[j] == down.From {
+				children[j] = actor.NoPID
+				found = true
+			}
+		}
+		require(found, "factory linked cleanup exact child")
+	}
+	_, err = actor.Call(door(remote, 2), "factory-start", 6000)
+	require(err == nil, "factory replacement")
+	fresh := chooseFactory(targets, "app/echo-v1", peer.Placement{Affinity: targets[3], StrictAffinity: true})
+	require(fresh.PID != full.PID, "factory incarnation changed")
+	r, err = peer.Create(full, factoryArgument{}, 1000)
+	require(err != nil && r.Uncertain, "stale factory not re-resolved")
+	s = waitFactoryActive(fresh.PID, 0)
+	require(s.Created == 0, "old create never reaches replacement")
+	p = createFactory(fresh)
+	stopFactoryChild(p, fresh.PID)
+
+	if restart {
+		old := chooseFactory(targets, "app/echo-v1", peer.Placement{Affinity: targets[2], StrictAffinity: true})
+		println("factory restart waiting")
+		until := actor.Now() + 6000
+		for {
+			d, e := peer.Status(remote, 1)
+			if e == nil && d.DomainBoot == 2 {
+				break
+			}
+			require(actor.Now() < until, "factory domain restart")
+			actor.Sleep(1)
+		}
+		_, err = actor.Call(door(remote, 1), "factory-start", 6000)
+		require(err == nil, "restarted factory deployment")
+		fresh = chooseFactory(targets, "app/echo-v1", peer.Placement{Affinity: targets[2], StrictAffinity: true})
+		require(fresh.PID != old.PID && fresh.Stats.Load.State.DomainBoot == 2, "restarted factory identity")
+		r, err = peer.Create(old, factoryArgument{}, 1000)
+		require(err != nil && r.Uncertain, "old domain creation fenced")
+		p = createFactory(fresh)
+		stopFactoryChild(p, fresh.PID)
+	}
+	println("factory pass")
+}
