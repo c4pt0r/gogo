@@ -114,6 +114,8 @@ func TestServerWorkerCLI(t *testing.T) {
 		{"--domain", "1:" + image, "--blocking-queue", "0"},
 		{"--domain", "1:" + image, "--blocking-bytes", "0"},
 		{"--domain", "1:" + image, "--blocking-bytes", "100"},
+		{"--domain", "1:" + image, "--max-actors", "0"},
+		{"--domain", "1:" + image, "--max-actors", "61441"},
 	} {
 		out, err := exec.Command(server, args...).CombinedOutput()
 		if err == nil {
@@ -127,6 +129,16 @@ func TestServerWorkerCLI(t *testing.T) {
 	n.finish("[domain 9/1] ready 9 1 explicit-entry\n")
 	if n.err != nil {
 		t.Fatalf("clean exit: %v\n%s", n.err, n.errs)
+	}
+	// --max-actors sizes every domain's actor table: main, the spawner and
+	// 6 waiting actors fill 8; 20000 goes past the 16384 default.
+	for _, limit := range []struct{ max, spawned string }{{"8", "6"}, {"20000", "19998"}} {
+		n = launch(t, "worker-actors", exec.Command(server, "--max-actors", limit.max, "--domain", "5:"+image, "--set", "5:test.mode=actors"))
+		n.wait()
+		out := strings.Join(n.output(), "\n")
+		if n.err != nil || !strings.Contains(out, "actors "+limit.spawned+" 2") {
+			t.Fatalf("--max-actors %s: %v\n%s\n%s", limit.max, n.err, out, n.errs)
+		}
 	}
 	// The resolve port on a one-thread, one-slot blocking pool.
 	n = launch(t, "worker-resolve", exec.Command(server, "--blocking-threads", "1", "--blocking-queue", "1", "--stats-ms", "10",

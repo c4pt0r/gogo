@@ -18,6 +18,30 @@ func ticks(label string, n int) {
 	println(label, "done", int(actor.Now()-start))
 }
 
+// spawnUntilFull fills the domain's actor table (vm.max_actors): a spawner
+// starts waiting actors until a Spawn fails, which ends the spawner, and
+// main reports how many it started and the spawner's exit reason.
+func spawnUntilFull() {
+	root := actor.Self()
+	spawner := actor.Spawn(func() {
+		for n := 1; ; n++ {
+			actor.Spawn(func() { actor.Receive() })
+			actor.Send(root, n)
+		}
+	})
+	actor.Monitor(spawner)
+	count := 0
+	for {
+		switch m := actor.Receive().(type) {
+		case int:
+			count = m
+		case actor.DownMsg:
+			println("actors", count, int(m.Reason.Code))
+			return
+		}
+	}
+}
+
 func main() {
 	id, _ := sys.Config("domain.id")
 	boot, _ := sys.Config("domain.boot")
@@ -74,6 +98,9 @@ func main() {
 	}
 	if mode == "ticker" {
 		ticks("ticker", 40)
+	}
+	if mode == "actors" {
+		spawnUntilFull()
 	}
 	if mode == "resolve" {
 		name, _ := sys.Config("test.name")

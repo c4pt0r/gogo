@@ -75,6 +75,12 @@ void server_runtime_defaults(ServerRuntimeConfig *config);
 ServerResult server_runtime_budget_check(const ServerRuntimeConfig *config, const ServerDomainConfig *domains,
                                          uint32_t count, const char **field);
 void server_domain_defaults(ServerDomainConfig *config);
+/* The largest vm.max_actors (the domain's actor table; default 16384) that
+ * new accepts for this config: actor and port PIDs share 65536 slots, so
+ * 65536 - vm.max_ports (64512 with the default 1024 ports) in the peer
+ * build; a v1 (gogoserver) domain also keeps its table below the node
+ * links' remote PIDs, 61440 (book 6.2, as gogovm). */
+uint32_t server_domain_max_actors(const ServerDomainConfig *config);
 /* Copies images and settings; 1..256 explicit domains, unique IDs.
  * vm.grant/fs_root are currently unsupported: no shared filesystem roots.
  * The wide (peer) build returns SERVER_INVALID for any image that does not

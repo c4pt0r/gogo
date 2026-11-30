@@ -6,6 +6,11 @@ I/O owner and one authenticated TCP connection per remote peer, regardless
 of domain count. This is an experimental server profile, with separate
 images and wire format from the default `gogoserver`/ESP32 v1 profile.
 
+This page is the guide, in the order the features were built. The
+[peer runtime reference](../../docs/peer-runtime.md) collects every API,
+option, limit, error and metric in one place, with capacity costs, kernel
+socket buffer measurements, upgrade notes and the tested environment.
+
 ## Build and run
 
 ```sh
@@ -18,6 +23,9 @@ build/gogopeer --peer-config /absolute/path/peer.conf \
 
 The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
 `--cpu-limit`, `--memory-mb` and scheduler `--budget` options still apply.
+`--max-actors N` (1..64512, default 16384) sizes every domain's actor table:
+actor and port PIDs share 65536 slots and each domain keeps 1024 ports. A
+Spawn past it ends the spawning Actor with `SystemLimit`.
 `--blocking-threads N` (1..64, default 4) and `--blocking-queue N`
 (1..65536, default 256) size the process-wide
 [blocking pool](#blocking-work-and-host-name-resolution).
@@ -233,9 +241,11 @@ identity orders and three-/four-process deployments with two VM domains each:
 periodic discovery of a later node, multiple seeds, a chain of seed addresses
 converging to a direct mesh, and leaf-to-leaf Actor Calls. The four-process
 case also checks that a bootstrap node with no configured seeds completes
-learned-peer anti-entropy and exchanges DELTAs. Broader discovery fault and
-stability testing is deferred. Normal seed departure also checks exact-owner
-LEAVE/tombstones while retaining the other peers' direct connection.
+learned-peer anti-entropy and exchanges DELTAs. Normal seed departure also
+checks exact-owner LEAVE/tombstones while retaining the other peers' direct
+connection. Discovery also ran across two physical hosts and in the soak
+pilots (joins, leaves and restarts under load); discovery under network
+faults (seed loss during a partition) has not been tested.
 Actor service-name lookup, domain name resolution and readiness are available
 as described below. Service names are queried directly, never gossiped.
 
@@ -551,8 +561,10 @@ The current-domain door is also available and uses normal same-VM operations.
 cross-VM payloads, not delivery acknowledgments. The basic one-process,
 three-domain tests complete Send/Call/Reply, third-domain PID transfer,
 Monitor/Link/Kill/Demonitor/Unlink and a controlled domain restart while
-the I/O connection/frame/byte counters stay zero. Expanded exception and
-stability testing remains a later step.
+the I/O connection/frame/byte counters stay zero. `TestPeerWorkersSemantics`
+checks that an in-process domain and a remote domain give identical results
+(timeouts, late replies, exit reasons, dead targets), and the soak pilots
+mix local and remote traffic under faults.
 
 ## Ownership, overload and shutdown
 
@@ -868,7 +880,9 @@ own child node with `server_budget_new`). A node whose charges were not all
 returned aborts the process when it is freed.
 
 The tree covers host buffers only. OpenSSL's real allocations are estimated
-by `tls-connection-bytes`, kernel socket buffers are not counted, and the
+by `tls-connection-bytes`, kernel socket buffers are not counted (wire
+credit bounds the Actor data they hold; see
+[kernel socket buffers](../../docs/peer-runtime.md#kernel-socket-buffers)), and the
 default process cap is unlimited. See the [budget record](../../docs/plans/2026-11-30-peer-budget.md).
 
 ## Blocking work and host name resolution

@@ -35,6 +35,11 @@ static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
+#if GOGO_WIDE_IDENTITY
+#define MAX_ACTORS_TEXT "64512, which the 1024 ports leave of 65536 PIDs"
+#else
+#define MAX_ACTORS_TEXT "61440, below the node links' remote PIDs"
+#endif
 static void usage(FILE *out) {
 #if GOGO_WIDE_IDENTITY
     fputs("Usage: gogopeer --peer-config FILE --domain ID:IMAGE.ggb [...]\n"
@@ -57,6 +62,8 @@ static void usage(FILE *out) {
           "  --numa ID:NODE           Linux node CPU affinity; first-touch VM memory\n"
           "  --budget N               Scheduler passes per control check, 1..4096 (default 32)\n"
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
+          "  --max-actors N           Live actors per domain (default 16384; at most\n"
+          "                           " MAX_ACTORS_TEXT ")\n"
           "  --blocking-threads N     Host threads for blocking work (resolve port), 1..64 (default 4)\n"
           "  --blocking-queue N       Blocking tasks waiting for a thread, 1..65536 (default 256)\n"
           "  --blocking-bytes N       Bytes held by blocking tasks (the \"blocking\" budget node; default 1048576)\n"
@@ -202,7 +209,7 @@ static void report(Output *o, const ServerDomainStats *s) {
 int main(int argc, char **argv) {
     int result = 2;
     uint32_t count = 0;
-    uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0, blocking_threads = 0, blocking_queue = 0, blocking_bytes = 0;
+    uint64_t workers = 0, budget = 32, memory_mb = 64, max_actors = 0, stats_ms = 0, blocking_threads = 0, blocking_queue = 0, blocking_bytes = 0;
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
     bool peer_diag_all = false;
@@ -259,6 +266,8 @@ int main(int argc, char **argv) {
             if (!number(value, 4096, &budget) || !budget) goto bad;
         } else if (!strcmp(option, "--memory-mb")) {
             if (!number(value, 1048576, &memory_mb) || !memory_mb) goto bad;
+        } else if (!strcmp(option, "--max-actors")) {
+            if (!number(value, UINT32_MAX, &max_actors) || !max_actors) goto bad;
         } else if (!strcmp(option, "--blocking-threads")) {
             if (!number(value, SERVER_BLOCKING_MAX_THREADS, &blocking_threads) || !blocking_threads) goto bad;
         } else if (!strcmp(option, "--blocking-queue")) {
@@ -325,6 +334,14 @@ invalid:
     for (uint32_t i = 0; i < count; i++) {
         entries[i].config.step_budget = (uint32_t)budget;
         entries[i].config.vm.mem_limit = memory_mb * 1024u * 1024u;
+        if (max_actors) {
+            uint32_t top = server_domain_max_actors(&entries[i].config);
+            if (max_actors > top) {
+                fprintf(stderr, "gogoserver: --max-actors must be 1..%u (actor and port PIDs share 65536 slots)\n", top);
+                goto cleanup;
+            }
+            entries[i].config.vm.max_actors = (uint32_t)max_actors;
+        }
         if (!read_image(&entries[i])) { fprintf(stderr, "gogoserver: cannot load domain %u image\n", entries[i].config.id); goto cleanup; }
 #if GOGO_WIDE_IDENTITY
         if (!server_image_wide(entries[i].config.image, entries[i].config.image_bytes)) {

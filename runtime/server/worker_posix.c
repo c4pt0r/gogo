@@ -232,6 +232,17 @@ void server_domain_defaults(ServerDomainConfig *c) {
     c->cpu_percent = 100;
     c->cpu = c->numa_node = -1;
 }
+uint32_t server_domain_max_actors(const ServerDomainConfig *c) {
+    if (!c) return 0;
+    uint32_t ports = c->vm.max_ports ? c->vm.max_ports : 1024u;
+    uint32_t top = ports < PORT_SLOT_TOP ? PORT_SLOT_TOP - ports : 0;
+    if (top > 0xFFF0u) top = 0xFFF0u; /* gogo_new's own ceiling */
+#if !GOGO_WIDE_IDENTITY
+    /* A larger table would turn the v1 node port's links off. */
+    if (top > DIST_SLOT_BASE) top = DIST_SLOT_BASE;
+#endif
+    return top;
+}
 bool server_domain_terminal(ServerDomainState s) {
     return s == SERVER_DOMAIN_DONE || s == SERVER_DOMAIN_STOPPED || s == SERVER_DOMAIN_FAILED;
 }
@@ -554,6 +565,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         if (!d->image || !d->image_bytes || d->image_bytes % 4 || d->image_bytes > c->max_image_bytes - bytes ||
             !d->step_budget || d->step_budget > 4096 || !d->cpu_percent || d->cpu_percent > 100 ||
             d->cpu < -1 || d->numa_node < -1 || d->vm.grant || d->vm.fs_root ||
+            d->vm.max_actors > server_domain_max_actors(d) ||
             d->setting_count > 128 || (d->setting_count && !d->settings)) return SERVER_INVALID;
         bytes += d->image_bytes;
 #if GOGO_WIDE_IDENTITY

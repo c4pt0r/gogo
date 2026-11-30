@@ -358,6 +358,39 @@ static void host_resolver(Image image) {
     server_runtime_free(r); capture_end(&c);
 }
 
+/* vm.max_actors is the domain's actor table: new refuses one past the
+ * ceiling (actor and port PIDs share 65536 slots; a v1 domain also stays
+ * below the node links' remote PIDs at 0xF000), and a domain cannot run more
+ * actors than it allows. */
+static void actor_cap(Image image) {
+    Capture c; capture_init(&c);
+    ServerSetting settings[] = {{"test.mode", "actors"}};
+    ServerDomainConfig d; config(&d, image, 0, settings, 1);
+    CHECK(d.vm.max_actors == 16384 && d.vm.max_ports == 1024);
+    CHECK(server_domain_max_actors(&d) == 61440);
+    d.vm.max_ports = 8192; CHECK(server_domain_max_actors(&d) == 65536 - 8192);
+    d.vm.max_ports = 1024;
+    ServerRuntimeConfig rc; server_runtime_defaults(&rc); rc.reactor.max_connections = 16;
+    ServerRuntime *none = NULL;
+    d.vm.max_actors = 61441; CHECK(server_runtime_new(&rc, &d, 1, &none) == SERVER_INVALID && !none);
+    d.vm.max_actors = 61440; CHECK(server_runtime_new(&rc, &d, 1, &none) == SERVER_OK && none);
+    server_runtime_free(none);
+    /* main + the spawner + 6 waiting actors fill a table of 8. */
+    d.vm.max_actors = 8;
+    ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE);
+    CHECK(contains(&c, 0, "actors 6 2\n")); /* OutOfMemory */
+    server_runtime_free(r); capture_end(&c);
+    /* Past the 16384 default. */
+    capture_init(&c);
+    d.vm.max_actors = 20000;
+    r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
+    uint64_t until = now_ms() + 20000;
+    while (!server_domain_terminal(stats(r, 0).state)) { CHECK(now_ms() < until); sleep_ms(1); }
+    CHECK(contains(&c, 0, "actors 19998 2\n"));
+    server_runtime_free(r); capture_end(&c);
+}
+
 /* Optional scheduling smoke measurement, separate from test assertions.
  * No network traffic, no pinning, 32 passes per step, one busy Actor/VM. */
 static void measure(Image image) {
@@ -387,8 +420,8 @@ int main(void) {
     Image image = image_read();
     if (getenv("GOGO_WORKER_MEASURE")) { measure(image); free(image.data); return 0; }
     fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
-    blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image);
+    blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image); actor_cap(image);
     free(image.data);
-    puts("server worker: 12 passed, 0 failed (affinity conditional on Linux)");
+    puts("server worker: 13 passed, 0 failed (affinity conditional on Linux)");
     return 0;
 }

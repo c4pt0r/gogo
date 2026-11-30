@@ -1011,6 +1011,23 @@ rebuilt:
   `experimental-hmac` for throughput, and raise `bridge-tx-items` for many
   concurrent remote sends. See the
   [performance record](plans/2026-11-30-peer-performance.md).
+- **`gogopeer` budgets do not count kernel or library memory.** The
+  `--limit` tree covers host buffers only: kernel socket buffers, OpenSSL's
+  real allocations (estimated by `tls-connection-bytes`) and thread stacks
+  are outside it, and `process-bytes` is unlimited by default. Wire credit
+  keeps the Actor data a connection holds in the kernel small (1.2 MB
+  measured with 64 busy channels and a stopped receiver), but a stalled
+  connection may hold up to the operating system's autotuned buffers
+  (4 MiB send and up to 32 MiB receive on Linux 6.17, 4 + 4 MiB on macOS),
+  and each pending handshake its initial receive buffer. *Workaround:* cap
+  socket buffers system-wide (`net.ipv4.tcp_rmem`/`tcp_wmem`/`tcp_mem`,
+  `net.inet.tcp.autorcvbufmax`/`autosndbufmax`) and keep `max-pending`
+  small. See the [peer runtime reference](peer-runtime.md#kernel-socket-buffers).
+- **The `gogopeer` peer runtime has been tested on two machines only**
+  (macOS 15/kqueue and Linux 6.17/epoll, one Wi-Fi LAN, Linux network
+  namespaces), with at most 8 processes and 16 domains per process at once
+  and soak runs of at most 90 minutes (a 24-hour run is pending); see the
+  [tested environment](peer-runtime.md#tested-environment).
 
 ## Storage
 
