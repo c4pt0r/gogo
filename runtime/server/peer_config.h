@@ -14,7 +14,8 @@ typedef struct ServerPeerConfig {
     Peer128 cluster;
     ServerPeerAddress listen, advertise;
     char state_dir[SERVER_PEER_PATH], psk_file[SERVER_PEER_PATH];
-    uint8_t security; /* explicit PEER_HMAC only until the TLS adapter exists */
+    char tls_cert_file[SERVER_PEER_PATH], tls_key_file[SERVER_PEER_PATH], tls_ca_file[SERVER_PEER_PATH];
+    uint8_t security; /* explicit experimental-hmac or mutual-tls; no fallback */
     uint32_t peer_count, max_pending, handshake_ms, connect_ms;
     ServerPeerSeed peers[SERVER_PEER_LIMIT];
     /* Zero/zero in programmatic inputs selects 1000/5000 ms defaults.
@@ -34,7 +35,9 @@ void server_peer_id_format(const Peer128 *id, char out[33]);
 /* Numeric IPv4, nonzero port. Wildcard is only allowed for listen. */
 bool server_peer_address_parse(const char *text, bool wildcard, ServerPeerAddress *out);
 /* Strict bounded key=value text. Unknown/duplicate keys and peers fail.
- * Required: cluster, state-dir, listen, advertise, security, psk-file.
+ * Required: cluster, state-dir, listen, advertise, security.
+ * experimental-hmac requires psk-file and forbids TLS paths; mutual-tls
+ * requires tls-cert-file, tls-key-file, tls-ca-file and forbids psk-file.
  * Paths are absolute without empty, dot or dot-dot components; state-dir
  * and all parents are provisioned/trusted by the host operator.
  * Optional peer=ID@IP:PORT (repeatable), max-pending (1..256),

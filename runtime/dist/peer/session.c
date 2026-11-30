@@ -36,25 +36,39 @@ void peer_session_fail(PeerSession *s, PeerResult why) {
     erase(&s->wire.key, sizeof s->wire.key);
 }
 static PeerResult fail(PeerSession *s, PeerResult why) { peer_session_fail(s, why); return why; }
-PeerResult peer_session_init(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
-                             const uint8_t psk[PEER_PSK_BYTES], uint64_t now, uint32_t timeout) {
-    uint8_t hello[PEER_HELLO_BYTES], any = 0;
-    if (!s || !l || !local || !psk || !peer128_valid(&l->peer) || !timeout ||
+static PeerResult init(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
+                        uint64_t now, uint32_t timeout) {
+    uint8_t hello[PEER_HELLO_BYTES];
+    if (!s || !l || !local || !peer128_valid(&l->peer) || !timeout ||
         now > UINT64_MAX-timeout || peer_hello_write(local, hello, sizeof hello) != PEER_OK)
         return PEER_INVALID;
-    if (local->auth != PEER_HMAC) return PEER_AUTH;
     int cmp = peer128_compare(&local->peer, &l->peer);
     if (!cmp || local->role != (cmp < 0 ? PEER_DIALER : PEER_ACCEPTOR)) return PEER_CONFLICT;
-    for (unsigned i = 0; i < PEER_PSK_BYTES; i++) any |= psk[i];
-    if (!any) return PEER_INVALID;
     if (local->role == PEER_DIALER) {
         if (l->dial) return PEER_BUSY;
         if (l->next_dial == UINT64_MAX) return PEER_EXHAUSTED;
     }
     memset(s, 0, sizeof *s); s->local = *local; s->lease = l;
-    s->deadline = now+timeout; memcpy(s->psk, psk, sizeof s->psk);
+    s->deadline = now+timeout;
     if (local->role == PEER_DIALER) { s->dial = ++l->next_dial; l->dial = s->dial; }
     return PEER_OK;
+}
+PeerResult peer_session_init(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
+                             const uint8_t psk[PEER_PSK_BYTES], uint64_t now, uint32_t timeout) {
+    if (!local || !psk) return PEER_INVALID;
+    if (local->auth != PEER_HMAC) return PEER_AUTH;
+    uint8_t any = 0;
+    for (unsigned i = 0; i < PEER_PSK_BYTES; i++) any |= psk[i];
+    if (!any) return PEER_INVALID;
+    PeerResult r = init(s, l, local, now, timeout);
+    if (r == PEER_OK) memcpy(s->psk, psk, sizeof s->psk);
+    return r;
+}
+PeerResult peer_session_init_tls(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
+                                 const Peer128 *authenticated, uint64_t now, uint32_t timeout) {
+    if (!local || !l || !authenticated) return PEER_INVALID;
+    if (local->auth != PEER_TLS || !peer128_equal(authenticated, &l->peer)) return PEER_AUTH;
+    return init(s, l, local, now, timeout);
 }
 
 /* RFC 5869 HKDF-SHA256. Extract salt is a domain-separated transcript hash;
@@ -68,6 +82,7 @@ static void expand(const HmacKey *prk, const char *label, const uint8_t hash[32]
 static PeerResult keys(PeerSession *s) {
     PeerNegotiated n; PeerResult r = peer_negotiate(&s->local, &s->remote, &n);
     if (r != PEER_OK) return r;
+    if (s->local.auth == PEER_TLS) return peer_wire_init(&s->wire, &n, s->local.role == PEER_DIALER, NULL);
     uint8_t hello[PEER_HELLO_BYTES], hash[32], prk_bytes[32]; Sha256 sha;
     static const uint8_t label[] = "gogo-peer-v2-handshake-keys";
     sha256_init(&sha); sha256_update(&sha, label, sizeof label-1);
@@ -127,7 +142,7 @@ PeerResult peer_session_output(PeerSession *s, uint8_t *out, size_t cap, size_t 
         if (cap < PEER_AUTH_BYTES) return PEER_SIZE;
         auth_record(s, s->local.role, out); s->pending = PENDING_AUTH; *written = PEER_AUTH_BYTES;
     } else if ((s->flags & (TX_AUTH|RX_AUTH)) == (TX_AUTH|RX_AUTH) && !(s->flags & TX_READY)) {
-        if (cap < PEER_FRAME_HEADER+PEER_MAC_BYTES+16u) return PEER_SIZE;
+        if (cap < PEER_FRAME_HEADER+(s->local.auth == PEER_HMAC ? PEER_MAC_BYTES : 0)+16u) return PEER_SIZE;
         PeerResult r = claim(s);
         if (r != PEER_OK) return r == PEER_BUSY ? r : fail(s, r);
         PeerFrame ready = {.type = PEER_READY, .payload = s->wire.negotiated.session.bytes, .payload_bytes = 16};
@@ -157,6 +172,9 @@ PeerResult peer_session_receive(PeerSession *s, const uint8_t *data, size_t size
         if (r != PEER_OK) return fail(s, r);
         if (!peer128_equal(&remote.peer, &s->lease->peer)) return fail(s, PEER_AUTH);
         s->remote = remote; r = keys(s); if (r != PEER_OK) return fail(s, r);
+        /* TLS authenticated the channel before initialization. The remote
+         * HELLO must still match that certificate's exact peer and cluster. */
+        if (s->local.auth == PEER_TLS) s->flags |= TX_AUTH | RX_AUTH;
         s->flags |= RX_HELLO; progress(s);
     } else if (!(s->flags & RX_AUTH)) {
         if (size != PEER_AUTH_BYTES) return fail(s, PEER_SIZE);
@@ -170,7 +188,7 @@ PeerResult peer_session_receive(PeerSession *s, const uint8_t *data, size_t size
         PeerFrame f; PeerResult r = peer_frame_read(&s->wire, data, size, &f);
         if (r != PEER_OK) return fail(s, r);
         if (!active) {
-            if (!(s->flags & TX_AUTH) || (s->flags & RX_READY) || f.type != PEER_READY ||
+            if (!(s->flags & TX_HELLO) || !(s->flags & TX_AUTH) || (s->flags & RX_READY) || f.type != PEER_READY ||
                 f.payload_bytes != 16 || !equal(f.payload, s->wire.negotiated.session.bytes, 16))
                 return fail(s, PEER_INVALID);
             s->flags |= RX_READY; progress(s);

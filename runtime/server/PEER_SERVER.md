@@ -54,6 +54,89 @@ start has a fresh `PeerBoot`; each embedded domain restart increments its
 HMAC authenticates frames and membership under a shared cluster key. It
 does **not** encrypt traffic or provide mTLS-style individual credentials.
 
+## Mutual TLS
+
+Build `make peer-server-tls` to obtain `build/gogopeer-tls` (OpenSSL >= 3.0
+development headers and pkg-config required). This binary supports explicit
+`mutual-tls` and `experimental-hmac` configurations. A listener uses one
+configured mode; it never detects or downgrades between protocols. The
+default `gogopeer` build rejects TLS configuration with no network fallback.
+Use `PEER_TLS_CFLAGS` / `PEER_TLS_LIBS` to override pkg-config paths.
+
+Create the effective-user-owned state directory (0700), then provision an
+identity without starting workers or opening a listener:
+
+```sh
+build/gogopeer-tls --init-peer-id /srv/gogo/peer-a
+```
+
+The command prints 32 lowercase hex digits, creates `peer.id` atomically if
+absent, and returns the same ID on later calls. It refuses a live identity
+lock or malformed/insecure state. TLS startup requires this identity to
+already exist; a failed certificate check never replaces it.
+
+Obtain a certificate from the cluster CA with exactly one identity URI SAN:
+`urn:gogo:peer:CLUSTER_HEX:PEER_ID_HEX`. Both hex fields must be 32 lowercase
+digits. The leaf must support client and server authentication and match
+the private key. CN and DNS/IP SANs do not authorize the peer. For example,
+in a fresh private credential directory, create a CSR using OpenSSL 3:
+
+```sh
+umask 077
+peer_binary=/absolute/path/to/gogo/build/gogopeer-tls
+peer_cluster=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+peer_id=$("$peer_binary" --init-peer-id /srv/gogo/peer-a)
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -keyout peer.key -out peer.csr -subj /CN=gogo-peer \
+  -addext "subjectAltName=URI:urn:gogo:peer:$peer_cluster:$peer_id" \
+  -addext "extendedKeyUsage=serverAuth,clientAuth"
+```
+
+The CA must authorize the requested cluster/PeerID before issuing the
+certificate and include those extensions in the resulting leaf. See
+[OpenSSL req](https://docs.openssl.org/3.0/man1/openssl-req/). Install the leaf
+followed by any intermediates as `peer.pem`, and the explicit trust anchors
+as `ca.pem`. The server does not load system trust roots. The key must be
+unencrypted, regular, owned by the effective uid, mode 0600, and have one
+link. Credential files cannot be final symlinks; all path parents are trusted.
+
+Replace the HMAC security/PSK lines in the host config with:
+
+```ini
+security=mutual-tls
+tls-cert-file=/srv/gogo/credentials/peer.pem
+tls-key-file=/srv/gogo/credentials/peer.key
+tls-ca-file=/srv/gogo/credentials/ca.pem
+```
+
+`psk-file` is forbidden in TLS mode; TLS paths are forbidden in HMAC mode.
+The cluster, static peer IDs/addresses, worker options and application entry
+remain the same. Start with `build/gogopeer-tls --peer-config ... --domain ...`.
+TLS 1.3 and ALPN `gogo-peer/2` are mandatory; both sides validate certificates.
+Only after certificate identity/allowlist checks does HELLO/READY negotiate
+the exact boot, version and capabilities inside the encrypted channel.
+
+Credentials are loaded once before owners start. To rotate them, install
+the new files and restart while keeping `peer.id`. CA bundles can include
+overlapping old/new roots (up to 32) for a staged trust rollout. Restarting
+changes PeerBoot and invalidates old Actor addresses as usual. There is no
+credential hot reload or CRL/OCSP checking in this adapter; removing a peer
+from configuration and restarting affected hosts ends its authorization.
+Keep certificate lifetime and CA issuance policy aligned with that boundary.
+
+```sh
+make test-peer-tls test-peer-tls-network test-peer-server-tls
+make test-peer-tls-network-san test-peer-server-tls-san
+make CC=clang test-peer-tls-network-tsan test-peer-server-tls-tsan
+```
+
+The TLS process suite runs the same three-process/two-domain Actor lifecycle
+as HMAC, plus offline identity provisioning and credential/config refusal.
+The transport suite covers malformed identity/ALPN/trust, half handshakes,
+bounded pending connections, duplicate sessions, delayed cleanup, heartbeat
+failure and new boots on reconnect. See the [TLS design and validation
+record](../../docs/plans/2026-11-29-peer-tls.md).
+
 ## Application entry
 
 The main Actor is bound once as its domain door (ActorID 0), before any
@@ -121,7 +204,7 @@ unrelated-peer progress, one connection per peer and clean shutdown.
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
-There is still no mTLS, dynamic discovery, per-domain credit/fairness,
+There is still no dynamic discovery, per-domain credit/fairness,
 local in-memory cross-domain routing, durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref

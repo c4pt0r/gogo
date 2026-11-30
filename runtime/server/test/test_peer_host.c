@@ -243,12 +243,43 @@ static void test_sessions(void) {
     CHECK(server_peer_host_config(ha)->peer_count == 1 && server_peer_host_find(ha, &bid));
     server_peer_host_close(ha); server_peer_host_close(hb); remove_tree(a.root); remove_tree(b.root);
 }
+static void test_tls_config_and_provisioning(void) {
+    const char text[] = "cluster=123456789abcdef0123456789abcdef0\nstate-dir=/tmp/gogo/state\n"
+        "listen=127.0.0.1:4371\nadvertise=127.0.0.1:4371\nsecurity=mutual-tls\n"
+        "tls-cert-file=/tmp/gogo/cert\ntls-key-file=/tmp/gogo/key\ntls-ca-file=/tmp/gogo/ca\n";
+    ServerPeerConfig c; ServerPeerError e;
+    CHECK(server_peer_config_parse(text, sizeof text-1, &c, &e) == SERVER_OK && c.security == PEER_TLS && !c.psk_file[0]);
+    static const char *const bad[] = {"tls-key-file=/tmp/duplicate\n", "tls-ca-file=\n", "psk-file=/tmp/key\n", "security=experimental-hmac\n"};
+    for (unsigned i = 0; i < sizeof bad/sizeof *bad; i++) {
+        char buf[1024]; snprintf(buf, sizeof buf, "%s%s", text, bad[i]);
+        CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_INVALID);
+    }
+    CHECK(server_peer_config_parse(text, sizeof text-1, &c, &e) == SERVER_OK);
+    strcpy(c.tls_key_file, "relative"); CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID);
+    strcpy(c.tls_key_file, "/tmp/key"); c.tls_ca_file[0] = 0; CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID);
+    HostFixture f; fixture_new(&f); Peer128 id, second;
+    CHECK(server_peer_identity_init(f.config.state_dir, &id, &e) == SERVER_OK);
+    CHECK(server_peer_identity_init(f.config.state_dir, &second, &e) == SERVER_OK && peer128_equal(&id, &second));
+    ServerPeerHost *h = open_host(&f.config);
+    CHECK(peer128_equal(server_peer_host_id(h), &id));
+    CHECK(server_peer_identity_init(f.config.state_dir, &second, &e) == SERVER_BUSY);
+    server_peer_host_close(h);
+    char path[2048]; fixture_path(&f, "peer.id", path);
+    put_file(path, "damaged", 7); second = id;
+    CHECK(server_peer_identity_init(f.config.state_dir, &second, &e) == SERVER_IO && peer128_equal(&id, &second));
+#if !GOGO_PEER_TLS
+    f.config.security = PEER_TLS; f.config.psk_file[0] = 0;
+    strcpy(f.config.tls_cert_file, "/not/present/cert"); strcpy(f.config.tls_key_file, "/not/present/key"); strcpy(f.config.tls_ca_file, "/not/present/ca");
+    CHECK(server_peer_host_open(&f.config, &h, &e) == SERVER_INVALID && !h && !strcmp(e.field, "tls-build"));
+#endif
+    remove_tree(f.root);
+}
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--exec-child")) {
         alarm(10); int fd = atoi(argv[2]); CHECK(write(fd, "R", 1) == 1); close(fd);
         for (;;) pause();
     }
     test_config(); test_config_capacity(); test_identity(); test_files(); test_concurrent_start(); test_process_crash();
-    test_exec_release(argv[0]); test_sessions();
-    puts("peer host configuration/identity: 8 groups passed"); return 0;
+    test_exec_release(argv[0]); test_sessions(); test_tls_config_and_provisioning();
+    puts("peer host configuration/identity: 9 groups passed"); return 0;
 }

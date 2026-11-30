@@ -792,6 +792,16 @@ test-peer-tls-san:
 test-peer-tls-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-tls
 SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c runtime/dist/peer/heartbeat.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
+.PHONY: test-peer-tls-network test-peer-tls-network-san test-peer-tls-network-tsan
+$(BUILD)/test_peer_tls_network: runtime/server/test/test_peer_tls_network.c runtime/server/test/peer_tls_fixture.h runtime/server/peer_tls_openssl.c $(SERVER_PEER_NETWORK_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) -DGOGO_PEER_TLS=1 -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_tls_network.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_NETWORK_SRCS) $(PEER_TLS_LIBS)
+test-peer-tls-network: $(BUILD)/test_peer_tls_network
+	$(BUILD)/test_peer_tls_network
+test-peer-tls-network-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-tls-network-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls-network
+test-peer-tls-network-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-tls-network-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-tls-network
 .PHONY: test-peer-heartbeat test-peer-heartbeat-san test-peer-heartbeat-tsan
 test: test-peer-heartbeat
 $(BUILD)/test_peer_heartbeat: runtime/dist/peer/test/test_heartbeat.c runtime/dist/peer/heartbeat.c $(PEER_HDRS) $(FLAGS_STAMP)
@@ -1194,8 +1204,12 @@ $(STAMPED): $(FLAGS_STAMP)
 
 # Server entry for the explicitly selected wide/static-peer profile.
 SERVER_PEER_WORKER_SRCS = $(sort $(SERVER_WORKER_SRCS) $(SERVER_PEER_MUX_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(PEER_DISPATCH_SRCS) runtime/server/peer_bridge_posix.c)
-.PHONY: peer-server
+.PHONY: peer-server peer-server-tls
 peer-server: $(BUILD)/gogopeer
+peer-server-tls: $(BUILD)/gogopeer-tls
+$(BUILD)/gogopeer-tls: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -DGOGO_PEER_TLS=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) runtime/server/peer_tls_openssl.c $(PEER_TLS_LIBS)
 $(BUILD)/gogopeer: platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS)
@@ -1213,7 +1227,13 @@ test-peer-worker-san:
 test-peer-worker-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-worker
 
-.PHONY: test-peer-server
+.PHONY: test-peer-server test-peer-server-tls test-peer-server-tls-san test-peer-server-tls-tsan
 test: test-peer-worker test-peer-server
 test-peer-server: peer-server peer-worker-images
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+test-peer-server-tls: peer-server-tls peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+test-peer-server-tls-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-server-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-server-tls
+test-peer-server-tls-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-server-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-server-tls

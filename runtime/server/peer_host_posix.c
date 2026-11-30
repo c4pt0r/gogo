@@ -14,6 +14,7 @@ struct ServerPeerHost {
     Peer128 id, boot;
     uint8_t psk[PEER_PSK_BYTES];
     int dir, lock;
+    ServerPeerTLS *tls;
 };
 static const char id_header[] = "gogo-peer-id-v1\n";
 enum { ID_BYTES = sizeof id_header-1 + 33 };
@@ -121,18 +122,9 @@ static bool create_id(int dir, Peer128 *id) {
     if (ok) *id = fresh;
     errno = saved; return ok;
 }
-ServerResult server_peer_host_open(const ServerPeerConfig *c, ServerPeerHost **out, ServerPeerError *e) {
-    if (!out) return host_error(e, SERVER_INVALID, "host", 0);
-    *out = NULL;
-    ServerResult result = server_peer_config_validate(c, e);
-    if (result != SERVER_OK) return result;
-    ServerPeerHost *h = calloc(1, sizeof *h);
-    if (!h) return host_error(e, SERVER_NOMEM, "host", 0);
-    h->config = *c; h->dir = h->lock = -1;
-    const char *field = "psk-file";
-    if (!read_psk(c->psk_file, h->psk)) goto fail;
-    field = "state-dir";
-    h->dir = open(c->state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+static ServerResult open_identity(ServerPeerHost *h, bool create, ServerPeerError *e) {
+    const char *field = "state-dir";
+    h->dir = open(h->config.state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (h->dir < 0) goto fail;
     struct stat st;
     if (fstat(h->dir, &st)) goto fail;
@@ -148,19 +140,61 @@ ServerResult server_peer_host_open(const ServerPeerConfig *c, ServerPeerHost **o
     if (h->lock < 0 || !private_file(h->lock, true)) goto fail;
     if (flock(h->lock, LOCK_EX | LOCK_NB)) {
         if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            server_peer_host_close(h); return host_error(e, SERVER_BUSY, field, EWOULDBLOCK);
+            return host_error(e, SERVER_BUSY, field, EWOULDBLOCK);
         }
         goto fail;
     }
     field = "peer.id";
-    if (!read_id(h->dir, &h->id) && (errno != ENOENT || !create_id(h->dir, &h->id))) goto fail;
+    if (!read_id(h->dir, &h->id) && (errno != ENOENT || !create || !create_id(h->dir, &h->id))) goto fail;
     /* Also sync after an earlier attempt failed following publication. */
     if (!sync_fd(h->dir)) goto fail;
+    return SERVER_OK;
+fail:
+    return host_error(e, SERVER_IO, field, errno);
+}
+ServerResult server_peer_identity_init(const char *dir, Peer128 *out, ServerPeerError *e) {
+    if (!dir || !out || dir[0] != '/' || strlen(dir) >= SERVER_PEER_PATH)
+        return host_error(e, SERVER_INVALID, "state-dir", 0);
+    ServerPeerHost *h = calloc(1, sizeof *h);
+    if (!h) return host_error(e, SERVER_NOMEM, "identity", 0);
+    h->dir = h->lock = -1; strcpy(h->config.state_dir, dir);
+    ServerResult r = open_identity(h, true, e);
+    if (r == SERVER_OK) { *out = h->id; host_error(e, SERVER_OK, NULL, 0); }
+    server_peer_host_close(h); return r;
+}
+ServerResult server_peer_host_open(const ServerPeerConfig *c, ServerPeerHost **out, ServerPeerError *e) {
+    if (!out) return host_error(e, SERVER_INVALID, "host", 0);
+    *out = NULL;
+    ServerResult result = server_peer_config_validate(c, e);
+    if (result != SERVER_OK) return result;
+#if !GOGO_PEER_TLS
+    if (c->security == PEER_TLS) return host_error(e, SERVER_INVALID, "tls-build", 0);
+#endif
+    ServerPeerHost *h = calloc(1, sizeof *h);
+    if (!h) return host_error(e, SERVER_NOMEM, "host", 0);
+    h->config = *c; h->dir = h->lock = -1;
+    const char *field = "psk-file";
+    if (c->security == PEER_HMAC && !read_psk(c->psk_file, h->psk)) goto fail;
+    result = open_identity(h, c->security == PEER_HMAC, e);
+    if (result != SERVER_OK) { server_peer_host_close(h); return result; }
     for (uint32_t i = 0; i < c->peer_count; i++) if (peer128_equal(&c->peers[i].id, &h->id)) {
         server_peer_host_close(h); return host_error(e, SERVER_INVALID, "peer-self", 0);
     }
     field = "peer-boot";
     if (!entropy(&h->boot, sizeof h->boot)) goto fail;
+#if GOGO_PEER_TLS
+    if (c->security == PEER_TLS) {
+        ServerPeerTLSConfig tls = { .cluster = c->cluster, .peer = h->id,
+            .certificate_file = c->tls_cert_file, .private_key_file = c->tls_key_file,
+            .ca_file = c->tls_ca_file, .max_connections = c->peer_count+c->max_pending };
+        ServerPeerTLSError error;
+        result = server_peer_tls_new(&tls, &h->tls, &error);
+        if (result != SERVER_OK) {
+            server_peer_host_close(h);
+            return host_error(e, result, error.field ? error.field : "tls-credentials", error.system_errno);
+        }
+    }
+#endif
     *out = h; return host_error(e, SERVER_OK, NULL, 0);
 fail:
     result = host_error(e, SERVER_IO, field, errno);
@@ -170,10 +204,15 @@ void server_peer_host_close(ServerPeerHost *h) {
     if (!h) return;
     /* close, not LOCK_UN: inherited descriptors retain the process lock
      * until all copies close. Hosts must open after fork, before threads. */
+#if GOGO_PEER_TLS
+    /* Host lifetime must contain every network/connection lifetime. */
+    if (server_peer_tls_free(h->tls) != SERVER_OK) abort();
+#endif
     if (h->lock >= 0) close(h->lock);
     if (h->dir >= 0) close(h->dir);
     wipe(h, sizeof *h); free(h);
 }
+ServerPeerTLS *server_peer_host_tls(const ServerPeerHost *h) { return h ? h->tls : NULL; }
 const ServerPeerConfig *server_peer_host_config(const ServerPeerHost *h) { return &h->config; }
 const Peer128 *server_peer_host_id(const ServerPeerHost *h) { return &h->id; }
 const Peer128 *server_peer_host_boot(const ServerPeerHost *h) { return &h->boot; }
@@ -186,15 +225,35 @@ PeerResult server_peer_host_session_init(const ServerPeerHost *h, PeerSessionLea
                                         uint64_t caps, uint64_t now, PeerSession *out) {
     return server_peer_host_session_init_required(h, l, caps, PEER_CAP_IDENTITY, now, out);
 }
-PeerResult server_peer_host_session_init_required(const ServerPeerHost *h, PeerSessionLease *l,
-                                        uint64_t caps, uint64_t required, uint64_t now, PeerSession *out) {
+static PeerResult session_init(const ServerPeerHost *h, PeerSessionLease *l,
+                                        uint64_t caps, uint64_t required, uint64_t now, PeerSession *out, const Peer128 *authenticated) {
     if (!h || !l || !out || (caps & ~PEER_CAP_KNOWN) ||
         !(required & PEER_CAP_IDENTITY) || (required & ~caps) ||
         (caps & (PEER_CAP_IDENTITY | PEER_CAP_REF64)) != (PEER_CAP_IDENTITY | PEER_CAP_REF64)) return PEER_INVALID;
     if (!server_peer_host_find(h, &l->peer)) return PEER_UNKNOWN_ROUTE;
     PeerHello hello = {.role = peer128_compare(&h->id, &l->peer) < 0 ? PEER_DIALER : PEER_ACCEPTOR,
-        .auth = PEER_HMAC, .capabilities = caps, .required = required,
+        .auth = h->config.security, .capabilities = caps, .required = required,
         .max_frame = PEER_FRAME_MAX, .cluster = h->config.cluster, .peer = h->id, .boot = h->boot};
     if (!entropy(hello.nonce, sizeof hello.nonce)) return PEER_AUTH;
-    return peer_session_init(out, l, &hello, h->psk, now, h->config.handshake_ms);
+    return authenticated ? peer_session_init_tls(out, l, &hello, authenticated, now, h->config.handshake_ms) :
+        peer_session_init(out, l, &hello, h->psk, now, h->config.handshake_ms);
+}
+
+PeerResult server_peer_host_session_init_required(const ServerPeerHost *h, PeerSessionLease *l,
+                                        uint64_t caps, uint64_t required, uint64_t now, PeerSession *out) {
+    if (!h || h->config.security != PEER_HMAC) return PEER_AUTH;
+    return session_init(h, l, caps, required, now, out, NULL);
+}
+PeerResult server_peer_host_session_tls(const ServerPeerHost *h, PeerSessionLease *l,
+                                        const ServerPeerTLSConnection *channel, uint64_t caps,
+                                        uint64_t required, uint64_t now, PeerSession *out) {
+#if GOGO_PEER_TLS
+    Peer128 authenticated;
+    if (!h || h->config.security != PEER_TLS || !server_peer_tls_channel(channel, h->tls, &authenticated)) return PEER_AUTH;
+    if (!l || !peer128_equal(&l->peer, &authenticated)) return PEER_AUTH;
+    return session_init(h, l, caps, required, now, out, &authenticated);
+#else
+    (void)h; (void)l; (void)channel; (void)caps; (void)required; (void)now; (void)out;
+    return PEER_AUTH;
+#endif
 }

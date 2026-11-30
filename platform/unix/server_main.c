@@ -3,6 +3,7 @@
 #include "../../runtime/server/worker.h"
 #if GOGO_WIDE_IDENTITY
 #include "../../runtime/server/peer_config.h"
+#include "../../runtime/server/peer_host.h"
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -31,8 +32,14 @@ static uint64_t now_ms(void) {
 static void usage(FILE *out) {
 #if GOGO_WIDE_IDENTITY
     fputs("Usage: gogopeer --peer-config FILE --domain ID:IMAGE.ggb [...]\n"
+          "       gogopeer --init-peer-id /absolute/state-directory\n"
           "Wide identity images; static authenticated peers; one socket per peer.\n"
-          "At most 32 domains per process. Experimental HMAC, no encryption.\n", out);
+          "At most 32 domains per process.\n", out);
+#if GOGO_PEER_TLS
+    fputs("Security: mutual-tls (TLS 1.3) or explicit experimental-hmac.\n", out);
+#else
+    fputs("Security: experimental-hmac, no encryption. Build peer-server-tls for mTLS.\n", out);
+#endif
 #else
     fputs("Usage: gogoserver --domain ID:IMAGE.ggb [--domain ID:IMAGE.ggb ...]\n", out);
 #endif
@@ -143,6 +150,14 @@ int main(int argc, char **argv) {
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
     ServerPeerConfig peer;
+    if (argc == 3 && !strcmp(argv[1], "--init-peer-id")) {
+        Peer128 id; ServerPeerError error;
+        if (server_peer_identity_init(argv[2], &id, &error) != SERVER_OK) {
+            fprintf(stderr, "gogopeer: identity initialization failed: field=%s errno=%d\n",
+                error.field ? error.field : "identity", error.system_errno); return 1;
+        }
+        char text[33]; server_peer_id_format(&id, text); puts(text); return 0;
+    }
 #endif
     if (argc < 2 || argc > 1024) { usage(stderr); return 2; }
     Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);

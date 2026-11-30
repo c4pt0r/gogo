@@ -2,8 +2,8 @@
 
 The optional [TLS transport adapter](../../docs/plans/2026-11-29-peer-tls.md)
 provides TLS 1.3, mutual certificates and PeerID/cluster SAN binding on the
-I/O owner. Its component tests pass; CLI/session/controller integration is
-still pending, and current peer deployment remains explicit HMAC mode.
+I/O owner. It is connected to the `gogopeer-tls` entry; see
+[TLS provisioning and configuration](PEER_SERVER.md#mutual-tls).
 
 The server runtime uses fixed VM ownership: only a VM's worker accesses its
 Actors, allocator, mailbox, ports and codec. The code in this directory is
@@ -48,8 +48,9 @@ heartbeat-ms=1000
 heartbeat-timeout-ms=5000
 ```
 
-The first six fields are required, even for an isolated bootstrap with no
-`peer` lines. IDs are 32 hexadecimal digits and nonzero. Addresses are
+The first five fields are required, even without `peer` lines. HMAC mode
+requires `psk-file`; mutual-tls requires the three TLS credential paths and
+forbids a PSK. IDs are 32 hexadecimal digits and nonzero. Addresses are
 numeric IPv4 with a port in 1..65535; wildcard is permitted only for listen.
 DNS/IPv6 are not supported by this initial adapter. `max-pending` is 1..256;
 connect and handshake timeouts are 1..60000 ms. Heartbeat defaults are
@@ -73,7 +74,7 @@ This is a local process ownership guard, not distributed identity consensus.
 The descriptor uses CLOEXEC, and inherited descriptors retain the lock
 until all copies close. See [flock ownership](https://man7.org/linux/man-pages/man2/flock.2.html).
 
-On first open, `peer.id` is created with a random nonzero 128-bit PeerID,
+On first HMAC open (or offline `--init-peer-id`), `peer.id` is created with a random nonzero 128-bit PeerID,
 using the format `gogo-peer-id-v1\n` followed by 32 hex digits and newline.
 The file is owner-only (0600). Creation writes a private exclusive temp file,
 flushes it, publishes with `linkat` without overwriting an existing name,
@@ -100,9 +101,11 @@ All-zero keys, passwords, symlinks, FIFOs and extra/truncated bytes fail;
 there is no built-in key. Read buffers and host secret storage are erased.
 `server_peer_host_session_init` checks the static allowlist, derives the
 canonical dialer role, and creates the existing HELLO/AUTH/READY state
-machine. A valid host snapshot is not an authenticated connection. TLS
-configuration is refused until the actual mTLS adapter and certificate
-identity binding exist.
+machine. A valid host snapshot is not an authenticated connection.
+`server_peer_host_session_tls` additionally requires a verified connection
+from the host's exact credential context. The TLS controller authenticates
+and checks the static allowlist before framing HELLO/READY, and never falls
+back to HMAC/plaintext. TLS startup requires an existing persistent identity.
 
 `make test-peer-host` runs eight configuration/identity groups and two
 startup-fault groups: bounded parsing, bad inputs/files, persistent IDs,
@@ -149,7 +152,7 @@ language codecs. Incoming payloads are immutable and borrowed only until
 the callback returns. `send` accepts a complete authenticated-session frame
 into the existing bounded TX queue, or fences that exact connection; it
 does not ACK delivery or replay after reconnect. An optional borrowed
-`command_fd` integrates the future worker/control inbox into the same poller.
+`command_fd` integrates the worker/control inbox into the same poller.
 The caller drains and acknowledges that inbox; the network does not consume
 its commands. The domain mux below checks frame routes and announced
 instances; export permission and Actor decoding belong to the VM adapter.
@@ -170,8 +173,8 @@ RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
 limits. The minimum RX budget can hold one maximum-size frame. Full RX
 storage pauses socket reads; complete-frame release permits progress.
 Current failure scope is a whole peer connection. Per-domain credit,
-fairness, dynamic discovery and mTLS remain
-later work; this static HMAC library does not claim those features.
+fairness and dynamic discovery remain later work. The optional TLS backend
+shares this controller and its connection/deadline/cleanup limits.
 
 Transport heartbeat runs on that same I/O owner. Network defaults offer it
 as an optional capability; the domain mux defaults require it in HELLO.
@@ -211,8 +214,8 @@ pending caps, refused connects, wrong-key recovery and bind rollback. Both
 dialer-side and acceptor-side cleanup gates are exercised; a new incoming
 connection may authenticate while the acceptor's old workers remain unacked,
 but it cannot publish a route or deliver application frames until cleanup.
-These are authenticated transport records; the compiled Actor tests remain
-in `test-peer-dispatch` and have not yet been joined to this controller.
+These are authenticated transport records; compiled Actor coverage is in
+`test-peer-worker`, `test-peer-server` and `test-peer-server-tls`.
 The reconstruction test is in one test process, not a multi-process server
 deployment test. Memory/thread targets are `test-peer-network-san` and
 `test-peer-network-tsan`. Existing inbox/reactor, fixed-worker and v1
@@ -262,8 +265,8 @@ IDs per remote session, and 65,536 total active/retiring route instances
 (default 4,096). IDs stay in the catalog after DOWN, preventing unbounded
 domain-ID churn. A reconnect resets the remote catalog after cleanup. Route
 lookup currently scans bounded arrays; this is not a throughput claim.
-Per-channel credits, fairness, in-memory delivery and the VM worker/CLI
-adapter remain separate work. These tests exchange authenticated host frames,
+Per-channel credits, fairness and in-memory delivery remain separate work.
+The VM worker/CLI adapter is described in PEER_SERVER.md. These tests exchange authenticated host frames,
 not language Actor values.
 
 ```sh

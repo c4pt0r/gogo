@@ -41,6 +41,8 @@ void server_peer_tls_connection_free(ServerPeerTLSConnection *);
 PeerResult server_peer_tls_handshake(ServerPeerTLSConnection *);
 uint32_t server_peer_tls_handshake_events(const ServerPeerTLSConnection *);
 bool server_peer_tls_identity(const ServerPeerTLSConnection *, Peer128 *peer);
+/* Verified connection belongs to this exact startup credential context. */
+bool server_peer_tls_channel(const ServerPeerTLSConnection *, const ServerPeerTLS *, Peer128 *peer);
 /* Nonblocking authenticated application I/O. EAGAIN means wait for mapped
  * readiness, not a failed session. A pending write must be retried with the
  * same bytes/length. Zero read is verified close_notify; bare TCP EOF is error.

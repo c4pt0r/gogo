@@ -46,7 +46,7 @@ PeerResult peer_lease_cleaned(PeerSessionLease *lease, uint64_t generation, cons
  * PSK must be 32 random bytes, NOT a password. Both nonce fields must come
  * from a CSPRNG, fresh for EVERY attempt, including retries. The caller
  * supplies time from a monotonic clock and must service tick until ACTIVE.
- * TLS is rejected here; a future TLS backend must verify the actual channel.
+ * TLS is rejected here; the separate init_tls entry requires a verified channel.
  * Does not claim a business lease before authentication. A dialer reserves
  * one outbound attempt at init (PEER_BUSY if another exists), released by
  * fail. Every successfully initialized session MUST be failed before its
@@ -55,6 +55,15 @@ PeerResult peer_lease_cleaned(PeerSessionLease *lease, uint64_t generation, cons
 PeerResult peer_session_init(PeerSession *session, PeerSessionLease *lease,
                              const PeerHello *local, const uint8_t psk[PEER_PSK_BYTES],
                              uint64_t now, uint32_t timeout_ms);
+/* Transport adapter only: the channel has ALREADY mutually authenticated
+ * local.cluster/local.peer and authenticated_peer from its certificates.
+ * Every HELLO/READY/frame must remain inside that SAME TLS connection; this
+ * pure state machine cannot inspect sockets. No PSK/AUTH record or frame MAC
+ * is used. Both HELLOs, READYs, capabilities and cleanup lease gates remain.
+ * Passing a peer identity learned from an unauthenticated HELLO is forbidden. */
+PeerResult peer_session_init_tls(PeerSession *session, PeerSessionLease *lease,
+                                 const PeerHello *local, const Peer128 *authenticated_peer,
+                                 uint64_t now, uint32_t timeout_ms);
 /* Prepare the next HELLO/AUTH/READY record; PEER_OK with *written=0 means
  * waiting for the peer, PEER_BUSY means waiting for old-session cleanup.
  * After nonempty output the caller MUST enqueue ALL bytes once, then call

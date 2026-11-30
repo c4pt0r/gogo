@@ -103,6 +103,13 @@ jobs:
           GLOBALS_CFLAGS="-std=c99 $(pkg-config --cflags openssl)" tools/globals.sh --allow /dev/null runtime/server/peer_tls_openssl.c
       - name: Peer TLS owner thread checks
         run: make CC=clang test-peer-tls-tsan
+      - name: Peer TLS network and Actor processes
+        run: |
+          make test-peer-tls-network test-peer-server-tls
+          make test-peer-tls-network-san test-peer-server-tls-san
+          GLOBALS_CFLAGS="-std=c99 -DGOGO_PEER_TLS=1 $(pkg-config --cflags openssl)" tools/globals.sh --allow /dev/null runtime/server/peer_host_posix.c runtime/server/peer_network_posix.c runtime/dist/peer/session.c
+      - name: Peer TLS network and Actor thread checks
+        run: make CC=clang test-peer-tls-network-tsan test-peer-server-tls-tsan
       - name: Fixed domain workers
         run: make test-server-workers
       - name: Fixed domain memory checks

@@ -16,6 +16,18 @@ func TestPeerWorkersProcesses(t *testing.T) {
 	if server == "" || image == "" {
 		t.Skip("make test-peer-server")
 	}
+	runPeerWorkersProcesses(t, server, image, false)
+}
+
+func TestPeerWorkersTLSProcesses(t *testing.T) {
+	server, image := os.Getenv("GOGO_PEER_TLS_SERVER"), os.Getenv("GOGO_PEER_WORKER_IMAGE")
+	if server == "" || image == "" {
+		t.Skip("make test-peer-server-tls")
+	}
+	runPeerWorkersProcesses(t, server, image, true)
+}
+
+func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 	root := t.TempDir()
 	key := filepath.Join(root, "key")
 	if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
@@ -24,6 +36,10 @@ func TestPeerWorkersProcesses(t *testing.T) {
 	ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 3)}
 	ports := []int{freePort(t), freePort(t), freePort(t)}
 	configs := make([]string, 3)
+	var ca *peerTestCA
+	if secure {
+		ca = newPeerTestCA(t, root)
+	}
 	for i := range configs {
 		state := filepath.Join(root, fmt.Sprintf("state%d", i))
 		if err := os.Mkdir(state, 0700); err != nil {
@@ -33,6 +49,9 @@ func TestPeerWorkersProcesses(t *testing.T) {
 			t.Fatal(err)
 		}
 		config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\nsecurity=experimental-hmac\npsk-file=%s\n", strings.Repeat("a1", 16), state, ports[i], ports[i], key)
+		if secure {
+			config = fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\n", strings.Repeat("a1", 16), state, ports[i], ports[i]) + ca.leaf(t, root, ids[i], strings.Repeat("a1", 16))
+		}
 		for j := range ids {
 			if j != i {
 				config += fmt.Sprintf("peer=%s@127.0.0.1:%d\n", ids[j], ports[j])

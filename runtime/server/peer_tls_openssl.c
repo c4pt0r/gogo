@@ -354,6 +354,9 @@ bool server_peer_tls_identity(const ServerPeerTLSConnection *c, Peer128 *out) {
     if (!c || !c->ready || c->failed || !out) return false;
     *out = c->remote; return true;
 }
+bool server_peer_tls_channel(const ServerPeerTLSConnection *c, const ServerPeerTLS *owner, Peer128 *out) {
+    return owner && c && c->owner == owner && server_peer_tls_identity(c, out);
+}
 ssize_t server_peer_tls_read(ServerPeerTLSConnection *c, void *data, size_t size) {
     if (!c || !data || !size || size > INT_MAX) { errno = EINVAL; return -1; }
     if (!c->ready || c->failed) { errno = EIO; return -1; }

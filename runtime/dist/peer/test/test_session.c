@@ -170,7 +170,59 @@ static void frames_and_capabilities(void) {
     CHECK(peer_session_output(&p.b, out, sizeof out, &n) == PEER_OK);
     CHECK(peer_session_receive(&p.a, out, n, &got, &has) == PEER_CAPABILITY);
 }
+static void tls_pair(SessionPair *p, unsigned attempt) {
+    PeerHello a = session_hello(1, 2, attempt), b = session_hello(2, 1, attempt);
+    a.auth = b.auth = PEER_TLS;
+    if (!attempt) {
+        CHECK(peer_lease_init(&p->la, &b.peer) == PEER_OK && peer_lease_init(&p->lb, &a.peer) == PEER_OK);
+    }
+    CHECK(peer_session_init_tls(&p->a, &p->la, &a, &b.peer, 100, 1000) == PEER_OK);
+    CHECK(peer_session_init_tls(&p->b, &p->lb, &b, &a.peer, 100, 1000) == PEER_OK);
+}
+static void tls_authenticated_channel(void) {
+    SessionPair p; tls_pair(&p, 0); uint8_t out[4096]; size_t n; PeerFrame frame; bool has;
+    CHECK(session_transfer(&p.a, &p.b, out) == PEER_HELLO_BYTES);
+    CHECK(session_transfer(&p.b, &p.a, out) == PEER_HELLO_BYTES);
+    CHECK(!peer_session_active(&p.a) && !peer_session_active(&p.b));
+    CHECK(peer_session_output(&p.a, out, 55, &n) == PEER_SIZE && !p.a.generation);
+    CHECK(session_transfer(&p.a, &p.b, out) == 56 && !peer_session_active(&p.b));
+    CHECK(session_transfer(&p.b, &p.a, out) == 56);
+    CHECK(peer_session_active(&p.a) && peer_session_active(&p.b));
+    PeerFrame ping = {.type=PEER_PING, .payload=(const uint8_t *)"test", .payload_bytes=4};
+    CHECK(peer_session_write(&p.a, &ping, out, sizeof out, &n) == PEER_OK && n == 44);
+    CHECK(peer_session_sent(&p.a) == PEER_OK);
+    CHECK(peer_session_receive(&p.b, out, n, &frame, &has) == PEER_OK && has);
+    PeerSession old = p.a;
+    peer_session_fail(&p.a, PEER_CLOSED); peer_session_fail(&p.b, PEER_CLOSED);
+    tls_pair(&p, 1); session_transfer(&p.a, &p.b, out); session_transfer(&p.b, &p.a, out);
+    CHECK(peer_session_output(&p.a, out, sizeof out, &n) == PEER_BUSY);
+    CHECK(peer_lease_cleaned(&p.la, old.generation, &old.wire.negotiated.session) == PEER_OK);
+    CHECK(session_transfer(&p.a, &p.b, out) == 56);
+    CHECK(peer_session_output(&p.b, out, sizeof out, &n) == PEER_BUSY && !peer_session_active(&p.a));
+    peer_session_fail(&p.a, PEER_CLOSED); peer_session_fail(&p.b, PEER_CLOSED);
+}
+static void tls_identity_binding(void) {
+    for (unsigned which = 0; which < 4; which++) {
+        SessionPair p; tls_pair(&p, 0);
+        if (!which) p.b.local.peer = sid(3);
+        if (which == 1) p.b.local.cluster = sid(3);
+        if (which == 2) p.b.local.auth = PEER_HMAC;
+        if (which == 3) p.b.local.required = PEER_CAP_DOMAIN_MUX, p.b.local.capabilities |= PEER_CAP_DOMAIN_MUX;
+        uint8_t out[4096]; size_t n; PeerFrame f; bool has;
+        CHECK(peer_session_output(&p.b, out, sizeof out, &n) == PEER_OK);
+        CHECK(peer_session_receive(&p.a, out, n, &f, &has) != PEER_OK && p.la.state == PEER_LEASE_FREE);
+        peer_session_fail(&p.b, PEER_CLOSED);
+    }
+    PeerHello h = session_hello(1, 2, 0); h.auth = PEER_TLS;
+    PeerSession s, before; memset(&s, 0xa5, sizeof s); before = s;
+    PeerSessionLease lease; Peer128 remote = sid(2), other = sid(3);
+    CHECK(peer_lease_init(&lease, &remote) == PEER_OK);
+    CHECK(peer_session_init_tls(&s, &lease, &h, &other, 1, 100) == PEER_AUTH && !memcmp(&s, &before, sizeof s) && !lease.dial);
+    uint8_t key[32] = {1};
+    CHECK(peer_session_init(&s, &lease, &h, key, 1, 100) == PEER_AUTH && !lease.dial);
+}
 int main(void) {
     handshake(); auth_failures(); readiness(); duplicate_and_cleanup(); limits_and_timeout(); frames_and_capabilities();
-    puts("peer sessions: 6 groups passed"); return 0;
+    tls_authenticated_channel(); tls_identity_binding();
+    puts("peer sessions: 8 groups passed"); return 0;
 }

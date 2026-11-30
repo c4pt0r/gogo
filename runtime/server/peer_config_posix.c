@@ -78,10 +78,15 @@ ServerResult server_peer_config_validate(const ServerPeerConfig *c, ServerPeerEr
     if (!c) bad = "config";
     else if (!peer128_valid(&c->cluster)) bad = "cluster";
     else if (!path_valid(c->state_dir)) bad = "state-dir";
-    else if (!path_valid(c->psk_file)) bad = "psk-file";
     else if (!address_valid(&c->listen, true)) bad = "listen";
     else if (!address_valid(&c->advertise, false)) bad = "advertise";
-    else if (c->security != PEER_HMAC) bad = "security";
+    else if (c->security != PEER_HMAC && c->security != PEER_TLS) bad = "security";
+    else if (c->security == PEER_HMAC && !path_valid(c->psk_file)) bad = "psk-file";
+    else if (c->security == PEER_HMAC && (c->tls_cert_file[0] || c->tls_key_file[0] || c->tls_ca_file[0])) bad = "tls-files";
+    else if (c->security == PEER_TLS && c->psk_file[0]) bad = "psk-file";
+    else if (c->security == PEER_TLS && !path_valid(c->tls_cert_file)) bad = "tls-cert-file";
+    else if (c->security == PEER_TLS && !path_valid(c->tls_key_file)) bad = "tls-key-file";
+    else if (c->security == PEER_TLS && !path_valid(c->tls_ca_file)) bad = "tls-ca-file";
     else if (!c->max_pending || c->max_pending > SERVER_PEER_LIMIT) bad = "max-pending";
     else if (!c->handshake_ms || c->handshake_ms > 60000) bad = "handshake-ms";
     else if (!c->connect_ms || c->connect_ms > 60000) bad = "connect-ms";
@@ -111,7 +116,8 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         .heartbeat_ms = 1000, .heartbeat_timeout_ms = 5000};
     const char *s = text; size_t offset = 0; uint32_t line = 0, seen = 0;
     static const char *const keys[] = {"cluster", "state-dir", "listen", "advertise", "security", "psk-file",
-                                      "max-pending", "handshake-ms", "connect-ms", "peer", "heartbeat-ms", "heartbeat-timeout-ms"};
+                                      "max-pending", "handshake-ms", "connect-ms", "peer", "heartbeat-ms", "heartbeat-timeout-ms",
+                                      "tls-cert-file", "tls-key-file", "tls-ca-file"};
     while (offset < bytes) {
         size_t end = offset; line++;
         while (end < bytes && s[end] != '\n') end++;
@@ -130,13 +136,16 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         bool ok = true;
         switch (k) {
         case 0: ok = server_peer_id_parse(value, &c.cluster); break;
-        case 1: case 5:
-            ok = strlen(value) < SERVER_PEER_PATH;
-            if (ok) strcpy(k == 1 ? c.state_dir : c.psk_file, value);
+        case 1: case 5: case 12: case 13: case 14:
+            ok = *value && strlen(value) < SERVER_PEER_PATH;
+            if (ok) strcpy(k == 1 ? c.state_dir : k == 5 ? c.psk_file : k == 12 ? c.tls_cert_file :
+                k == 13 ? c.tls_key_file : c.tls_ca_file, value);
             break;
         case 2: ok = server_peer_address_parse(value, true, &c.listen); break;
         case 3: ok = server_peer_address_parse(value, false, &c.advertise); break;
-        case 4: ok = !strcmp(value, "experimental-hmac"); c.security = ok ? PEER_HMAC : 0; break;
+        case 4:
+            c.security = !strcmp(value, "experimental-hmac") ? PEER_HMAC : !strcmp(value, "mutual-tls") ? PEER_TLS : 0;
+            ok = c.security != 0; break;
         case 6: ok = number(value, SERVER_PEER_LIMIT, &c.max_pending); break;
         case 7: ok = number(value, 60000, &c.handshake_ms); break;
         case 8: ok = number(value, 60000, &c.connect_ms); break;
@@ -159,7 +168,7 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         }
         if (!ok) return problem(e, SERVER_INVALID, line, keys[k], 0);
     }
-    for (unsigned k = 0; k < 6; k++) if (!(seen & (1u << k))) return problem(e, SERVER_INVALID, 0, keys[k], 0);
+    for (unsigned k = 0; k < 5; k++) if (!(seen & (1u << k))) return problem(e, SERVER_INVALID, 0, keys[k], 0);
     ServerResult result = server_peer_config_validate(&c, e);
     if (result == SERVER_OK) *out = c;
     return result;

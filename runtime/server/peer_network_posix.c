@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { END_FREE, END_CONNECTING, END_UNKNOWN, END_HANDSHAKE, END_ACTIVE, END_CLOSING };
+enum { END_FREE, END_CONNECTING, END_TLS, END_UNKNOWN, END_HANDSHAKE, END_ACTIVE, END_CLOSING };
 typedef struct PeerEnd {
     uint64_t generation, deadline;
     uint32_t state, peer;
@@ -25,6 +25,10 @@ typedef struct PeerEnd {
     PeerHeartbeat heartbeat;
     ServerConnection connection;
     ServerPeerInfo info;
+#if GOGO_PEER_TLS
+    ServerPeerTLSConnection *tls;
+    int tls_fd; /* retained after reactor takes fd ownership */
+#endif
 } PeerEnd;
 typedef struct Remote {
     PeerSessionLease lease;
@@ -45,7 +49,7 @@ struct ServerPeerNetwork {
     uint32_t capacity, watch_count, dial_cursor;
     int listener;
     uint64_t accept_at;
-    bool stopped, stepping, failed;
+    bool stopped, stepping, failed, terminal_changed;
     uint32_t heartbeat_ms, heartbeat_timeout_ms;
     uint64_t last_return;
     ServerPeerNetworkStats stats;
@@ -55,6 +59,21 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)t.tv_sec*1000u + (uint64_t)t.tv_nsec/1000000u;
 }
 static uint64_t after(uint64_t now, uint32_t ms) { return now > UINT64_MAX-ms ? UINT64_MAX : now+ms; }
+#if GOGO_PEER_TLS
+static ServerPeerTLSConnection *tls_fd(ServerPeerNetwork *n, int fd) {
+    for (uint32_t i = 0; i < n->capacity; i++) {
+        PeerEnd *e = &n->ends[i];
+        /* Retiring TLS objects can outlive their fd, which may be reused. */
+        if (e->state != END_FREE && e->state != END_CLOSING && e->tls && e->tls_fd == fd) return e->tls;
+    }
+    return NULL;
+}
+static ssize_t tls_read(void *ctx, int fd, void *data, size_t size) { return server_peer_tls_read(tls_fd(ctx, fd), data, size); }
+static ssize_t tls_write(void *ctx, int fd, const void *data, size_t size) { return server_peer_tls_write(tls_fd(ctx, fd), data, size); }
+static uint32_t tls_events(void *ctx, int fd, uint32_t app) { return server_peer_tls_events(tls_fd(ctx, fd), app); }
+static uint32_t tls_ready(void *ctx, int fd, uint32_t events) { return server_peer_tls_ready(tls_fd(ctx, fd), events); }
+static bool tls_pending(void *ctx, int fd) { return server_peer_tls_pending(tls_fd(ctx, fd)); }
+#endif
 static bool token_equal(const ServerPeerToken *a, const ServerPeerToken *b) {
     return a && b && a->peer == b->peer && a->generation && a->generation == b->generation && peer128_equal(&a->session, &b->session);
 }
@@ -119,6 +138,9 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
         n->stats.disconnected++; n->stats.cleanup_waiting++;
         n->callbacks.down(n->callbacks.ctx, n, &e->info, why);
     } else n->stats.rejected++;
+    /* Raw TLS/connect failures have no framed inbox terminal. A reactor
+     * wake alone is drained at poll entry, so retain this owner-side latch. */
+    n->terminal_changed = true;
 }
 static void reap(ServerPeerNetwork *n) {
     for (uint32_t i = 0; i < n->capacity; i++) {
@@ -131,6 +153,9 @@ static void reap(ServerPeerNetwork *n) {
             assert(r == PEER_OK); (void)r;
         }
         if (e->announced) { assert(n->stats.cleanup_waiting); n->stats.cleanup_waiting--; }
+#if GOGO_PEER_TLS
+        server_peer_tls_connection_free(e->tls);
+#endif
         uint64_t generation = e->generation;
         memset(e, 0, sizeof *e); e->generation = generation; e->fd = -1;
     }
@@ -161,9 +186,55 @@ prepared:
 fail:
     close(fd); end_fail(n, slot, PEER_CLOSED); return false;
 }
+#if GOGO_PEER_TLS
+static void tls_progress(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
+    PeerEnd *e = &n->ends[slot];
+    if (now >= e->deadline) { end_fail(n, slot, PEER_TIMEOUT); return; }
+    PeerResult r = server_peer_tls_handshake(e->tls);
+    now = monotonic_ms();
+    if (now >= e->deadline) { end_fail(n, slot, PEER_TIMEOUT); return; }
+    if (r == PEER_BUSY) {
+        if (server_reactor_watch(n->reactor, slot+1, e->fd, e->generation,
+            server_peer_tls_handshake_events(e->tls)) != SERVER_OK) end_fail(n, slot, PEER_CLOSED);
+        return;
+    }
+    if (r != PEER_OK) { end_fail(n, slot, r); return; }
+    Peer128 identity;
+    if (!server_peer_tls_identity(e->tls, &identity)) { end_fail(n, slot, PEER_AUTH); return; }
+    if (e->peer == UINT32_MAX) {
+        uint32_t peer;
+        for (peer = 0; peer < n->peers->peer_count; peer++) if (peer128_equal(&identity, &n->remote[peer].lease.peer)) break;
+        if (peer == n->peers->peer_count || n->remote[peer].dialer) { end_fail(n, slot, PEER_AUTH); return; }
+        e->peer = peer;
+    }
+    PeerSessionLease *lease = &n->remote[e->peer].lease;
+    if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) { end_fail(n, slot, PEER_CONFLICT); return; }
+    r = server_peer_host_session_tls(n->host, lease, e->tls, n->config.capabilities, n->config.required, now, &e->session);
+    if (r != PEER_OK) { end_fail(n, slot, r); return; }
+    e->initialized = true; e->state = END_HANDSHAKE;
+    e->session.deadline = e->deadline; /* one deadline covers TLS and HELLO/READY */
+    int fd = e->fd;
+    (void)server_reactor_watch(n->reactor, slot+1, fd, e->generation, 0); e->fd = -1;
+    (void)attach(n, slot, fd);
+}
+static void tls_start(ServerPeerNetwork *n, uint32_t slot, int fd, bool dialer, uint64_t now) {
+    PeerEnd *e = &n->ends[slot]; e->fd = fd; e->tls_fd = fd; e->state = END_TLS;
+    e->deadline = after(now, n->peers->handshake_ms);
+    int one = 1;
+    if (socket_flags(fd) || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) ||
+        server_peer_tls_connection_new(server_peer_host_tls(n->host), fd, dialer,
+            dialer ? &n->remote[e->peer].lease.peer : NULL, &n->config.reactor.socket_ops, &e->tls) != SERVER_OK) {
+        end_fail(n, slot, PEER_CLOSED); return;
+    }
+    tls_progress(n, slot, now);
+}
+#endif
 static void connected(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
     PeerEnd *e = &n->ends[slot]; int fd = e->fd;
     (void)server_reactor_watch(n->reactor, slot+1, fd, e->generation, 0); e->fd = -1;
+#if GOGO_PEER_TLS
+    if (n->peers->security == PEER_TLS) { tls_start(n, slot, fd, true, now); return; }
+#endif
     PeerResult result = server_peer_host_session_init_required(n->host, &n->remote[e->peer].lease,
         n->config.capabilities, n->config.required, now, &e->session);
     if (result != PEER_OK) { close(fd); end_fail(n, slot, result); return; }
@@ -206,6 +277,9 @@ static void accept_ready(ServerPeerNetwork *n, uint64_t now) {
         n->stats.accepted++;
         uint32_t slot = end_new(n, END_UNKNOWN, UINT32_MAX, now);
         if (slot == UINT32_MAX) { close(fd); n->stats.rejected++; continue; }
+#if GOGO_PEER_TLS
+        if (n->peers->security == PEER_TLS) { tls_start(n, slot, fd, false, now); continue; }
+#endif
         (void)attach(n, slot, fd);
     }
 }
@@ -370,6 +444,7 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
         Remote *p = &n->remote[i];
         if (p->dialer && p->outbound == UINT32_MAX && p->lease.state == PEER_LEASE_FREE) wait = shorten(wait, now, p->retry_at);
     }
+    if (n->terminal_changed) { wait = 0; n->terminal_changed = false; }
     uint32_t count; uint64_t poll_start = monotonic_ms();
     if (server_reactor_poll(n->reactor, wait, n->events, n->watch_count, &count) != SERVER_OK) goto fatal;
     now = monotonic_ms();
@@ -379,7 +454,11 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
         if (!event.slot) { if (!n->accept_at) accept_ready(n, now); continue; }
         if (event.slot > n->capacity) continue; /* RX or external controller inbox */
         uint32_t slot = event.slot-1; PeerEnd *e = &n->ends[slot];
-        if (e->state != END_CONNECTING || e->generation != event.generation) continue;
+        if (e->generation != event.generation) continue;
+#if GOGO_PEER_TLS
+        if (e->state == END_TLS) { tls_progress(n, slot, now); continue; }
+#endif
+        if (e->state != END_CONNECTING) continue;
         int error = 0; socklen_t len = sizeof error;
         if (now >= e->deadline || getsockopt(e->fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) end_fail(n, slot, PEER_CLOSED);
         else connected(n, slot, now);
@@ -440,6 +519,9 @@ void server_peer_network_free(ServerPeerNetwork *n) {
     if (n->reactor) server_peer_network_stop(n);
     else if (n->listener >= 0) close(n->listener);
     server_reactor_free(n->reactor); server_inbox_free(n->rx);
+#if GOGO_PEER_TLS
+    if (n->ends) for (uint32_t i = 0; i < n->capacity; i++) server_peer_tls_connection_free(n->ends[i].tls);
+#endif
     free(n->ends); free(n->remote); free(n->events); free(n);
 }
 ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNetworkConfig *c,
@@ -472,6 +554,13 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
         .max_payload = PEER_FRAME_MAX, .max_producers = n->capacity, .max_sessions = n->capacity};
     r = server_inbox_new(&l, c->reactor.allocator, &n->rx); if (r != SERVER_OK) goto fail;
     ServerReactorConfig rc = c->reactor; rc.max_connections = n->capacity;
+#if GOGO_PEER_TLS
+    if (n->peers->security == PEER_TLS) {
+        if (!server_peer_host_tls(h) || rc.map_events || rc.map_ready || rc.pending) { r = SERVER_INVALID; goto fail; }
+        rc.socket_ops = (ServerSocketOps){n, tls_read, tls_write};
+        rc.map_events = tls_events; rc.map_ready = tls_ready; rc.pending = tls_pending;
+    }
+#endif
     r = server_reactor_new_owned(&rc, n->watch_count, &n->reactor); if (r != SERVER_OK) goto fail;
     r = SERVER_IO; n->listener = new_socket(); if (n->listener < 0) goto fail;
     int one = 1; struct sockaddr_in addr = address(&n->peers->listen);

@@ -152,8 +152,8 @@ flowchart TD
 ### 08 — 认证、发现与会话恢复
 
 - [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库及 `gogopeer` 配置入口已验证。
-- [ ] 证书/身份绑定。
-- [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
+- [x] 证书 URI SAN 绑定 cluster/持久 PeerID；离线身份初始化、严格凭据加载及失败不更换身份。
+- [x] host 双向 TLS 1.3，HELLO/READY 处于同一认证 channel，绑定 cluster/身份/版本/能力；独立 `gogopeer-tls` 入口与显式实验 HMAC，无降级。Linux 三进程 Actor 与 sanitizer/TSan 通过。
 - [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
@@ -208,7 +208,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：HMAC 会话、host CSPRNG/持久身份、传输心跳与黑洞检测已有基础 | 心跳状态 5、真实 TCP 34 组及 sanitizer/TSan 通过；mTLS/证书绑定、成员发现、worker/channel 配额和最终性能验收尚未完成 |
+| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通，保留 HMAC、持久身份、心跳和精确清理 | TLS 组件 9、网络 4、进程/配置 2 组及 sanitizer/TSan 通过；成员发现、worker/channel 配额和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -752,7 +752,7 @@ route DOWN 先 fence 准入，再调用可靠 terminal 回调。旧 route 必须
 
 实现、详细验收结果与剩余边界见 [peer server integration](2026-11-29-peer-server-integration.md)；运行方法见 [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md)。本轮完成同机三进程应用链路、单 domain/整进程重启、旧 PID 拒绝、Call/Monitor/Link 清理和队列饱和隔离。未把该功能性验收计作跨三台 Linux、高吞吐或 24 小时验收。
 
-### 08 mTLS 传输组件里程碑（server 接线待完成）
+### 08 mTLS 传输组件里程碑（`3460251` 时的边界，接线见下节）
 
 新增独立 host OpenSSL 3 适配：TLS 1.3、双向证书、固定 ALPN、证书 URI SAN
 绑定 cluster/PeerID，禁用 session resumption/0-RTT。凭据在启动时有界读取并
@@ -768,6 +768,29 @@ ASan/UBSan/LSan、Clang 18 TSan 无报告；普通 inbox/reactor、heartbeat、m
 peer worker 和三进程 Actor 回归通过，adapter/reactor 无 mutable globals。
 详细契约、官方 API 依据及验证范围见 [peer-tls.md](2026-11-29-peer-tls.md)。
 
-这只完成 TLS transport 组件。配置及身份签发流程、TLS 到 HELLO/READY 的绑定、
+该提交只完成 TLS transport 组件。当时配置及身份签发流程、TLS 到 HELLO/READY 的绑定、
 controller 握手/退休接线和 server 端到端测试仍必须完成；`gogopeer` 尚不能
 通过配置启用 mTLS。08/09 及后续工作包保持未完成，未降低原验收范围。
+
+### 08 mTLS server 接线里程碑
+
+`peer-server-tls` 构建独立 `gogopeer-tls`；`--init-peer-id` 在无网络/VM 的情况下
+锁定并原子生成身份，再由 CA 为该持久身份签发证书。`security=mutual-tls` 严格
+要求证书/私钥/CA，拒绝 PSK 混用；未构建 TLS 的入口拒绝该配置。证书或身份
+损坏、缺失、不匹配都不会替换 `peer.id`。
+
+controller 在同一个 I/O owner/poller 上推进非阻塞 TLS，验证完成后按证书
+PeerID 检查静态允许列表和拨号方向，再进入 HELLO/READY；会话工厂验证 TLS
+连接来自本 host 的凭据上下文。握手与 HELLO/READY 共用一个截止时间；不新增
+认证线程、不接受明文回退、不改变旧 lease/boot/worker ACK 的清理边界。
+
+Linux 验证：session 8、host 9+2；TLS network 4 组（poll/epoll）、TLS server
+2 组（3 进程 × 2 domain）通过；网络及 server 的 ASan/UBSan/LSan、Clang 18
+TSan 无报告。HMAC network 9、mux 27、heartbeat 5+34、worker 3、process/CLI 2
+组回归通过。握手超时/额度测试使用 `step(-1)`，不靠调用方定时轮询。
+配置、运行方法、证书轮换边界及日志见 [TLS 记录](2026-11-29-peer-tls.md) 和
+[server 手册](../../runtime/server/PEER_SERVER.md#mutual-tls)。
+
+该里程碑完成静态 peer 的 mTLS 功能闭环。动态成员发现、channel credit/公平性、
+进程内 transport、统一预算/生命周期和跨主机性能/24h 验收仍未完成，08–11
+保持原范围。证书热加载、CRL/OCSP 不在此适配器实现中；macOS TLS 结果待 CI。

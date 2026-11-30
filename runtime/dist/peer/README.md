@@ -142,12 +142,17 @@ lease; an existing CLAIMED or ACTIVE lease rejects a duplicate regardless
 of boot ordering. A different boot is not evidence that a healthy connection
 should be replaced.
 
-This backend explicitly requires HMAC and a 32-byte random PSK. It provides
+The `peer_session_init` entry requires HMAC and a 32-byte random PSK. It provides
 integrity and proof of shared-key possession, with no encryption or forward
-secrecy; a key holder can impersonate another member. TLS configuration is
-rejected by this backend. The host startup library now loads strict PSK
-files and supplies persistent identity and fresh OS entropy. Production
-mTLS and the controller's domain/worker wiring remain work packages 07/08. Every
+secrecy; a key holder can impersonate another member. TLS is rejected by that
+entry. `peer_session_init_tls` is reserved for a transport that has already
+verified the exact local/remote certificate identities. The host factory
+checks that the TLS connection belongs to its own credential context before
+calling it. HELLO/READY and all subsequent frames stay inside that same TLS
+channel; TLS sessions omit AUTH and the redundant per-frame MAC, while
+preserving both READYs and every lease/boot/capability check. See the
+[runnable mTLS server](../../server/PEER_SERVER.md#mutual-tls).
+The host startup library supplies persistent identity and fresh OS entropy. Every
 caller must supply a fresh CSPRNG nonce for each attempt; the low-level
 protocol tests use fixed public vectors, while host tests use OS entropy.
 
