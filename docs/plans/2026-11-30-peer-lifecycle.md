@@ -1,0 +1,156 @@
+# Peer runtime: application lifecycle (WP10 item 3)
+
+Scope: the fixed-shard `gogopeer` / `gogopeer-tls` runtime. Adds business
+admission stop, readiness withdrawal, a bounded and staged application drain,
+ordered shutdown in front of the existing transport drain/owner LEAVE
+([shutdown record](2026-11-29-peer-shutdown.md)), and controlled domain
+rebuild. v1 `gogoserver`, the wire protocol and MCU paths are unchanged.
+
+## State machine
+
+Per domain boot (`ServerDomainStats.lifecycle`, CLI `lifecycle=`):
+
+```text
+running -> draining -> flushing  -> stopped      (domain drain / rebuild)
+                    \-> quiesced -> stopped      (process stop)
+```
+
+- **draining** (StopAccepting + Quiescing): under the bridge mutex the
+  endpoint sets `app_draining`, forces `business_ready=false`, emits a local
+  `DomainChanged` (with `Draining`), and wakes the I/O owner, which announces
+  Ready=false to peers through the existing DOMAIN_STATUS path. `ready/1`,
+  new participants (`drain-join`) and factory `Create` are refused with
+  `Closed`. Joined participants are notified stage by stage (0..3): stage n
+  only after every lower-stage participant acknowledged or closed.
+- **flushing** (domain drain, DrainOrFail): all participants done or the
+  deadline passed; the VM keeps running until this endpoint's reserved/queued
+  remote sends (`tx_pending`) and unconsumed local sends are gone, so a reply
+  sent just before the acknowledgement is not lost with the old boot. Then the
+  worker stops the VM (WorkersStopped) and detaches; the I/O owner announces
+  DOMAIN_DOWN.
+- **quiesced** (process stop): the domain finished its application phase but
+  keeps running with the transport open. When every domain is quiesced or
+  terminal, whichever thread observes it calls the old stop path:
+  `server_peer_bridge_stop` freezes source instances and closes send
+  admission, then `stopping` lets workers stop VMs, then the I/O owner drains
+  and sends LEAVE (ReactorsStopped), then join/free (Free). This keeps the
+  design §8.4 order and reuses the frozen-boot transport flush.
+- One absolute monotonic deadline per drain (`app-drain-ms`, default 5000,
+  1..600000; `server_domain_drain` may pass its own). Repeated requests can
+  only shorten it. At the deadline the VM is torn down regardless.
+
+When `server_runtime_stop` finds no joined participant in any domain it
+freezes the transport immediately, exactly as before; every existing test
+and an application that never calls `WatchDrain` keep the previous timing.
+
+## Application API (`gogo/peer`)
+
+- `WatchDrain(stage) (actor.PID, error)`: a small observer Actor holds a peer
+  port registered as a participant; it monitors the caller and sends
+  `peer.Drain{Watch, Stage, Deadline}` when due. One outstanding native read,
+  answered by the VM owner's port scan (`drains_notify`), no polling timer.
+- `DrainDone(watch)`: acknowledges (`drain-ack`); Busy before notification.
+  Closing the port (observer exit, caller exit) counts as acknowledged.
+- `Draining()`, `DomainStatus.Draining` (local domains only).
+- Factories: `FactoryOptions.DrainStage`; a factory joins at start, refuses
+  `Create` with `Closed` (also when `LocalLoad` already reports draining,
+  before its own notification), `ChooseFactory` skips draining targets, and
+  it acknowledges when its last direct child exited. `Creation.Uncertain` is
+  false for that refusal.
+
+Factory/supervisor ownership: the factory owns its direct linked children and
+nothing else; descendants and external effects stay application-owned. A
+forced `actor.Kill(factory, actor.Killed)` is not a drain.
+
+## Trap-exit audit
+
+Teardown at the deadline is `vm_stop`/free on the owner thread, not an exit
+signal, so `TrapExit(true)` does not exempt an Actor; no Actor code runs. A
+CPU-bound Actor is preempted by the step budget and the worker re-checks the
+deadline every loop (the idle poll is bounded by the deadline). Only a native
+host callback that never returns can delay it, as already documented for the
+transport deadline. Remote watchers see the usual `NoConnection` Down/Exit.
+Tested: an Actor that traps exits survives `actor.Kill(p, actor.Shutdown)`,
+plus a busy loop and a participant that never acknowledges, all end at the
+deadline for both a domain drain and a process stop.
+
+## Rebuild
+
+`server_domain_drain` then `server_runtime_restart`, or `SIGHUP` in the CLI
+(running domains one at a time, `server rebuild domain=N old_boot=B boot=B+1`).
+A new boot starts with no Ready, participants, names, services, factories or
+subscriptions; old PIDs fail; nothing is replayed. Restart is refused while a
+process stop is draining.
+
+## Idempotency and reconciliation
+
+Documented in [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md#unknown-results-idempotency-and-reconciliation):
+caller-chosen idempotency keys recorded with the effect, reconcile by key
+before retrying `Creation.Uncertain`/Call timeouts/NoConnection, never treat a
+new boot as the old instance, durable keys across rebuilds, fencing for
+single-owner effects.
+
+## Tests
+
+- `test_peer_worker` `lifecycle_test`: two processes; a remote client holds an
+  in-flight Call and a factory child; `server_domain_drain` (STALE for another
+  boot, deadline not extendable). The client observes Ready withdrawn
+  (subscribed after Ready), new work refused (`Closed`), `ChooseFactory`
+  Closed, `Create` Closed with `Uncertain=false`, `WaitReady` Busy, the
+  in-flight reply, then Down. Stage 0 (main) waits for the reply, stage 1
+  (factory) for its child; the domain ends `stopped` without timeout, the
+  other domain stays running. After restart the old worker PID and door fail,
+  the new door has boot 2 and the new boot executed nothing (no replay).
+  All budget nodes return to zero.
+- `lifecycle_deadline_test`: a stuck participant, a trap-exit Actor that
+  survived Shutdown and a busy Actor; domain drain of 300 ms times out with
+  `drain_pending=1`; after rebuild, a process stop with `app-drain-ms=700`:
+  repeated stop keeps the deadline, restart is refused, the peer sees Ready
+  withdrawn before the LEAVE's Down (event order) and no LEAVE before the
+  deadline, the transport drain completes, budgets are zero.
+- `test_peer_host`: `app-drain-ms` defaults, range and duplicates.
+- Go `TestPeerWorkersLifecycleSigterm` (HMAC and mTLS): SIGTERM with an
+  in-flight Call; client sees withdrawal, refusal, the reply, then Down;
+  final line `app_drain=1 app_drain_timeout=0 app_drain_pending=0`,
+  `drain_done=1`, peer LEAVE received.
+- Go `TestPeerWorkersLifecycleRebuild` (HMAC and mTLS): SIGHUP rebuild of both
+  domains with the same client checks as `lifecycle_test`.
+
+## Verification
+
+macOS 15 (Apple clang, Go from the repo toolchain):
+
+- `make test` passed.
+- `make test-peer-worker` (23 groups), `-san` (ASan/UBSan) and
+  `CC=clang make test-peer-worker-tsan`: all groups passed.
+- `make test-peer-host` / `-san`, `make test-server-workers`,
+  `make test-peer-server`, `make test-peer-server-tls`, `-san`,
+  `CC=clang ... -tsan`: passed. The full Go peer suite also passed 3/3
+  repeated runs; one earlier unrepeated run of `TestPeerWorkersProcesses`
+  (unchanged test, machine shared with other builds) failed once on a
+  missing final domain line and did not recur in 15 isolated runs.
+
+Linux workstation (`GOTOOLCHAIN=go1.27.1`, gcc and clang, LSan active):
+
+- `make test-peer-worker test-peer-host test-peer-server test-peer-server-tls`
+  passed (23 worker groups).
+- `make test-peer-worker-san`, `test-peer-host-san`,
+  `test-peer-server-tls-san`, `CC=clang make test-peer-worker-tsan`,
+  `CC=clang make test-peer-server-tls-tsan`: passed.
+- `make test-server-workers test-server`: passed.
+
+No VM or MCU source changed (`make vmsize` not applicable).
+
+## Not done / limits
+
+- No wire flag for draining: remote peers see Ready=false only.
+- The runtime does not reject application traffic during a drain; handlers
+  refuse new work (the test app replies `Closed`).
+- In a process stop, quiesced domains keep running until all domains are
+  done; per-domain stop order inside a process is not configurable.
+- No operator API beyond SIGHUP (all running domains) and the C calls; no
+  per-domain CLI selector or remote admin command.
+- Factory drain waits for direct children only; no built-in drain signal is
+  forwarded to children.
+- Extended fault/stability coverage (drain under partitions, overload,
+  OOM during drain, long runs) remains with work package 11.

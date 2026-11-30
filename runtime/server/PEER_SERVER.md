@@ -253,7 +253,8 @@ Applications call `peer.SetReady(true)` after initialization and
 false on every boot. `peer.ResolveReady(name, domain, timeoutMs)` and
 `peer.WaitReady(peerID, domain, timeoutMs)` wait for this explicit state.
 Clearing ready does not revoke existing PIDs or cancel work; the application's
-request handler enforces admission. A successful SetReady means the local
+request handler enforces admission. An [application drain](#application-lifecycle)
+clears it for you and keeps it cleared for the rest of that boot. A successful SetReady means the local
 state changed, with remote publication following asynchronously.
 
 `peer.Status(peerID, domain)` reports name, full instance identities and
@@ -614,7 +615,9 @@ buffers have been released. A blocked worker can delay reconnection of
 that peer; other peers/domains continue. A domain restart is announced
 without closing the peer's other domains.
 
-`SIGINT`/`SIGTERM` closes admission and stops the VMs, while I/O drains already
+`SIGINT`/`SIGTERM` first runs the [application drain](#application-lifecycle)
+(skipped at once when no participant is joined). It then closes admission and
+stops the VMs, while I/O drains already
 accepted remote sends using the frozen source instances. Configure
 `drain-ms=1000` in the peer file (1..60000 ms). The owner stops accepts,
 dials and discovery, finishes queued sends, then sends one exact-owner LEAVE
@@ -630,9 +633,122 @@ transport storage is released, not that remote business completed. At the
 deadline remaining data is discarded, with no replay on a new session.
 Stopping both ends may discard received/local messages. VM/native callbacks
 remain cooperative: the transport deadline cannot cancel a stuck callback.
-The embedding API can stop/restart one domain independently. The CLI currently
-stops the whole process; it does not expose a domain-restart admin API. See the
+The embedding API can stop/restart one domain independently; `server_domain_drain`
+and `SIGHUP` (below) do so gracefully. See the
 [wire, lifecycle and basic validation record](../../docs/plans/2026-11-29-peer-shutdown.md).
+
+## Application lifecycle
+
+The transport drain above only flushes what was already sent. The application
+drain in front of it lets services stop admitting work, finish what they
+accepted and acknowledge, under one absolute deadline. Each domain boot moves
+through these states (reported as `lifecycle=` in the CLI domain lines and as
+`ServerDomainStats.lifecycle`):
+
+| State | Meaning |
+|---|---|
+| `running` | normal operation |
+| `draining` | admission closed: Ready withdrawn and announced to peers, `peer.SetReady(true)` returns `Closed`, no new participant can join, factories refuse `Create` with `Closed`; participants are notified stage by stage |
+| `flushing` | domain drain only: every participant acknowledged (or the deadline passed); waits until this domain's accepted sends have left the host queues |
+| `quiesced` | process stop only: this domain finished; it keeps running until every local domain is quiesced or terminal, then the transport freezes, VMs stop and the transport drain/LEAVE above runs |
+| `stopped` | the VM was torn down |
+
+Applications take part with `gogo/peer`:
+
+```go
+watch, err := peer.WatchDrain(0) // stage 0..3; fails with Closed once draining
+// ... later, in the caller's mailbox:
+case peer.Drain:            // Watch, Stage, Deadline (an actor.Now value)
+    refuseNewWork = true    // or check peer.Draining() on each request
+    // finish in-flight requests, then:
+    peer.DrainDone(msg.Watch)
+```
+
+Stage 0 participants are notified first; stage *n* only after every
+participant of the lower stages called `DrainDone` or exited (an exiting
+participant counts as done). A typical split is front-door admission at 0,
+request workers and factories at 1, flushing/storage at 2. `peer.StartFactory`
+joins at `FactoryOptions.DrainStage` (default 0): once draining it refuses
+`Create` with `Closed` (`Creation.Uncertain` is false; nothing was created),
+`ChooseFactory` skips it, and it acknowledges when its last direct child has
+exited. Children that serve indefinitely should watch the drain themselves.
+`peer.Draining()` and `DomainStatus.Draining` (local domains only) report the
+state; remote peers see Ready=false (a `DomainChanged` event), not a separate
+draining flag, and `WaitReady`/`ResolveReady` return `Busy`.
+
+The drain never rejects transport traffic by itself: requests that still
+arrive reach the application, which answers them (the test application replies
+`errors.Closed`). In-flight Calls complete normally because the transport stays
+open during the application phase. Do not clear readiness by hand before the
+drain if peers must still see the domain as ready for in-flight replies; the
+drain withdraws it.
+
+**Deadline.** `app-drain-ms` (peer file, default 5000, 1..600000) bounds the
+whole application phase. At the deadline the VM is torn down regardless of
+unacknowledged participants (`drain_timeout=1 drain_pending=N`). Teardown runs
+no Actor code: Actors that trap exits (`actor.TrapExit(true)`, which ignore
+`actor.Shutdown`) and CPU-bound Actors end with it as well, since the scheduler
+returns to the worker every `--budget` passes. Only a native host callback that
+never returns can delay it (as for the transport deadline). Remote peers then
+see `NoConnection` Down/Exit for monitored and linked Actors, as for any domain
+exit. `actor.Kill(factory, actor.Killed)` remains a forced stop, not a drain.
+
+**Triggers.**
+
+- `SIGINT`/`SIGTERM`: process stop. The final line adds `app_drain=1
+  app_drain_timeout=0|1 app_drain_pending=N`. A peer observes the Ready
+  withdrawal before the owner LEAVE. Repeated signals neither extend nor
+  shorten the deadlines.
+- `SIGHUP`: rolling rebuild of the running domains, one at a time: drain with
+  the `app-drain-ms` deadline, then restart with a new boot (`server rebuild
+  domain=N old_boot=B boot=B+1`). Domains that already ended are not restarted.
+- C: `server_domain_drain(runtime, index, boot, deadline_ms)` (0 selects
+  `app-drain-ms`; a later call can only shorten it; `STALE` for another boot,
+  `CLOSED` when terminal or stopping) followed by `server_runtime_restart`;
+  `server_runtime_stop` for the process path; `server_runtime_peer_drain_stats`
+  reports `app_started/app_timed_out/app_deadline_ms/app_pending`.
+
+**Rebuild guarantees.** A rebuilt domain is a new instance: the old door,
+service and Actor PIDs fail (`NoConnection`), names, services, factories,
+subscriptions and Ready start empty, and nothing is replayed into the new
+boot. Restart is refused while the process stop is draining.
+
+### Unknown results: idempotency and reconciliation
+
+A drain bounds work; it does not make results certain. Treat these outcomes as
+*unknown*, not as failures:
+
+- a Call that returned `Timeout`, `NoConnection` or a Down while the request
+  was in flight (the target may have executed it, and its reply was lost or
+  late);
+- `peer.Create` with `Creation.Uncertain == true` (the child may exist);
+- any request outstanding when the target domain or process passed its drain
+  deadline.
+
+Recommended pattern:
+
+1. **Give every side-effecting request an idempotency key** chosen by the
+   caller (for example `tenant/order-id/attempt-group`), and make the handler
+   record `key -> result` in the system of record *with* the effect. A repeated
+   key returns the recorded result instead of executing again.
+2. **Reconcile before retrying.** After an unknown result, query the owner of
+   the effect by key (`GetResult(key)`), or for a factory child, ask an
+   application-level registry (for example a child that registers itself
+   under the key, or a factory protocol that returns existing children by key).
+   Only retry when the owner reports the key absent, and retry with the *same*
+   key.
+3. **Do not treat a new boot as the old instance.** Re-resolve doors and
+   services after `DomainDown`/rebuild; old PIDs never reach the new boot and
+   the runtime never replays requests into it. In-memory state of the old boot
+   is gone unless the application persisted it.
+4. **Keep keys and results durable across rebuilds** when retries may cross a
+   restart, and bound how long they are kept (the retry horizon).
+5. **Single-owner effects need fencing**, not names or Ready: use an external
+   lease/consensus and verify its token where the effect is written.
+
+The runtime provides at-most-once delivery, exact instance identity and the
+bounded drain; exactly-once execution is an application protocol on top. See
+the [lifecycle record](../../docs/plans/2026-11-30-peer-lifecycle.md).
 
 ## Resource budgets
 

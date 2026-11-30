@@ -950,6 +950,18 @@ rebuilt:
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it
   can be lost.
+- **The peer application drain is cooperative and local** (`gogopeer`,
+  `peer.WatchDrain`). Remote peers see only the withdrawn Ready (no
+  draining flag on the wire); the drain never rejects transport traffic, so
+  handlers must refuse new work themselves (`peer.Draining()`). During a
+  process stop a domain that finished keeps running until every local
+  domain has. At the `app-drain-ms` deadline the VM is torn down with no
+  Actor cleanup code; only a host callback that never returns can delay
+  that. A factory waits for its direct children only. `SIGHUP` rebuilds
+  running domains one at a time and does not restart domains that already
+  ended. Calls outstanding at a deadline have unknown results: use
+  idempotency keys and reconcile (see
+  [PEER_SERVER.md](../runtime/server/PEER_SERVER.md#unknown-results-idempotency-and-reconciliation)).
 - **No rolling upgrade of experimental `gogopeer` across the wide-profile
   change.** `gogopeer` now offers and requires the wide identity profile
   (peer capability 2048) and only loads `wide_identity` images. A

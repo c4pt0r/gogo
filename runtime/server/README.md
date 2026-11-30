@@ -688,3 +688,6 @@ they do not establish production throughput or tail-latency guarantees.
 mux to wide VM owners. `--peer-config FILE` explicitly selects this entry;
 `gogoserver` remains the compact v1 entry. See [PEER_SERVER.md](PEER_SERVER.md)
 for setup, the `gogo/peer.Door` API, budgets, shutdown and remaining limits.
+`server_runtime_stop` on a peer runtime first runs the application drain
+(`server_domain_drain` does it for one domain before `server_runtime_restart`);
+see [Application lifecycle](PEER_SERVER.md#application-lifecycle).
