@@ -719,6 +719,10 @@ exit. `actor.Kill(factory, actor.Killed)` remains a forced stop, not a drain.
   rebuild stops with `server rebuild_failed domain=N boot=B reason=...`
   (`not-ready`, `ended`, `restart`), the process keeps serving, and its exit
   status becomes 1. Applications that never set Ready cannot be rolled.
+- `SIGUSR1` with `--rebuild-on-usr1 ID` (opt-in): the same rebuild for domain
+  ID only. A request that arrives during a rebuild of either kind waits for it
+  to finish; a stop discards it; an ended domain is not restarted. Without the
+  option `SIGUSR1` keeps its default action.
 - Runtime threads (workers, including rebuilt ones, the I/O owner and the blocking pool) block
   asynchronous signals whatever the caller's mask, so process signals reach
   only the controlling thread.
@@ -943,7 +947,7 @@ mutual TLS, plus seed discovery:
 across both hosts in all four cross-host placements: direct A–C traffic while
 B is killed or stopped and restarted with its persistent ID, old Actor and
 door rejection, identical same-process and network Actor semantics, isolated
-domain restart (`--restart-on-usr1`) on either host while the peer session and
+domain rebuild (`--rebuild-on-usr1`) on either host while the peer session and
 the other domain stay up, padded traffic with budgets returning to zero, and
 discovery join/bootstrap with the seed leaving. The single-host variants run in
 `make test-peer-server[-tls]`.

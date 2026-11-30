@@ -15,7 +15,7 @@ readiness claim. The planned 24-hour mixed load has not been run.
 | Two machines | `TestPeerMultiHost`, `make test-peer-multihost` | `GOGO_PEER_REMOTE`, `GOGO_PEER_REMOTE_ADDR`, `GOGO_PEER_REMOTE_BUILD`, `GOGO_PEER_LOCAL_ADDR` |
 | Namespace fault injection | `tests/dist/peer_netns_test.go` (`TestPeerNetns`) via `tools/peer-netns-faults.sh` | `GOGO_PEER_NETNS=1`, root, Linux |
 | Test program modes | `runtime/server/test/progs/peer/faults.gg` (`semantics`, `domain-restart-client`, `fault-client`, `faultWorker`) | — |
-| Domain restart from the CLI | `gogopeer --restart-on-usr1 ID` (new) | — |
+| Single-domain rebuild from the CLI | `gogopeer --rebuild-on-usr1 ID` (new; SIGUSR1 runs main's SIGHUP rebuild machine for one domain) | — |
 
 The remote host runs processes through `ssh` (BatchMode). Each process is
 started as `echo $$ > pidfile; exec gogopeer ...`, so signals go to the exact
@@ -52,7 +52,7 @@ Scenarios (each in HMAC and mTLS unless noted; "local" = Mac):
 | mesh | A,B local/C remote; A local/B,C remote; and both mirrored | B SIGKILLed then SIGTERMed and restarted with its persistent ID while A holds a Call/Monitor/Link on it: pending Call fails NoConnection, exactly one Down and one Exit (NoConnection), old worker PID and old door rejected, fresh door differs; C keeps probing A directly while B is down (≥ 3 successful probes during the outage, never "target gone"); one connection per peer; clean drain on SIGTERM |
 | semantics | client local→server remote and reverse | identical transcripts against an in-process domain and a remote domain: string/PID/struct replies, Send, Send order (50), Call timeout, late Reply dropped with no Down/leak (also while the next Call waits), Kill/Kill(123)/panic/Exit(105) Down and Exit reasons, Call/Monitor/Link of a dead Actor (NoConnection 29 / NoProc 4), Demonitor+Unlink cancel |
 | traffic | both directions | 4 s of Send bursts (4 × 1 KiB) + Call: no fence, one session, every reply matched, budgets back to zero |
-| domain-restart | restart on the remote host and on the local host | `SIGUSR1` restarts domain 1 twice while the client holds a Call/Monitor/Link on it: NoConnection + exactly one Down and Exit, domain 2's Actor on the same process stays reachable, old Actor/door rejected, new boot (`[domain 1/3]`), peer session never disconnected |
+| domain-restart | restart on the remote host and on the local host | `SIGUSR1` rebuilds domain 1 twice (drain with app-drain-ms 500, restart, wait for Ready) while the client holds a Call/Monitor/Link on it: NoConnection + exactly one Down and Exit, no other domain rebuilt, no `rebuild_failed`, domain 2's Actor on the same process stays reachable, old Actor/door rejected, new boot (`[domain 1/3]`), peer session never disconnected |
 | discovery (mTLS) | all four placements | B bootstraps, A and C join with B's address only, form a direct A–C session and Call each other's second domain; B leaves (owner LEAVE/tombstone recorded by both) and A–C keeps working |
 
 Results (after the late-Reply fix, `COUNT=3`, 25 subtests per run): 75/75
@@ -155,7 +155,7 @@ macOS, which a numeric `kill -30` turns into SIGPWR (terminate) on Linux.
   and with netem 40±20 ms each iteration took about 300 ms (several RTTs). This
   matches the known demand-driven credit cost; it is recorded, not optimized.
 - Domain restart from the CLI is limited to one domain chosen at start-up
-  (`--restart-on-usr1 ID`).
+  (`--rebuild-on-usr1 ID`).
 
 ## Not done
 

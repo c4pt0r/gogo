@@ -339,28 +339,32 @@ func runSemantics(t *testing.T, hosts []*mhHost, tls bool) {
 	stopExpect(t, semanticsCrashes, a, b)
 }
 
-// runDomainRestart restarts only domain 1 of the process on hosts[1] (twice)
-// while the client on hosts[0] holds a Call, a Monitor and a Link on it. The
-// peer session and domain 2 stay up; old identities are rejected.
+// runDomainRestart rebuilds only domain 1 of the process on hosts[1] (twice,
+// --rebuild-on-usr1: drain, restart, wait for Ready) while the client on
+// hosts[0] holds a Call, a Monitor and a Link on it. The peer session and
+// domain 2 stay up; old identities are rejected; nothing else is rebuilt.
 func runDomainRestart(t *testing.T, hosts []*mhHost, tls bool) {
-	c := newCluster(t, hosts, tls, strings.Repeat("c2", 16), "")
-	b := c.start(t, 1, "--restart-on-usr1", "1")
+	c := newCluster(t, hosts, tls, strings.Repeat("c2", 16), "app-drain-ms=500\n")
+	b := c.start(t, 1, "--rebuild-on-usr1", "1", "--set", "1:test.mode=ready")
 	a := c.start(t, 0, "--set", "1:test.mode=domain-restart-client", "--set", "1:test.target="+c.ids[1])
 	for phase := 0; phase < 2; phase++ {
 		a.waitLine(fmt.Sprintf("[domain 1/1] restart waiting %d", phase))
 		b.signal(t, syscall.SIGUSR1)
 		a.waitLine(fmt.Sprintf("[domain 1/1] restart recovered %d", phase))
+		waitDiagnostic(t, b.node, fmt.Sprintf("server rebuild_ready domain=1 boot=%d", phase+2))
 	}
 	a.waitLine("[domain 1/1] domain restart pass")
-	b.waitLine("[domain 1/3] serving") // two restarts: domain boot 3
+	b.waitLine("[domain 1/3] serving") // two rebuilds: domain boot 3
 	for _, p := range []*mhProc{a, b} {
 		waitPeerConnections(t, p.node, 1)
 		if !strings.Contains(p.diagnostics(), " disconnected=0\n") || strings.Contains(p.diagnostics(), " disconnected=1") {
-			t.Fatalf("%s: domain restart closed the peer session\n%s", p.name, p.diagnostics())
+			t.Fatalf("%s: domain rebuild closed the peer session\n%s", p.name, p.diagnostics())
 		}
 	}
-	if strings.Count(b.diagnostics(), "server domain=1 restart=ok") != 2 {
-		t.Fatalf("missing restarts\n%s", b.diagnostics())
+	errs := b.diagnostics()
+	if strings.Count(errs, "server rebuild domain=1 ") != 2 || strings.Contains(errs, "server rebuild domain=2 ") ||
+		strings.Contains(errs, "rebuild_failed") || strings.Contains(errs, "server domain=2 boot=2") {
+		t.Fatalf("expected exactly two rebuilds of domain 1 only\n%s", errs)
 	}
 	stopClean(t, a, b)
 }
@@ -627,4 +631,36 @@ func TestPeerMultiHost(t *testing.T) {
 	for _, p := range placements {
 		t.Run("discovery/"+p.name, func(t *testing.T) { runDiscovery(t, p.hosts) })
 	}
+}
+
+// --rebuild-on-usr1 shares the SIGHUP rolling-rebuild machine: a SIGUSR1
+// that arrives during a SIGHUP rebuild waits for it to finish, and then
+// rebuilds only its own domain once more.
+func TestPeerWorkersRebuildOne(t *testing.T) {
+	h := localHost(t, "127.0.0.1")
+	if h.binary(false) == "" || h.image() == "" {
+		t.Skip("make test-peer-server")
+	}
+	c := newCluster(t, []*mhHost{h}, false, strings.Repeat("c6", 16), "app-drain-ms=2000\n")
+	p := c.start(t, 0, "--rebuild-on-usr1", "2", "--set", "1:test.mode=ready", "--set", "2:test.mode=ready")
+	p.waitLine("[domain 2/1] serving")
+	p.signal(t, syscall.SIGHUP)
+	p.signal(t, syscall.SIGUSR1)
+	waitDiagnostic(t, p.node, "server rebuild_ready domain=2 boot=3")
+	errs := p.diagnostics()
+	order := []string{"server rebuild domain=1 old_boot=1 boot=2", "server rebuild_ready domain=1 boot=2",
+		"server rebuild domain=2 old_boot=1 boot=2", "server rebuild_ready domain=2 boot=2",
+		"server rebuild domain=2 old_boot=2 boot=3", "server rebuild_ready domain=2 boot=3"}
+	at := -1
+	for _, line := range order {
+		i := strings.Index(errs, line)
+		if i <= at {
+			t.Fatalf("rebuilds overlapped or out of order at %q\n%s", line, errs)
+		}
+		at = i
+	}
+	if strings.Contains(errs, "server rebuild domain=1 old_boot=2") {
+		t.Fatalf("SIGUSR1 rebuilt another domain\n%s", errs)
+	}
+	stopClean(t, p)
 }

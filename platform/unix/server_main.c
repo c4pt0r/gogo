@@ -25,8 +25,12 @@ typedef struct Entry {
     size_t used[2];
 } Entry;
 typedef struct Output { pthread_mutex_t mu; Entry *entries; uint32_t count; } Output;
-static volatile sig_atomic_t interrupted, rebuild_requested;
-static void on_signal(int signal) { if (signal == SIGHUP) rebuild_requested = 1; else interrupted = 1; }
+static volatile sig_atomic_t interrupted, rebuild_requested, rebuild_one_requested;
+static void on_signal(int signal) {
+    if (signal == SIGHUP) rebuild_requested = 1;
+    else if (signal == SIGUSR1) rebuild_one_requested = 1;
+    else interrupted = 1;
+}
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
@@ -67,7 +71,8 @@ static void usage(FILE *out) {
           "                           net-rx-items net-rx-bytes net-tx-items net-tx-bytes\n"
           "                           connection-tx-bytes tls-connection-bytes\n"
           "                           max-calls max-watches\n"
-          "  --print-limits           Print the effective limits and exit\n", out);
+          "  --print-limits           Print the effective limits and exit\n"
+          "  --rebuild-on-usr1 ID     SIGUSR1 rebuilds only domain ID (as SIGHUP does each domain)\n", out);
 #endif
     fputs("  --help                   Show this help\n"
           "One owner thread per domain; each image runs its own main.\n"
@@ -204,6 +209,7 @@ int main(int argc, char **argv) {
     ServerPeerConfig peer;
     ServerBudgetConfig limits; server_budget_config_defaults(&limits);
     bool print_limits = false;
+    bool rebuild_one = false; uint32_t rebuild_one_id = 0;
     if (argc == 3 && !strcmp(argv[1], "--init-peer-id")) {
         Peer128 id; ServerPeerError error;
         if (server_peer_identity_init(argv[2], &id, &error) != SERVER_OK) {
@@ -233,6 +239,10 @@ int main(int argc, char **argv) {
             if (server_budget_config_set(&limits, value, &field) != SERVER_OK) {
                 fprintf(stderr, "gogopeer: invalid --limit %s (key %s)\n", value, field); goto cleanup;
             }
+        } else if (!strcmp(option, "--rebuild-on-usr1")) {
+            uint64_t id;
+            if (rebuild_one || !number(value, UINT32_MAX, &id)) goto bad;
+            rebuild_one = true; rebuild_one_id = (uint32_t)id;
         } else if (!strcmp(option, "--peer-diag")) {
             if (!strcmp(value, "all")) peer_diag_all = true;
             else if (strcmp(value, "conflicts")) goto bad;
@@ -277,6 +287,11 @@ bad:
         fputs("gogoserver: worker count must match explicit domains\n", stderr); goto cleanup;
     }
 #if GOGO_WIDE_IDENTITY
+    uint32_t rebuild_one_index = count;
+    for (uint32_t i = 0; rebuild_one && i < count; i++) if (entries[i].config.id == rebuild_one_id) rebuild_one_index = i;
+    if (rebuild_one && rebuild_one_index == count) {
+        fputs("gogopeer: --rebuild-on-usr1 names no declared domain\n", stderr); goto cleanup;
+    }
     ServerPeerError peer_error = {0};
     if (!peer_path || count > 32) { fputs("gogopeer: --peer-config and 1..32 domains required\n", stderr); goto cleanup; }
     if (server_peer_config_load(peer_path, &peer, &peer_error) != SERVER_OK) {
@@ -330,6 +345,7 @@ invalid:
     sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
 #if GOGO_WIDE_IDENTITY
     sigaddset(&signals, SIGHUP);
+    if (rebuild_one) sigaddset(&signals, SIGUSR1);
 #endif
     if (pthread_sigmask(SIG_BLOCK, &signals, &old)) { pthread_mutex_destroy(&out.mu); result = 1; goto cleanup; }
     /* SA_RESTART: a signal that arrives while the controller is blocked
@@ -342,6 +358,7 @@ invalid:
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
 #if GOGO_WIDE_IDENTITY
     sigaction(SIGHUP, &action, NULL);
+    if (rebuild_one) sigaction(SIGUSR1, &action, NULL); /* otherwise SIGUSR1 keeps its default */
 #endif
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.ctx = &out; config.write = output;
@@ -375,6 +392,10 @@ invalid:
      * fails, the rebuild stops, is reported, and the exit status becomes 1. */
     uint32_t rebuild = UINT32_MAX;
 #if GOGO_WIDE_IDENTITY
+    /* --rebuild-on-usr1 runs the same machine over one domain. A request
+     * waits while a rebuild is in progress (either kind) and is dropped by
+     * a stop; a finished or failed domain is skipped, as with SIGHUP. */
+    uint32_t rebuild_end = count;
     uint64_t rebuild_boot = 0, ready_until = 0;
     uint32_t ready_ms = peer.app_drain_ms ? peer.app_drain_ms : 5000;
 #endif
@@ -382,9 +403,13 @@ invalid:
         if (interrupted) { server_runtime_stop(runtime); rebuild = UINT32_MAX; }
 #if GOGO_WIDE_IDENTITY
         if (!interrupted && rebuild_requested && rebuild == UINT32_MAX) {
-            rebuild_requested = 0; rebuild = 0; rebuild_boot = ready_until = 0;
+            rebuild_requested = 0; rebuild = 0; rebuild_end = count; rebuild_boot = ready_until = 0;
+        } else if (!interrupted && rebuild_one_requested && rebuild == UINT32_MAX) {
+            rebuild_one_requested = 0; rebuild = rebuild_one_index; rebuild_end = rebuild_one_index + 1;
+            rebuild_boot = ready_until = 0;
         }
-        while (rebuild < count) {
+        if (interrupted) rebuild_one_requested = 0;
+        while (rebuild < rebuild_end) {
             ServerDomainStats s; server_domain_stats(runtime, rebuild, &s);
             const char *problem = NULL;
             if (ready_until) {
@@ -412,15 +437,15 @@ invalid:
                 else fprintf(stderr, "server rebuild_failed domain=%u boot=%llu reason=restart result=%d\n",
                     s.id, (unsigned long long)rebuild_boot, rc);
                 pthread_mutex_unlock(&out.mu);
-                if (rc != SERVER_OK) { result = 1; rebuild = count; break; }
+                if (rc != SERVER_OK) { result = 1; rebuild = rebuild_end; break; }
                 reported[rebuild] = false; rebuild_boot = 0; ready_until = now_ms() + ready_ms; break;
             }
             pthread_mutex_lock(&out.mu);
             fprintf(stderr, "server rebuild_failed domain=%u boot=%llu reason=%s\n", s.id, (unsigned long long)s.boot, problem);
             pthread_mutex_unlock(&out.mu);
-            result = 1; rebuild = count; ready_until = 0;
+            result = 1; rebuild = rebuild_end; ready_until = 0;
         }
-        if (rebuild >= count) rebuild = UINT32_MAX;
+        if (rebuild >= rebuild_end) rebuild = UINT32_MAX;
 #endif
         bool all = true, stats = stats_ms && now_ms() >= next_stats;
         for (uint32_t i = 0; i < count; i++) {
