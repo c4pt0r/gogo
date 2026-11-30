@@ -190,9 +190,9 @@ flowchart TD
 - [x] v1 全量回归、MCU 编译/体积门槛、host 单 worker 回退。见 [兼容门槛](2026-11-30-peer-compat.md)。
 - [x] 1/2/4/8/16 worker 与多 reactor 配置；同机/跨机、TLS、真实业务任务。见 [性能](2026-11-30-peer-performance.md)；多 reactor/多 I/O 线程未实现，列为后续。
 - [ ] 24 小时混合负载、节点/domain churn、OOM、慢消费者、重连与 shutdown。
-- [ ] 容量审核：proxy、Ref origin、ActorID、channel 与内核 socket buffer。
+- [x] 容量审核：proxy、Ref origin、ActorID、channel 与内核 socket buffer。见 [容量与文档](2026-11-30-peer-capacity-docs.md)。
 - [x] 根据 profile 做 hash 索引、batching、buffer pool、partial write offset 优化（profile 支持的 4 项已做；hash 索引、buffer pool、offset 经测量不需要）。
-- [ ] 更新已实现 API、配置、错误、运维指标和迁移说明。
+- [x] 更新已实现 API、配置、错误、运维指标和迁移说明。见 [peer runtime 参考](../peer-runtime.md)。
 
 验收：发布说明给出实际验证环境和能力，不把短时微基准当作生产性能保证。
 
