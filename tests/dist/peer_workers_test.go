@@ -78,6 +78,71 @@ func TestPeerWorkersLocal(t *testing.T) {
 	}
 }
 
+func TestPeerWorkersCredits(t *testing.T) {
+	image := os.Getenv("GOGO_PEER_WORKER_IMAGE")
+	for _, mode := range []struct{ name, server string }{
+		{"hmac", os.Getenv("GOGO_PEER_SERVER")}, {"tls", os.Getenv("GOGO_PEER_TLS_SERVER")},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.server == "" || image == "" {
+				t.Skip("make test-peer-server[-tls]")
+			}
+			root := t.TempDir()
+			key := filepath.Join(root, "key")
+			if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ids := []string{fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2)}
+			ports := []int{freePort(t), freePort(t)}
+			var ca *peerTestCA
+			if mode.name == "tls" {
+				ca = newPeerTestCA(t, root)
+			}
+			nodes := make([]*node, 2)
+			for i := 1; i >= 0; i-- {
+				state := filepath.Join(root, fmt.Sprintf("state%d", i))
+				if err := os.Mkdir(state, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "peer.id"), []byte("gogo-peer-id-v1\n"+ids[i]+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cluster := strings.Repeat("a1", 16)
+				config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\npeer=%s@127.0.0.1:%d\n", cluster, state, ports[i], ports[i], ids[1-i], ports[1-i])
+				if ca != nil {
+					config += ca.leaf(t, root, ids[i], cluster)
+				} else {
+					config += "security=experimental-hmac\npsk-file=" + key + "\n"
+				}
+				path := filepath.Join(root, fmt.Sprintf("peer%d.conf", i))
+				if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+					t.Fatal(err)
+				}
+				app := "credit-server"
+				if i == 0 {
+					app = "credit-basic"
+				}
+				nodes[i] = launch(t, fmt.Sprintf("credit peer%d", i), exec.Command(mode.server, "--peer-config", path,
+					"--domain", "1:"+image, "--domain", "2:"+image, "--stats-ms", "25",
+					"--set", "1:test.mode="+app, "--set", "1:test.target="+ids[1]))
+			}
+			nodes[0].waitLine("[domain 1/1] credit pass")
+			for _, n := range nodes {
+				waitPeerConnections(t, n, 1)
+			}
+			for _, n := range nodes {
+				if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+				n.wait()
+				if n.err != nil || strings.Contains(n.errs, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
+					t.Fatalf("credit shutdown: %v\n%s", n.err, n.errs)
+				}
+			}
+		})
+	}
+}
+
 // Applications can finish A-B recovery before B-C completes its independent
 // reconnect. Observe the actual current I/O connection count before injecting
 // the next failure or shutting down, instead of assuming a 25 ms stats sample

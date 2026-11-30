@@ -15,8 +15,9 @@ The domain/worker adapter is available through `gogopeer` and its optional
 `gogopeer-tls` build; see [server usage](../../server/PEER_SERVER.md).
 `gogoserver` still uses v1. Static mTLS is implemented; the independent
 [membership core](../../../docs/plans/2026-11-29-peer-discovery.md) provides
-candidate records, owner revisions and transactional paged snapshots, but
-multi-seed discovery is not yet wired into the server.
+candidate records, owner revisions and transactional paged snapshots.
+Multi-seed discovery, bounded gossip and learned-peer anti-entropy are wired
+into the TLS server; see the server usage document.
 
 ## Identities
 
@@ -63,8 +64,10 @@ alone cannot admit traffic.
 | PeerBoot | 64 | 16 bytes |
 | Nonce | 80 | 32 nonzero-as-a-whole bytes |
 
-Capabilities currently assign bits 0–5 to full identities, Ref48, Ref64,
-domain multiplexing, float values, and transport heartbeat. Unknown optional bits are ignored;
+Capabilities currently assign bits 0–7 to full identities, Ref48, Ref64,
+domain multiplexing, float values, transport heartbeat, membership exchange
+and channel credit. The worker server requires channel credit; older peers
+without this capability are rejected during negotiation. Unknown optional bits are ignored;
 unknown required bits fail negotiation. Both sides must offer full
 identities and at least one shared Ref width. Negotiation intersects known
 capabilities and picks Ref64 when shared, otherwise Ref48. A host may only
@@ -109,8 +112,15 @@ rejection. `runtime/server/peer_mux.c` handles DOMAIN_UP/DOWN with an exact
 12-byte payload (DomainID:u32 LE, DomainBoot:u64 LE). The authenticated
 session supplies PeerID/PeerBoot; all four header domain fields remain zero.
 DOMAIN_MUX is a mandatory negotiated capability for that controller.
-The network owner handles negotiated PING/PONG; membership/leave handlers remain unfinished. A valid header is not
-authority to deliver a payload.
+Type 23 is CREDIT, with nonzero source/target boots just like Actor frames.
+Its 8-byte payload is `kind:u8` (1=request, 2=grant), three zero bytes and
+`count:u32 LE` (1..16). A grant reverses the header direction of the request.
+Each granted unit reserves a real receiver buffer for the negotiated maximum
+payload; consumed storage must be released before its capacity can be granted
+again. Exact session and domain-instance checks apply to both directions.
+Details and bounds are in the [flow-control implementation](../../../docs/plans/2026-11-29-peer-flow-control.md).
+The network owner handles negotiated PING/PONG and MEMBERS; owner LEAVE wiring
+is still pending. A valid header is not authority to deliver a payload.
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
 starting at 1; reception must be contiguous. It refuses `UINT64_MAX` rather

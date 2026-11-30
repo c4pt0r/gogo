@@ -16,7 +16,8 @@
 /* Host buffers alone cross threads. Detached and reserved buffers stay
  * charged. Reliable terminal flags have no queue allocation dependency. */
 enum { QUEUE_ITEMS = 256, QUEUE_BYTES = 2*1024*1024, DRAIN_ITEMS = 64,
-    CHANNEL_ITEMS = 64, CHANNEL_BYTES = 256*1024 };
+    CHANNEL_ITEMS = 64, CHANNEL_BYTES = 256*1024, CREDIT_WINDOW = 16,
+    CREDIT_REQUEST = 1, CREDIT_GRANT = 2 };
 typedef struct Record {
     ServerPeerRouteToken token;
     uint32_t reserved_slot; /* sender TX charge; UINT32_MAX for network RX */
@@ -34,12 +35,30 @@ typedef struct SharedRoute {
     uint64_t source_boot;
 } SharedRoute;
 typedef struct OwnerRoute { PeerRouteSpec spec; PeerRouteToken token; uint64_t generation; bool active; } OwnerRoute;
+/* I/O-owner only. All payload storage remains charged to its existing inbox.
+ * Grants reserve real destination buffers; a peer cannot oversubscribe the
+ * aggregate RX budget by opening many individually valid channels. */
+typedef struct Ingress {
+    ServerPeerRouteToken token;
+    uint64_t boot;
+    uint32_t pending, granted, notify, head;
+    ServerMessage *buffers[CREDIT_WINDOW];
+    bool used;
+} Ingress;
+typedef struct Egress {
+    ServerPeerRouteToken token;
+    uint64_t boot;
+    uint32_t owner, count, credits, requested;
+    ServerMessage *head, *tail;
+    bool used;
+} Egress;
 typedef struct Endpoint {
     struct ServerPeerBridge *bridge;
     uint32_t id;
     uint32_t index;
     ServerInbox *rx;
     ServerProducer *rx_producer, *tx_producer;
+    Ingress *ingress; /* I/O owner only, QUEUE_ITEMS demand-allocated slots */
     /* Shared under bridge.mu. */
     bool online, attached, dirty;
     uint64_t boot;
@@ -69,6 +88,10 @@ struct ServerPeerBridge {
     /* I/O owner only. */
     ServerPeerMux *mux;
     uint64_t *announced;
+    Egress egress[QUEUE_ITEMS];
+    uint32_t ingress_cursor, egress_cursor;
+    uint64_t credit_requests, credit_grants, credit_received;
+    ServerPeerQueueStats credit_snapshot; /* shared under mu */
 };
 static bool source_idle(const Vm *vm, void *ctx) { (void)vm; (void)ctx; return false; }
 static const PortSource bridge_source = {.pending = source_idle, .any_live = source_idle};
@@ -194,43 +217,183 @@ static void mux_down(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *value
     s->active = false; s->retiring = s->fenced = true; s->reason = why; s->fail_requested = false;
     routes_changed_locked(b); pthread_mutex_unlock(&b->mu);
 }
+static Endpoint *endpoint_by_id(ServerPeerBridge *b, uint32_t id) {
+    for (uint32_t i = 0; i < b->count; ++i) if (b->endpoints[i].id == id) return &b->endpoints[i];
+    return NULL;
+}
+static bool flow_live(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *t, uint64_t boot) {
+    return e && e->online && e->boot == boot && current(b, t);
+}
+static Ingress *ingress(Endpoint *e, const ServerPeerRouteToken *token, uint64_t boot, bool create) {
+    Ingress *empty = NULL;
+    for (uint32_t i = 0; i < QUEUE_ITEMS; ++i) {
+        Ingress *f = &e->ingress[i];
+        if (f->used && f->boot == boot && token_equal(&f->token, token)) return f;
+        if (!f->used && !empty) empty = f;
+    }
+    if (!create || !empty) return NULL;
+    *empty = (Ingress){.token=*token, .boot=boot, .used=true}; return empty;
+}
+static Egress *egress(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *token, uint64_t boot, bool create) {
+    Egress *empty = NULL;
+    for (uint32_t i = 0; i < QUEUE_ITEMS; ++i) {
+        Egress *f = &b->egress[i];
+        if (f->used && f->owner == e->index && f->boot == boot && token_equal(&f->token, token)) return f;
+        if (!f->used && !empty) empty = f;
+    }
+    if (!create || !empty) return NULL;
+    *empty = (Egress){.token=*token, .owner=e->index, .boot=boot, .used=true}; return empty;
+}
+static PeerResult mux_credit(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, const PeerFrame *f) {
+    (void)mux; ServerPeerBridge *b = ctx;
+    if (f->payload_bytes != 8 || !f->payload || f->payload[1] || f->payload[2] || f->payload[3]) return PEER_INVALID;
+    uint32_t count = 0; for (unsigned i = 0; i < 4; ++i) count |= (uint32_t)f->payload[4+i] << (8*i);
+    if (!count || count > CREDIT_WINDOW) return PEER_INVALID;
+    Endpoint *e = endpoint_by_id(b, f->target); PeerResult result = PEER_OK;
+    pthread_mutex_lock(&b->mu);
+    if (!flow_live(b, e, &route->token, f->target_boot)) result = PEER_STALE;
+    else if (f->payload[0] == CREDIT_REQUEST) {
+        Ingress *in = ingress(e, &route->token, f->target_boot, true);
+        if (!in) result = PEER_FULL;
+        else if (count > CREDIT_WINDOW-in->pending-in->granted) result = PEER_SEQUENCE;
+        else in->pending += count;
+    } else if (f->payload[0] == CREDIT_GRANT) {
+        Egress *out = egress(b, e, &route->token, f->target_boot, false);
+        if (!out || count > out->requested || count > CREDIT_WINDOW-out->credits) result = PEER_SEQUENCE;
+        else { out->requested -= count; out->credits += count; b->credit_received += count; }
+    } else result = PEER_INVALID;
+    pthread_mutex_unlock(&b->mu); return result;
+}
 static PeerResult mux_frame(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, const PeerFrame *f) {
     (void)mux; ServerPeerBridge *b = ctx; PeerResult result = PEER_STALE;
-    pthread_mutex_lock(&b->mu);
-    if (!current(b, &route->token)) goto end;
-    Endpoint *e = NULL;
-    for (uint32_t i = 0; i < b->count; i++) if (b->endpoints[i].id == f->target) e = &b->endpoints[i];
-    if (!e || !e->online || e->boot != f->target_boot) goto end;
-    ServerTag tag = {.session_slot = SERVER_NO_SESSION, .channel = route->token.slot,
-        .channel_generation = route->token.generation, .source_generation = f->source_boot,
-        .target_generation = f->target_boot}; ServerMessage *m;
-    ServerResult rc = server_message_reserve(e->rx_producer, &tag, sizeof(Record)+f->payload_bytes, &m);
-    if (rc != SERVER_OK) { result = rc == SERVER_NOMEM ? PEER_NOMEM : PEER_FULL; goto end; }
+    pthread_mutex_lock(&b->mu); Endpoint *e = endpoint_by_id(b, f->target);
+    if (!flow_live(b, e, &route->token, f->target_boot)) goto end;
+    Ingress *in = ingress(e, &route->token, f->target_boot, false);
+    if (!in || in->granted == in->notify) { result = PEER_QUOTA; goto end; }
+    ServerMessage *m = in->buffers[in->head];
+    if (f->payload_bytes > server_message_length(m)-sizeof(Record)) { result = PEER_SIZE; goto end; }
+    in->buffers[in->head] = NULL; in->head = (in->head+1)%CREDIT_WINDOW; in->granted--;
     Record record = {.token = route->token, .reserved_slot=UINT32_MAX, .type = f->type, .source = f->source, .target = f->target,
         .source_boot = f->source_boot, .target_boot = f->target_boot, .bytes = f->payload_bytes};
     uint8_t *data = server_message_buffer(m); memcpy(data, &record, sizeof record);
     if (f->payload_bytes) memcpy(data+sizeof record, f->payload, f->payload_bytes);
-    e->pending[route->token.slot]++;
-    rc = server_message_publish(m);
+    ServerResult rc = server_message_publish(m);
     if (rc != SERVER_OK) e->pending[route->token.slot]--;
+    if (!in->pending && !in->granted) in->used = false;
     result = rc == SERVER_OK ? PEER_OK : PEER_CLOSED;
 end:
     pthread_mutex_unlock(&b->mu); return result;
 }
+static void outgoing_release(ServerPeerBridge *b, ServerMessage *m) {
+    Record record; memcpy(&record, server_message_data(m), sizeof record);
+    server_message_release(m); pthread_mutex_lock(&b->mu); assert(b->routes[record.token.slot].pending);
+    b->routes[record.token.slot].pending--; pthread_mutex_unlock(&b->mu);
+}
+static void flows_clean(ServerPeerBridge *b) {
+    for (uint32_t i = 0; i < QUEUE_ITEMS; ++i) {
+        Egress *f = &b->egress[i]; if (!f->used) continue;
+        pthread_mutex_lock(&b->mu); bool live = flow_live(b, &b->endpoints[f->owner], &f->token, f->boot);
+        pthread_mutex_unlock(&b->mu);
+        if (live) continue;
+        while (f->head) { ServerMessage *next = server_message_next(f->head); outgoing_release(b, f->head); f->head = next; }
+        f->used = false;
+    }
+    pthread_mutex_lock(&b->mu);
+    for (uint32_t i = 0; i < b->count; ++i) {
+        Endpoint *e = &b->endpoints[i];
+        for (uint32_t j = 0; j < QUEUE_ITEMS; ++j) {
+            Ingress *f = &e->ingress[j]; if (!f->used || flow_live(b, e, &f->token, f->boot)) continue;
+            for (uint32_t k = 0; k < CREDIT_WINDOW; ++k) if (f->buffers[k]) {
+                server_message_cancel(f->buffers[k]); f->buffers[k] = NULL;
+                assert(e->pending[f->token.slot]); e->pending[f->token.slot]--;
+            }
+            f->used = false; server_inbox_wake(e->rx);
+        }
+    }
+    pthread_mutex_unlock(&b->mu);
+}
+static PeerResult credit_send(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *token,
+                               uint64_t boot, uint8_t kind, uint32_t count) {
+    uint8_t payload[8] = {kind, 0, 0, 0};
+    for (unsigned i = 0; i < 4; ++i) payload[4+i] = (uint8_t)(count >> (8*i));
+    SharedRoute *r = &b->routes[token->slot];
+    PeerFrame f = {.type=PEER_CREDIT, .source=e->id, .source_boot=boot,
+        .target=r->value.remote.domain, .target_boot=r->value.remote.generation,
+        .payload=payload, .payload_bytes=sizeof payload};
+    PeerResult rc = server_peer_mux_try_send(b->mux, token, &f);
+    if (rc != PEER_OK && rc != PEER_FULL && rc != PEER_NOMEM && rc != PEER_BUSY && rc != PEER_STALE)
+        (void)server_peer_mux_fail(b->mux, token, rc);
+    return rc;
+}
+static void credits(ServerPeerBridge *b) {
+    uint32_t capacity = b->count*QUEUE_ITEMS, budget = DRAIN_ITEMS;
+    for (uint32_t n = 0; n < capacity && budget; ++n) {
+        uint32_t slot = b->ingress_cursor++; if (b->ingress_cursor == capacity) b->ingress_cursor = 0;
+        Endpoint *e = &b->endpoints[slot/QUEUE_ITEMS]; Ingress *in = &e->ingress[slot%QUEUE_ITEMS];
+        if (!in->used) continue;
+        pthread_mutex_lock(&b->mu);
+        bool live = flow_live(b, e, &in->token, in->boot);
+        for (unsigned quantum = 0; live && in->pending && budget && quantum < 4; ++quantum) {
+            SharedRoute *r = &b->routes[in->token.slot]; const PeerNegotiated *neg = &r->value.connection.negotiated;
+            size_t cap = neg->max_frame-PEER_FRAME_HEADER-(neg->auth == PEER_HMAC ? PEER_MAC_BYTES : 0);
+            ServerTag tag = {.session_slot=SERVER_NO_SESSION, .channel=in->token.slot,
+                .channel_generation=in->token.generation, .source_generation=r->value.remote.generation,
+                .target_generation=in->boot};
+            ServerMessage *m = NULL;
+            if (server_message_reserve(e->rx_producer, &tag, sizeof(Record)+cap, &m) != SERVER_OK) break;
+            e->pending[in->token.slot]++; in->buffers[(in->head+in->granted)%CREDIT_WINDOW] = m;
+            in->pending--; in->granted++; in->notify++; budget--;
+        }
+        pthread_mutex_unlock(&b->mu);
+        if (live && in->notify && credit_send(b, e, &in->token, in->boot, CREDIT_GRANT, in->notify) == PEER_OK) {
+            b->credit_grants += in->notify; in->notify = 0;
+        }
+    }
+}
 static void outgoing(ServerPeerBridge *b) {
     ServerMessage *m = server_inbox_take(b->commands, DRAIN_ITEMS, QUEUE_BYTES);
     while (m) {
-        ServerMessage *next = server_message_next(m); Record record;
-        memcpy(&record, server_message_data(m), sizeof record);
-        pthread_mutex_lock(&b->mu); bool ok = current(b, &record.token); pthread_mutex_unlock(&b->mu);
-        if (ok) {
-            PeerFrame f = {.type = record.type, .source = record.source, .target = record.target,
-                .source_boot = record.source_boot, .target_boot = record.target_boot, .payload_bytes = record.bytes,
-                .payload = (const uint8_t *)server_message_data(m)+sizeof record};
-            (void)server_peer_mux_send(b->mux, &record.token, &f);
+        ServerMessage *next = server_message_next(m); Record record; memcpy(&record, server_message_data(m), sizeof record);
+        Endpoint *e = endpoint_by_id(b, record.source);
+        pthread_mutex_lock(&b->mu); bool live = flow_live(b, e, &record.token, record.source_boot); pthread_mutex_unlock(&b->mu);
+        Egress *f = live ? egress(b, e, &record.token, record.source_boot, true) : NULL;
+        if (!f) {
+            if (live) { pthread_mutex_lock(&b->mu); fence_locked(b, record.token.slot, PEER_FULL); pthread_mutex_unlock(&b->mu); }
+            outgoing_release(b, m);
         }
-        server_message_release(m); pthread_mutex_lock(&b->mu); assert(b->routes[record.token.slot].pending);
-        b->routes[record.token.slot].pending--; pthread_mutex_unlock(&b->mu); m = next;
+        else {
+            server_message_chain(m, NULL);
+            if (f->tail) server_message_chain(f->tail, m); else f->head = m;
+            f->tail = m; f->count++;
+        }
+        m = next;
+    }
+    uint32_t budget = DRAIN_ITEMS;
+    for (uint32_t n = 0; n < QUEUE_ITEMS && budget; ++n) {
+        uint32_t slot = b->egress_cursor++; if (b->egress_cursor == QUEUE_ITEMS) b->egress_cursor = 0;
+        Egress *f = &b->egress[slot]; if (!f->used) continue;
+        Endpoint *e = &b->endpoints[f->owner];
+        pthread_mutex_lock(&b->mu); bool live = flow_live(b, e, &f->token, f->boot); pthread_mutex_unlock(&b->mu);
+        if (!live) continue;
+        assert(f->credits+f->requested <= f->count && f->credits+f->requested <= CREDIT_WINDOW);
+        uint32_t want = f->count < CREDIT_WINDOW ? f->count : CREDIT_WINDOW;
+        want -= f->credits+f->requested;
+        if (want && credit_send(b, e, &f->token, f->boot, CREDIT_REQUEST, want) == PEER_OK) {
+            f->requested += want; b->credit_requests += want;
+        }
+        if (f->credits && f->head) {
+            m = f->head; Record record; memcpy(&record, server_message_data(m), sizeof record);
+            PeerFrame frame = {.type=record.type, .source=record.source, .target=record.target,
+                .source_boot=record.source_boot, .target_boot=record.target_boot, .payload_bytes=record.bytes,
+                .payload=(const uint8_t *)server_message_data(m)+sizeof record};
+            PeerResult rc = server_peer_mux_try_send(b->mux, &f->token, &frame);
+            if (rc == PEER_OK) {
+                f->head = server_message_next(m); if (!f->head) f->tail = NULL;
+                f->count--; f->credits--; budget--; outgoing_release(b, m);
+            } else if (rc != PEER_FULL && rc != PEER_NOMEM && rc != PEER_BUSY && rc != PEER_STALE)
+                (void)server_peer_mux_fail(b->mux, &f->token, rc);
+        }
+        if (!f->count) { assert(!f->credits && !f->requested); f->used = false; }
     }
 }
 static void announcements(ServerPeerBridge *b) {
@@ -314,7 +477,7 @@ static void local_routes(ServerPeerBridge *b) {
     pthread_mutex_unlock(&b->mu);
 }
 static void *run_io(void *ctx) {
-    ServerPeerBridge *b = ctx; ServerPeerMuxCallbacks cb = {b, mux_up, mux_frame, mux_down};
+    ServerPeerBridge *b = ctx; ServerPeerMuxCallbacks cb = {b, mux_up, mux_frame, mux_down, mux_credit};
     ServerResult rc = server_peer_mux_new(b->host, &b->config, &cb, &b->mux);
     ServerPeerMuxStats initial = {0};
     if (rc == SERVER_OK) server_peer_mux_stats(b->mux, &initial);
@@ -326,24 +489,32 @@ static void *run_io(void *ctx) {
         server_inbox_ack(b->commands);
         pthread_mutex_lock(&b->mu); bool stop = b->stopping; uint64_t probe = b->probe; pthread_mutex_unlock(&b->mu);
         if (stop) break;
-        terminals(b); local_routes(b); announcements(b); outgoing(b);
+        flows_clean(b); terminals(b); local_routes(b); announcements(b); credits(b); outgoing(b);
         rc = server_peer_mux_step(b->mux, 50);
         ServerPeerMuxStats stats; server_peer_mux_stats(b->mux, &stats);
         pthread_mutex_lock(&b->mu); b->stats = stats.network.io; b->stats.probe_ack = probe;
         b->network_stats = stats.network;
+        b->credit_snapshot = (ServerPeerQueueStats){.credit_requests=b->credit_requests,
+            .credit_grants=b->credit_grants, .credit_received=b->credit_received};
+        for (uint32_t i = 0; i < QUEUE_ITEMS; ++i) if (b->egress[i].used)
+            b->credit_snapshot.credit_waiting += b->egress[i].count-b->egress[i].credits;
+        for (uint32_t i = 0; i < b->count; ++i) for (uint32_t j = 0; j < QUEUE_ITEMS; ++j)
+            if (b->endpoints[i].ingress[j].used) b->credit_snapshot.credit_buffers += b->endpoints[i].ingress[j].granted;
         if (rc != SERVER_OK) b->failed = b->stopping = true;
         pthread_mutex_unlock(&b->mu); if (rc != SERVER_OK) break;
     }
     local_routes(b);
     server_peer_mux_free(b->mux); b->mux = NULL;
     server_inbox_close(b->commands, SERVER_CLOSED); wake_owners(b);
-    outgoing(b); return NULL;
+    flows_clean(b); outgoing(b); return NULL;
 }
 ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReactorConfig *reactor,
                                     const uint32_t *ids, uint32_t count, ServerPeerBridge **out) {
     if (!out) return SERVER_INVALID;
     *out = NULL;
-    if (!c || !reactor || !ids || !count || count > SERVER_PEER_DOMAINS) return SERVER_INVALID;
+    if (!c || !reactor || !ids || !count || count > SERVER_PEER_DOMAINS || reactor->tx_items < 8 ||
+        reactor->per_connection_tx_bytes-reactor->per_connection_tx_bytes/8 < server_message_cost(PEER_FRAME_MAX) ||
+        reactor->tx_bytes-reactor->tx_bytes/8 < server_message_cost(PEER_FRAME_MAX)) return SERVER_INVALID;
     ServerPeerBridge *b = calloc(1, sizeof *b); if (!b) return SERVER_NOMEM;
     if (pthread_mutex_init(&b->mu, NULL)) { free(b); return SERVER_NOMEM; }
     if (pthread_cond_init(&b->started_cv, NULL)) { pthread_mutex_destroy(&b->mu); free(b); return SERVER_NOMEM; }
@@ -368,7 +539,8 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
         Endpoint *e = &b->endpoints[i]; e->bridge = b; e->id = ids[i]; e->index = i;
         e->cleaned = calloc(b->capacity, sizeof *e->cleaned); e->pending = calloc(b->capacity, sizeof *e->pending);
         e->routes = calloc(b->capacity, sizeof *e->routes);
-        if (!e->cleaned || !e->pending || !e->routes) { rc = SERVER_NOMEM; goto failed; }
+        e->ingress = calloc(QUEUE_ITEMS, sizeof *e->ingress);
+        if (!e->cleaned || !e->pending || !e->routes || !e->ingress) { rc = SERVER_NOMEM; goto failed; }
         limits.max_producers = 1;
         rc = server_inbox_new(&limits, NULL, &e->rx); if (rc != SERVER_OK) goto failed;
         rc = server_producer_new(e->rx, 1, &e->rx_producer); if (rc != SERVER_OK) goto failed;
@@ -379,8 +551,12 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->config.network.reactor = *reactor; b->config.network.reactor.allocator = NULL;
     b->config.network.reactor.prefix_bytes = 4;
     b->config.network.reactor.max_frame_bytes = b->config.network.reactor.max_write_bytes = PEER_FRAME_MAX;
+    b->config.network.reactor.control_tx_items = reactor->tx_items/8;
+    b->config.network.reactor.control_tx_bytes = reactor->tx_bytes/8;
+    b->config.network.reactor.per_connection_control_bytes = reactor->per_connection_tx_bytes/8;
     b->config.network.capabilities &= ~PEER_CAP_REF48;
-    b->config.network.required |= PEER_CAP_REF64;
+    b->config.network.capabilities |= PEER_CAP_CREDIT;
+    b->config.network.required |= PEER_CAP_REF64 | PEER_CAP_CREDIT;
 #if GOGO_FLOAT
     b->config.network.capabilities |= PEER_CAP_FLOAT;
 #endif
@@ -408,7 +584,7 @@ void server_peer_bridge_free(ServerPeerBridge *b) {
     for (uint32_t i = 0; b->endpoints && i < b->count; i++) {
         Endpoint *e = &b->endpoints[i];
         server_producer_free(e->rx_producer); server_producer_free(e->tx_producer); server_inbox_free(e->rx);
-        free(e->routes); free(e->pending); free(e->cleaned);
+        free(e->routes); free(e->pending); free(e->cleaned); free(e->ingress);
     }
     server_inbox_free(b->commands); server_peer_host_close(b->host);
     free(b->announced); free(b->endpoints); free(b->routes);
@@ -431,7 +607,7 @@ void server_peer_bridge_local_stats(ServerPeerBridge *b, ServerLocalStats *out) 
     pthread_mutex_lock(&b->mu); *out = b->local_stats; pthread_mutex_unlock(&b->mu);
 }
 void server_peer_bridge_queue_stats(ServerPeerBridge *b, ServerPeerQueueStats *out) {
-    *out = (ServerPeerQueueStats){0};
+    pthread_mutex_lock(&b->mu); *out = b->credit_snapshot; pthread_mutex_unlock(&b->mu);
     for (uint32_t i = 0; i <= b->count; ++i) {
         ServerInboxStats stats; server_inbox_stats(i == b->count ? b->commands : b->endpoints[i].rx, &stats);
         out->held_frames += stats.used_items; out->held_bytes += stats.used_bytes;
@@ -504,6 +680,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     Endpoint *e = &b->endpoints[index]; if (!e->dispatch) return;
     server_inbox_ack(e->rx); sync_routes(e);
     ServerMessage *m = server_inbox_take(e->rx, DRAIN_ITEMS, QUEUE_BYTES);
+    bool released = m != NULL;
     while (m) {
         ServerMessage *next = server_message_next(m); Record record; memcpy(&record, server_message_data(m), sizeof record);
         OwnerRoute *r = &e->routes[record.token.slot];
@@ -535,6 +712,7 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
         }
     }
     pthread_mutex_unlock(&b->mu);
+    if (released) server_inbox_wake(b->commands); /* retry pending grants after RX credit returns */
 }
 void server_peer_bridge_detach(ServerPeerBridge *b, uint32_t index) {
     Endpoint *e = &b->endpoints[index]; pthread_mutex_lock(&b->mu); e->online = false; pthread_mutex_unlock(&b->mu);

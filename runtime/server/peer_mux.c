@@ -131,14 +131,17 @@ static PeerResult domain_event(ServerPeerMux *m, const ServerPeerInfo *info, con
 static PeerResult network_frame(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, const PeerFrame *f) {
     ServerPeerMux *m = ctx; (void)net; PeerResult result;
     if (f->type == PEER_DOMAIN_UP || f->type == PEER_DOMAIN_DOWN) result = domain_event(m, info, f);
-    else if (f->type >= PEER_SEND && f->type <= PEER_KILL) {
+    else if ((f->type >= PEER_SEND && f->type <= PEER_KILL) || f->type == PEER_CREDIT) {
         DomainEntry *s = remote_find(m, info->token.peer, f->source, false);
         DomainEntry *t = domain_find(m->local, m->config.max_local_domains, f->target, false);
         if (!s || !s->active || s->boot != f->source_boot || !t || !t->active || t->boot != f->target_boot)
             result = PEER_STALE;
         else {
             ServerPeerRoute route = m->routes[s->route].value;
-            result = m->callbacks.frame(m->callbacks.ctx, m, &route, f);
+            if (f->type == PEER_CREDIT) result = m->callbacks.credit &&
+                (info->negotiated.capabilities & PEER_CAP_CREDIT) ?
+                m->callbacks.credit(m->callbacks.ctx, m, &route, f) : PEER_CAPABILITY;
+            else result = m->callbacks.frame(m->callbacks.ctx, m, &route, f);
         }
     } else result = PEER_CAPABILITY; /* other control frames belong to the network owner */
     if (result == PEER_STALE) m->stats.stale_frames++;
@@ -157,7 +160,8 @@ ServerResult server_peer_mux_new(const ServerPeerHost *host, const ServerPeerMux
     if (!host || !c || !cb || !cb->up || !cb->down || !cb->frame ||
         !c->max_local_domains || c->max_local_domains > 256 || !c->max_peer_domains || c->max_peer_domains > 256 ||
         !c->max_routes || c->max_routes > 65536 || !(c->network.required & PEER_CAP_DOMAIN_MUX) ||
-        !(c->network.capabilities & PEER_CAP_DOMAIN_MUX)) return SERVER_INVALID;
+        !(c->network.capabilities & PEER_CAP_DOMAIN_MUX) ||
+        ((c->network.capabilities & PEER_CAP_CREDIT) && !cb->credit)) return SERVER_INVALID;
     ServerPeerMux *m = calloc(1, sizeof *m); if (!m) return SERVER_NOMEM;
     m->config = *c; m->config.network.reactor.allocator = NULL; m->callbacks = *cb;
     m->peer_count = server_peer_capacity(server_peer_host_config(host));
@@ -218,6 +222,16 @@ PeerResult server_peer_mux_send(ServerPeerMux *m, const ServerPeerRouteToken *t,
     if (!s || !s->active || s->boot != f->source_boot || f->target != r->value.remote.domain ||
         f->target_boot != r->value.remote.generation) return PEER_STALE;
     return server_peer_network_send(m->network, &r->value.connection.token, f);
+}
+PeerResult server_peer_mux_try_send(ServerPeerMux *m, const ServerPeerRouteToken *t, const PeerFrame *f) {
+    RouteEntry *r = route_find(m, t);
+    if (!live(m, r)) return PEER_STALE;
+    if (!f || !((f->type >= PEER_SEND && f->type <= PEER_KILL) || f->type == PEER_CREDIT)) return PEER_INVALID;
+    if (f->type == PEER_CREDIT && !(r->value.connection.negotiated.capabilities & PEER_CAP_CREDIT)) return PEER_CAPABILITY;
+    DomainEntry *s = domain_find(m->local, m->config.max_local_domains, f->source, false);
+    if (!s || !s->active || s->boot != f->source_boot || f->target != r->value.remote.domain ||
+        f->target_boot != r->value.remote.generation) return PEER_STALE;
+    return server_peer_network_try_send(m->network, &r->value.connection.token, f);
 }
 PeerResult server_peer_mux_fail(ServerPeerMux *m, const ServerPeerRouteToken *t, PeerResult why) {
     RouteEntry *r = route_find(m, t);

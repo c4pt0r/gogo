@@ -52,7 +52,8 @@ PeerResult peer_ref_read(const uint8_t *data, size_t size, PeerRef *out);
 #define PEER_CAP_FLOAT UINT64_C(16)
 #define PEER_CAP_HEARTBEAT UINT64_C(32)
 #define PEER_CAP_MEMBERS UINT64_C(64)
-#define PEER_CAP_KNOWN UINT64_C(127)
+#define PEER_CAP_CREDIT UINT64_C(128)
+#define PEER_CAP_KNOWN UINT64_C(255)
 enum { PEER_DIALER = 1, PEER_ACCEPTOR = 2 };
 enum { PEER_TLS = 1, PEER_HMAC = 2 };
 typedef struct PeerHello {
@@ -82,8 +83,14 @@ enum {
     PEER_EXIT = 5, PEER_MONITOR = 6, PEER_DEMONITOR = 7, PEER_DOWN = 8,
     PEER_GONE = 9, PEER_KILL = 10,
     PEER_READY = 16, PEER_PING = 17, PEER_PONG = 18, PEER_MEMBERS = 19,
-    PEER_DOMAIN_UP = 20, PEER_DOMAIN_DOWN = 21, PEER_LEAVE = 22
+    PEER_DOMAIN_UP = 20, PEER_DOMAIN_DOWN = 21, PEER_LEAVE = 22,
+    PEER_CREDIT = 23
 };
+/* CREDIT (capability bit 7): nonzero source/target boots, exact announced
+ * domains. Payload: kind:u8 (1=request, 2=grant), zero[3], count:u32 LE
+ * (1..16). One unit reserves one negotiated-maximum payload at the receiver.
+ * Grant headers reverse the requested direction. This is buffer admission,
+ * not Actor mailbox admission or a delivery acknowledgment. */
 typedef struct PeerFrame {
     uint8_t type;
     uint32_t source, target;

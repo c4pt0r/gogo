@@ -71,6 +71,8 @@ bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats)
 typedef struct ServerPeerQueueStats {
     size_t held_frames, held_bytes, channels;
     uint64_t channel_rejected;
+    uint64_t credit_requests, credit_grants, credit_received;
+    size_t credit_waiting, credit_buffers;
 } ServerPeerQueueStats;
 /* Aggregate process TX + all worker RX snapshots, sampled per inbox. Counts
  * include reservations and detached buffers; channels count occupied queue

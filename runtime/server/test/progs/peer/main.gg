@@ -115,6 +115,24 @@ func flood(id string) {
 	require(err == errors.NoConnection, "overflow did not fence")
 	println("overflow pass")
 }
+func credits(id string, hold bool) {
+	p := door(id, 1)
+	for i := 0; i < 48; i++ {
+		actor.Send(p, i)
+	}
+	if !hold {
+		v, err := actor.Call(p, "count", 10000)
+		require(err == nil && v.(int) == 48, "credit first batch")
+	}
+	println("credit first batch")
+	for i := 48; i < 80; i++ {
+		actor.Send(p, i)
+	}
+	v, err := actor.Call(p, "count", 10000)
+	require(err == nil && v.(int) == 80, "credit ordered delivery")
+	roundtrip(getWorker(p))
+	println("credit pass")
+}
 func localWatches(p actor.PID, ref actor.Ref, code int) {
 	down, exit := false, false
 	for i := 0; i < 2; i++ {
@@ -201,17 +219,30 @@ func main() {
 	if mode == "flood" {
 		actor.Spawn(func() { flood(target) })
 	}
+	if mode == "credit-client" || mode == "credit-basic" {
+		actor.Spawn(func() { credits(target, mode == "credit-client") })
+	}
 	if mode == "local" || mode == "local-basic" {
 		actor.Spawn(func() { local(mode == "local") })
 	}
-	if mode == "blocked" {
+	if mode == "blocked" || mode == "credit-server" {
 		println("block worker")
 	}
 	println("serving")
+	count := 0
 	for {
-		if req, ok := actor.Receive().(actor.Request); ok {
+		switch req := actor.Receive().(type) {
+		case int:
+			if mode == "credit-server" {
+				require(req == count, "credit FIFO")
+				count++
+			}
+		case actor.Request:
 			if req.Body.(string) == "worker" {
 				actor.Reply(req, actor.Spawn(worker))
+			}
+			if req.Body.(string) == "count" {
+				actor.Reply(req, count)
 			}
 		}
 	}

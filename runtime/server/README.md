@@ -178,8 +178,8 @@ RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
 limits. The minimum RX budget can hold one maximum-size frame. Full RX
 storage pauses socket reads; complete-frame release permits progress.
 Current network failure scope is a whole peer connection. The worker bridge
-provides host channel quotas and round-robin service; negotiated network credit
-is still pending. Dynamic discovery is described in `PEER_SERVER.md`. The optional TLS backend
+provides host channel quotas, round-robin service and negotiated network credit.
+Dynamic discovery is described in `PEER_SERVER.md`. The optional TLS backend
 shares this controller and its connection/deadline/cleanup limits.
 
 Transport heartbeat runs on that same I/O owner. Network defaults offer it
@@ -271,8 +271,8 @@ IDs per remote session, and 65,536 total active/retiring route instances
 (default 4,096). IDs stay in the catalog after DOWN, preventing unbounded
 domain-ID churn. A reconnect resets the remote catalog after cleanup. Route
 lookup currently scans bounded arrays; this is not a throughput claim.
-Negotiated wire credits remain separate work. The bridge provides host
-per-channel quotas and round-robin service, and now
+The bridge provides negotiated wire credits, reserved control headroom,
+host per-channel quotas and round-robin service, and
 provides direct in-memory worker-to-worker delivery for local domains; see
 [local communication](PEER_SERVER.md#communication-between-local-domains).
 The VM worker/CLI adapter is described in PEER_SERVER.md. These tests exchange authenticated host frames,

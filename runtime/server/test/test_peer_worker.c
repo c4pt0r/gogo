@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "worker.h"
+#include "peer_network.h"
 #include "peer_host_fixture.h"
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@ typedef struct Capture {
     char text[131072];
     size_t used;
     bool block, entered, release;
+    const char *block_at;
 } Capture;
 typedef struct Node {
     HostFixture fixture;
@@ -24,7 +26,7 @@ static void capture(void *ctx, uint32_t domain, uint64_t boot, int stream, const
     (void)domain; (void)boot; (void)stream; Capture *c = ctx;
     pthread_mutex_lock(&c->mu);
     CHECK(n < sizeof c->text-c->used); memcpy(c->text+c->used, data, n); c->used += n; c->text[c->used] = 0;
-    if (domain == 1 && c->block && strstr(c->text, "block worker")) {
+    if (domain == 1 && c->block && strstr(c->text, c->block_at ? c->block_at : "block worker")) {
         c->entered = true;
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 15;
         while (!c->release) CHECK(!pthread_cond_timedwait(&c->cv, &c->mu, &until));
@@ -66,10 +68,12 @@ static void setup(Node nodes[3]) {
 static void start(Node *n, const void *image, size_t bytes, const char *mode, const Peer128 *target) {
     char target_text[33]; server_peer_id_format(target, target_text);
     ServerSetting settings[] = {{"test.mode", mode}, {"test.target", target_text}};
+    ServerSetting probe_settings[] = {{"test.mode", "probe"}, {"test.target", target_text}};
     ServerDomainConfig d[2];
     for (unsigned i = 0; i < 2; i++) {
         server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = image; d[i].image_bytes = bytes;
         if (!i) { d[i].settings = settings; d[i].setting_count = 2; }
+        else if (!strcmp(mode, "credit-client")) { d[i].settings = probe_settings; d[i].setting_count = 2; }
     }
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
@@ -181,9 +185,38 @@ static void local_test(const void *image, size_t bytes) {
     server_runtime_io_stats(n->runtime, &io); CHECK(!io.active && !io.rx_frames && !io.tx_bytes);
     finish(nodes); puts("peer worker: direct in-memory domains, Actor messages/signals and domain restart PASS");
 }
+static void credit_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    nodes[1].capture.block = nodes[0].capture.block = true;
+    nodes[0].capture.block_at = "credit first batch";
+    start(&nodes[1], image, bytes, "credit-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "credit-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "credit first batch");
+    uint64_t until = now()+10000; ServerPeerQueueStats sender, receiver;
+    do {
+        CHECK(server_runtime_peer_queue_stats(nodes[1].runtime, &receiver)); CHECK(now() < until); nap();
+    } while (receiver.held_frames < 48);
+    pthread_mutex_lock(&nodes[0].capture.mu); nodes[0].capture.release = true;
+    pthread_cond_broadcast(&nodes[0].capture.cv); pthread_mutex_unlock(&nodes[0].capture.mu);
+    do {
+        CHECK(server_runtime_peer_queue_stats(nodes[0].runtime, &sender));
+        CHECK(server_runtime_peer_queue_stats(nodes[1].runtime, &receiver)); CHECK(now() < until); nap();
+    } while (!sender.credit_waiting || receiver.held_frames < 60);
+    unsigned before = occurrences(&nodes[0].capture, "probe ok");
+    while (occurrences(&nodes[0].capture, "probe ok") == before) { CHECK(now() < until); nap(); }
+    ServerPeerNetworkStats peers; CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers));
+    CHECK(peers.active == 1 && !peers.disconnected); /* another channel on this same session progresses */
+    pthread_mutex_lock(&nodes[1].capture.mu); CHECK(nodes[1].capture.entered); nodes[1].capture.release = true;
+    pthread_cond_broadcast(&nodes[1].capture.cv); pthread_mutex_unlock(&nodes[1].capture.mu);
+    wait_text(&nodes[0].capture, "credit pass");
+    CHECK(server_runtime_peer_queue_stats(nodes[0].runtime, &sender)); CHECK(sender.credit_received >= 80);
+    CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers)); CHECK(peers.active == 1 && !peers.disconnected);
+    finish(nodes); puts("peer worker: wire credits pause/resume, FIFO and same-session channel progress PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
-    local_test(image, (size_t)n); failed_start_test(image, (size_t)n); restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
+    local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
+    restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
 }

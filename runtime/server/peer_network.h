@@ -67,6 +67,10 @@ bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerP
  * responsibility; this layer authenticates the full frame and peer session.
  * PING/PONG/MEMBERS are controller-owned and cannot be submitted here. */
 PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeerToken *token, const PeerFrame *frame);
+/* Reserve before encoding/sequence assignment. FULL/BUSY/NOMEM means no
+ * bytes accepted; caller may retry the same frame on this exact session.
+ * Actor traffic respects control headroom, CREDIT may use it. */
+PeerResult server_peer_network_try_send(ServerPeerNetwork *, const ServerPeerToken *, const PeerFrame *);
 PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
 PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);
 void server_peer_network_stats(ServerPeerNetwork *network, ServerPeerNetworkStats *out);

@@ -81,6 +81,10 @@ static void negotiation(void) {
     CHECK(peer_negotiate(&a, &b, &n) == PEER_CAPABILITY);
     a = hello(true); a.required |= PEER_CAP_FLOAT;
     CHECK(peer_negotiate(&a, &b, &n) == PEER_INVALID); /* requiring unadvertised capability */
+    a = hello(true); b = hello(false); a.capabilities |= PEER_CAP_CREDIT; a.required |= PEER_CAP_CREDIT;
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_CAPABILITY);
+    b.capabilities |= PEER_CAP_CREDIT;
+    CHECK(peer_negotiate(&a, &b, &n) == PEER_OK && (n.capabilities & PEER_CAP_CREDIT));
 }
 static void wires(bool tls, PeerWire *a, PeerWire *b) {
     PeerHello x = hello(true), y = hello(false); PeerNegotiated n;
@@ -137,9 +141,9 @@ static void frame_headers(void) {
     CHECK(peer_frame_write(&a, &f, data, sizeof data, &n) == PEER_OK && n == 2048);
     CHECK(peer_frame_read(&b, data, n, &got) == PEER_OK);
     f.payload_bytes++; CHECK(peer_frame_write(&a, &f, data, sizeof data, &n) == PEER_SIZE && !a.failed);
-    for (unsigned type = 1; type <= PEER_LEAVE; type++) {
+    for (unsigned type = 1; type <= PEER_CREDIT; type++) {
         wires(true, &a, &b); f = message(); f.type = (uint8_t)type;
-        if (type >= PEER_READY) { f.source = f.target = 0; f.source_boot = f.target_boot = 0; }
+        if (type >= PEER_READY && type != PEER_CREDIT) { f.source = f.target = 0; f.source_boot = f.target_boot = 0; }
         PeerResult result = peer_frame_write(&a, &f, data, sizeof data, &n);
         if (type > PEER_KILL && type < PEER_READY) { CHECK(result == PEER_INVALID); continue; }
         CHECK(result == PEER_OK && peer_frame_read(&b, data, n, &got) == PEER_OK && got.type == type);

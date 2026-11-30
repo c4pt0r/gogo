@@ -167,7 +167,7 @@ static void start(Node *n) {
         ServerPeerCallbacks cb = {n, raw_up, raw_frame, raw_down};
         CHECK(server_peer_network_new(n->host, &c.network, &cb, &n->raw) == SERVER_OK);
     } else {
-        ServerPeerMuxCallbacks cb = {n, up, frame, down};
+        ServerPeerMuxCallbacks cb = {n, up, frame, down, NULL};
         CHECK(server_peer_mux_new(n->host, &c, &cb, &n->mux) == SERVER_OK);
         CHECK(server_peer_mux_local_up(n->mux, 0, BOOT0) == PEER_OK);
         CHECK(server_peer_mux_local_up(n->mux, 7, BOOT7) == PEER_OK);
@@ -390,7 +390,7 @@ static void retirement(ServerPollBackend backend) {
 static void construction(void) {
     Node n; prepare(&n, 1, SERVER_POLL_AUTO); n.host = open_host(&n.disk.config);
     ServerPeerMuxConfig c = n.config; c.max_local_domains = 1;
-    ServerPeerMuxCallbacks cb = {&n, up, frame, down}; ServerPeerMux *mux = NULL, *other = NULL;
+    ServerPeerMuxCallbacks cb = {&n, up, frame, down, NULL}; ServerPeerMux *mux = NULL, *other = NULL;
     c.network.required = 0;
     CHECK(server_peer_mux_new(n.host, &c, &cb, &mux) == SERVER_INVALID && !mux);
     c.network.required = PEER_CAP_IDENTITY | PEER_CAP_DOMAIN_MUX;

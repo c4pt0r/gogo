@@ -159,7 +159,7 @@ flowchart TD
 - [ ] owner LEAVE 广播与有界 shutdown drain；核心 tombstone/精确实例权限已实现，服务器生命周期接线待完成。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、保留 generation 的动态槽位和拨号预算已接入，面向运维的冲突查询及名称服务待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
-- [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；当前 probe、真实 worker adapter 和全部旧 route/宿主缓冲退役后的 ACK gate 已实现，channel credit 尚未完成。
+- [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
 
 验收：冷启动、seed 全断、黑洞、分区恢复、误报、错证书/cluster、重连风暴与过载；任何状态都不暗示业务共识。
 
@@ -168,7 +168,7 @@ flowchart TD
 - [x] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。每 peer 两个 domain 的三进程 Actor 测试确认每进程仅两条 peer 连接。
 - [x] 同进程跨 VM 用内存 transport：直接预留目标 worker inbox、沿用宽值 codec/dispatcher，不经过 I/O owner 或 loopback TCP。三 VM 消息、信号、第三方 PID 传递及受控 domain 重启基本测试通过。
 - [x] 宿主每 channel item/byte 额度、按帧轮转出队与有序 Actor 信号：进程 TX、worker RX 和本地直达均接入；预留/脱队 buffer 释放后才归还额度，基本测试通过。
-- [ ] 跨机器 ingress credit 协商/归还、发送端等额度及 wire 控制流预留预算。当前远端入口满仍会终止整条 peer 会话。
+- [x] 跨机器 ingress credit 协商/归还、发送端等额度及 wire 控制流预留预算：接收端先预留真实 buffer，再给最多 16 单位额度；普通/TLS 进程和暂停/恢复基本验证通过。发送端自身队列满、违规发送仍终止对应 peer 会话。
 - [x] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。C 集成测试覆盖单 domain 重启、阻塞 owner、满队列和相邻 peer 持续工作。
 - [x] worker 串行处理解码/邮箱；I/O owner 只处理边界、安全与传输。共享结构不含 VM/Actor/heap 指针；TSan 与 globals 检查通过。
 
@@ -211,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；同进程跨 VM 内存 transport、宿主通道额度与轮转基本验证通过；owner LEAVE/drain、wire credit、服务生命周期及最终验收待完成 |
+| 08–11 | 进行中：mTLS、自动发现及 09 基本功能已接通；按最新优先级先功能、后异常/稳定性测试 | 成员增量/反熵、同进程内存 transport、宿主通道额度与轮转、wire credit/控制流预留均已通过基本验证；owner LEAVE/drain、服务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -932,3 +932,32 @@ CLI 和宿主 API 增加持有 buffer 数/字节、占用通道槽数以及通�
 没有发送端等待额度或 wire 控制流预留，网络接收过载仍终止整条精确 peer 会话；
 普通 Send 保持非阻塞，未引入隐式重试/交付 ACK。下一步接入 wire credit，再继续
 owner LEAVE/drain 和 10 的服务 API。扩展异常、sanitizer、性能和稳定性验收按要求后补。
+
+### 09 wire credit 与控制流预留里程碑（2026-11-29）
+
+新增必需能力 `CREDIT=128` 和域定向的 REQUEST/GRANT 控制帧；旧 peer 缺少能力会
+在握手阶段被明确拒绝。I/O owner 为有界发送队列按需申请最多 16 个 credit，接收端
+先预留真实 worker inbox buffer，再发 grant。这样所有 peer、本地直达、预留与脱队
+buffer 都受目标队列的真实总额度限制。释放容量唤醒 I/O owner 处理待授权请求；
+接收过载不再因合规发送而直接断链。发送端自身队列满及违规数据仍按精确 peer
+会话失败。所有 Actor 信号继续在数据通道 FIFO 中；credit 不是交付或执行 ACK。
+
+发送暂存与接收需求表固定有界、按需占槽，退役时取消旧实例未消费 grant 并释放
+暂存 buffer；旧 worker/route ACK 仍等待这些存储释放。网络 TX 全局条数/字节及
+单连接字节预算预留八分之一给控制流，Actor 和可选 gossip 使用剩余额度。
+`try_send` 在协议序号分配前预留网络存储，暂时满额时等待原 buffer，提交后不重试。
+
+基本证据（`GOTOOLCHAIN=go1.27.1`）：
+
+- `make test-peer-worker`：5 组。新增暂停/恢复消费：48 条已到接收入口，再排队
+  32 条，出现 credit 等待时同一 peer 连接另一 domain 的 RPC 继续；恢复后按序
+  完成 80 条，连接未重建。原本地、domain/peer 重启、Call/watch 与队列检查通过。
+- `make test-peer-server test-peer-server-tls`：普通 4 / TLS-enabled 7 个顶层测试，
+  新增 HMAC/mTLS CREDIT 真实进程子场景，原静态和动态发现回归通过；TLS seed 2 组通过。
+- `make test-server test-peer-c test-peer-mux`：inbox 13、reactor 15、协议 9、mux 27
+  组通过。reactor 增补数据额度用满后仍可预留控制帧，cancel 正确归还计费。
+
+协议、内存上界、观测字段与成本见 [流控设计记录](2026-11-29-peer-flow-control.md)。
+按需请求会增加空通道的往返延迟，最大帧 reservation 对小消息占用偏大；不将本次
+功能验收当作性能验收。09 基本功能已接通，下一步继续 08 的 owner LEAVE/有界
+drain 和 10 服务生命周期。跨物理主机、扩展异常、性能与稳定性验收按原范围后补。

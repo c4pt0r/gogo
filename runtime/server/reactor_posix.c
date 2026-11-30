@@ -43,6 +43,7 @@ struct ServerReactor {
     ServerPoller *poller;
     ServerPollEvent *ready;
     ServerReactorStats stats;  /* counters atomic, active under mu, backend immutable */
+    size_t tx_items, tx_bytes; /* reservations included; protected by mu */
 };
 
 #define COUNT(r, key, n) ((void)__atomic_fetch_add(&(r)->stats.key, (uint64_t)(n), __ATOMIC_RELAXED))
@@ -123,10 +124,11 @@ static void tx_uncharge(ServerReactor *r, ServerConnection id, size_t cost) {
     Connection *c = lookup(r, id);
     assert(c && c->tx_charge >= cost);
     c->tx_charge -= cost;
+    assert(r->tx_items && r->tx_bytes >= cost); r->tx_items--; r->tx_bytes -= cost;
     pthread_mutex_unlock(&r->mu);
 }
 
-ServerResult server_reactor_reserve(ServerReactor *r, ServerConnection id, size_t n, ServerMessage **out) {
+static ServerResult reserve_tx(ServerReactor *r, ServerConnection id, size_t n, bool data, ServerMessage **out) {
     if (!r || !out) return SERVER_INVALID;
     *out = NULL;
     size_t cost = server_message_cost(n);
@@ -137,13 +139,25 @@ ServerResult server_reactor_reserve(ServerReactor *r, ServerConnection id, size_
     else if (r->stopping || (c->state != CONN_LIVE && c->state != CONN_PENDING)) result = SERVER_CLOSED;
     else if (!n || n > r->config.max_write_bytes || cost == SIZE_MAX) result = SERVER_INVALID;
     else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
-    if (result == SERVER_OK) c->tx_charge += cost;
+    else if (r->tx_items == r->config.tx_items || cost > r->config.tx_bytes-r->tx_bytes) result = SERVER_FULL;
+    else if (data && (r->tx_items >= r->config.tx_items-r->config.control_tx_items ||
+        r->tx_bytes > r->config.tx_bytes-r->config.control_tx_bytes ||
+        cost > r->config.tx_bytes-r->config.control_tx_bytes-r->tx_bytes ||
+        c->tx_charge > r->config.per_connection_tx_bytes-r->config.per_connection_control_bytes ||
+        cost > r->config.per_connection_tx_bytes-r->config.per_connection_control_bytes-c->tx_charge)) result = SERVER_FULL;
+    if (result == SERVER_OK) { c->tx_charge += cost; r->tx_items++; r->tx_bytes += cost; }
     pthread_mutex_unlock(&r->mu);
     if (result != SERVER_OK) return result;
     ServerTag tag = { .session_slot = id.slot, .session_generation = id.generation };
     result = server_message_reserve(r->submit, &tag, n, out);
     if (result != SERVER_OK) tx_uncharge(r, id, cost);
     return result;
+}
+ServerResult server_reactor_reserve(ServerReactor *r, ServerConnection id, size_t n, ServerMessage **out) {
+    return reserve_tx(r, id, n, false, out);
+}
+ServerResult server_reactor_reserve_data(ServerReactor *r, ServerConnection id, size_t n, ServerMessage **out) {
+    return reserve_tx(r, id, n, true, out);
 }
 ServerResult server_reactor_commit(ServerReactor *r, ServerMessage *m) {
     if (!r || !m) return SERVER_INVALID;
@@ -173,7 +187,8 @@ ServerResult server_reactor_write(ServerReactor *r, ServerConnection id, const v
     else if (r->stopping || (c->state != CONN_LIVE && c->state != CONN_PENDING)) result = SERVER_CLOSED;
     else if (!data || !n || n > r->config.max_write_bytes || cost == SIZE_MAX) result = SERVER_INVALID;
     else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
-    if (result == SERVER_OK) c->tx_charge += cost;
+    else if (r->tx_items == r->config.tx_items || cost > r->config.tx_bytes-r->tx_bytes) result = SERVER_FULL;
+    if (result == SERVER_OK) { c->tx_charge += cost; r->tx_items++; r->tx_bytes += cost; }
     else if (c && result != SERVER_STALE && result != SERVER_CLOSED) fail_locked(r, id.slot, SERVER_END_FULL);
     pthread_mutex_unlock(&r->mu);
     if (result != SERVER_OK) return result;
@@ -199,6 +214,7 @@ ServerResult server_reactor_resume_prefix(ServerReactor *r, ServerConnection id,
     else if (r->stopping || (c->state != CONN_PENDING && c->state != CONN_LIVE)) result = SERVER_CLOSED;
     else if (n && (!data || n > r->config.max_frame_bytes || c->resume_requested)) result = SERVER_INVALID;
     else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
+    else if (n && (r->tx_items == r->config.tx_items || cost > r->config.tx_bytes-r->tx_bytes)) result = SERVER_FULL;
     if (result != SERVER_OK) {
         if (c && result != SERVER_STALE && result != SERVER_CLOSED) fail_locked(r, id.slot, SERVER_END_FULL);
         pthread_mutex_unlock(&r->mu);
@@ -211,6 +227,7 @@ ServerResult server_reactor_resume_prefix(ServerReactor *r, ServerConnection id,
         return SERVER_OK;
     }
     c->tx_charge += cost; /* prevents slot reuse while allocation runs */
+    r->tx_items++; r->tx_bytes += cost;
     pthread_mutex_unlock(&r->mu);
     ServerTag tag = { .session_slot = id.slot, .session_generation = id.generation };
     ServerMessage *seed = NULL;
@@ -576,7 +593,9 @@ static ServerResult create(const ServerReactorConfig *config, uint32_t watches, 
         (config->prefix_bytes != 2 && config->prefix_bytes != 4) ||
         config->max_frame_bytes <= config->prefix_bytes || !config->io_bytes_per_pass ||
         !config->max_write_bytes || config->per_connection_tx_bytes < server_message_cost(1) ||
-        config->per_connection_tx_bytes > config->tx_bytes) return SERVER_INVALID;
+        config->per_connection_tx_bytes > config->tx_bytes ||
+        config->control_tx_items >= config->tx_items || config->control_tx_bytes >= config->tx_bytes ||
+        config->per_connection_control_bytes >= config->per_connection_tx_bytes) return SERVER_INVALID;
     ServerReactor *r = calloc(1, sizeof *r);
     if (!r) return SERVER_NOMEM;
     r->config = *config;

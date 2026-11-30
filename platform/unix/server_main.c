@@ -298,8 +298,10 @@ invalid:
                     (unsigned long long)local.sent_bytes, (unsigned long long)local.rejected_frames);
             ServerPeerQueueStats queues;
             if (server_runtime_peer_queue_stats(runtime, &queues))
-                fprintf(stderr, "server queue_frames=%zu queue_bytes=%zu queue_channels=%zu channel_rejected=%llu\n",
-                    queues.held_frames, queues.held_bytes, queues.channels, (unsigned long long)queues.channel_rejected);
+                fprintf(stderr, "server queue_frames=%zu queue_bytes=%zu queue_channels=%zu channel_rejected=%llu credit_requests=%llu credit_grants=%llu credit_received=%llu credit_waiting=%zu credit_buffers=%zu\n",
+                    queues.held_frames, queues.held_bytes, queues.channels, (unsigned long long)queues.channel_rejected,
+                    (unsigned long long)queues.credit_requests, (unsigned long long)queues.credit_grants,
+                    (unsigned long long)queues.credit_received, queues.credit_waiting, queues.credit_buffers);
 #endif
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;

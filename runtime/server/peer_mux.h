@@ -18,7 +18,7 @@ typedef struct ServerPeerMuxCallbacks {
     void *ctx;
     /* All arguments borrowed until return. No callback may step, stop,
      * free, or change local domains. send/fail/cleaned are permitted.
-     * up/frame errors close the peer; frame STALE is a harmless discard.
+     * up/frame/credit errors close the peer; frame/credit STALE is a harmless discard.
      * up publishes to every local worker; partial failure still gets down. */
     PeerResult (*up)(void *ctx, ServerPeerMux *, const ServerPeerRoute *);
     PeerResult (*frame)(void *ctx, ServerPeerMux *, const ServerPeerRoute *, const PeerFrame *);
@@ -26,6 +26,9 @@ typedef struct ServerPeerMuxCallbacks {
      * terminal state to every consumer, even if up only partly succeeded.
      * cleaned follows only after ALL old worker routes and queues retire. */
     void (*down)(void *ctx, ServerPeerMux *, const ServerPeerRoute *, PeerResult);
+    /* Optional CREDIT handler. Header domain instances are validated just
+     * like Actor frames; the route identifies the remote source. */
+    PeerResult (*credit)(void *ctx, ServerPeerMux *, const ServerPeerRoute *, const PeerFrame *);
 } ServerPeerMuxCallbacks;
 typedef struct ServerPeerMuxConfig {
     ServerPeerNetworkConfig network;
@@ -62,6 +65,8 @@ bool server_peer_mux_route(ServerPeerMux *mux, const ServerPeerRouteToken *token
 /* Actor frames only. Checks exact local source and remote target instances
  * before accepting bytes; worker codec/export checks are additionally required. */
 PeerResult server_peer_mux_send(ServerPeerMux *mux, const ServerPeerRouteToken *token, const PeerFrame *frame);
+/* Actor/CREDIT only. FULL/BUSY/NOMEM does not consume or sequence a frame. */
+PeerResult server_peer_mux_try_send(ServerPeerMux *, const ServerPeerRouteToken *, const PeerFrame *);
 PeerResult server_peer_mux_fail(ServerPeerMux *mux, const ServerPeerRouteToken *token, PeerResult reason);
 /* Retiring route ACK; never acknowledges an active or replacement route.
  * A disconnected peer lease is released only when ALL its routes are ACKed.

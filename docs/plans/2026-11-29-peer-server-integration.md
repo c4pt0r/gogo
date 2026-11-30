@@ -70,7 +70,7 @@
   当前三进程测试是真实 TCP 和独立进程；ESP 是真实设备，但两者证据不混用。
 - StickS3 只有构建/体积验证；实际板卡是 Cardputer ADV。
 - 后续里程碑已实现 mTLS/证书身份、基本动态发现与 gossip、同进程跨 VM 内存
-  transport 及宿主通道额度/轮转；见主计划 08/09。wire credit、统一进程预算、运维/监督
+  transport、宿主通道额度/轮转及 wire credit；见主计划 08/09。统一进程预算、运维/监督
   与发布生命周期仍未完成。
 - 现有 codec 会拒绝来自远端、指向当前本地 domain 的普通 Ref 值，并终止相应会话。
   Call/Reply 的授权 Ref 使用独立路径。本轮保留既有安全约束；透明 Ref 往返需要
@@ -102,3 +102,20 @@ sanitizer/故障/长稳轮次，按当前优先级留待功能完成后补。
 基本验证：inbox 13 组、reactor 15 组、peer worker 4 组、普通/TLS Go 进程 suite
 3/6 个顶层测试以及 TLS seed 2 组通过。跨机器 ingress credit 协商、wire 控制流
 预留仍待完成；远端入口过载仍关闭精确 peer 会话，不声称已经有端到端背压。
+
+## 后续：wire credit 与网络控制流预留
+
+worker server 现在要求 `CREDIT` 能力。对已经排队的帧按需发送 REQUEST，接收端
+先在目标 worker inbox 预留真实 buffer，再 GRANT；每通道最多 16 个请求/未用 grant。
+接收 buffer 释放后，I/O owner 被唤醒处理等待请求。Actor 信号与数据保持同通道 FIFO。
+网络 TX 的全局 item/byte 和单连接 byte 预算预留八分之一给控制流；未分配协议序号
+前的暂时拒收可原样等待，已经提交的帧不重放。旧实例的未消费 grant 纳入清理 ACK。
+
+新增 native 基本场景暂停一个接收 domain，分批发送 80 条有序消息，在额度不足时
+同一 peer 会话的其他 domain 仍能 RPC，恢复消费后全部完成且无重连。
+`test-peer-worker` 现在 5 组通过；普通/TLS Go suite 现在 4/7 个顶层测试通过，
+新增 CREDIT 的 HMAC 和 mTLS 真实进程子场景通过。inbox 13、reactor 15、协议 9、
+mux 27 和 seed TLS 2 组基本/已有回归也通过。
+
+完整边界见 [流控记录](2026-11-29-peer-flow-control.md)。按需 grant 的额外往返与
+最大帧预留成本留待性能阶段测量优化；当前未新增 fuzz/sanitizer 或长稳轮次。

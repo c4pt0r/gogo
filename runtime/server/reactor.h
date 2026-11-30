@@ -22,6 +22,9 @@ typedef struct ServerReactorConfig {
     uint32_t prefix_bytes;              /* 2 (v1) or 4 (v2), little endian body length */
     uint32_t max_frame_bytes;           /* prefix included; checked before allocation */
     size_t tx_items, tx_bytes, per_connection_tx_bytes;
+    /* Headroom unavailable to reserve_data; ordinary control writes may
+     * use it. Zero preserves the original common TX budget. */
+    size_t control_tx_items, control_tx_bytes, per_connection_control_bytes;
     size_t max_write_bytes;             /* max accepted write; may contain handshake bytes */
     uint32_t io_bytes_per_pass;         /* per-connection read AND write budgets */
     ServerPollBackend backend;
@@ -83,6 +86,7 @@ ServerResult server_reactor_write(ServerReactor *reactor, ServerConnection conn,
  * calls consume the reservation. A failed commit closes the connection like write(); acceptance
  * is not delivery. Keep reactor alive until all reservations are consumed. */
 ServerResult server_reactor_reserve(ServerReactor *, ServerConnection, size_t, ServerMessage **);
+ServerResult server_reactor_reserve_data(ServerReactor *, ServerConnection, size_t, ServerMessage **);
 ServerResult server_reactor_commit(ServerReactor *, ServerMessage *);
 void server_reactor_cancel(ServerReactor *, ServerMessage *);
 void server_reactor_resume(ServerReactor *reactor, ServerConnection conn);

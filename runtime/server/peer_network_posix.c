@@ -532,7 +532,7 @@ static PeerResult write_delta(ServerPeerNetwork *n, uint32_t slot, const PeerFra
     PeerEnd *e = &n->ends[slot]; size_t size = PEER_FRAME_HEADER+frame->payload_bytes, written = 0;
     assert(e->info.negotiated.auth == PEER_TLS);
     ServerMessage *m = NULL;
-    ServerResult reserved = server_reactor_reserve(n->reactor, e->connection, size, &m);
+    ServerResult reserved = server_reactor_reserve_data(n->reactor, e->connection, size, &m);
     if (reserved == SERVER_FULL || reserved == SERVER_NOMEM) { n->stats.delta_dropped++; return PEER_FULL; }
     if (reserved != SERVER_OK) { end_fail(n, slot, PEER_CLOSED); return PEER_CLOSED; }
     PeerResult r = peer_session_write(&e->session, frame, server_message_buffer(m), size, &written);
@@ -845,6 +845,30 @@ PeerResult server_peer_network_send(ServerPeerNetwork *n, const ServerPeerToken 
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
     if (f && (f->type == PEER_PING || f->type == PEER_PONG || f->type == PEER_MEMBERS)) return PEER_INVALID; /* controller-owned */
     return write_frame(n, (uint32_t)(e-n->ends), f);
+}
+PeerResult server_peer_network_try_send(ServerPeerNetwork *n, const ServerPeerToken *t, const PeerFrame *f) {
+    PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
+    bool data = f && f->type >= PEER_SEND && f->type <= PEER_KILL;
+    if (!f || (!data && f->type != PEER_CREDIT)) return PEER_INVALID;
+    size_t size = PEER_FRAME_HEADER+(size_t)f->payload_bytes+(e->info.negotiated.auth == PEER_HMAC ? PEER_MAC_BYTES : 0);
+    if (size > e->info.negotiated.max_frame) return PEER_SIZE;
+    ServerMessage *m = NULL; size_t written = 0;
+    ServerResult reserved = data ? server_reactor_reserve_data(n->reactor, e->connection, size, &m) :
+        server_reactor_reserve(n->reactor, e->connection, size, &m);
+    if (reserved == SERVER_FULL) return PEER_FULL;
+    if (reserved == SERVER_NOMEM) return PEER_NOMEM;
+    if (reserved != SERVER_OK) { end_fail(n, (uint32_t)(e-n->ends), PEER_CLOSED); return PEER_CLOSED; }
+    PeerResult r = peer_session_write(&e->session, f, server_message_buffer(m), size, &written);
+    if (r != PEER_OK || written != size) {
+        server_reactor_cancel(n->reactor, m);
+        if (r == PEER_BUSY) return r;
+        end_fail(n, (uint32_t)(e-n->ends), r == PEER_OK ? PEER_INVALID : r); return PEER_CLOSED;
+    }
+    if (server_reactor_commit(n->reactor, m) != SERVER_OK) r = PEER_CLOSED;
+    else r = peer_session_sent(&e->session);
+    if (r != PEER_OK) end_fail(n, (uint32_t)(e-n->ends), r);
+    else n->stats.tx_frames++;
+    return r;
 }
 PeerResult server_peer_network_fail(ServerPeerNetwork *n, const ServerPeerToken *t, PeerResult reason) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;

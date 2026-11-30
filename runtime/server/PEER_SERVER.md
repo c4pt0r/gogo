@@ -325,17 +325,40 @@ retains its cursor across batches. This applies to process TX, remote ingress
 and direct local traffic. Send/Reply and Monitor/Link/Kill/Down/Exit use the
 same per-channel FIFO, so control signals cannot overtake earlier messages.
 Fairness is by frame, with a 4096-byte maximum, rather than equal byte shares.
-These host credits do **not** yet advertise receiver capacity over the wire:
-a remote sender can still overflow the receiver and close the peer session.
-Network credit negotiation and reserved wire-control capacity remain pending.
+Remote channels require negotiated `CREDIT` capability. The sender requests
+credit only for frames already in its bounded queue, up to 16 outstanding
+units per channel. The receiver reserves actual maximum-frame buffers from
+the destination inbox before granting credit. If storage is occupied, the
+request waits; other channels continue. A worker releasing storage wakes the
+I/O owner to grant pending requests. Data without granted credit closes that
+exact peer session. Older servers without CREDIT fail capability negotiation.
+
+The network TX budget reserves one eighth of its item/byte capacity, and one
+eighth of each connection's byte budget, for control traffic. Actor frames and
+optional gossip cannot consume that headroom. Frames remain ordered on TCP;
+headroom does not bypass already queued bytes or remove TCP head-of-line delay.
+Wire reservation happens before sequence assignment: temporary TX pressure
+keeps the original host frame queued without consuming a sequence number.
+Accepted frames are never replayed after reconnect.
+
+On 64-bit Linux, fixed flow descriptors add 48 KiB per receiver worker and
+20 KiB for process TX, separately from payload budgets. They are assigned on
+demand (256 per worker RX and 256 process TX). The conservative grant scheme
+adds a request/grant round trip for cold or empty channels and reserves full
+frame capacity even for small payloads. Window and allocation optimizations
+remain subject to later measurements. See the [wire contract and bounds](../../docs/plans/2026-11-29-peer-flow-control.md).
 
 `--stats-ms` also reports `queue_frames`, `queue_bytes`, `queue_channels` and
 `channel_rejected`: aggregate snapshots of process TX and worker RX inboxes.
 Channels count occupied queue slots, including reserved/detached buffers,
 not all established logical channels. Rejections count per-channel or channel
-table exhaustion; existing aggregate inbox rejections include global limits.
+table exhaustion, including credit-reservation attempts waiting for storage;
+these attempts do not imply dropped messages. Existing aggregate inbox
+rejections include global limits. `credit_requests`, `credit_grants` and
+`credit_received` count units; `credit_waiting` counts staged outgoing frames
+without a grant, and `credit_buffers` counts reserved, not-yet-consumed grants.
 
-A send reserves the complete host buffer before encoding. Queue exhaustion
+A send reserves the complete host buffer before encoding. Sender queue exhaustion
 fences admission for the affected connection and fails it explicitly.
 Terminal route state uses preallocated shared memory, independent of queue
 space. A retiring route is acknowledged only after every attached VM has
@@ -367,7 +390,8 @@ unrelated-peer progress, one connection per peer and clean shutdown.
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
-There is still no negotiated network ingress credit, durable delivery or production
+Credit protects transport storage, not Actor mailbox capacity or successful
+execution. There is still no durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref
 cannot be echoed back into its origin domain as message data. Call/Reply authorization uses a separate path.
