@@ -521,6 +521,10 @@ bool server_runtime_local_stats(ServerRuntime *r, ServerLocalStats *stats) {
     if (!r->peer || !stats) return false;
     server_peer_bridge_local_stats(r->peer, stats); return true;
 }
+bool server_runtime_peer_queue_stats(ServerRuntime *r, ServerPeerQueueStats *stats) {
+    if (!r->peer || !stats) return false;
+    server_peer_bridge_queue_stats(r->peer, stats); return true;
+}
 #endif
 void server_runtime_free(ServerRuntime *r) {
     if (!r) return;

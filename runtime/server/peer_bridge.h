@@ -19,6 +19,8 @@ void server_peer_bridge_stats(ServerPeerBridge *, ServerReactorStats *);
 void server_peer_bridge_network_stats(ServerPeerBridge *, ServerPeerNetworkStats *);
 struct ServerLocalStats;
 void server_peer_bridge_local_stats(ServerPeerBridge *, struct ServerLocalStats *);
+struct ServerPeerQueueStats;
+void server_peer_bridge_queue_stats(ServerPeerBridge *, struct ServerPeerQueueStats *);
 void server_peer_bridge_identity(ServerPeerBridge *, uint32_t index, uint64_t boot, gogo_wide_identity *);
 /* These operations run only on the corresponding VM owner. attach is
  * after load/before start; online is after binding main as the door. */

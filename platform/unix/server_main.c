@@ -296,6 +296,10 @@ invalid:
                 fprintf(stderr, "server local_channels=%u local_frames=%llu local_bytes=%llu local_rejected=%llu\n",
                     local.active_channels, (unsigned long long)local.sent_frames,
                     (unsigned long long)local.sent_bytes, (unsigned long long)local.rejected_frames);
+            ServerPeerQueueStats queues;
+            if (server_runtime_peer_queue_stats(runtime, &queues))
+                fprintf(stderr, "server queue_frames=%zu queue_bytes=%zu queue_channels=%zu channel_rejected=%llu\n",
+                    queues.held_frames, queues.held_bytes, queues.channels, (unsigned long long)queues.channel_rejected);
 #endif
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;

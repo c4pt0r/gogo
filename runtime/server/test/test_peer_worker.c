@@ -167,6 +167,8 @@ static void local_test(const void *image, size_t bytes) {
     wait_text(&n->capture, "local basic pass"); wait_text(&n->capture, "local waiting");
     ServerLocalStats local; CHECK(server_runtime_local_stats(n->runtime, &local));
     CHECK(local.active_channels == 3 && local.sent_frames > 20 && local.sent_bytes && !local.rejected_frames);
+    ServerPeerQueueStats queues; CHECK(server_runtime_peer_queue_stats(n->runtime, &queues));
+    CHECK(!queues.channel_rejected && queues.held_frames <= 4*256 && queues.held_bytes <= 4*2*1024*1024);
     ServerReactorStats io; server_runtime_io_stats(n->runtime, &io);
     CHECK(!io.active && !io.rx_frames && !io.tx_bytes); /* no loopback transport */
     CHECK(server_domain_stop(n->runtime, 1, 1) == SERVER_OK);

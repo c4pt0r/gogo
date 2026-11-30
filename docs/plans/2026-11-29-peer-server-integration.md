@@ -70,7 +70,7 @@
   当前三进程测试是真实 TCP 和独立进程；ESP 是真实设备，但两者证据不混用。
 - StickS3 只有构建/体积验证；实际板卡是 Cardputer ADV。
 - 后续里程碑已实现 mTLS/证书身份、基本动态发现与 gossip、同进程跨 VM 内存
-  transport；见主计划 08/09。每 channel credit/公平性、统一进程预算、运维/监督
+  transport 及宿主通道额度/轮转；见主计划 08/09。wire credit、统一进程预算、运维/监督
   与发布生命周期仍未完成。
 - 现有 codec 会拒绝来自远端、指向当前本地 domain 的普通 Ref 值，并终止相应会话。
   Call/Reply 的授权 Ref 使用独立路径。本轮保留既有安全约束；透明 Ref 往返需要
@@ -91,3 +91,14 @@ PeerID，当前域的 door 走 VM 本地操作，其他域走内存队列。
 为零，其他本地 pair 保持通信。`test-peer-worker` 现在共 4 组通过；Go CLI 增加三
 分片正常收发，HMAC suite 3 个、TLS-enabled suite 6 个顶层测试通过。新路径未新增
 sanitizer/故障/长稳轮次，按当前优先级留待功能完成后补。
+
+## 后续：宿主通道额度与轮转
+
+进程 TX 与每个 worker RX 按源/目标 domain 实例分通道，每通道最多 64 条 / 256 KiB，
+共同受 inbox 256 条 / 2 MiB 总额度约束。每次轮转取一帧，跨 batch 保留游标，
+通道内 Actor 消息与信号保持 FIFO；预留和脱队 buffer 释放后才归还额度。通道表
+按有 buffer 的流使用固定槽位，最后一个 buffer 释放后回收。统计新增占用/拒收计数。
+
+基本验证：inbox 13 组、reactor 15 组、peer worker 4 组、普通/TLS Go 进程 suite
+3/6 个顶层测试以及 TLS seed 2 组通过。跨机器 ingress credit 协商、wire 控制流
+预留仍待完成；远端入口过载仍关闭精确 peer 会话，不声称已经有端到端背压。

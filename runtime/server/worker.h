@@ -68,6 +68,14 @@ typedef struct ServerLocalStats {
     uint64_t sent_frames, sent_bytes, rejected_frames;
 } ServerLocalStats;
 bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats);
+typedef struct ServerPeerQueueStats {
+    size_t held_frames, held_bytes, channels;
+    uint64_t channel_rejected;
+} ServerPeerQueueStats;
+/* Aggregate process TX + all worker RX snapshots, sampled per inbox. Counts
+ * include reservations and detached buffers; channels count occupied queue
+ * slots rather than all established logical channels. */
+bool server_runtime_peer_queue_stats(ServerRuntime *runtime, ServerPeerQueueStats *stats);
 #endif
 bool server_domain_terminal(ServerDomainState state);
 const char *server_domain_state_name(ServerDomainState state);

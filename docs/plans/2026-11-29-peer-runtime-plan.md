@@ -167,7 +167,8 @@ flowchart TD
 
 - [x] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。每 peer 两个 domain 的三进程 Actor 测试确认每进程仅两条 peer 连接。
 - [x] 同进程跨 VM 用内存 transport：直接预留目标 worker inbox、沿用宽值 codec/dispatcher，不经过 I/O owner 或 loopback TCP。三 VM 消息、信号、第三方 PID 传递及受控 domain 重启基本测试通过。
-- [ ] 每 channel 的 credit、预算、公平出队与有序 Actor 信号。
+- [x] 宿主每 channel item/byte 额度、按帧轮转出队与有序 Actor 信号：进程 TX、worker RX 和本地直达均接入；预留/脱队 buffer 释放后才归还额度，基本测试通过。
+- [ ] 跨机器 ingress credit 协商/归还、发送端等额度及 wire 控制流预留预算。当前远端入口满仍会终止整条 peer 会话。
 - [x] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。C 集成测试覆盖单 domain 重启、阻塞 owner、满队列和相邻 peer 持续工作。
 - [x] worker 串行处理解码/邮箱；I/O owner 只处理边界、安全与传输。共享结构不含 VM/Actor/heap 指针；TSan 与 globals 检查通过。
 
@@ -210,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；同进程跨 VM 内存 transport 基本验证通过；owner LEAVE/drain、channel credit、服务生命周期及最终验收待完成 |
+| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；同进程跨 VM 内存 transport、宿主通道额度与轮转基本验证通过；owner LEAVE/drain、wire credit、服务生命周期及最终验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -908,3 +909,26 @@ loopback TCP 或额外宿主复制，VM/Actor/heap 指针不跨线程。
 每 pair 两个预分配路由槽，N≤32，共 N*(N-1)；接收预算仍是每 worker 256 条/2 MiB，
 预留和脱队处理中 buffer 持续计费。每 channel credit、公平性和统一进程预算尚待完成。
 本次按要求不扩展 sanitizer、故障注入或长稳测试；原有回归仍执行以确认兼容。
+
+### 09 宿主通道额度与公平出队里程碑（2026-11-29）
+
+宿主 inbox 增加可选通道表、每通道 item/byte 额度和按帧 round-robin。默认关闭，
+现有 reactor/v1 使用原全局 FIFO。通道表在启动时预分配，槽位按实际有 buffer 的
+流分配；预留、已发布和脱队解码中的 buffer 都持续计费，最后一个释放后才回收槽位。
+调度 key 包含路由槽/代次与双方 domain boot；Actor 消息和信号共用同一通道 FIFO。
+
+peer bridge 的 process TX 和各 worker RX 已全部接入，包含网络和同进程内存传输。
+每 inbox 总额度仍为 256 条 / 2 MiB，每通道另限 64 条 / 256 KiB；最多 256 个有
+buffer 的通道槽。按帧轮转并保留跨 batch 游标，不承诺按字节等分带宽。64-bit Linux
+上每 inbox 新增固定通道表 16 KiB；32 个 worker 加 process TX 共 528 KiB。
+CLI 和宿主 API 增加持有 buffer 数/字节、占用通道槽数以及通道拒收次数。
+
+基本检查：`make test-server` 的 inbox 13 组和 reactor 15 组通过；新增 3 组验证
+多通道轮转、通道内顺序、跨 batch 公平性、独立 item/byte 额度以及预留/脱队期间
+额度不提前归还。`make test-peer-worker` 4 组通过；普通/TLS 两个真实进程测试目标
+分别 3/6 个顶层测试通过，TLS seed 交换 2 组通过。均使用 `GOTOOLCHAIN=go1.27.1`。
+
+此里程碑只完成宿主 channel credit 和公平出队。跨机器尚未交换 ingress credit，
+没有发送端等待额度或 wire 控制流预留，网络接收过载仍终止整条精确 peer 会话；
+普通 Send 保持非阻塞，未引入隐式重试/交付 ACK。下一步接入 wire credit，再继续
+owner LEAVE/drain 和 10 的服务 API。扩展异常、sanitizer、性能和稳定性验收按要求后补。

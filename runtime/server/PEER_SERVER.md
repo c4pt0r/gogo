@@ -279,7 +279,7 @@ then encodes directly into that buffer. The receiving worker alone decodes
 and delivers it. Local data does not pass through the I/O thread, sockets,
 TLS or an extra host copy. Actor/heap pointers never cross workers, and the
 same serializable value, PID/export and Ref rules apply as across peers.
-Messages and Actor controls share the ordered destination queue.
+Messages and Actor controls share the same ordered channel at the destination.
 
 Each pair of local domains has an independent bidirectional channel. Its
 session binds PeerID/PeerBoot, both DomainIDs/DomainBoots and a non-reused
@@ -292,7 +292,8 @@ door; old Actor addresses identify the old domain instance.
 The host preallocates two route slots per pair (`N*(N-1)` total), separately
 from network routes. At most 32 VM domains are supported. Local traffic
 shares the destination's existing 256-item/2-MiB RX budget. A refused local
-send fences that pair; per-channel credits and fair admission remain pending.
+send fences that pair. Each channel also has its own host quota and round-robin
+service, described below.
 The current-domain door is also available and uses normal same-VM operations.
 
 `--stats-ms` reports `local_channels`, `local_frames`, `local_bytes` and
@@ -310,6 +311,29 @@ buffers and exact route/session tokens, never Actor or heap pointers.
 Each worker RX queue and the process TX queue is bounded by 256 items and
 2 MiB including message overhead. Reserved and detached messages remain
 charged. These are host budgets, separate from `--memory-mb` for VM memory.
+
+The bridge groups frames by exact source/destination domain instances and
+route generation. Each channel has a **64-item / 256-KiB** host limit within
+the shared queue limits; reserved capacity includes codec scratch space even
+when the encoded payload is smaller. A queue preallocates 256 channel slots
+and assigns them on demand. The last buffer release reclaims a slot; taking
+a batch does not return its item/byte credit. On 64-bit Linux the channel
+tables add 16 KiB per inbox, or 528 KiB for 32 worker RX inboxes plus process TX.
+
+Each drain takes one frame per nonempty channel in round-robin order and
+retains its cursor across batches. This applies to process TX, remote ingress
+and direct local traffic. Send/Reply and Monitor/Link/Kill/Down/Exit use the
+same per-channel FIFO, so control signals cannot overtake earlier messages.
+Fairness is by frame, with a 4096-byte maximum, rather than equal byte shares.
+These host credits do **not** yet advertise receiver capacity over the wire:
+a remote sender can still overflow the receiver and close the peer session.
+Network credit negotiation and reserved wire-control capacity remain pending.
+
+`--stats-ms` also reports `queue_frames`, `queue_bytes`, `queue_channels` and
+`channel_rejected`: aggregate snapshots of process TX and worker RX inboxes.
+Channels count occupied queue slots, including reserved/detached buffers,
+not all established logical channels. Rejections count per-channel or channel
+table exhaustion; existing aggregate inbox rejections include global limits.
 
 A send reserves the complete host buffer before encoding. Queue exhaustion
 fences admission for the affected connection and fails it explicitly.
@@ -343,7 +367,7 @@ unrelated-peer progress, one connection per peer and clean shutdown.
 
 These tests use one host. They do not establish throughput, tail latency,
 NUMA scalability or partition behavior on three physical Linux machines.
-There is still no per-domain credit/fairness, durable delivery or production
+There is still no negotiated network ingress credit, durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref
 cannot be echoed back into its origin domain as message data. Call/Reply authorization uses a separate path.

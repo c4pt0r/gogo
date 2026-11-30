@@ -177,8 +177,9 @@ callback contexts must remain alive through network destruction.
 RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
 limits. The minimum RX budget can hold one maximum-size frame. Full RX
 storage pauses socket reads; complete-frame release permits progress.
-Current failure scope is a whole peer connection. Per-domain credit,
-fairness and dynamic discovery remain later work. The optional TLS backend
+Current network failure scope is a whole peer connection. The worker bridge
+provides host channel quotas and round-robin service; negotiated network credit
+is still pending. Dynamic discovery is described in `PEER_SERVER.md`. The optional TLS backend
 shares this controller and its connection/deadline/cleanup limits.
 
 Transport heartbeat runs on that same I/O owner. Network defaults offer it
@@ -270,7 +271,8 @@ IDs per remote session, and 65,536 total active/retiring route instances
 (default 4,096). IDs stay in the catalog after DOWN, preventing unbounded
 domain-ID churn. A reconnect resets the remote catalog after cleanup. Route
 lookup currently scans bounded arrays; this is not a throughput claim.
-Per-channel credits and fairness remain separate work. The bridge now
+Negotiated wire credits remain separate work. The bridge provides host
+per-channel quotas and round-robin service, and now
 provides direct in-memory worker-to-worker delivery for local domains; see
 [local communication](PEER_SERVER.md#communication-between-local-domains).
 The VM worker/CLI adapter is described in PEER_SERVER.md. These tests exchange authenticated host frames,
@@ -315,7 +317,7 @@ Ownership and limits:
    it frees the buffer and rolls back the reservation. `cancel` is the other
    way to relinquish an unpublished buffer. `post` combines these steps and
    copies the caller's input.
-5. `take` transfers a bounded FIFO batch to the consumer without returning
+5. `take` transfers a bounded batch to the consumer without returning
    quota. Only `release`, after the allocator has freed the memory, returns
    item and byte credit. Deferred decoding and partial socket writes remain
    charged. The first frame may exceed a drain's soft byte budget to prevent
@@ -327,6 +329,16 @@ by `max_sessions`. Allocation callbacks must be thread-safe, independent of
 VM memory, and their context must outlive every reference. Reserve/post are
 nonblocking with respect to queue capacity: `SERVER_FULL` is explicit, and
 there is no unbounded retry or sleeping producer inside the API.
+
+Optional `max_channels`, `channel_items` and `channel_bytes` enable per-channel
+limits and frame round-robin scheduling. A channel key comprises `ServerTag`'s
+channel ID/generation and source/target generations; it is a scheduling key,
+not an authorization check. Channel kinds share FIFO publication order.
+The fixed table (at most 65536 slots) is allocated with the inbox; slots are
+assigned on demand and cannot be reused while reserved, queued or detached
+buffers remain. Item/byte limits include message headers. `used_channels`,
+`peak_channels` and `rejected_channel` expose occupancy and refusal reasons.
+With `max_channels == 0`, global FIFO and the original inbox behavior remain.
 
 Each registered session slot has a monotonically increasing generation,
 sticky down state and a preallocated terminal record. A down notification

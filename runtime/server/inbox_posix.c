@@ -21,6 +21,11 @@ typedef struct Session {
     int32_t reason;
     bool pending;
 } Session;
+typedef struct Channel {
+    uint64_t key, generation, source_generation, target_generation;
+    size_t items, bytes;
+    ServerMessage *head, *tail;
+} Channel;
 
 struct ServerInbox {
     pthread_mutex_t mu;
@@ -28,9 +33,10 @@ struct ServerInbox {
     ServerInboxLimits limits;
     ServerInboxStats stats;
     ServerMessage *head, *tail;
+    Channel *channels;
     size_t refs, allocation;
     int pipe[2];
-    uint32_t terminal_cursor;
+    uint32_t terminal_cursor, channel_cursor;
     bool latched;
     Session sessions[];
 };
@@ -41,6 +47,7 @@ struct ServerMessage {
     ServerInbox *in;
     ServerTag tag;
     size_t length;
+    uint32_t channel_slot;
     int state;
     unsigned char data[];
 };
@@ -71,6 +78,7 @@ static void destroy(ServerInbox *in) {
     close(in->pipe[0]);
     close(in->pipe[1]);
     pthread_mutex_destroy(&in->mu);
+    if (in->channels) a.free(a.ctx, in->channels, (size_t)in->limits.max_channels*sizeof(Channel));
     a.free(a.ctx, in, bytes);
 }
 
@@ -91,6 +99,10 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
         l->max_bytes < sizeof(ServerMessage) || server_message_cost(l->max_payload) == SIZE_MAX ||
         producers == SIZE_MAX || l->max_items > SIZE_MAX - producers - 1u ||
         (sessions && sizeof(Session) > (SIZE_MAX - sizeof(ServerInbox)) / sessions) ||
+        l->max_channels > 65536 ||
+        (l->max_channels && (!l->channel_items || l->channel_items > l->max_items ||
+            l->channel_bytes < sizeof(ServerMessage) || l->channel_bytes > l->max_bytes)) ||
+        (!l->max_channels && (l->channel_items || l->channel_bytes)) ||
         (a && (!a->alloc || !a->free))) return SERVER_INVALID;
     ServerAllocator use = a ? *a : (ServerAllocator){ NULL, default_alloc, default_free };
     size_t bytes = sizeof(ServerInbox) + (size_t)l->max_sessions * sizeof(Session);
@@ -101,12 +113,20 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
     in->limits = *l;
     in->allocation = bytes;
     in->refs = 1;
+    if (l->max_channels) {
+        size_t channel_bytes = (size_t)l->max_channels*sizeof(Channel);
+        in->channels = use.alloc(use.ctx, channel_bytes);
+        if (!in->channels) { use.free(use.ctx, in, bytes); return SERVER_NOMEM; }
+        memset(in->channels, 0, channel_bytes);
+    }
     if (pthread_mutex_init(&in->mu, NULL) != 0) {
+        if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
         use.free(use.ctx, in, bytes);
         return SERVER_NOMEM;
     }
     if (pipe(in->pipe) != 0) {
         pthread_mutex_destroy(&in->mu);
+        if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
         use.free(use.ctx, in, bytes);
         return SERVER_IO;
     }
@@ -172,11 +192,17 @@ static void rejected(ServerInbox *in, ServerResult r) {
     else if (r == SERVER_NOMEM) in->stats.rejected_oom++;
 }
 
-static void uncharge(ServerInbox *in, const ServerTag *t, size_t cost) {
+static void uncharge(ServerInbox *in, const ServerTag *t, uint32_t channel, size_t cost) {
     pthread_mutex_lock(&in->mu);
     assert(in->stats.used_items && in->stats.used_bytes >= cost);
     in->stats.used_items--;
     in->stats.used_bytes -= cost;
+    if (channel != UINT32_MAX) {
+        Channel *c = &in->channels[channel];
+        assert(c->items && c->bytes >= cost);
+        c->items--; c->bytes -= cost;
+        if (!c->items) { assert(!c->head && !c->tail && !c->bytes); in->stats.used_channels--; }
+    }
     if (t->session_slot != SERVER_NO_SESSION) {
         Session *s = &in->sessions[t->session_slot];
         assert(s->held && s->generation == t->session_generation);
@@ -184,6 +210,19 @@ static void uncharge(ServerInbox *in, const ServerTag *t, size_t cost) {
     }
     pthread_mutex_unlock(&in->mu);
     unref(in);
+}
+
+/* Called under mu, before allocating payload storage. Empty slots may be
+ * reused only after the last reserved or detached buffer releases them. */
+static uint32_t channel_slot(ServerInbox *in, const ServerTag *t) {
+    uint32_t empty = UINT32_MAX;
+    for (uint32_t i = 0; i < in->limits.max_channels; ++i) {
+        Channel *c = &in->channels[i];
+        if (!c->items) { if (empty == UINT32_MAX) empty = i; }
+        else if (c->key == t->channel && c->generation == t->channel_generation &&
+            c->source_generation == t->source_generation && c->target_generation == t->target_generation) return i;
+    }
+    return empty;
 }
 
 ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_t length, ServerMessage **out) {
@@ -195,9 +234,27 @@ ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_
     if (length > in->limits.max_payload || cost == SIZE_MAX || cost > in->limits.max_bytes) return SERVER_INVALID;
     pthread_mutex_lock(&in->mu);
     ServerResult r = admissible(in, t);
+    uint32_t channel = UINT32_MAX;
     if (r == SERVER_OK && (in->stats.used_items == in->limits.max_items ||
         cost > in->limits.max_bytes - in->stats.used_bytes)) r = SERVER_FULL;
+    if (r == SERVER_OK && in->limits.max_channels) {
+        channel = channel_slot(in, t);
+        if (channel == UINT32_MAX || in->channels[channel].items == in->limits.channel_items ||
+            cost > in->limits.channel_bytes - in->channels[channel].bytes) {
+            r = SERVER_FULL; in->stats.rejected_channel++;
+        }
+    }
     if (r == SERVER_OK) {
+        if (channel != UINT32_MAX) {
+            Channel *c = &in->channels[channel];
+            if (!c->items) {
+                *c = (Channel){.key=t->channel, .generation=t->channel_generation,
+                    .source_generation=t->source_generation, .target_generation=t->target_generation};
+                in->stats.used_channels++;
+                if (in->stats.used_channels > in->stats.peak_channels) in->stats.peak_channels = in->stats.used_channels;
+            }
+            c->items++; c->bytes += cost;
+        }
         in->stats.used_items++;
         in->stats.used_bytes += cost;
         if (in->stats.used_items > in->stats.peak_items) in->stats.peak_items = in->stats.used_items;
@@ -212,13 +269,14 @@ ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_
         pthread_mutex_lock(&in->mu);
         rejected(in, SERVER_NOMEM);
         pthread_mutex_unlock(&in->mu);
-        uncharge(in, t, cost);
+        uncharge(in, t, channel, cost);
         return SERVER_NOMEM;
     }
     m->next = NULL;
     m->in = in;
     m->tag = *t;
     m->length = length;
+    m->channel_slot = channel;
     m->state = MESSAGE_RESERVED;
     *out = m;
     return SERVER_OK;
@@ -227,10 +285,11 @@ ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_
 static void message_free(ServerMessage *m) {
     ServerInbox *in = m->in;
     ServerTag t = m->tag;
+    uint32_t channel = m->channel_slot;
     size_t cost = server_message_cost(m->length);
     in->allocator.free(in->allocator.ctx, m, cost);
     /* Return credit only AFTER memory is actually released. */
-    uncharge(in, &t, cost);
+    uncharge(in, &t, channel, cost);
 }
 
 void *server_message_buffer(ServerMessage *m) {
@@ -245,9 +304,13 @@ ServerResult server_message_publish(ServerMessage *m) {
     ServerResult r = admissible(in, &m->tag);
     if (r == SERVER_OK) {
         m->state = MESSAGE_QUEUED;
-        if (in->tail) in->tail->next = m;
-        else in->head = m;
-        in->tail = m;
+        ServerMessage **head = &in->head, **tail = &in->tail;
+        if (m->channel_slot != UINT32_MAX) {
+            Channel *c = &in->channels[m->channel_slot]; head = &c->head; tail = &c->tail;
+        }
+        if (*tail) (*tail)->next = m;
+        else *head = m;
+        *tail = m;
         in->stats.queued++;
         in->stats.published++;
         wake_locked(in);
@@ -275,6 +338,23 @@ ServerResult server_inbox_post(ServerProducer *p, const ServerTag *t, const void
 ServerMessage *server_inbox_take(ServerInbox *in, size_t max_items, size_t max_bytes) {
     if (!max_items || !max_bytes) return NULL;
     pthread_mutex_lock(&in->mu);
+    if (in->limits.max_channels) {
+        ServerMessage *head = NULL, *tail = NULL;
+        size_t count = 0, bytes = 0;
+        while (in->stats.queued && count < max_items) {
+            uint32_t slot = in->channel_cursor;
+            while (!in->channels[slot].head) slot = (slot+1)%in->limits.max_channels;
+            Channel *c = &in->channels[slot]; ServerMessage *m = c->head;
+            size_t cost = server_message_cost(m->length);
+            if (count && (bytes >= max_bytes || cost > max_bytes-bytes)) break;
+            c->head = m->next; if (!c->head) c->tail = NULL;
+            m->next = NULL; m->state = MESSAGE_TAKEN;
+            if (tail) tail->next = m; else head = m;
+            tail = m; count++; bytes += cost; in->stats.queued--;
+            in->channel_cursor = (slot+1)%in->limits.max_channels;
+        }
+        pthread_mutex_unlock(&in->mu); return head;
+    }
     ServerMessage *head = in->head, *last = NULL, *m = head;
     size_t count = 0, bytes = 0;
     while (m && count < max_items) {
@@ -422,7 +502,7 @@ void server_inbox_ack(ServerInbox *in) {
     do { n = read(in->pipe[0], buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
     if (n != -1 || errno != EAGAIN) abort();
     in->latched = false;
-    if (in->head || in->stats.pending_terminals || in->stats.closed) wake_locked(in);
+    if (in->stats.queued || in->stats.pending_terminals || in->stats.closed) wake_locked(in);
     pthread_mutex_unlock(&in->mu);
 }
 

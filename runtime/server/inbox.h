@@ -29,6 +29,12 @@ typedef struct ServerInboxLimits {
     uint64_t generation;       /* nonzero; immutable for this inbox lifetime */
     size_t max_items, max_bytes, max_payload;
     uint32_t max_producers, max_sessions;
+    /* Optional fair channels. Zero disables them and preserves global FIFO.
+     * Channel slots are assigned on demand, remain charged while any buffer
+     * is reserved/queued/detached, and are reclaimed after the last release.
+     * Limits include the message header and supplement the inbox limits. */
+    uint32_t max_channels;
+    size_t channel_items, channel_bytes;
 } ServerInboxLimits;
 
 #define SERVER_NO_SESSION UINT32_MAX
@@ -37,6 +43,11 @@ typedef struct ServerTag {
     uint64_t session_generation;
     uint32_t source_domain, target_domain;
     uint64_t source_generation, target_generation;
+    /* Scheduling keys, NOT routing authorization. With channels enabled,
+     * (channel, channel_generation, source_generation, target_generation)
+     * identifies one ordered stream. All kinds, including Actor signals,
+     * must use the same key for the same logical channel. */
+    uint64_t channel, channel_generation;
 } ServerTag;
 
 typedef struct ServerTerminal {
@@ -48,7 +59,9 @@ typedef struct ServerTerminal {
 typedef struct ServerInboxStats {
     size_t used_items, used_bytes, peak_items, peak_bytes, queued;
     uint32_t producers, pending_terminals;
+    uint32_t used_channels, peak_channels;
     uint64_t published, rejected_full, rejected_closed, rejected_stale, rejected_oom, discarded;
+    uint64_t rejected_channel; /* subset of rejected_full: per-channel/table limit */
     bool closed;
     int32_t close_reason;
 } ServerInboxStats;
@@ -81,8 +94,11 @@ void server_message_cancel(ServerMessage *message);
 ServerResult server_inbox_post(ServerProducer *producer, const ServerTag *tag,
                                const void *data, size_t length);
 
-/* FIFO by publication order; sequential calls by one producer preserve
- * its order. take detaches at most max_items, with a soft max_bytes limit:
+/* FIFO by publication order, or one frame per channel in round-robin order
+ * when channels are enabled. Publication order within a channel is always
+ * preserved, including across bounded take calls. Round-robin is by frame,
+ * not by byte; callers should also bound max_payload.
+ * take detaches at most max_items, with a soft max_bytes limit:
  * the first message is always allowed to avoid starving a large frame.
  * Zero limits return no messages. The detached batch remains charged
  * until release, INCLUDING time spent decoding/writing a partial frame.

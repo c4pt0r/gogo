@@ -480,11 +480,94 @@ static void concurrent_close(void) {
     }
 }
 
+static ServerInboxLimits channel_limits(void) {
+    ServerInboxLimits l = limits();
+    l.max_items = 12; l.max_channels = 3; l.channel_items = 4; l.channel_bytes = 2048;
+    return l;
+}
+
+static void fair_channels(void) {
+    ServerInbox *in = make_inbox(channel_limits()); ServerProducer *p = producer(in, 10);
+    ServerTag tag = plain;
+    for (uint64_t key = 1; key <= 3; ++key) {
+        tag.channel = key;
+        for (unsigned seq = 0; seq < 4-key; ++seq) {
+            tag.kind = seq; /* data and control kinds share publication order */
+            CHECK(server_inbox_post(p, &tag, &seq, sizeof seq) == SERVER_OK);
+        }
+    }
+    const uint64_t expected[] = {1, 2, 3, 1, 2, 1};
+    unsigned sequence[4] = {0};
+    for (unsigned batch = 0; batch < 3; ++batch) {
+        ServerMessage *m = server_inbox_take(in, 2, SIZE_MAX);
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(m); const ServerTag *t = server_message_tag(m);
+            CHECK(t->channel == expected[batch*2+i] && t->kind == sequence[t->channel]++);
+            unsigned seq; memcpy(&seq, server_message_data(m), sizeof seq); CHECK(seq == t->kind);
+            ServerMessage *next = server_message_next(m); server_message_release(m); m = next;
+        }
+        CHECK(!m); server_inbox_ack(in);
+        CHECK(server_inbox_wait(in, 0) == (batch < 2 ? SERVER_OK : SERVER_TIMEOUT));
+    }
+    CHECK(stats(in).used_items == 0 && stats(in).used_channels == 0 && stats(in).peak_channels == 3);
+    server_producer_free(p); server_inbox_free(in);
+}
+
+static void channel_credits(void) {
+    ServerInboxLimits l = channel_limits(); l.max_channels = 2; l.channel_items = 2;
+    FaultHeap h; heap_init(&h); ServerInbox *in = fault_inbox(&h, l); ServerProducer *p = producer(in, 10);
+    ServerTag a = plain, b = plain, c = plain; a.channel = 1; b.channel = 2; c.channel = 3;
+    ServerMessage *reserved, *m;
+    CHECK(server_message_reserve(p, &a, 4, &reserved) == SERVER_OK);
+    CHECK(server_inbox_post(p, &a, "one", 4) == SERVER_OK);
+    CHECK(server_inbox_post(p, &a, "two", 4) == SERVER_FULL);
+    CHECK(server_inbox_post(p, &b, "two", 4) == SERVER_OK); /* independent channel credit */
+    CHECK(server_inbox_post(p, &c, "new", 4) == SERVER_FULL); /* bounded channel table */
+    m = server_inbox_take(in, 1, SIZE_MAX); CHECK(m && server_message_tag(m)->channel == 1);
+    CHECK(server_inbox_post(p, &a, "two", 4) == SERVER_FULL); /* detached still charged */
+    server_message_cancel(reserved);
+    CHECK(server_inbox_post(p, &a, "two", 4) == SERVER_OK);
+    server_message_release(m);
+    release_batch(server_inbox_take(in, 12, SIZE_MAX));
+    CHECK(stats(in).used_channels == 0 && stats(in).rejected_channel == 3);
+    CHECK(server_inbox_post(p, &c, "new", 4) == SERVER_OK); /* reclaimed slot */
+    c.channel_generation++;
+    CHECK(server_inbox_post(p, &c, "new", 4) == SERVER_OK); /* new incarnation is a different stream */
+    CHECK(stats(in).used_channels == 2);
+    release_batch(server_inbox_take(in, 12, SIZE_MAX));
+    CHECK(server_message_reserve(p, &a, 4, &reserved) == SERVER_OK);
+    CHECK(server_inbox_post(p, &b, "two", 4) == SERVER_OK);
+    m = server_inbox_take(in, 1, SIZE_MAX); CHECK(m);
+    server_inbox_free(in); /* both channel charges outlive the consumer */
+    server_message_cancel(reserved); server_message_release(m); server_producer_free(p); heap_finish(&h);
+}
+
+static void channel_byte_credits(void) {
+    ServerInboxLimits l = channel_limits(); l.channel_bytes = 2*server_message_cost(4);
+    ServerInbox *in = make_inbox(l); ServerProducer *p = producer(in, 10);
+    ServerTag a = plain, b = plain; a.channel = 1; b.channel = 2;
+    CHECK(server_inbox_post(p, &a, "one", 4) == SERVER_OK);
+    CHECK(server_inbox_post(p, &a, "two", 4) == SERVER_OK);
+    CHECK(server_inbox_post(p, &a, NULL, 0) == SERVER_FULL);
+    CHECK(server_inbox_post(p, &b, "new", 4) == SERVER_OK);
+    ServerMessage *m = server_inbox_take(in, 4, 1); /* soft byte budget takes exactly one frame */
+    CHECK(m && !server_message_next(m) && server_message_tag(m)->channel == 1);
+    CHECK(server_inbox_post(p, &a, NULL, 0) == SERVER_FULL);
+    server_message_release(m);
+    CHECK(server_inbox_post(p, &a, "tri", 4) == SERVER_OK);
+    m = server_inbox_take(in, 4, 1); /* cursor carries over to the next bounded batch */
+    CHECK(m && !server_message_next(m) && server_message_tag(m)->channel == 2); server_message_release(m);
+    release_batch(server_inbox_take(in, 12, SIZE_MAX));
+    CHECK(!stats(in).used_bytes && !stats(in).used_channels);
+    server_producer_free(p); server_inbox_free(in);
+}
+
 int main(void) {
     void (*tests[])(void) = { validation, budget_and_ownership, allocation_rollback,
         terminal_under_pressure, close_during_reservation, release_before_credit,
-        detached_lifetime_and_generation, wake_latch, concurrent_fifo_and_wake, concurrent_close };
+        detached_lifetime_and_generation, wake_latch, concurrent_fifo_and_wake, concurrent_close,
+        fair_channels, channel_credits, channel_byte_credits };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) tests[i]();
-    puts("server inbox: 10 passed, 0 failed");
+    puts("server inbox: 13 passed, 0 failed");
     return 0;
 }
