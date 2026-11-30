@@ -599,3 +599,10 @@ high-water mark (including startup/warmup), not incremental VM memory.
 No CPU pinning, power-management policy or exclusive machine access is
 silently assumed. Short runs verify the fixture and provide a sample only;
 they do not establish production throughput or tail-latency guarantees.
+
+## Runnable wide peer workers
+
+`make peer-server` builds `gogopeer`, joining the static controller/domain
+mux to wide VM owners. `--peer-config FILE` explicitly selects this entry;
+`gogoserver` remains the compact v1 entry. See [PEER_SERVER.md](PEER_SERVER.md)
+for setup, the `gogo/peer.Door` API, budgets, shutdown and remaining limits.

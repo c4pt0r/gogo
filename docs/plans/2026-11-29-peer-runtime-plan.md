@@ -139,35 +139,35 @@ flowchart TD
 先在单 VM host 上完成三节点真实直连，再接入异步后端。
 
 - [x] 配置独立身份、监听地址和静态 peers；无中心 ID 分配。host 配置、持久身份与实际 listener/static-dial controller 已实现并验证。
-- [ ] 将 controller 的 domain 宣告、上下文和宿主收发队列接入固定 VM workers、宽 profile 与 `gogoserver` 配置入口；完成真实多进程部署验收。I/O-owner domain mux/精确路由/清理 ACK 汇总已验证，worker/入口接线仍待完成。
-- [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；实际 controller 已接入。三 VM Actor 消息仍通过原有测试 adapter 验证，server worker 接线未完成。
+- [x] 将 controller/domain mux、上下文和有界宿主收发队列接入固定 VM workers 与宽 profile；新增显式 `gogopeer --peer-config` 入口，保留 `gogoserver` v1。三独立 Linux 进程、每进程两 domain 的真实 TCP 部署验收通过；跨物理主机待验收。
+- [x] 会话核心：规范方向、完整 nonce transcript、HMAC 双向证明/READY、单 outbound attempt、重复会话拒绝与精确 lease fencing；实际 controller 已接入。三 VM Actor 消息及固定 worker/真实多进程入口均已验证。
 - [x] 原生宽 Send/Call/Reply：VM 指令 hooks、完整身份/实例/session 准入、export 和有界 pending；编译后的 gogo Actor 经真实 TCP 完成三节点收发。
 - [x] Call 路径断链、超时、Actor 退出和提交失败清理；预分配失败通知在 OOM 时仍可唤醒调用者。
-- [x] 原生宽 Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限；真实编译程序/TCP 已验证，生产 server 接线待配置入口。
+- [x] 原生宽 Send/Call/Reply/Monitor/Link/Unlink/Demonitor/Kill/GONE 与 export 权限；真实编译程序/TCP 已验证，`gogopeer` 入口已接通。
 - [x] 原生宽路由、watch、pending 以精确实例和 session generation 索引；Link 另带不复用 edge serial。原生宽路径不分配 compact proxy。
-- [x] 分发核心断链仅清理准确连接的相关 domain；其他 peer 正常，最后一个连接断开仍保留本地身份。共享连接跨 worker 的终止分发按 09 接入。
+- [x] 分发核心断链仅清理准确连接的相关 domain；其他 peer 正常，最后一个连接断开仍保留本地身份。共享连接跨 worker 的终止分发和清理 ACK 已通过队列饱和测试。
 
 验收：A/B/C 业务直连，移除 B 后 A/C 正常；重启 B 不复活旧 PID；旧 reply/控制帧无法影响新实例。
 
 ### 08 — 认证、发现与会话恢复
 
-- [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库已验证；完整 server 接线待 07 controller。
+- [x] 系统 CSPRNG、持久 PeerID、安全文件创建和进程独占锁：host 启动库及 `gogopeer` 配置入口已验证。
 - [ ] 证书/身份绑定。
 - [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
 - [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
-- [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；旧 session 清理确认后才给新流量 credit。I/O mux 已汇总 route ACK，真实 worker adapter 与 channel 配额仍需完成。
+- [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；当前 probe、真实 worker adapter 和全部旧 route/宿主缓冲退役后的 ACK gate 已实现，channel credit 尚未完成。
 
 验收：冷启动、seed 全断、黑洞、分区恢复、误报、错证书/cluster、重连风暴与过载；任何状态都不暗示业务共识。
 
 ### 09 — domain 复用与进程内 transport
 
-- [ ] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。I/O mux 已通过每 peer 两个 domain 的三节点真实 TCP 测试，跨 worker Actor 接线未完成。
+- [x] 一个服务器 peer 连接承载多个 domain，不产生 W×W 连接。每 peer 两个 domain 的三进程 Actor 测试确认每进程仅两条 peer 连接。
 - [ ] 同进程跨 VM 用内存 transport，复用可序列化值规则，不走 loopback TCP。
 - [ ] 每 channel 的 credit、预算、公平出队与有序 Actor 信号。
-- [ ] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。
-- [ ] worker 串行处理解码/邮箱；reactor 只处理边界、安全与传输。
+- [x] domain 重启/退出不清除其他 domain；连接失败精确终止全部相关关系。C 集成测试覆盖单 domain 重启、阻塞 owner、满队列和相邻 peer 持续工作。
+- [x] worker 串行处理解码/邮箱；I/O owner 只处理边界、安全与传输。共享结构不含 VM/Actor/heap 指针；TSan 与 globals 检查通过。
 
 验收：跨分片与跨主机执行相同语义测试；慢 domain、队列满与 domain 重启时故障范围符合文档。
 
@@ -206,8 +206,8 @@ flowchart TD
 | 03 | 完成，随消息闭环里程碑提交 | 10 个 inbox 测试；ASan/UBSan/LSan、Clang TSan、无可变全局状态检查通过 |
 | 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
-| 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
-| 07 | 进行中：会话、消息、Actor 信号、host 启动、静态 controller 已提交；domain mux 已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP 2 组；host 8+2；controller 9、mux 27、reactor 15、inbox 10；sanitizer/TSan 与 v1 reactor 回归；worker 和 server 入口接线未完成 |
+| 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
+| 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
 | 08–11 | 进行中：HMAC 会话、host CSPRNG/持久身份、传输心跳与黑洞检测已有基础 | 心跳状态 5、真实 TCP 34 组及 sanitizer/TSan 通过；mTLS/证书绑定、成员发现、worker/channel 配额和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
@@ -747,3 +747,7 @@ route DOWN 先 fence 准入，再调用可靠 terminal 回调。旧 route 必须
 | globals / diff | heartbeat、network、config 无 mutable global/weak symbol；diff 检查通过 |
 
 日志：`/tmp/gogo-peer-heartbeat-{native,san,tsan,compat,protocol,globals}.log`。新测试加入标准目标与 Linux/macOS CI，本机证据仍仅为 Linux。控制流当前共享有界 TCP TX 队列，OOM/满额会 fence 整个精确会话；预留 channel/control credit、公平性和阻塞 domain 的独立健康判断仍在 09/10。长时间 owner 停顿或 TCP HOL 仍可能终止健康远端会话，不把超时当业务共识。成员发现、mTLS、跨主机/设备、性能和 24h 验收继续保持待完成。
+
+### 07/09 固定 worker 与可运行入口里程碑
+
+实现、详细验收结果与剩余边界见 [peer server integration](2026-11-29-peer-server-integration.md)；运行方法见 [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md)。本轮完成同机三进程应用链路、单 domain/整进程重启、旧 PID 拒绝、Call/Monitor/Link 清理和队列饱和隔离。未把该功能性验收计作跨三台 Linux、高吞吐或 24 小时验收。

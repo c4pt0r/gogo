@@ -7,6 +7,10 @@
 #include "../../platform/unix/hostnet.h"
 #include "interp.h"
 #include "dist.h"
+#if GOGO_WIDE_IDENTITY
+#include "peer_bridge.h"
+#include "wide.h"
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -26,6 +30,7 @@ typedef struct Domain {
     ServerSetting *settings;
     void *image;
     ServerInbox *control;
+    uint32_t index;
     pthread_t thread;
     bool started; /* controller-owned until join */
     bool stop; /* runtime.mu, like stats and probe */
@@ -42,6 +47,9 @@ struct ServerRuntime {
     pthread_mutex_t mu;
     ServerRuntimeConfig config;
     ServerReactor *reactor;
+#if GOGO_WIDE_IDENTITY
+    ServerPeerBridge *peer;
+#endif
     Domain *domains;
     uint32_t count;
     bool started, stopping;
@@ -49,6 +57,10 @@ struct ServerRuntime {
 
 static const PortDriver *const ports[] = { &hostnet_tcp_driver, &hostnet_listen_driver, &dist_node_driver, NULL };
 static const VmBoard board = { .ports = ports, .dist_carrier = &hostnet_carrier };
+#if GOGO_WIDE_IDENTITY
+static const PortDriver *const peer_ports[] = { &hostnet_tcp_driver, &hostnet_listen_driver, &server_peer_driver, NULL };
+static const VmBoard peer_board = { .ports = peer_ports };
+#endif
 
 static uint64_t clock_ns(clockid_t clock) {
     struct timespec ts;
@@ -75,6 +87,16 @@ static int32_t config_value(const char *value, uint8_t *out, uint32_t cap) {
 static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *out, uint32_t cap) {
     Domain *d = ctx;
     char value[32];
+#if GOGO_WIDE_IDENTITY
+    if (d->runtime->peer && ((len == 7 && !memcmp(key, "peer.id", len)) || (len == 9 && !memcmp(key, "peer.boot", len)))) {
+        gogo_wide_identity identity;
+        server_peer_bridge_identity(d->runtime->peer, d->index, d->stats.boot, &identity);
+        const uint8_t *bytes = len == 7 ? identity.peer_id : identity.peer_boot;
+        char hex[33];
+        for (unsigned i = 0; i < 16; i++) snprintf(hex+2*i, 3, "%02x", bytes[i]);
+        return config_value(hex, out, cap);
+    }
+#endif
     if (len == 9 && !memcmp(key, "domain.id", len)) {
         snprintf(value, sizeof value, "%u", d->config.id);
         return config_value(value, out, cap);
@@ -225,23 +247,50 @@ static void *run_domain(void *ctx) {
     error = gogo_new(&host, d, &d->config.vm, &d->g);
     if (error) goto end;
     d->g->vm.board = &board;
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) {
+        gogo_wide_identity identity;
+        server_peer_bridge_identity(r->peer, d->index, d->stats.boot, &identity);
+        error = gogo_set_wide_identity(d->g, &identity);
+        if (error) goto end;
+        d->g->vm.board = &peer_board;
+    }
+#endif
     embed_ports_install(&d->g->ports);
     error = gogo_load(d->g, d->image, d->config.image_bytes, 0);
     if (error) goto end; /* failed load may reset the VM: no hostnet yet */
     installed = hostnet_install(&d->g->vm);
-    if (!installed || !hostnet_share_reactor(&d->g->vm, r->reactor, d->config.id, d->stats.boot)) {
+    if (!installed || (r->reactor && !hostnet_share_reactor(&d->g->vm, r->reactor, d->config.id, d->stats.boot))) {
         error = GOGO_ENOMEM; goto end;
     }
-    size_t capacity = (size_t)d->g->vm.port_max + 2;
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) {
+        error = server_peer_bridge_attach(r->peer, d->index, &d->g->vm, d->stats.boot);
+        if (error) goto end;
+    }
+#endif
+    size_t capacity = (size_t)d->g->vm.port_max + 3;
     fds = calloc(capacity, sizeof *fds);
     if (!fds) { error = GOGO_ENOMEM; goto end; }
     error = gogo_start(d->g);
     if (error) goto end;
     d->g->vm.runq_head->flags |= AF_HOST_ENTRY;
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) {
+        if (wide_bind_door(&d->g->vm, d->g->vm.runq_head) != GOGO_E_OK) { error = GOGO_ESTATE; goto end; }
+        server_peer_bridge_online(r->peer, d->index);
+    }
+#endif
     uint64_t window = clock_ns(CLOCK_MONOTONIC), window_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     for (;;) {
         server_inbox_ack(d->control); /* before checking external flags */
         if (control(d)) { stopped = true; break; }
+#if GOGO_WIDE_IDENTITY
+        if (r->peer) {
+            if (server_peer_bridge_failed(r->peer)) { error = -GOGO_E_IO; break; }
+            server_peer_bridge_drain(r->peer, d->index);
+        }
+#endif
         uint64_t now = clock_ns(CLOCK_MONOTONIC), cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
         if (now - window >= 100000000u) { window = now; window_cpu = cpu; }
         if (d->config.cpu_percent < 100 && cpu - window_cpu >= (uint64_t)d->config.cpu_percent * 1000000u) {
@@ -264,16 +313,23 @@ static void *run_domain(void *ctx) {
         if (result == GOGO_DONE) break;
         if (result != GOGO_IDLE) continue;
         fds[0] = (struct pollfd){ .fd = server_inbox_fd(d->control), .events = POLLIN };
-        int count = hostnet_pollfds(&d->g->vm, fds + 1, (int)capacity - 1);
+        int base = 1;
+#if GOGO_WIDE_IDENTITY
+        if (r->peer) fds[base++] = (struct pollfd){ .fd = server_peer_bridge_fd(r->peer, d->index), .events = POLLIN };
+#endif
+        int count = hostnet_pollfds(&d->g->vm, fds + base, (int)capacity - base);
         int64_t deadline = gogo_next_deadline(d->g);
         uint64_t now_ms = h_now(NULL);
         uint64_t delay = deadline < 0 || (uint64_t)deadline <= now_ms ? 0 : (uint64_t)deadline - now_ms;
         int wait = deadline == GOGO_NEVER ? -1 : delay > INT_MAX ? INT_MAX : (int)delay;
-        if (poll(fds, (nfds_t)count + 1, wait) < 0 && errno != EINTR) { error = -GOGO_E_IO; break; }
+        if (poll(fds, (nfds_t)(count + base), wait) < 0 && errno != EINTR) { error = -GOGO_E_IO; break; }
     }
 end:
     free(fds);
     if (d->g) {
+#if GOGO_WIDE_IDENTITY
+        if (r->peer) server_peer_bridge_detach(r->peer, d->index);
+#endif
         vm_stop(&d->g->vm);
         if (installed && !hostnet_uninstall(&d->g->vm)) abort();
         gogo_free(d->g);
@@ -293,6 +349,11 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
                                 uint32_t n, ServerRuntime **out) {
     if (!out) return SERVER_INVALID;
     *out = NULL;
+#if !GOGO_WIDE_IDENTITY
+    if (c && c->peer) return SERVER_INVALID;
+#else
+    if (c && !c->peer) return SERVER_INVALID;
+#endif
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
     size_t bytes = 0;
@@ -307,7 +368,8 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         for (size_t j = 0; j < d->setting_count; j++) {
             const ServerSetting *s = &d->settings[j];
             if (!s->key || !s->value || !*s->key || strlen(s->key) > 128 || strlen(s->value) > 4096 ||
-                !strcmp(s->key, "domain.id") || !strcmp(s->key, "domain.boot")) return SERVER_INVALID;
+                !strcmp(s->key, "domain.id") || !strcmp(s->key, "domain.boot") ||
+                (c->peer && (!strcmp(s->key, "peer.id") || !strcmp(s->key, "peer.boot")))) return SERVER_INVALID;
             for (size_t k = 0; k < j; k++) if (!strcmp(d->settings[k].key, s->key)) return SERVER_INVALID;
         }
     }
@@ -322,7 +384,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     ServerResult result = SERVER_NOMEM;
     for (uint32_t i = 0; i < n; i++) {
         Domain *d = &r->domains[i];
-        d->runtime = r; d->config = configs[i];
+        d->runtime = r; d->config = configs[i]; d->index = i;
         d->stats.id = d->config.id; d->stats.boot = 1;
         d->image = malloc(d->config.image_bytes);
         if (!d->image) goto fail;
@@ -342,7 +404,14 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         if (result != SERVER_OK) goto fail;
         result = SERVER_NOMEM;
     }
+#if GOGO_WIDE_IDENTITY
+    uint32_t ids[256];
+    for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
+    result = server_peer_bridge_new(c->peer, &c->reactor, ids, n, &r->peer);
+#else
     result = server_reactor_new(&c->reactor, &r->reactor);
+#endif
+    r->config.peer = NULL;
     if (result != SERVER_OK) goto fail;
     *out = r;
     return SERVER_OK;
@@ -368,6 +437,9 @@ ServerResult server_runtime_start(ServerRuntime *r) {
     ServerResult result = r->stopping ? SERVER_CLOSED : r->started ? SERVER_BUSY : SERVER_OK;
     if (result == SERVER_OK) r->started = true;
     pthread_mutex_unlock(&r->mu);
+#if GOGO_WIDE_IDENTITY
+    if (result == SERVER_OK && r->peer) result = server_peer_bridge_start(r->peer);
+#endif
     if (result == SERVER_OK) for (uint32_t i = 0; i < r->count; i++) start_domain(&r->domains[i]);
     return result;
 }
@@ -400,6 +472,9 @@ void server_runtime_stop(ServerRuntime *r) {
     r->stopping = true;
     for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
     pthread_mutex_unlock(&r->mu);
+#if GOGO_WIDE_IDENTITY
+    server_peer_bridge_stop(r->peer);
+#endif
 }
 ServerResult server_domain_stop(ServerRuntime *r, uint32_t index, uint64_t boot) {
     if (index >= r->count) return SERVER_INVALID;
@@ -425,12 +500,25 @@ ServerResult server_domain_stats(ServerRuntime *r, uint32_t index, ServerDomainS
     pthread_mutex_lock(&r->mu); *stats = r->domains[index].stats; pthread_mutex_unlock(&r->mu);
     return SERVER_OK;
 }
-ServerResult server_runtime_io_probe(ServerRuntime *r, uint64_t *serial) { return server_reactor_probe(r->reactor, serial); }
-void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) { server_reactor_stats(r->reactor, stats); }
+ServerResult server_runtime_io_probe(ServerRuntime *r, uint64_t *serial) {
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) return server_peer_bridge_probe(r->peer, serial);
+#endif
+    return server_reactor_probe(r->reactor, serial);
+}
+void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) {
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) { server_peer_bridge_stats(r->peer, stats); return; }
+#endif
+    server_reactor_stats(r->reactor, stats);
+}
 void server_runtime_free(ServerRuntime *r) {
     if (!r) return;
     server_runtime_stop(r);
     server_runtime_join(r);
+#if GOGO_WIDE_IDENTITY
+    server_peer_bridge_free(r->peer);
+#endif
     server_reactor_free(r->reactor);
     for (uint32_t i = 0; i < r->count; i++) {
         Domain *d = &r->domains[i];

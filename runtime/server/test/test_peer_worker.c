@@ -1,0 +1,160 @@
+#define _GNU_SOURCE
+#include "worker.h"
+#include "peer_host_fixture.h"
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <time.h>
+
+typedef struct Capture {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char text[131072];
+    size_t used;
+    bool block, entered, release;
+} Capture;
+typedef struct Node {
+    HostFixture fixture;
+    ServerRuntime *runtime;
+    Capture capture;
+    Peer128 id;
+} Node;
+static uint64_t now(void) { struct timespec t; CHECK(!clock_gettime(CLOCK_MONOTONIC, &t)); return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000; }
+static void nap(void) { struct timespec t = {0, 1000000}; nanosleep(&t, NULL); }
+static void capture(void *ctx, uint32_t domain, uint64_t boot, int stream, const char *data, size_t n) {
+    (void)domain; (void)boot; (void)stream; Capture *c = ctx;
+    pthread_mutex_lock(&c->mu);
+    CHECK(n < sizeof c->text-c->used); memcpy(c->text+c->used, data, n); c->used += n; c->text[c->used] = 0;
+    if (domain == 1 && c->block && strstr(c->text, "block worker")) {
+        c->entered = true;
+        struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 15;
+        while (!c->release) CHECK(!pthread_cond_timedwait(&c->cv, &c->mu, &until));
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+static unsigned occurrences(Capture *c, const char *text) {
+    pthread_mutex_lock(&c->mu); CHECK(!strstr(c->text, "FAIL") && !strstr(c->text, "crashed"));
+    unsigned n = 0; for (const char *p = c->text; (p = strstr(p, text)); p += strlen(text)) n++;
+    pthread_mutex_unlock(&c->mu); return n;
+}
+static void wait_text(Capture *c, const char *text) {
+    uint64_t until = now()+12000;
+    while (!occurrences(c, text)) {
+        if (now() >= until) { fprintf(stderr, "waiting for %s; output:\n%s\n", text, c->text); abort(); }
+        nap();
+    }
+}
+static uint16_t free_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(!bind(fd, (struct sockaddr *)&a, sizeof a)); socklen_t n = sizeof a;
+    CHECK(!getsockname(fd, (struct sockaddr *)&a, &n)); CHECK(!close(fd)); return ntohs(a.sin_port);
+}
+static void setup(Node nodes[3]) {
+    memset(nodes, 0, sizeof(Node)*3);
+    for (unsigned i = 0; i < 3; i++) {
+        Node *n = &nodes[i]; fixture_new(&n->fixture); n->id.bytes[0] = (uint8_t)(i+1);
+        char text[64], path[2048]; id_text(&n->id, text); fixture_path(&n->fixture, "peer.id", path); put_file(path, text, strlen(text));
+        n->fixture.config.listen.port = n->fixture.config.advertise.port = free_port();
+        strcpy(n->fixture.config.psk_file, nodes[0].fixture.key);
+        CHECK(!pthread_mutex_init(&n->capture.mu, NULL)); CHECK(!pthread_cond_init(&n->capture.cv, NULL));
+    }
+    for (unsigned i = 0; i < 3; i++) for (unsigned j = 0; j < 3; j++) if (i != j) {
+        ServerPeerConfig *c = &nodes[i].fixture.config;
+        c->peers[c->peer_count++] = (ServerPeerSeed){nodes[j].id, nodes[j].fixture.config.listen};
+    }
+}
+static void start(Node *n, const void *image, size_t bytes, const char *mode, const Peer128 *target) {
+    char target_text[33]; server_peer_id_format(target, target_text);
+    ServerSetting settings[] = {{"test.mode", mode}, {"test.target", target_text}};
+    ServerDomainConfig d[2];
+    for (unsigned i = 0; i < 2; i++) {
+        server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = image; d[i].image_bytes = bytes;
+        if (!i) { d[i].settings = settings; d[i].setting_count = 2; }
+    }
+    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+    CHECK(server_runtime_new(&config, d, 2, &n->runtime) == SERVER_OK);
+    CHECK(server_runtime_start(n->runtime) == SERVER_OK);
+}
+static ServerDomainStats stats(Node *n, unsigned index) {
+    ServerDomainStats s; CHECK(server_domain_stats(n->runtime, index, &s) == SERVER_OK); return s;
+}
+static void probe(Node *n, unsigned index) {
+    uint64_t serial, until = now()+5000; ServerDomainStats s = stats(n, index);
+    CHECK(server_domain_probe(n->runtime, index, s.boot, &serial) == SERVER_OK);
+    while (stats(n, index).probe_ack < serial) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_io_probe(n->runtime, &serial) == SERVER_OK);
+    ServerReactorStats io;
+    do { server_runtime_io_stats(n->runtime, &io); CHECK(now() < until); nap(); } while (io.probe_ack < serial);
+}
+static void stop(Node *n) { server_runtime_free(n->runtime); n->runtime = NULL; }
+static void finish(Node nodes[3]) {
+    for (unsigned i = 0; i < 3; i++) { stop(&nodes[i]); CHECK(!pthread_cond_destroy(&nodes[i].capture.cv)); CHECK(!pthread_mutex_destroy(&nodes[i].capture.mu)); }
+    for (unsigned i = 0; i < 3; i++) remove_tree(nodes[i].fixture.root);
+}
+static void restart_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    start(&nodes[1], image, bytes, "serve", &nodes[0].id);
+    start(&nodes[0], image, bytes, "client", &nodes[1].id);
+    start(&nodes[2], image, bytes, "probe", &nodes[0].id);
+    wait_text(&nodes[0].capture, "waiting 0"); wait_text(&nodes[2].capture, "probe ok");
+    for (unsigned i = 0; i < 3; i++) {
+        probe(&nodes[i], 1); ServerReactorStats io;
+        uint64_t until = now()+5000;
+        do { server_runtime_io_stats(nodes[i].runtime, &io); CHECK(now() < until); nap(); } while (io.active != 2);
+        CHECK(io.active == 2); /* one connection per peer, not per domain */
+    }
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[1], 0).state)) { CHECK(now() < until); nap(); }
+    probe(&nodes[1], 1); probe(&nodes[2], 0);
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_STALE);
+    wait_text(&nodes[0].capture, "recovered 0"); wait_text(&nodes[0].capture, "waiting 1");
+    unsigned before = occurrences(&nodes[2].capture, "probe ok");
+    stop(&nodes[1]); start(&nodes[1], image, bytes, "serve", &nodes[0].id);
+    wait_text(&nodes[0].capture, "client pass");
+    until = now()+5000;
+    while (occurrences(&nodes[2].capture, "probe ok") <= before) { CHECK(now() < until); nap(); }
+    for (unsigned i = 0; i < 3; i++) { probe(&nodes[i], 0); CHECK(stats(&nodes[i], 0).state != SERVER_DOMAIN_FAILED); }
+    finish(nodes); puts("peer worker: domain restart, peer reboot, pending Call/Monitor/Link, stale identities, neighbour isolation PASS");
+}
+static void overflow_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); nodes[1].capture.block = true;
+    start(&nodes[1], image, bytes, "blocked", &nodes[0].id);
+    start(&nodes[0], image, bytes, "flood", &nodes[1].id);
+    start(&nodes[2], image, bytes, "probe", &nodes[0].id);
+    wait_text(&nodes[0].capture, "overflow pass"); wait_text(&nodes[2].capture, "probe ok");
+    /* A blocked owner cannot ACK the old route. Control, I/O and the
+     * unrelated peer/domain still make progress with RX admission fenced. */
+    probe(&nodes[1], 1); probe(&nodes[2], 0); probe(&nodes[0], 1);
+    pthread_mutex_lock(&nodes[1].capture.mu); CHECK(nodes[1].capture.entered);
+    nodes[1].capture.release = true; pthread_cond_broadcast(&nodes[1].capture.cv); pthread_mutex_unlock(&nodes[1].capture.mu);
+    probe(&nodes[1], 0); finish(nodes); puts("peer worker: bounded queue saturation and delayed owner cleanup PASS");
+}
+static void failed_start_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    ServerDomainConfig d[2];
+    for (unsigned i = 0; i < 2; i++) {
+        server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = image; d[i].image_bytes = bytes;
+    }
+    d[0].vm.mem_limit = 1024;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
+    c.write = capture; c.ctx = &nodes[0].capture;
+    CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_OK);
+    CHECK(server_runtime_start(nodes[0].runtime) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[0], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(stats(&nodes[0], 0).state == SERVER_DOMAIN_FAILED && stats(&nodes[0], 0).error);
+    wait_text(&nodes[0].capture, "serving"); probe(&nodes[0], 1);
+    CHECK(server_runtime_restart(nodes[0].runtime, 0) == SERVER_OK);
+    while (!server_domain_terminal(stats(&nodes[0], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(stats(&nodes[0], 0).state == SERVER_DOMAIN_FAILED);
+    finish(nodes); puts("peer worker: partial VM startup OOM and failed-domain restart cleanup PASS");
+}
+int main(void) {
+    const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
+    FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
+    void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
+    failed_start_test(image, (size_t)n); restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
+}

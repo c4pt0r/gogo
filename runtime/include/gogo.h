@@ -512,7 +512,7 @@ typedef struct gogo_port_driver {
 /* Names. The runtime's own driver names (and requirement names that are
  * not drivers) never have a '.', and are reserved on every board and
  * host: gpio, netif, udp, tcp, tcp_listen, tls, kbd, power, imu, ir_tx,
- * ir_rx, mic, speaker, screen, node, ble, file, float, wide_identity in this version
+ * ir_rx, mic, speaker, screen, node, peer, ble, file, float, wide_identity in this version
  * (runtime/vm/port_names.h is the one list; book 18.7 prints it). New
  * ones may be added in any minor release. A host port that must keep
  * working on later releases takes a dotted name with a prefix of its

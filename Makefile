@@ -1177,3 +1177,29 @@ STAMPED = $(addprefix $(BUILD)/,gogovm gogovm_mcu gogovm_nofloat test_c test_c_m
           test_screen test_screen_mcu test_fs_host test_embed test_console test_console_ascii \
           console_ppm libgogo_clash) $(LIB_OBJS) $(MBEDTLS_OBJS)
 $(STAMPED): $(FLAGS_STAMP)
+
+# Server entry for the explicitly selected wide/static-peer profile.
+SERVER_PEER_WORKER_SRCS = $(sort $(SERVER_WORKER_SRCS) $(SERVER_PEER_MUX_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(PEER_DISPATCH_SRCS) runtime/server/peer_bridge_posix.c)
+.PHONY: peer-server
+peer-server: $(BUILD)/gogopeer
+$(BUILD)/gogopeer: platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS)
+
+.PHONY: test-peer-worker test-peer-worker-san test-peer-worker-tsan peer-worker-images
+peer-worker-images: gogo-cmd
+	$(BUILD)/gogo build -actor-identity wide runtime/server/test/progs/peer -o $(BUILD)/peer-worker.ggb
+$(BUILD)/test_peer_worker: runtime/server/test/test_peer_worker.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_worker.c $(SERVER_PEER_WORKER_SRCS)
+test-peer-worker: $(BUILD)/test_peer_worker peer-worker-images
+	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb $(BUILD)/test_peer_worker
+test-peer-worker-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker
+test-peer-worker-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-worker
+
+.PHONY: test-peer-server
+test: test-peer-worker test-peer-server
+test-peer-server: peer-server peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/

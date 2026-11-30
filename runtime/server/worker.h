@@ -5,6 +5,7 @@
 #include "../include/gogo.h"
 
 typedef struct ServerRuntime ServerRuntime;
+struct ServerPeerConfig;
 typedef struct ServerSetting { const char *key, *value; } ServerSetting;
 typedef struct ServerDomainConfig {
     uint32_t id;
@@ -18,6 +19,7 @@ typedef struct ServerDomainConfig {
 } ServerDomainConfig;
 typedef struct ServerRuntimeConfig {
     ServerReactorConfig reactor;
+    const struct ServerPeerConfig *peer; /* optional; copied by new; wide build only */
     size_t max_image_bytes; /* sum of copied images */
     void *ctx;
     /* Called on domain owners, possibly concurrently; must return promptly.

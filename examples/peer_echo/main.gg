@@ -1,0 +1,49 @@
+// Build with -actor-identity wide and run in gogopeer.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/peer"
+	"gogo/sys"
+)
+
+func echo() {
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			actor.Reply(req, req.Body)
+		}
+	}
+}
+
+func main() {
+	id, _ := sys.Config("peer.id")
+	domain, _ := sys.Config("domain.id")
+	println("peer", id, "domain", domain)
+	// Optional client on this domain; another process serves domain 1.
+	if target, ok := sys.Config("example.target"); ok {
+		actor.Spawn(func() {
+			gateway, err := peer.Door(target, 1, 10000)
+			if err != nil {
+				panic(err.Error())
+			}
+			service, err := actor.Call(gateway, "echo", 5000)
+			if err != nil {
+				panic(err.Error())
+			}
+			answer, err := actor.Call(service.(actor.PID), "hello from Gogo", 5000)
+			if err != nil {
+				panic(err.Error())
+			}
+			println(answer.(string))
+		})
+	}
+	// The main Actor is the domain door. Publishing a PID in a reply
+	// makes that exact Actor instance remotely addressable.
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			if name, ok := req.Body.(string); ok && name == "echo" {
+				actor.Reply(req, actor.Spawn(echo))
+			}
+		}
+	}
+}

@@ -1,0 +1,138 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/sys"
+)
+
+func require(ok bool, why string) {
+	if !ok {
+		println("FAIL", why)
+		panic(why)
+	}
+}
+func worker() {
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			if text, ok := req.Body.(string); ok && text == "hold" {
+				continue
+			}
+			actor.Reply(req, req.Body)
+		}
+	}
+}
+func door(id string, domain int) actor.PID {
+	p, err := peer.Door(id, domain, 10000)
+	if err != nil {
+		println("resolve error", err.Error())
+	}
+	require(err == nil, "resolve domain")
+	return p
+}
+func getWorker(p actor.PID) actor.PID {
+	v, err := actor.Call(p, "worker", 5000)
+	require(err == nil, "get worker")
+	return v.(actor.PID)
+}
+func roundtrip(p actor.PID) {
+	self := actor.Self()
+	v, err := actor.Call(p, self, 5000)
+	require(err == nil && v.(actor.PID) == self, "PID roundtrip")
+	v, err = actor.Call(p, 42, 5000)
+	require(err == nil && v.(int) == 42, "integer roundtrip")
+}
+func client(id string) {
+	for domain := 1; domain <= 2; domain++ {
+		p := getWorker(door(id, domain))
+		for i := 0; i < 20; i++ {
+			roundtrip(p)
+		}
+	}
+	println("roundtrip ok")
+	for phase := 0; phase < 2; phase++ {
+		old := door(id, 1)
+		p := getWorker(old)
+		ref := actor.Monitor(p)
+		actor.TrapExit(true)
+		actor.Link(p)
+		roundtrip(p) // watch setup barrier
+		println("waiting", phase)
+		_, err := actor.Call(p, "hold", 30000)
+		require(err == errors.NoConnection, "pending call not fenced")
+		down, exit := false, false
+		for i := 0; i < 2; i++ {
+			msg, ok := actor.ReceiveTimeout(5000)
+			require(ok, "watch timeout")
+			switch m := msg.(type) {
+			case actor.DownMsg:
+				require(!down && m.Ref == ref && m.From == p && m.Reason.Code == actor.NoConnection, "Down mismatch")
+				down = true
+			case actor.ExitMsg:
+				require(!exit && m.From == p && m.Reason.Code == actor.NoConnection, "Exit mismatch")
+				exit = true
+			default:
+				panic("unexpected watch")
+			}
+		}
+		require(down && exit, "missing watches")
+		var fresh actor.PID
+		for {
+			fresh = door(id, 1)
+			if fresh != old {
+				break
+			}
+			actor.Sleep(10)
+		}
+		_, err = actor.Call(p, "stale", 1000)
+		require(err == errors.NoConnection, "old actor accepted")
+		_, err = actor.Call(old, "stale", 1000)
+		require(err == errors.NoConnection, "old door accepted")
+		roundtrip(getWorker(fresh))
+		require(fresh != old, "identity reused")
+		println("recovered", phase)
+	}
+	println("client pass")
+}
+func probe(id string) {
+	for {
+		p := getWorker(door(id, 2))
+		roundtrip(p)
+		println("probe ok")
+		actor.Sleep(100)
+	}
+}
+func flood(id string) {
+	p := door(id, 1)
+	for i := 0; i < 3000; i++ {
+		actor.Send(p, i)
+	}
+	_, err := actor.Call(p, "worker", 5000)
+	require(err == errors.NoConnection, "overflow did not fence")
+	println("overflow pass")
+}
+func main() {
+	mode, _ := sys.Config("test.mode")
+	target, _ := sys.Config("test.target")
+	if mode == "client" {
+		actor.Spawn(func() { client(target) })
+	}
+	if mode == "probe" {
+		actor.Spawn(func() { probe(target) })
+	}
+	if mode == "flood" {
+		actor.Spawn(func() { flood(target) })
+	}
+	if mode == "blocked" {
+		println("block worker")
+	}
+	println("serving")
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			if req.Body.(string) == "worker" {
+				actor.Reply(req, actor.Spawn(worker))
+			}
+		}
+	}
+}

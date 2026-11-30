@@ -1,6 +1,9 @@
 /* Explicit fixed-domain host. Does not reuse the single-board CLI globals. */
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/server/worker.h"
+#if GOGO_WIDE_IDENTITY
+#include "../../runtime/server/peer_config.h"
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -26,8 +29,14 @@ static uint64_t now_ms(void) {
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 static void usage(FILE *out) {
-    fputs("Usage: gogoserver --domain ID:IMAGE.ggb [--domain ID:IMAGE.ggb ...]\n"
-          "  --workers N              Must equal the number of explicit domains\n"
+#if GOGO_WIDE_IDENTITY
+    fputs("Usage: gogopeer --peer-config FILE --domain ID:IMAGE.ggb [...]\n"
+          "Wide identity images; static authenticated peers; one socket per peer.\n"
+          "At most 32 domains per process. Experimental HMAC, no encryption.\n", out);
+#else
+    fputs("Usage: gogoserver --domain ID:IMAGE.ggb [--domain ID:IMAGE.ggb ...]\n", out);
+#endif
+    fputs("  --workers N              Must equal the number of explicit domains\n"
           "  --config ID:FILE         Per-domain key=value configuration (max 128 keys)\n"
           "  --set ID:KEY=VALUE       Per-domain configuration value\n"
           "  --cpu-limit ID:PERCENT   CPU time budget, 1..100% of one core (default 100)\n"
@@ -37,9 +46,8 @@ static void usage(FILE *out) {
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
           "  --stats-ms N             Report domain and I/O probes every N ms\n"
           "  --help                   Show this help\n"
-          "One owner thread per domain, one shared v1 socket reactor. Each listed\n"
-          "image runs its own main. This mode does not yet provide peer v2 or\n"
-          "cross-domain Actor addressing. SIGINT/SIGTERM stops all domains.\n", out);
+          "One owner thread per domain; each image runs its own main.\n"
+          "SIGINT/SIGTERM stops all domains.\n", out);
 }
 static bool number(const char *s, uint64_t max, uint64_t *value) {
     if (!*s || *s < '0' || *s > '9') return false;
@@ -132,6 +140,10 @@ int main(int argc, char **argv) {
     int result = 2;
     uint32_t count = 0;
     uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0;
+#if GOGO_WIDE_IDENTITY
+    const char *peer_path = NULL;
+    ServerPeerConfig peer;
+#endif
     if (argc < 2 || argc > 1024) { usage(stderr); return 2; }
     Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);
     if (!entries) return 1;
@@ -140,6 +152,12 @@ int main(int argc, char **argv) {
         if (!strcmp(option, "--help")) { usage(stdout); result = 0; goto cleanup; }
         if (i + 1 == argc) { fprintf(stderr, "gogoserver: missing value for %s\n", option); goto cleanup; }
         const char *value = argv[++i];
+#if GOGO_WIDE_IDENTITY
+        if (!strcmp(option, "--peer-config")) {
+            if (peer_path) goto bad;
+            peer_path = value;
+        } else
+#endif
         if (!strcmp(option, "--domain")) {
             uint32_t id; const char *path;
             if (!domain_arg(value, &id, &path) || count == MAX_DOMAINS || find(entries, count, id)) goto bad;
@@ -162,6 +180,14 @@ bad:
     if (!count || (workers && workers != count)) {
         fputs("gogoserver: worker count must match explicit domains\n", stderr); goto cleanup;
     }
+#if GOGO_WIDE_IDENTITY
+    ServerPeerError peer_error = {0};
+    if (!peer_path || count > 32) { fputs("gogopeer: --peer-config and 1..32 domains required\n", stderr); goto cleanup; }
+    if (server_peer_config_load(peer_path, &peer, &peer_error) != SERVER_OK) {
+        fprintf(stderr, "gogopeer: invalid peer config: field=%s line=%u errno=%d\n",
+            peer_error.field ? peer_error.field : "unknown", peer_error.line, peer_error.system_errno); goto cleanup;
+    }
+#endif
     /* Resolve per-domain options after all declarations, independent of order. */
     for (int i = 1; i < argc; i += 2) {
         const char *option = argv[i], *value = argv[i + 1];
@@ -204,6 +230,9 @@ invalid:
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.ctx = &out; config.write = output;
+#if GOGO_WIDE_IDENTITY
+    config.peer = &peer;
+#endif
     ServerRuntime *runtime = NULL;
     ServerResult rc = server_runtime_new(&config, configs, count, &runtime);
     if (rc == SERVER_OK) rc = server_runtime_start(runtime);

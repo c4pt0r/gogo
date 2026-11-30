@@ -606,7 +606,7 @@ driver of the board's. In this version the reserved names are:
 
 <!-- reserved-port-names: kept equal to runtime/vm/port_names.h by tests/portnames_test.go -->
 `gpio`, `netif`, `udp`, `tcp`, `tcp_listen`, `tls`, `kbd`, `power`,
-`imu`, `ir_tx`, `ir_rx`, `mic`, `speaker`, `screen`, `node`, `ble`,
+`imu`, `ir_tx`, `ir_rx`, `mic`, `speaker`, `screen`, `node`, `peer`, `ble`,
 `file` (gogo/fs's open files), `float` and `wide_identity` (runtime
 requirements, not drivers).
 

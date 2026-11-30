@@ -1,0 +1,69 @@
+// Package peer locates static peer domain entry Actors in gogopeer.
+// It requires a wide identity image. The main Actor is its domain's door;
+// applications can use Call to obtain service PIDs from that Actor.
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+	"gogo/strconv"
+)
+
+type result struct {
+	PID actor.PID
+	Err error
+}
+
+// Door waits for an authenticated, announced remote domain. timeoutMs must
+// be 1..60000. A returned PID identifies that exact peer/domain instance;
+// after restart call Door again. Availability does not imply application
+// readiness. There is no transparent routing between local domains yet.
+func Door(peerID string, domain, timeoutMs int) (actor.PID, error) {
+	if len(peerID) != 32 || domain < 0 || timeoutMs < 1 || timeoutMs > 60000 {
+		return actor.NoPID, errors.BadArg
+	}
+	nonzero := false
+	for i := 0; i < len(peerID); i++ {
+		c := peerID[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return actor.NoPID, errors.BadArg
+		}
+		if c != '0' {
+			nonzero = true
+		}
+	}
+	if !nonzero {
+		return actor.NoPID, errors.BadArg
+	}
+	// Port replies are isolated from the caller's ordinary mailbox.
+	helper := actor.Spawn(func() {
+		req := actor.Receive().(actor.Request)
+		p, err := port.Open("peer", port.Host{})
+		if err != nil {
+			actor.Reply(req, result{Err: err})
+			return
+		}
+		deadline := actor.Now() + int64(timeoutMs)
+		for {
+			actor.Send(p, peerID+"/"+strconv.Itoa(domain))
+			pid := actor.Receive().(actor.PID)
+			if pid != actor.NoPID {
+				actor.Reply(req, result{PID: pid})
+				return
+			}
+			if actor.Now() >= deadline {
+				actor.Reply(req, result{Err: errors.NoConnection})
+				return
+			}
+			actor.Sleep(10)
+		}
+	})
+	reply, err := actor.Call(helper, nil, timeoutMs+100)
+	actor.Kill(helper, actor.Shutdown)
+	if err != nil {
+		return actor.NoPID, err
+	}
+	r := reply.(result)
+	return r.PID, r.Err
+}

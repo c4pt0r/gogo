@@ -101,6 +101,10 @@ jobs:
         run: make test-workers-san
       - name: Fixed domain thread checks
         run: make CC=clang test-workers-tsan
+      - name: Static peer worker memory checks
+        run: make test-peer-worker-san
+      - name: Static peer worker thread checks
+        run: make CC=clang test-peer-worker-tsan
       - name: Peer protocol and VM codec memory checks
         run: |
           make test-peer-host-san
