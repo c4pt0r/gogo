@@ -353,11 +353,17 @@ end:
  * compact image is refused at setup, before any VM exists, instead of
  * running compact-compiled code under wide semantics. */
 bool server_image_wide(const void *image, size_t bytes) {
-    gogo_name names[16]; uint32_t count = 0;
-    if (gogo_image_requires(image, bytes, names, 16, &count) != GOGO_OK) return false;
-    for (uint32_t i = 0; i < count && i < 16; i++)
-        if (names[i].len == 13 && !memcmp(names[i].ptr, "wide_identity", 13)) return true;
-    return false;
+    /* The compiler appends wide_identity after every driver/mount
+     * requirement, so scan the complete list, however long. */
+    gogo_name stack[16], *names = stack; uint32_t count = 0;
+    if (gogo_image_requires(image, bytes, NULL, 0, &count) != GOGO_OK) return false;
+    if (count > 16 && !(names = malloc((size_t)count * sizeof *names))) return false;
+    bool wide = false; uint32_t again = 0;
+    if (gogo_image_requires(image, bytes, names, count, &again) == GOGO_OK && again == count)
+        for (uint32_t i = 0; i < count && !wide; i++)
+            wide = names[i].len == 13 && !memcmp(names[i].ptr, "wide_identity", 13);
+    if (names != stack) free(names);
+    return wide;
 }
 #endif
 ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomainConfig *configs,
