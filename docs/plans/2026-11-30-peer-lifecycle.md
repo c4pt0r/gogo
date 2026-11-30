@@ -167,6 +167,16 @@ No VM or MCU source changed (`make vmsize` not applicable).
    rebuild order (domain 2 drains after domain 1 is Ready), single report,
    and `TestPeerWorkersLifecycleRebuildStall` (exit status 1).
 
+After the review fixes and the merge of main (blocking pool, resolve port;
+pool threads now also start with signals blocked, and each incarnation's pool
+client is closed on every stop path including drain/rebuild), on macOS and
+on Linux: `make test`, `test-peer-worker` (26 groups) / `-san` / `-tsan`,
+`test-server-workers`, `test-workers-san` / `-tsan`, `test-server-blocking`
+/ `-san` / `-tsan`, `test-peer-server`, `test-peer-server-tls` / `-san` /
+`-tsan`, `test-peer-host` / `-san` all passed. On Linux, three rounds of
+`taskset -c 0,1 make test-peer-worker` and `taskset -c 0,1 make
+test-peer-server test-peer-server-tls` passed.
+
 ## Not done / limits
 
 - No wire flag for draining: remote peers see Ready=false only.
