@@ -72,11 +72,22 @@ type Case struct {
 	Work     int    `json:"work"`     // server spin iterations per request
 	MS       int    `json:"ms"`
 	WarmMS   int    `json:"warm_ms"`
+	// Procs splits the Workers domains of a cpu/self case over this many
+	// processes (a process holds at most 32 domains); 0 means 1.
+	Procs int `json:"procs,omitempty"`
+	// Place pins domain threads (Linux, gogopeer --cpu/--numa); empty is
+	// OS placement. cpu: the n-th domain of the case on CPU n-1;
+	// numa-same: every domain on node 0; numa-split: client domains on
+	// node 0, server domains on node 1; cpu-same / cpu-split: one CPU per
+	// domain, clients on node 0 and servers on node 0 / node 1 (first CPUs
+	// of each node's cpulist). I/O and blocking threads are never pinned.
+	Place string `json:"place,omitempty"`
 }
 
 type domainSpec struct {
 	id       int
 	settings []string
+	place    []string // gogopeer arguments, e.g. --cpu 1:3
 }
 
 type proc struct {
@@ -167,6 +178,7 @@ func (p *proc) start(binary string, statsMS int) error {
 		for _, s := range d.settings {
 			args = append(args, "--set", fmt.Sprintf("%d:%s", d.id, s))
 		}
+		args = append(args, d.place...)
 	}
 	bin := p.host.Dir + "/" + p.host.Build + "/" + binary
 	if p.host.Remote {
@@ -494,8 +506,84 @@ func benchSettings(c Case, role string, extra ...string) []string {
 	return append(s, extra...)
 }
 
+// nodeCPUs lists the CPUs of each NUMA node in cpulist order (Linux sysfs).
+func nodeCPUs() (map[int][]int, error) {
+	out := map[int][]int{}
+	for n := 0; ; n++ {
+		b, err := os.ReadFile(fmt.Sprintf("/sys/devices/system/node/node%d/cpulist", n))
+		if err != nil {
+			if n == 0 {
+				return nil, fmt.Errorf("no NUMA topology: %v", err)
+			}
+			return out, nil
+		}
+		for _, part := range strings.Split(strings.TrimSpace(string(b)), ",") {
+			lo, hi, ok := strings.Cut(part, "-")
+			a, err := strconv.Atoi(lo)
+			if err != nil {
+				return nil, err
+			}
+			z := a
+			if ok {
+				if z, err = strconv.Atoi(hi); err != nil {
+					return nil, err
+				}
+			}
+			for cpu := a; cpu <= z; cpu++ {
+				out[n] = append(out[n], cpu)
+			}
+		}
+	}
+}
+
+// placer returns the pinning arguments of the next domain of a case:
+// seq counts every domain of the case, k counts domains of the same role,
+// clients is the number of client domains.
+func placer(place string, clients int) (func(id, seq, k int, server bool) ([]string, error), error) {
+	if place == "" {
+		return func(int, int, int, bool) ([]string, error) { return nil, nil }, nil
+	}
+	nodes, err := nodeCPUs()
+	if err != nil && place != "cpu" {
+		return nil, err
+	}
+	pick := func(node, k int) (int, error) {
+		if k >= len(nodes[node]) {
+			return 0, fmt.Errorf("placement %s: node %d has %d CPUs", place, node, len(nodes[node]))
+		}
+		return nodes[node][k], nil
+	}
+	return func(id, seq, k int, server bool) ([]string, error) {
+		cpu := func(c int) []string { return []string{"--cpu", fmt.Sprintf("%d:%d", id, c)} }
+		node := func(n int) []string { return []string{"--numa", fmt.Sprintf("%d:%d", id, n)} }
+		switch place {
+		case "cpu":
+			return cpu(seq), nil
+		case "numa-same":
+			return node(0), nil
+		case "numa-split":
+			if server {
+				return node(1), nil
+			}
+			return node(0), nil
+		case "cpu-same", "cpu-split":
+			n, at := 0, k
+			if server {
+				if place == "cpu-split" {
+					n = 1
+				} else {
+					at = clients + k // servers after the clients on node 0
+				}
+			}
+			c, err := pick(n, at)
+			return cpu(c), err
+		}
+		return nil, fmt.Errorf("unknown placement %q", place)
+	}, nil
+}
+
 func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]*proc, error) {
-	ids := []string{fmt.Sprintf("%032x", 0x11), fmt.Sprintf("%032x", 0x22)}
+	ids := []string{fmt.Sprintf("%032x", 0x11), fmt.Sprintf("%032x", 0x22), fmt.Sprintf("%032x", 0x33), fmt.Sprintf("%032x", 0x44)}
 	mk := func(name, id string, h *Host) *proc {
 		ip := h.IP
 		if c.Topo != "lan" {
@@ -503,18 +591,51 @@ func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]
 		}
 		return &proc{name: name, id: id, host: h, ip: ip, port: freePort(), dir: runRoot(h, name)}
 	}
+	nclients := c.Workers
+	if c.Topo == "local" {
+		nclients = c.Workers / 2
+	}
+	place, err := placer(c.Place, nclients)
+	if err != nil {
+		return nil, err
+	}
+	seq, clients, servers := 0, 0, 0
+	spec := func(id int, server bool, settings []string) (domainSpec, error) {
+		k := clients
+		if server {
+			k = servers
+			servers++
+		} else {
+			clients++
+		}
+		args, err := place(id, seq, k, server)
+		seq++
+		return domainSpec{id, settings, args}, err
+	}
 	w := c.Workers
 	switch c.Topo {
 	case "cpu", "self":
-		p := mk("a", ids[0], local)
+		procs := max(c.Procs, 1)
+		if procs > len(ids) || w%procs != 0 {
+			return nil, fmt.Errorf("%d workers do not split over %d processes", w, procs)
+		}
 		role := "cpu"
 		if c.Topo == "self" {
 			role = "client"
 		}
-		for i := 1; i <= w; i++ {
-			p.domains = append(p.domains, domainSpec{i, benchSettings(c, role)})
+		var out []*proc
+		for n := 0; n < procs; n++ {
+			p := mk(string(rune('a'+n)), ids[n], local)
+			for i := 1; i <= w/procs; i++ {
+				d, err := spec(i, false, benchSettings(c, role))
+				if err != nil {
+					return nil, err
+				}
+				p.domains = append(p.domains, d)
+			}
+			out = append(out, p)
 		}
-		return []*proc{p}, nil
+		return out, nil
 	case "local":
 		p := mk("a", ids[0], local)
 		if w < 2 {
@@ -522,11 +643,15 @@ func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]
 		}
 		half := w / 2
 		for i := 1; i <= w; i++ {
+			settings := benchSettings(c, "server")
 			if i <= half {
-				p.domains = append(p.domains, domainSpec{i, benchSettings(c, "client", "bench.domains="+strconv.Itoa(i+half))})
-			} else {
-				p.domains = append(p.domains, domainSpec{i, benchSettings(c, "server")})
+				settings = benchSettings(c, "client", "bench.domains="+strconv.Itoa(i+half))
 			}
+			d, err := spec(i, i > half, settings)
+			if err != nil {
+				return nil, err
+			}
+			p.domains = append(p.domains, d)
 		}
 		return []*proc{p}, nil
 	case "loopback", "lan":
@@ -539,8 +664,15 @@ func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]
 		}
 		cl, sv := mk("client", ids[0], local), mk("server", ids[1], serverHost)
 		for i := 1; i <= w; i++ {
-			cl.domains = append(cl.domains, domainSpec{i, benchSettings(c, "client", "bench.target="+ids[1], "bench.domains="+strconv.Itoa(i))})
-			sv.domains = append(sv.domains, domainSpec{i, benchSettings(c, "server")})
+			d, err := spec(i, false, benchSettings(c, "client", "bench.target="+ids[1], "bench.domains="+strconv.Itoa(i)))
+			if err != nil {
+				return nil, err
+			}
+			cl.domains = append(cl.domains, d)
+			if d, err = spec(i, true, benchSettings(c, "server")); err != nil {
+				return nil, err
+			}
+			sv.domains = append(sv.domains, d)
 		}
 		return []*proc{sv, cl}, nil
 	}
@@ -823,6 +955,45 @@ func matrix(name string, ms, warm int, lan bool) []Case {
 				}
 			}
 		}
+	case "numa":
+		// A multi-socket Linux host: wide independent scaling (24 and 48
+		// domains; 48 as two processes of 24) and pinned vs OS placement.
+		suffix := func(place string) string {
+			if place == "" {
+				return ""
+			}
+			return "-" + place
+		}
+		for _, place := range []string{"", "cpu"} {
+			for _, w := range []int{24, 48} {
+				procs := w / 24
+				c := base(fmt.Sprintf("cpu-w%d%s", w, suffix(place)), "cpu", "hmac", w, "closed", 1, 0)
+				c.Procs, c.Place = procs, place
+				add(c)
+				c = base(fmt.Sprintf("self-w%d-c4%s", w, suffix(place)), "self", "hmac", w, "closed", 4, 0)
+				c.Procs, c.Place = procs, place
+				add(c)
+			}
+		}
+		for _, place := range []string{"", "numa-same", "numa-split", "cpu-same", "cpu-split"} {
+			for _, k := range []struct{ w, conc int }{{2, 1}, {2, 16}, {8, 16}} {
+				c := base(fmt.Sprintf("local-w%d-c%d%s", k.w, k.conc, suffix(place)), "local", "hmac", k.w, "closed", k.conc, 0)
+				c.Place = place
+				add(c)
+			}
+		}
+		for _, place := range []string{"", "numa-same", "numa-split"} {
+			for _, k := range []struct {
+				sec     string
+				w, conc int
+			}{{"hmac", 1, 1}, {"tls", 4, 16}} {
+				c := base(fmt.Sprintf("loop-%s-w%d-c%d%s", k.sec, k.w, k.conc, suffix(place)), "loopback", k.sec, k.w, "closed", k.conc, 0)
+				c.Place = place
+				add(c)
+			}
+		}
+	}
+	if name == "full" {
 		if lan {
 			for _, sec := range []string{"hmac", "tls"} {
 				for _, w := range []int{1, 4, 16} {
@@ -864,7 +1035,7 @@ func hostEnv(h *Host) map[string]any {
 }
 
 func main() {
-	matrixName := flag.String("matrix", "smoke", "smoke or full")
+	matrixName := flag.String("matrix", "smoke", "smoke, full or numa (multi-socket Linux)")
 	only := flag.String("only", "", "comma-separated case-name prefixes to run (NAME$: exact)")
 	out := flag.String("out", "build/peerbench.jsonl", "JSONL output (appended)")
 	ms := flag.Int("ms", 3000, "measurement window per case (ms)")
