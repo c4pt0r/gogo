@@ -187,11 +187,11 @@ flowchart TD
 
 ### 11 — 发布验收与基于证据的优化
 
-- [ ] v1 全量回归、MCU 编译/体积门槛、host 单 worker 回退。
-- [ ] 1/2/4/8/16 worker 与多 reactor 配置；同机/跨机、TLS、真实业务任务。
+- [x] v1 全量回归、MCU 编译/体积门槛、host 单 worker 回退。见 [兼容门槛](2026-11-30-peer-compat.md)。
+- [x] 1/2/4/8/16 worker 与多 reactor 配置；同机/跨机、TLS、真实业务任务。见 [性能](2026-11-30-peer-performance.md)；多 reactor/多 I/O 线程未实现，列为后续。
 - [ ] 24 小时混合负载、节点/domain churn、OOM、慢消费者、重连与 shutdown。
 - [ ] 容量审核：proxy、Ref origin、ActorID、channel 与内核 socket buffer。
-- [ ] 根据 profile 做 hash 索引、batching、buffer pool、partial write offset 优化。
+- [x] 根据 profile 做 hash 索引、batching、buffer pool、partial write offset 优化（profile 支持的 4 项已做；hash 索引、buffer pool、offset 经测量不需要）。
 - [ ] 更新已实现 API、配置、错误、运维指标和迁移说明。
 
 验收：发布说明给出实际验证环境和能力，不把短时微基准当作生产性能保证。
@@ -1143,3 +1143,20 @@ quiesce、传输保持打开，再走原 freeze → VM stop → transport drain/
 失败则停止并以非零退出）；旧 PID 失败，不重放。运行时线程一律屏蔽异步信号。经独立
 review 修复后合并；macOS CI 全部步骤通过，Linux 通过（`make test` 一次偶发失败、重跑
 通过，归入 11 的偶发测试排查）。工作包 10 全部完成，剩余 11 的验收。
+
+### 2026-11-30 工作包 11：兼容、跨主机/故障注入与性能
+
+- 兼容：v1 镜像回到 e3c625a 编译器的字节级一致（用到 gogo/node 的差 4 字节类型名）；
+  固件各 +352 B、IRAM/DRAM 不变、VM 核心 +360 B（34,423）；新增 `test-dist-server1`
+  （CI）与手动的 `test-dist-compat`（新旧星形互通四种组合）。修复 gogoserver v1 domain
+  结束规则、TestStar 与慢读者的计时假设，以及编译器按需类型漏收嵌套字段类型的问题。
+- 跨物理主机（Mac/kqueue ↔ Linux/epoll，局域网）25 个场景 75/75；网络命名空间故障
+  注入 18 个场景 54/54、sanitizer 子集 24/24。修复超时后迟到 Reply 断开整条会话的问题
+  （改为丢弃并计数 `late_replies`），新增 `--rebuild-on-usr1`。
+- 性能：独立负载 8 worker 7.5x、16 worker 12.5x；跨 domain 与网络不随 worker 增长，
+  受 wire credit 往返、单 I/O 线程与 bridge 全局锁限制（列为后续重设计）。reactor
+  只扫已占用槽（v1 reactor Call 34k → 70k/s）等 4 项优化经并发审查后合并。
+- 退出时最后报告丢失（SA_RESTART）与若干慢机器计时型测试已按根因修复。
+
+剩余：24 小时混合负载（harness 开发中）、容量审核的内核 socket buffer 部分、
+最终 API/配置/错误/指标/迁移文档汇总。
