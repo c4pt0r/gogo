@@ -1356,3 +1356,11 @@ test-peer-server-tls-tsan:
 .PHONY: test-peer-multihost
 test-peer-multihost: peer-server peer-server-tls peer-worker-images
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -v -timeout=1800s -run '^TestPeerMultiHost$$' ./tests/dist/
+# Three physical hosts, one process per host (not in CI): also set
+# GOGO_PEER_REMOTE2, GOGO_PEER_REMOTE2_ADDR and GOGO_PEER_REMOTE2_BUILD;
+# GOGO_PEER_REMOTE[2]_EXEC optionally prefixes remote commands (taskset).
+# PEER_HOST_COUNT repeats the whole set.
+PEER_HOST_COUNT ?= 1
+.PHONY: test-peer-threehost
+test-peer-threehost: peer-server peer-server-tls peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=$(PEER_HOST_COUNT) -v -timeout=7200s -run '^TestPeerThreeHost$$' ./tests/dist/
