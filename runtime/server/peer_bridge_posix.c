@@ -168,7 +168,7 @@ static void wake_owners(ServerPeerBridge *b) {
     for (uint32_t i = 0; i < b->count; i++) server_inbox_wake(b->endpoints[i].rx);
 }
 static void routes_changed_locked(ServerPeerBridge *b) {
-    for (uint32_t i = 0; i < b->count; i++) b->endpoints[i].dirty = true;
+    for (uint32_t i = 0; i < b->count; i++) __atomic_store_n(&b->endpoints[i].dirty, true, __ATOMIC_RELEASE);
     wake_owners(b);
 }
 /* All helpers below require mu. */
@@ -705,7 +705,7 @@ static void *run_io(void *ctx) {
             b->credit_snapshot.credit_waiting += b->egress[i].count-b->egress[i].credits;
         for (uint32_t i = 0; i < b->count; ++i) for (uint32_t j = 0; j < FLOW_SLOTS; ++j)
             if (b->endpoints[i].ingress[j].used) b->credit_snapshot.credit_buffers += b->endpoints[i].ingress[j].granted;
-        if (rc != SERVER_OK) b->failed = b->stopping = true;
+        if (rc != SERVER_OK) { __atomic_store_n(&b->failed, true, __ATOMIC_RELEASE); b->stopping = true; }
         pthread_mutex_unlock(&b->mu); if (rc != SERVER_OK) break;
         uint64_t now = now_ms();
         if (b->diag_names || now-b->diag_at >= 1000 ||
@@ -875,7 +875,8 @@ void server_peer_bridge_queue_stats(ServerPeerBridge *b, ServerPeerQueueStats *o
     out->late_replies = b->late_replies; pthread_mutex_unlock(&b->mu);
 }
 bool server_peer_bridge_failed(ServerPeerBridge *b) {
-    pthread_mutex_lock(&b->mu); bool failed = b->failed; pthread_mutex_unlock(&b->mu); return failed;
+    /* Polled by every worker each pass: an atomic read, not the bridge lock. */
+    return __atomic_load_n(&b->failed, __ATOMIC_ACQUIRE);
 }
 void server_peer_bridge_identity(ServerPeerBridge *b, uint32_t index, uint64_t boot, gogo_wide_identity *out) {
     *out = (gogo_wide_identity)GOGO_WIDE_IDENTITY_INIT;
@@ -970,7 +971,8 @@ int server_peer_bridge_attach(ServerPeerBridge *b, uint32_t index, Vm *vm, uint6
     pthread_mutex_unlock(&b->mu); e->drain_waiters = e->drain_scan = 0; e->drain_notify = false; return GOGO_OK;
 }
 void server_peer_bridge_online(ServerPeerBridge *b, uint32_t index) {
-    pthread_mutex_lock(&b->mu); b->endpoints[index].online = b->endpoints[index].dirty = true;
+    pthread_mutex_lock(&b->mu); b->endpoints[index].online = true;
+    __atomic_store_n(&b->endpoints[index].dirty, true, __ATOMIC_RELEASE);
     event_local_locked(&b->endpoints[index], EVENT_UP);
     pthread_mutex_unlock(&b->mu); server_inbox_wake(b->commands);
 }
@@ -982,7 +984,9 @@ static PeerRouteSpec route_spec(const ServerPeerRoute *r) {
 }
 static void sync_routes(Endpoint *e) {
     ServerPeerBridge *b = e->bridge;
-    pthread_mutex_lock(&b->mu); bool dirty = e->dirty; e->dirty = false; pthread_mutex_unlock(&b->mu);
+    /* Set under mu by route changes; checked every drain without the lock. */
+    if (!__atomic_load_n(&e->dirty, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&b->mu); bool dirty = __atomic_exchange_n(&e->dirty, false, __ATOMIC_ACQ_REL); pthread_mutex_unlock(&b->mu);
     if (!dirty) return;
     /* Remove every terminal instance before installing replacements, even
      * when the replacement occupies an earlier mux slot. */
@@ -1006,7 +1010,7 @@ static void sync_routes(Endpoint *e) {
                 e->routes[j].spec.remote.domain == value.remote.domain &&
                 peer128_equal(&e->routes[j].spec.remote.peer, &value.remote.peer)) previous = true;
             if (previous) {
-                pthread_mutex_lock(&b->mu); e->dirty = true; pthread_mutex_unlock(&b->mu);
+                __atomic_store_n(&e->dirty, true, __ATOMIC_RELEASE);
                 server_inbox_wake(e->rx); continue;
             }
             PeerRouteSpec spec = route_spec(&value);
