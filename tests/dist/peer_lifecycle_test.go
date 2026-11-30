@@ -46,7 +46,8 @@ func TestPeerWorkersLifecycleSigterm(t *testing.T) {
 // old PIDs fail and nothing is replayed into the new boot.
 func TestPeerWorkersLifecycleRebuild(t *testing.T) {
 	forPeerModes(t, func(t *testing.T, mode, server, image string) {
-		nodes := startPeerWorkersPair(t, mode, server, image, "lifecycle-client", "lifecycle-server", "app-drain-ms=5000\n")
+		nodes := startPeerWorkersPair(t, mode, server, image, "lifecycle-client", "lifecycle-server", "app-drain-ms=5000\n",
+			"--set", "2:test.mode=ready")
 		client, target := nodes[0], nodes[1]
 		target.waitLine("[domain 1/1] lifecycle slow accepted")
 		if err := target.cmd.Process.Signal(syscall.SIGHUP); err != nil {
@@ -54,12 +55,46 @@ func TestPeerWorkersLifecycleRebuild(t *testing.T) {
 		}
 		client.waitLine("[domain 1/1] lifecycle pass 2")
 		target.waitLine("[domain 1/2] lifecycle serving")
-		for _, line := range []string{"server rebuild domain=1 old_boot=1 boot=2", "server rebuild domain=2 old_boot=1 boot=2"} {
+		for _, line := range []string{"server rebuild domain=1 old_boot=1 boot=2", "server rebuild_ready domain=1 boot=2",
+			"server rebuild domain=2 old_boot=1 boot=2", "server rebuild_ready domain=2 boot=2"} {
 			waitDiagnostic(t, target, line)
+		}
+		// Domain 2 drained only after domain 1 was Ready again; each
+		// stopped boot is reported once.
+		errs := target.diagnostics()
+		if strings.Index(errs, "server rebuild_ready domain=1 boot=2") > strings.Index(errs, "server domain=2 boot=1 state=stopped") ||
+			strings.Count(errs, "server domain=1 boot=1 state=stopped") != 1 {
+			t.Fatalf("rolling rebuild order or reporting\n%s", errs)
 		}
 		waitPeerConnections(t, client, 1)
 		stopPeerNode(t, target)
 		checkPeerDrain(t, target)
+		stopPeerNode(t, client)
+	})
+}
+
+// A rebuilt domain that never becomes Ready stops the rolling rebuild; the
+// process keeps serving and exits with status 1.
+func TestPeerWorkersLifecycleRebuildStall(t *testing.T) {
+	forPeerModes(t, func(t *testing.T, mode, server, image string) {
+		nodes := startPeerWorkersPair(t, mode, server, image, "", "ready", "app-drain-ms=300\n")
+		client, target := nodes[0], nodes[1]
+		target.waitLine("[domain 1/1] serving")
+		target.waitLine("[domain 2/1] serving")
+		if err := target.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{"server rebuild_ready domain=1 boot=2", "server rebuild domain=2 old_boot=1 boot=2",
+			"server rebuild_failed domain=2 boot=2 reason=not-ready"} {
+			waitDiagnostic(t, target, line)
+		}
+		if err := target.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		target.wait()
+		if target.err == nil || strings.Contains(target.errs, "crashed") {
+			t.Fatalf("stalled rebuild must exit non-zero: %v\n%s", target.err, target.errs)
+		}
 		stopPeerNode(t, client)
 	})
 }

@@ -169,8 +169,8 @@ func forPeerModes(t *testing.T, body func(t *testing.T, mode, server, image stri
 
 // startPeerWorkersPair starts the server (index 1, peer-name worker) and then
 // the client (index 0) with two domains each; domain 1 runs the given apps.
-// extra is appended to both peer configurations.
-func startPeerWorkersPair(t *testing.T, mode, server, image, clientApp, serverApp, extra string) []*node {
+// extra is appended to both peer configurations, args to the server's command.
+func startPeerWorkersPair(t *testing.T, mode, server, image, clientApp, serverApp, extra string, args ...string) []*node {
 	root := t.TempDir()
 	key := filepath.Join(root, "key")
 	if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
@@ -211,9 +211,12 @@ func startPeerWorkersPair(t *testing.T, mode, server, image, clientApp, serverAp
 		if i == 0 {
 			app = clientApp
 		}
-		nodes[i] = launch(t, fmt.Sprintf("pair peer%d", i), exec.Command(server, "--peer-config", path,
-			"--domain", "1:"+image, "--domain", "2:"+image, "--stats-ms", "25",
-			"--set", "1:test.mode="+app, "--set", "1:test.target="+ids[1]))
+		argv := []string{"--peer-config", path, "--domain", "1:" + image, "--domain", "2:" + image, "--stats-ms", "25",
+			"--set", "1:test.mode=" + app, "--set", "1:test.target=" + ids[1]}
+		if i == 1 {
+			argv = append(argv, args...)
+		}
+		nodes[i] = launch(t, fmt.Sprintf("pair peer%d", i), exec.Command(server, argv...))
 	}
 	return nodes
 }

@@ -725,6 +725,9 @@ func main() {
 	if mode == "lifecycle-watch" {
 		actor.Spawn(func() { lifecycleWatch(target) })
 	}
+	if mode == "ready" {
+		require(peer.SetReady(true) == nil, "ready mode")
+	}
 	var lc *lcServer
 	if mode == "lifecycle-server" || mode == "lifecycle-stuck" {
 		lc = lifecycleSetup(mode)

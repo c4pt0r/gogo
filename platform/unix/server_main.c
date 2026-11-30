@@ -71,7 +71,8 @@ static void usage(FILE *out) {
           "SIGINT/SIGTERM stops all domains.\n", out);
 #if GOGO_WIDE_IDENTITY
     fputs("SIGINT/SIGTERM first drains applications (app-drain-ms), then the transport.\n"
-          "SIGHUP rebuilds running domains one at a time: drain, then restart with a new boot.\n", out);
+          "SIGHUP rebuilds running domains one at a time: drain, restart with a new boot,\n"
+          "then wait up to app-drain-ms for it to be Ready before the next one.\n", out);
 #endif
 }
 static bool number(const char *s, uint64_t max, uint64_t *value) {
@@ -169,6 +170,15 @@ static void report_budget(ServerRuntime *runtime) {
     if (server_runtime_budget_refusal(runtime, &r))
         fprintf(stderr, "server budget_refusal node=%s class=%s bytes=%zu refusals=%llu\n",
             r.node, server_budget_class_name(r.budget_class), r.bytes, (unsigned long long)r.serial);
+}
+#endif
+#if GOGO_WIDE_IDENTITY
+/* The current boot of a local domain is running and business-Ready. */
+static bool domain_ready(ServerRuntime *runtime, uint32_t id, uint64_t boot) {
+    uint32_t cursor = 0; ServerPeerDomainInfo d;
+    while (server_runtime_peer_domain_next(runtime, &cursor, &d))
+        if (d.local && d.identity.domain_id == id && d.identity.domain_boot == boot) return d.business_ready && !d.draining;
+    return false;
 }
 #endif
 static void report(Output *o, const ServerDomainStats *s) {
@@ -338,33 +348,56 @@ invalid:
     bool reported[MAX_DOMAINS] = {0};
     uint64_t next_stats = now_ms();
     result = 0;
-    /* SIGHUP rolling rebuild: one domain at a time, never during a stop. */
+    /* SIGHUP rolling rebuild: one domain at a time, never during a stop.
+     * Each rebuilt domain must run and become business-Ready within
+     * app-drain-ms before the next one drains; otherwise, or when a restart
+     * fails, the rebuild stops, is reported, and the exit status becomes 1. */
     uint32_t rebuild = UINT32_MAX;
 #if GOGO_WIDE_IDENTITY
-    uint64_t rebuild_boot = 0;
+    uint64_t rebuild_boot = 0, ready_until = 0;
+    uint32_t ready_ms = peer.app_drain_ms ? peer.app_drain_ms : 5000;
 #endif
     for (;;) {
         if (interrupted) { server_runtime_stop(runtime); rebuild = UINT32_MAX; }
 #if GOGO_WIDE_IDENTITY
-        if (!interrupted && rebuild_requested && rebuild == UINT32_MAX) { rebuild_requested = 0; rebuild = 0; rebuild_boot = 0; }
+        if (!interrupted && rebuild_requested && rebuild == UINT32_MAX) {
+            rebuild_requested = 0; rebuild = 0; rebuild_boot = ready_until = 0;
+        }
         while (rebuild < count) {
             ServerDomainStats s; server_domain_stats(runtime, rebuild, &s);
-            if (!rebuild_boot) {
+            const char *problem = NULL;
+            if (ready_until) {
+                if (server_domain_terminal(s.state)) problem = "ended";
+                else if (domain_ready(runtime, s.id, s.boot)) {
+                    pthread_mutex_lock(&out.mu);
+                    fprintf(stderr, "server rebuild_ready domain=%u boot=%llu\n", s.id, (unsigned long long)s.boot);
+                    pthread_mutex_unlock(&out.mu);
+                    ready_until = 0; rebuild++; continue;
+                } else if (now_ms() >= ready_until) problem = "not-ready";
+                else break;
+            } else if (!rebuild_boot) {
                 if (server_domain_terminal(s.state) || server_domain_drain(runtime, rebuild, s.boot, 0) != SERVER_OK) {
                     rebuild++; continue; /* finished domains are not rebuilt */
                 }
                 rebuild_boot = s.boot; break;
-            }
-            if (!server_domain_terminal(s.state)) break;
-            report(&out, &s);
-            if (server_runtime_restart(runtime, rebuild) == SERVER_OK) {
-                reported[rebuild] = false;
+            } else {
+                if (!server_domain_terminal(s.state)) break;
+                if (!reported[rebuild]) { report(&out, &s); reported[rebuild] = true; }
+                ServerResult rc = server_runtime_restart(runtime, rebuild);
                 pthread_mutex_lock(&out.mu);
-                fprintf(stderr, "server rebuild domain=%u old_boot=%llu boot=%llu\n", s.id,
-                    (unsigned long long)rebuild_boot, (unsigned long long)rebuild_boot + 1);
+                if (rc == SERVER_OK)
+                    fprintf(stderr, "server rebuild domain=%u old_boot=%llu boot=%llu\n", s.id,
+                        (unsigned long long)rebuild_boot, (unsigned long long)rebuild_boot + 1);
+                else fprintf(stderr, "server rebuild_failed domain=%u boot=%llu reason=restart result=%d\n",
+                    s.id, (unsigned long long)rebuild_boot, rc);
                 pthread_mutex_unlock(&out.mu);
+                if (rc != SERVER_OK) { result = 1; rebuild = count; break; }
+                reported[rebuild] = false; rebuild_boot = 0; ready_until = now_ms() + ready_ms; break;
             }
-            rebuild++; rebuild_boot = 0;
+            pthread_mutex_lock(&out.mu);
+            fprintf(stderr, "server rebuild_failed domain=%u boot=%llu reason=%s\n", s.id, (unsigned long long)s.boot, problem);
+            pthread_mutex_unlock(&out.mu);
+            result = 1; rebuild = count; ready_until = 0;
         }
         if (rebuild >= count) rebuild = UINT32_MAX;
 #endif
