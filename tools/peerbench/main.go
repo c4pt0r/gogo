@@ -42,7 +42,8 @@ type Host struct {
 	Name   string // "local" or ssh destination
 	Remote bool
 	IP     string // address peers dial
-	Dir    string // repository/tree root holding build/
+	Dir    string // repository/tree root holding the build directory
+	Build  string // build directory under Dir (make BUILD=...)
 }
 
 func (h *Host) run(script string) (string, error) {
@@ -160,14 +161,14 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 
 func (p *proc) start(binary string, statsMS int) error {
 	args := []string{"--peer-config", p.dir + "/peer.conf", "--workers", strconv.Itoa(len(p.domains)), "--stats-ms", strconv.Itoa(statsMS)}
-	image := p.host.Dir + "/build/peer-bench.ggb"
+	image := p.host.Dir + "/" + p.host.Build + "/peer-bench.ggb"
 	for _, d := range p.domains {
 		args = append(args, "--domain", fmt.Sprintf("%d:%s", d.id, image))
 		for _, s := range d.settings {
 			args = append(args, "--set", fmt.Sprintf("%d:%s", d.id, s))
 		}
 	}
-	bin := p.host.Dir + "/build/" + binary
+	bin := p.host.Dir + "/" + p.host.Build + "/" + binary
 	if p.host.Remote {
 		var q []string
 		for _, a := range append([]string{bin}, args...) {
@@ -857,7 +858,7 @@ func fileHash(path string) string {
 }
 
 func hostEnv(h *Host) map[string]any {
-	script := `uname -srm; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 || true); sysctl -n machdep.cpu.brand_string 2>/dev/null || true; (nproc 2>/dev/null || sysctl -n hw.ncpu); cat ` + h.Dir + `/build/.cflags 2>/dev/null; echo; sha256sum ` + h.Dir + `/build/gogopeer 2>/dev/null || shasum -a 256 ` + h.Dir + `/build/gogopeer; uptime`
+	script := `uname -srm; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 || true); sysctl -n machdep.cpu.brand_string 2>/dev/null || true; (nproc 2>/dev/null || sysctl -n hw.ncpu); cat ` + h.Dir + `/` + h.Build + `/.cflags 2>/dev/null; echo; sha256sum ` + h.Dir + `/` + h.Build + `/gogopeer 2>/dev/null || shasum -a 256 ` + h.Dir + `/` + h.Build + `/gogopeer; uptime`
 	s, _ := h.run(script)
 	return map[string]any{"type": "environment", "host": h.Name, "ip": h.IP, "dir": h.Dir, "probe": s}
 }
@@ -874,12 +875,13 @@ func main() {
 	localIP := flag.String("local-ip", "127.0.0.1", "address of this host for peers")
 	remoteIP := flag.String("remote-ip", "", "address of the remote host")
 	statsMS := flag.Int("stats-ms", 500, "gogopeer --stats-ms")
+	build := flag.String("build", "build", "build directory (make BUILD=...) on every host")
 	flag.Parse()
 	wd, _ := os.Getwd()
-	local := &Host{Name: "local", IP: *localIP, Dir: wd}
+	local := &Host{Name: "local", IP: *localIP, Dir: wd, Build: *build}
 	var remote *Host
 	if *remoteName != "" {
-		remote = &Host{Name: *remoteName, Remote: true, IP: *remoteIP, Dir: *remoteDir}
+		remote = &Host{Name: *remoteName, Remote: true, IP: *remoteIP, Dir: *remoteDir, Build: *build}
 	}
 	tmp, err := os.MkdirTemp("", "peerbench-")
 	if err != nil {
@@ -905,8 +907,8 @@ func main() {
 	defer f.Close()
 	enc := json.NewEncoder(f)
 	env := map[string]any{"type": "run", "schema": 1, "utc": time.Now().UTC().Format(time.RFC3339),
-		"git_head": command("git", "rev-parse", "HEAD"), "git_status": command("git", "status", "--short"),
-		"go": runtime.Version(), "image_sha256": fileHash("build/peer-bench.ggb"), "matrix": *matrixName,
+		"git_head": command("git", "rev-parse", "HEAD"), "git_status": command("git", "status", "--short"), "build": *build,
+		"go": runtime.Version(), "image_sha256": fileHash(filepath.Join(*build, "peer-bench.ggb")), "matrix": *matrixName,
 		"ms": *ms, "warm_ms": *warm, "reps": *reps, "stats_ms": *statsMS,
 		"latency_note": "fixture histogram upper bounds: exact <32us, then 16 buckets per power of two (<=6.25%); includes about one server.clock_us read (clock_read_ns); open loop measures from ticket issue, pacer lateness separate",
 		"load_note":    "closed: one Call in flight per client Actor; open: fixed arrival per client domain, conc = in-flight cap, latency from scheduled time, capped requests counted as failed"}
