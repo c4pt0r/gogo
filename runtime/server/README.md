@@ -7,8 +7,8 @@ I/O owner. It is connected to the `gogopeer-tls` entry; see
 TLS discovery channels can learn an unknown seed's certified PeerID.
 The server supports explicit join/bootstrap, bounded periodic seed snapshots
 and dynamic direct Actor sessions; see [automatic discovery](PEER_SERVER.md#automatic-discovery).
-The basic Linux three-process path is tested; discovery fault/stability
-acceptance remains pending.
+Discovery is tested on Linux and macOS, across two hosts and in the soak
+pilots; discovery under network faults is not.
 
 The server runtime uses fixed VM ownership: only a VM's worker accesses its
 Actors, allocator, mailbox, ports and codec. The code in this directory is
@@ -233,9 +233,10 @@ EOF, blocked writes, independent A-C survival when B fails, cleanup-gated
 reconnect, finite local-stall tolerance, legacy capability negotiation,
 authenticated malformed controls, stale PONGs and heartbeat submission OOM.
 Tests drive `step(-1)` to verify deadlines without caller polling. Normal,
-ASan/UBSan/LSan and Clang 18 TSan pass on Linux; macOS remains pending CI.
+ASan/UBSan(/LSan) and Clang TSan pass on Linux (epoll) and macOS 15 (kqueue).
 
-`make test-peer-network` covers nine groups on Linux epoll/poll: three
+`make test-peer-network` covers 15 groups on epoll (Linux) or kqueue (macOS)
+and poll. The original nine cover three
 independent host instances and I/O-owner threads on real loopback TCP,
 canonical full mesh, 7-byte writes/17-byte I/O budgets, wrong/duplicate
 peers, old-cleanup gating, B host reconstruction with a new boot, stale
@@ -314,8 +315,9 @@ per peer, exact boot routing, domain restart while cleanup is delayed, shared
 connection isolation, peer reconstruction with a fresh boot, all-route cleanup
 gating, stale tokens, malformed controls, capability rejection, catalog/route
 limits, callback failure and announcement OOM followed by recovery. ASan,
-UBSan, LSan and Clang 18 TSan pass. macOS and separate-process Actor deployment
-are not established by this test.
+UBSan, LSan and Clang 18 TSan pass; the same targets pass on macOS 15 (kqueue
+and poll). Separate-process Actor deployment is covered by
+`test-peer-server[-tls]` and the multi-host tests, not by this test.
 
 ## Bounded inbox (implemented)
 

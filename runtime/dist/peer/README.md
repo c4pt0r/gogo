@@ -404,11 +404,10 @@ and driver ABIs remain unchanged. Both boot and dynamic module loading
 check the installed profile; a driver or mount with the capability name
 cannot satisfy it. Wide VMs refuse the legacy node requirement.
 
-The capability describes identity semantics only. Peer authentication,
-READY/session admission and production dispatcher integration remain
-unfinished. `gogoserver` does not yet enable this profile, and the Go VM
-binding still exposes its compact configuration. This flag must not be
-advertised as a working wide server profile. See the
+The capability describes identity semantics only; authentication, session
+admission and dispatch are the peer runtime's (`gogopeer`, which loads only
+images with this requirement). `gogoserver` keeps the compact profile, and
+the Go VM binding still exposes its compact configuration. See the
 [representation and interface audit](../../../docs/plans/2026-11-29-peer-wide-identity-audit.md).
 
 ```sh
@@ -475,9 +474,9 @@ Ref (`0x0d`) each contain the complete 52-byte identity. Integer varints must
 be canonical and fit their 32/64-bit width. Own structs use `0x12`, shape hash
 u32, field count varint, name length/name, then fields. The older unshaped
 `0x11` form is rejected; both modules must have matching shape metadata.
-The current compiler emits this metadata for programs importing `gogo/node`;
-the test bytecode explicitly imports it. A future server compilation profile
-must preserve that requirement when introducing a separate peer API.
+The compiler emits this metadata for programs importing `gogo/node` and for
+every wide image (`-actor-identity wide`), so programs that use only
+`gogo/peer` carry it too.
 
 `PeerCodec.max_value_bytes` is supplied after deducting the operation's
 fields, frame header and MAC; it cannot exceed 4096. Depth is limited to 16.
@@ -535,8 +534,8 @@ the dispatcher, with caller, serial, remote instance and session checks.
 Self-origin Ref values remain forbidden even inside a reply payload. The
 compact codec requires the lifetime binding above and defensively refuses a
 corrupt local Ref counter. The wide codec requires `wide_vm_init` and the
-transaction policy. These hooks are exercised in real VMs by tests; they are
-not yet installed by a peer-enabled `gogoserver` network dispatcher.
+transaction policy. These hooks are exercised in real VMs by tests; `gogopeer`
+installs the wide codec and dispatcher in every domain.
 
 ## Native-wide Actor dispatcher
 
@@ -766,7 +765,8 @@ Linux GCC normal and ASan/UBSan/LSan runs pass. Clang 18 libFuzzer completed
 6,590,762 inputs in 31 seconds without a finding (coverage 174, feature count
 322). This is a short parser fuzz run, not exhaustive proof. Source global
 checks report no mutable globals or weak symbols. v1 host/MCU C tests and
-worker integration regression continue to pass. macOS execution is pending CI.
+worker integration regression continue to pass. The same targets pass on
+macOS 15 (2026-11-30).
 
 Ten additional real-VM test groups pass normally and under ASan/UBSan/LSan
 (`detect_leaks=1`). They cover primitive and Bytes copying, compiled own

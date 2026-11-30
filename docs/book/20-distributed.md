@@ -388,3 +388,38 @@ The VM core gains only the hooks; the rest is the `"node"` port
 (`runtime/dist/`) and the `gogo/node` library. The programs of this
 chapter are tested as separate VMs on one machine by `tests/dist`
 (`go test ./tests/dist/`).
+
+## 20.10 Servers as peers: `gogopeer`
+
+The star of this chapter suits boards around one server. Servers that
+talk to each other use a separate, experimental profile: **`gogopeer`**.
+A `gogopeer` process runs up to 32 VMs, its *domains*, each on its own
+thread, and connects directly to the other `gogopeer` processes of its
+cluster: one authenticated TCP connection per pair of processes (mutual
+TLS, or a shared key), carrying every domain. There is no central server
+and no relay.
+
+Programs for it are built with `gogo build -actor-identity wide`. A PID
+then names the exact process, domain and Actor instance, so a PID from
+before a restart never reaches the new instance. `actor.Send`, `Call`,
+`Monitor`, `Link` and `Kill` work across domains as in 20.1; the domain's
+`main` is its door, which `peer.Door(peerID, domain, timeoutMs)` returns.
+`gogo/node`'s `Register`, `Whereis` (with a target such as
+`"worker-a/2"`), `Nodes`, `Self` and `Subscribe` work there too; `Listen`
+and `Connect` return `errors.Unsupported`, because the host makes the
+connections. `gogo/peer` adds readiness, a graceful drain, events and
+placement of Actors through factories.
+
+The rules of 20.4 to 20.6 carry over: a message of at most 4096 bytes, at
+most once, in order, and senders never block. A sender that outruns its
+peer does not wait: the connection ends and every Call and monitor on it
+fails with `NoConnection`, so pace long streams (a `Call` every few dozen
+`Send`s).
+
+Images of the two profiles do not mix: boards and `gogoserver` run
+compact images, `gogopeer` refuses them, and the two kinds of nodes do not
+talk to each other. The
+[peer runtime reference](../peer-runtime.md) lists the API, options,
+limits, errors, metrics and the environment `gogopeer` has been tested
+in; [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md) is the guide
+with configuration examples.
