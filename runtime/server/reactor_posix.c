@@ -126,6 +126,44 @@ static void tx_uncharge(ServerReactor *r, ServerConnection id, size_t cost) {
     pthread_mutex_unlock(&r->mu);
 }
 
+ServerResult server_reactor_reserve(ServerReactor *r, ServerConnection id, size_t n, ServerMessage **out) {
+    if (!r || !out) return SERVER_INVALID;
+    *out = NULL;
+    size_t cost = server_message_cost(n);
+    pthread_mutex_lock(&r->mu);
+    Connection *c = lookup(r, id);
+    ServerResult result = SERVER_OK;
+    if (!c) result = SERVER_STALE;
+    else if (r->stopping || (c->state != CONN_LIVE && c->state != CONN_PENDING)) result = SERVER_CLOSED;
+    else if (!n || n > r->config.max_write_bytes || cost == SIZE_MAX) result = SERVER_INVALID;
+    else if (cost > r->config.per_connection_tx_bytes - c->tx_charge) result = SERVER_FULL;
+    if (result == SERVER_OK) c->tx_charge += cost;
+    pthread_mutex_unlock(&r->mu);
+    if (result != SERVER_OK) return result;
+    ServerTag tag = { .session_slot = id.slot, .session_generation = id.generation };
+    result = server_message_reserve(r->submit, &tag, n, out);
+    if (result != SERVER_OK) tx_uncharge(r, id, cost);
+    return result;
+}
+ServerResult server_reactor_commit(ServerReactor *r, ServerMessage *m) {
+    if (!r || !m) return SERVER_INVALID;
+    const ServerTag *tag = server_message_tag(m);
+    ServerConnection id = {tag->session_slot, tag->session_generation};
+    size_t cost = server_message_cost(server_message_length(m));
+    ServerResult result = server_message_publish(m);
+    if (result != SERVER_OK) {
+        fail(r, id.slot, result == SERVER_NOMEM ? SERVER_END_NOMEM : SERVER_END_FULL);
+        tx_uncharge(r, id, cost);
+    }
+    return result;
+}
+void server_reactor_cancel(ServerReactor *r, ServerMessage *m) {
+    if (!r || !m) return;
+    const ServerTag *tag = server_message_tag(m);
+    ServerConnection id = {tag->session_slot, tag->session_generation};
+    size_t cost = server_message_cost(server_message_length(m));
+    server_message_cancel(m); tx_uncharge(r, id, cost);
+}
 ServerResult server_reactor_write(ServerReactor *r, ServerConnection id, const void *data, size_t n) {
     size_t cost = server_message_cost(n);
     pthread_mutex_lock(&r->mu);

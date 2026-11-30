@@ -76,6 +76,15 @@ ServerResult server_reactor_attach(ServerReactor *reactor, int fd, ServerProduce
  * The input is copied before returning. Successful acceptance is not an ACK.
  * Full/OOM/invalid write cannot leave a healthy session with a missing frame. */
 ServerResult server_reactor_write(ServerReactor *reactor, ServerConnection conn, const void *data, size_t size);
+/* Optional control traffic can reserve BEFORE assigning protocol sequence
+ * numbers. Refusal leaves connection admission unchanged; reservation charges
+ * both shared and per-connection budgets. Fill server_message_buffer(), then
+ * commit once, or cancel without producing bytes, on this SAME reactor. These
+ * calls consume the reservation. A failed commit closes the connection like write(); acceptance
+ * is not delivery. Keep reactor alive until all reservations are consumed. */
+ServerResult server_reactor_reserve(ServerReactor *, ServerConnection, size_t, ServerMessage **);
+ServerResult server_reactor_commit(ServerReactor *, ServerMessage *);
+void server_reactor_cancel(ServerReactor *, ServerMessage *);
 void server_reactor_resume(ServerReactor *reactor, ServerConnection conn);
 /* One-time resume with stream bytes already read by the previous owner.
  * Copies before returning; charged against TX limits until consumed. Reads

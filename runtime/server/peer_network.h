@@ -42,6 +42,7 @@ typedef struct ServerPeerNetworkStats {
     uint64_t heartbeat_rtt_max_ms, owner_lag_events, owner_lag_ms;
     uint32_t heartbeat_active; /* active connections with negotiated heartbeat */
     uint64_t discovery_attempts, discovery_syncs, discovery_served, discovery_failed, member_rejected;
+    uint64_t anti_entropy_attempts, anti_entropy_syncs, delta_sent, delta_received, delta_dropped;
     uint32_t members;
     uint8_t discovery_state; /* 0 static, 1 joining, 2 joined, 3 bootstrap */
 } ServerPeerNetworkStats;

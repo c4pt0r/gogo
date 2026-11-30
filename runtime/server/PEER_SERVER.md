@@ -186,12 +186,24 @@ interval and 600000 (default 60000). Names are optional, at most 31 ASCII
 characters, alphanumeric first followed by alphanumeric, `_`, `-` or `.`.
 They are metadata; `peer.Door` still resolves by PeerID and domain.
 
-Seeds are polled periodically with jitter and bounded retry backoff. Each
+Seeds are polled periodically with jitter and bounded retry backoff. Learned
+peer endpoints are also synchronized in round-robin order, at most one new
+learned-peer exchange per ceil(discovery-ms / 3) milliseconds. Both use the
+same bounded discovery pool and certificate checks. Each
 exchange sends SELF, freezes a snapshot, transfers contiguous pages, and
 ACKs only after the whole snapshot commits. Candidate metadata alone never
 creates an Actor route: TLS, HELLO/READY and DOMAIN_UP are still required.
 Direct sessions exchange owner SELF records and pin the exact live instance.
-Metadata expiry cannot close a healthy Actor connection. Dynamic slots are
+Changed records are sent as bounded DELTA batches on direct sessions: at
+most three batches per tick, up to seven records each (or fewer for a smaller
+negotiated frame), with ticks paced between 10 and 250 ms. TTL refresh alone
+does not generate a new broadcast. Full snapshots repair missed increments.
+
+Broadcasts reserve transport capacity before assigning a sequence number.
+Queue/allocation refusal is counted in `delta_dropped` and retried at the
+next tick without closing Actor admission. A successfully accepted frame
+retains normal ordered delivery/failure semantics. Metadata expiry cannot
+close a healthy Actor connection. Dynamic slots are
 reused only after session, worker and retained-buffer cleanup; their
 generation counters never rewind.
 
@@ -199,7 +211,7 @@ generation counters never rewind.
 sockets also appear in the existing I/O count):
 
 ```text
-server discovery=joined peers=2 members=3 syncs=1 served=0 failed=0 rejected=0
+server discovery=joined peers=2 members=3 syncs=1 served=0 failed=0 rejected=0 anti_entropy=1 delta_tx=2 delta_rx=2 delta_dropped=0
 ```
 
 `joining` becomes `joined` only after a complete authenticated seed snapshot
@@ -208,14 +220,19 @@ commits. Until then it keeps retrying, even if some direct sessions work.
 These states describe membership synchronization, not quorum or application
 readiness. `members` counts live candidate instances, including self; `syncs`
 counts committed pulls and `served` counts acknowledged snapshots.
+`anti_entropy` counts completed pulls from learned endpoints; `delta_tx` and
+`delta_rx` count accepted/merged batches, and `delta_dropped` counts local
+broadcast admission refusals.
 
 Run the basic functional checks with `make test-peer-server-discovery` and
 `make test-peer-discovery`. They cover seed TLS paging/DELTA/ACK in both
-identity orders and three processes with two VM domains each: periodic
-discovery of a later node, multiple seeds, and leaf-to-leaf Actor Calls.
-Broader discovery fault and stability testing is deferred. Periodic exchange
-currently pulls configured seeds; automatic gossip to learned peers,
-owner LEAVE broadcast and name-based service lookup remain follow-up work.
+identity orders and three-/four-process deployments with two VM domains each:
+periodic discovery of a later node, multiple seeds, a chain of seed addresses
+converging to a direct mesh, and leaf-to-leaf Actor Calls. The four-process
+case also checks that a bootstrap node with no configured seeds completes
+learned-peer anti-entropy and exchanges DELTAs. Broader discovery fault and
+stability testing is deferred. Owner LEAVE broadcast and name-based service
+lookup remain follow-up work.
 
 ## Application entry
 

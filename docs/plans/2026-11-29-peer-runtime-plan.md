@@ -155,7 +155,8 @@ flowchart TD
 - [x] 证书 URI SAN 绑定 cluster/持久 PeerID；离线身份初始化、严格凭据加载及失败不更换身份。
 - [x] host 双向 TLS 1.3，HELLO/READY 处于同一认证 channel，绑定 cluster/身份/版本/能力；独立 `gogopeer-tls` 入口与显式实验 HMAC，无降级。Linux 三进程 Actor 与 sanitizer/TSan 通过。
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
-- [ ] 完整 gossip 与反熵：成员表/DELTA 处理已接通，当前定期同步配置中的 seeds；自动向已发现 peers 广播增量/反熵、owner LEAVE 广播待实现。元数据过期/拒收不会关闭健康直连。
+- [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
+- [ ] owner LEAVE 广播与有界 shutdown drain；核心 tombstone/精确实例权限已实现，服务器生命周期接线待完成。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、保留 generation 的动态槽位和拨号预算已接入，面向运维的冲突查询及名称服务待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；当前 probe、真实 worker adapter 和全部旧 route/宿主缓冲退役后的 ACK gate 已实现，channel credit 尚未完成。
@@ -209,7 +210,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；完整 gossip、同进程跨 VM、channel credit、服务生命周期及最终验收待完成 |
+| 08–11 | 进行中：mTLS 和基本自动发现直连已接通；按最新优先级先功能、后异常/稳定性测试 | TLS seed 交换 2 组、三进程单 seed 周期发现/多 seed 2 个基本场景通过，原静态网络/复用/进程回归通过；成员增量/反熵四进程基本测试已通过；owner LEAVE/drain、同进程跨 VM、channel credit、服务生命周期及最终验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -860,3 +861,23 @@ SELF → SUMMARY → REQUEST/PAGE → ACK 在真实 TLS 上完成；只有完整
 尚未完成：对已发现 peers 的 gossip/反熵、owner LEAVE 广播、名称服务与冲突诊断、
 同进程内存 transport、channel credit、公平调度及 10/11 后续工作。本次不新增
 sanitizer/fuzz/长稳轮次，不把基础三进程验证称为最终生产验收。
+
+
+### 08 增量成员传播与已发现 peer 反熵里程碑（2026-11-29）
+
+新增 owner 内有界 DELTA 广播和已发现 peer 的轮询快照拉取。配置中的 seed 和
+已发现地址共享 discovery 额度；每次同步都校验 TLS 身份，临时连接不占 Actor lease。
+活跃连接的 owner SELF 可更新其已验证地址，供其他节点主动同步。成员内容 digest
+排除 TTL，避免刷新过期时间引起反复广播；每 peer 的发送版本在新会话重置。
+
+为成员广播增加 reactor reserve/commit/cancel：先预留全局和连接队列额度，再编码
+并分配协议序号。预留失败只计入 `delta_dropped`，不会关闭业务连接；已经入队的
+帧维持原有顺序和失败语义。广播限速，每 tick 最多 3 批，单批最多 7 条且遵守协商帧长。
+
+基本测试：`TestPeerWorkersDiscovery` 的单 seed、多 seed、gossip 三个子场景通过；
+新场景是 A→B←C←D 四进程、每进程两 VM，最终每节点 3 条直连；A/D 双向 Actor
+PID/整数 Call 成功。没有配置 seed 的 B 完成已发现 peer 的快照拉取，并观察到 DELTA
+收发计数。reactor 15 组通过，其中两个 owner backend 直接验证预留、取消、提交和额度拒收。
+
+下一步继续同进程跨 VM 内存 transport；owner LEAVE 与有界 drain 保留为生命周期任务。
+按当前要求，扩展异常、重连风暴、sanitizer/fuzz 和长稳验收仍在功能完成后补。

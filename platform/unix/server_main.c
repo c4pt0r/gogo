@@ -284,10 +284,12 @@ invalid:
             ServerPeerNetworkStats peers;
             if (server_runtime_peer_stats(runtime, &peers)) {
                 static const char *const states[] = {"static", "joining", "joined", "bootstrap"};
-                fprintf(stderr, "server discovery=%s peers=%u members=%u syncs=%llu served=%llu failed=%llu rejected=%llu\n",
+                fprintf(stderr, "server discovery=%s peers=%u members=%u syncs=%llu served=%llu failed=%llu rejected=%llu anti_entropy=%llu delta_tx=%llu delta_rx=%llu delta_dropped=%llu\n",
                     states[peers.discovery_state], peers.active, peers.members,
                     (unsigned long long)peers.discovery_syncs, (unsigned long long)peers.discovery_served,
-                    (unsigned long long)peers.discovery_failed, (unsigned long long)peers.member_rejected);
+                    (unsigned long long)peers.discovery_failed, (unsigned long long)peers.member_rejected,
+                    (unsigned long long)peers.anti_entropy_syncs, (unsigned long long)peers.delta_sent,
+                    (unsigned long long)peers.delta_received, (unsigned long long)peers.delta_dropped);
             }
 #endif
             pthread_mutex_unlock(&out.mu);

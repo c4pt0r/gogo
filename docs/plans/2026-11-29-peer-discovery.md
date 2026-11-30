@@ -5,7 +5,7 @@ scope in [the runtime design](2026-11-29-peer-runtime-design.md#6-服务器对�
 Static mTLS is committed in `46c19a3`. The pure membership core below is
 implemented and tested. The server now supports explicit join/bootstrap,
 periodic seed synchronization and dynamic direct Actor sessions. This document
-separates the working basic path from pending gossip and fault/stability work.
+separates working discovery/gossip from pending lifecycle and fault/stability work.
 
 ## Milestones
 
@@ -27,11 +27,14 @@ separates the working basic path from pending gossip and fault/stability work.
    cover paged TLS exchange with an incremental update in both identity
    orders, and three processes/two domains each with periodic discovery of
    a later leaf, multiple seeds and direct leaf-to-leaf Actor Call/Reply.
-4. **Pending functional work:** gossip fanout and anti-entropy to learned
-   peers (current periodic pulls use configured seeds), owner LEAVE broadcast,
-   explicit name/identity conflict diagnostics and service-name APIs. DELTA
-   handling exists; the network controller does not yet broadcast changes.
-5. **Deferred validation:** seed loss, partitions/recovery, stale summaries,
+4. **Implemented: incremental dissemination and learned-peer anti-entropy.**
+   Changed records propagate as paced DELTA batches; TTL-only refreshes do not
+   broadcast. Round-robin learned contacts share the bounded seed exchange pool.
+   A four-process chain of seed addresses converges to a direct mesh with
+   leaf-to-leaf Actor calls, observed DELTAs and learned-endpoint snapshots.
+5. **Pending functional work:** owner LEAVE broadcast (with bounded shutdown
+   drain), explicit name/identity conflict diagnostics and service-name APIs.
+6. **Deferred validation:** seed loss, partitions/recovery, stale summaries,
    address/name/identity conflicts, 8–64 peers and resource pressure. Per the
    current development priority, complete basic functions first and expand
    fault/stability tests afterward. macOS, physical multi-host and performance
@@ -226,7 +229,11 @@ one record array of that capacity, either frozen send or receive assembly,
 up to `max-discovery` (default min(4, max-pending), maximum 32). Closing
 exchanges remain charged until their retained buffers retire. TLS connections
 share the `max-peers + max-pending` hard pool; discovery creates at most one
-outbound attempt per owner pass, ordinary Actor dials at most eight.
+outbound attempt per owner pass, ordinary Actor dials at most eight. Configured
+seeds retain per-contact backoff; learned endpoints are also polled, rotating
+through the dynamic slots, at most once per ceil(discovery-ms / 3) ms.
+Configured seed endpoints are not duplicated as learned contacts. Closing
+learned-peer exchanges keep their dynamic slot from being reused.
 
 Each discovery exchange has an absolute handshake-ms deadline after TLS
 verification; connect and TLS have their existing deadlines. The client
@@ -264,3 +271,43 @@ Basic Linux checks for this milestone:
 
 These runs used `GOTOOLCHAIN=go1.27.1`. No new discovery sanitizer/fuzz/soak
 campaign is claimed. Expanded fault/stability acceptance stays pending.
+
+
+### Incremental dissemination milestone
+
+Each table slot keeps a content digest (TTL excluded) and a monotonic local
+change serial. Each peer slot keeps a bounded vector of accepted serials,
+cleared on a new direct session. This avoids rebroadcasting expiry refreshes,
+tracks record-slot reuse without aliasing old versions, and needs no queue
+of historical member changes. The extra storage is `40*M + 8*P*M` bytes on
+this build, where `P=max-peers` and `M=min(2*P+1,512)`: at most 1,069,056
+bytes. It is allocated before startup, not per incoming discovery request.
+
+The owner emits at most three DELTA batches per gossip tick, rotating among
+active sessions. Tick spacing is clamp(discovery-ms/20, 10, 250) ms. Batches
+hold up to seven records, respect negotiated frame size, and subtract local
+residence time from unpinned TTLs. Content from an exact owner is not echoed
+back to that same instance. Successful enqueue advances only that peer's
+accepted serials; this is not a delivery acknowledgment.
+
+The reactor now exposes reserve/commit/cancel. Reserve refusal leaves the
+connection healthy, and charges both global and per-connection budgets on
+success. Gossip reserves before calling the sequence-changing encoder, so
+refusal cannot create a sequence gap. Commit retains fail-closed transport
+semantics; accepted frames are never replayed. The existing business write
+API is unchanged. A refused delta remains eligible at a later paced tick;
+periodic complete snapshots provide anti-entropy independently of deltas.
+
+SELF ordering is recorded after identity validation, even if metadata
+admission fails. Otherwise a subsequent valid DELTA could incorrectly fence
+a healthy Actor session merely because its earlier SELF met a full table.
+Successful SELF admission still pins only the exact verified instance.
+
+Basic checks: the reactor's two owned-backend cases exercise charged reserve,
+non-fencing quota refusal, cancel and commit through actual socket delivery;
+all 15 existing reactor groups pass. `TestPeerWorkersDiscovery/gossip` starts
+four processes (two VM domains each) with seed edges A→B←C←D. All converge
+to three direct peers and the outer leaves perform PID/integer Calls. B has
+no configured seed and must report a completed learned-peer snapshot plus
+sent/received DELTAs. Existing discovery cases also pass. Expanded fault and
+stability campaigns remain deferred.

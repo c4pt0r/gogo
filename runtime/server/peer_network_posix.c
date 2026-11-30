@@ -38,14 +38,16 @@ typedef struct PeerEnd {
     bool seed_dial, sync_counted, member_self;
 #endif
 } PeerEnd;
+typedef struct SeedState { uint32_t outbound, failures; uint64_t retry_at; } SeedState;
+typedef struct MemberVersion { uint8_t digest[32]; uint64_t serial; } MemberVersion;
 typedef struct Remote {
     PeerSessionLease lease;
     uint32_t outbound, active, failures;
     uint64_t retry_at;
     bool dialer, used, fixed;
     ServerPeerAddress address;
+    SeedState sync;
 } Remote;
-typedef struct SeedState { uint32_t outbound, failures; uint64_t retry_at; } SeedState;
 struct ServerPeerNetwork {
     const ServerPeerHost *host;
     const ServerPeerConfig *peers;
@@ -68,7 +70,11 @@ struct ServerPeerNetwork {
     PeerMemberEntry *member_entries, *member_scratch;
     PeerMemberRecord local_member;
     SeedState seeds[SERVER_PEER_SEEDS];
-    uint32_t discovery_live, seed_cursor;
+    MemberVersion *member_versions;
+    uint64_t *member_seen;
+    uint64_t gossip_serial, gossip_epoch, gossip_at, peer_sync_at;
+    uint32_t discovery_live, seed_cursor, gossip_cursor;
+    bool gossip_pending;
 #endif
 };
 static PeerResult write_frame(ServerPeerNetwork *, uint32_t slot, const PeerFrame *);
@@ -89,7 +95,7 @@ static uint32_t remote_admit(ServerPeerNetwork *n, const Peer128 *id) {
     for (uint32_t i = 0; i < n->peer_capacity; ++i) {
         Remote *p = &n->remote[i]; if (p->used || p->lease.generation == UINT64_MAX || p->lease.next_dial == UINT64_MAX) continue;
         uint64_t generation = p->lease.generation, next_dial = p->lease.next_dial;
-        memset(p, 0, sizeof *p); p->used = true; p->outbound = p->active = UINT32_MAX;
+        memset(p, 0, sizeof *p); p->used = true; p->outbound = p->active = p->sync.outbound = UINT32_MAX;
         p->lease = (PeerSessionLease){.peer=*id, .generation=generation, .next_dial=next_dial};
         p->dialer = peer128_compare(server_peer_host_id(n->host), id) < 0; return i;
     }
@@ -117,10 +123,13 @@ static void reconcile(ServerPeerNetwork *n, uint64_t now) {
     if (peer_members_merge(&n->members, NULL, 0, NULL, now) != PEER_OK) { n->stats.member_rejected++; return; }
     for (uint32_t i = 0; i < n->peer_capacity; ++i) {
         Remote *p = &n->remote[i];
-        if (!p->used || p->fixed || p->outbound != UINT32_MAX || p->active != UINT32_MAX ||
+        if (!p->used || p->fixed || p->outbound != UINT32_MAX || p->active != UINT32_MAX || p->sync.outbound != UINT32_MAX ||
             p->lease.state != PEER_LEASE_FREE || p->lease.dial || candidate(n, &p->lease.peer, now)) continue;
         bool retained = false;
-        for (uint32_t j = 0; j < n->capacity; ++j) if (n->ends[j].state && n->ends[j].peer == i) retained = true;
+        for (uint32_t j = 0; j < n->capacity; ++j) {
+            PeerEnd *end = &n->ends[j];
+            if (end->state && (end->peer == i || (end->seed_dial && end->seed_index == n->peers->seed_count+i))) retained = true;
+        }
         if (!retained) p->used = false; /* keep lease counters even across PeerID reuse */
     }
     n->stats.members = 0;
@@ -131,14 +140,46 @@ static void reconcile(ServerPeerNetwork *n, uint64_t now) {
         if (peer128_equal(&e->record.peer, server_peer_host_id(n->host))) continue;
         uint32_t slot = remote_admit(n, &e->record.peer); if (slot == UINT32_MAX) continue;
         Remote *p = &n->remote[slot];
-        if (!p->fixed && p->active == UINT32_MAX && p->outbound == UINT32_MAX) {
+        bool exact_active = p->active != UINT32_MAX && peer128_equal(&e->record.boot, &n->ends[p->active].info.boot);
+        if (!p->fixed && (exact_active || (p->active == UINT32_MAX && p->outbound == UINT32_MAX))) {
             memcpy(p->address.ip, e->record.addresses[0].ip, 4); p->address.port = e->record.addresses[0].port;
         }
     }
+    if (n->gossip_epoch != n->members.epoch) {
+        n->gossip_epoch = n->members.epoch;
+        for (unsigned i = 0; i < n->members.capacity; ++i) {
+            PeerMemberEntry *e = &n->member_entries[i]; MemberVersion *v = &n->member_versions[i];
+            if (!e->used || e->left || (!e->connected && e->expires <= now)) { memset(v->digest, 0, 32); continue; }
+            uint8_t digest[32];
+            if (peer_members_digest(&e->record, 1, digest) != PEER_OK || !memcmp(digest, v->digest, 32)) continue;
+            if (n->gossip_serial == UINT64_MAX) continue; /* no aliasing of delivered versions */
+            memcpy(v->digest, digest, 32); v->serial = ++n->gossip_serial;
+            n->gossip_pending = true;
+        }
+    }
+}
+static SeedState *sync_state(ServerPeerNetwork *n, uint32_t index) {
+    if (index < n->peers->seed_count) return &n->seeds[index];
+    index -= n->peers->seed_count;
+    return index < n->peer_capacity ? &n->remote[index].sync : NULL;
+}
+static bool sync_contact(ServerPeerNetwork *n, uint32_t index, ServerPeerSeed *out) {
+    if (index < n->peers->seed_count) { *out = n->peers->seeds[index]; return true; }
+    index -= n->peers->seed_count;
+    if (index >= n->peer_capacity) return false;
+    Remote *p = &n->remote[index]; if (!p->used || !p->address.port) return false;
+    /* A configured seed already provides periodic synchronization for this
+     * exact endpoint. A changed learned endpoint remains eligible. */
+    for (uint32_t i = 0; i < n->peers->seed_count; ++i) {
+        const ServerPeerSeed *s = &n->peers->seeds[i];
+        if (s->address.port == p->address.port && !memcmp(s->address.ip, p->address.ip, 4) &&
+            (!peer128_valid(&s->id) || peer128_equal(&s->id, &p->lease.peer))) return false;
+    }
+    *out = (ServerPeerSeed){p->lease.peer, p->address}; return true;
 }
 static void seed_retry(ServerPeerNetwork *n, PeerEnd *e) {
-    if (!e->seed_dial || e->seed_index >= n->peers->seed_count) return;
-    SeedState *s = &n->seeds[e->seed_index];
+    if (!e->seed_dial) return;
+    SeedState *s = sync_state(n, e->seed_index); if (!s) return;
     if (s->outbound != (uint32_t)(e-n->ends)) return;
     s->outbound = UINT32_MAX;
     uint32_t delay;
@@ -349,9 +390,10 @@ static void tls_start(ServerPeerNetwork *n, uint32_t slot, int fd, bool dialer, 
     ServerResult result = SERVER_IO;
     if (!socket_flags(fd) && !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) {
         if (e->seed_dial) {
-            const Peer128 *pin = &n->peers->seeds[e->seed_index].id;
-            result = server_peer_tls_seed_new(server_peer_host_tls(n->host), fd, peer128_valid(pin) ? pin : NULL,
-                &n->config.reactor.socket_ops, &e->tls);
+            ServerPeerSeed contact;
+            if (sync_contact(n, e->seed_index, &contact))
+                result = server_peer_tls_seed_new(server_peer_host_tls(n->host), fd, peer128_valid(&contact.id) ? &contact.id : NULL,
+                    &n->config.reactor.socket_ops, &e->tls);
         } else result = server_peer_tls_connection_new(server_peer_host_tls(n->host), fd, dialer,
             dialer ? &n->remote[e->peer].lease.peer : NULL, &n->config.reactor.socket_ops, &e->tls);
     }
@@ -393,7 +435,7 @@ static void dial(ServerPeerNetwork *n, uint64_t now) {
 }
 #if GOGO_PEER_TLS
 static bool seed_available(ServerPeerNetwork *n) {
-    if (!n->peers->discovery || !n->peers->seed_count || n->discovery_live >= server_peer_discovery_capacity(n->peers)) return false;
+    if (!n->peers->discovery || n->discovery_live >= server_peer_discovery_capacity(n->peers)) return false;
     uint32_t attempts = 0;
     for (uint32_t i = 0; i < n->capacity; ++i)
         if (n->ends[i].state && n->ends[i].state != END_CLOSING && n->ends[i].seed_dial) ++attempts;
@@ -401,20 +443,26 @@ static bool seed_available(ServerPeerNetwork *n) {
 }
 static void dial_seeds(ServerPeerNetwork *n, uint64_t now) {
     if (!seed_available(n)) return;
-    uint32_t start = n->seed_cursor;
-    for (uint32_t j = 0; j < n->peers->seed_count; ++j) {
-        uint32_t i = (start+j)%n->peers->seed_count; SeedState *s = &n->seeds[i];
-        n->seed_cursor = (i+1)%n->peers->seed_count;
+    uint32_t count = n->peers->seed_count+n->peer_capacity, start = n->seed_cursor;
+    for (uint32_t j = 0; j < count; ++j) {
+        uint32_t i = (start+j)%count; SeedState *s = sync_state(n, i); ServerPeerSeed contact;
+        n->seed_cursor = (i+1)%count;
+        if (i >= n->peers->seed_count && now < n->peer_sync_at) continue;
+        if (!sync_contact(n, i, &contact)) continue;
         if (s->outbound != UINT32_MAX || now < s->retry_at) continue;
         uint32_t slot = end_new(n, END_CONNECTING, UINT32_MAX, now); if (slot == UINT32_MAX) return;
         PeerEnd *e = &n->ends[slot]; e->seed_dial = true; e->seed_index = i; s->outbound = slot;
         e->fd = new_socket(); n->stats.discovery_attempts++;
+        if (i >= n->peers->seed_count) {
+            uint32_t interval = (server_peer_discovery_interval(n->peers)+2)/3;
+            n->peer_sync_at = after(now, interval); n->stats.anti_entropy_attempts++;
+        }
         if (e->fd < 0) { end_fail(n, slot, PEER_CLOSED); return; }
-        struct sockaddr_in a = address(&n->peers->seeds[i].address);
+        struct sockaddr_in a = address(&contact.address);
         if (!connect(e->fd, (struct sockaddr *)&a, sizeof a)) connected(n, slot, now);
         else if (errno != EINPROGRESS || server_reactor_watch(n->reactor, slot+1, e->fd, e->generation, SERVER_WRITE) != SERVER_OK)
             end_fail(n, slot, PEER_CLOSED);
-        return; /* one seed attempt per pass, round-robin across all seeds */
+        return; /* configured seeds and learned contacts share one bounded pool */
     }
 }
 #endif
@@ -463,15 +511,84 @@ static PeerResult member_frame(ServerPeerNetwork *n, PeerEnd *e, const PeerFrame
     PeerMemberSource source = {e->info.peer, e->info.boot};
     if (h.kind == PEER_MEMBERS_SELF) {
         if (!peer128_equal(&records[0].peer, &source.peer) || !peer128_equal(&records[0].boot, &source.boot)) return PEER_AUTH;
+        /* Protocol ordering is independent of metadata admission. A full
+         * table must not turn this owner's next DELTA into a fatal sequence
+         * error on its otherwise healthy business session. */
+        e->member_self = true; n->gossip_pending = true;
     } else if (h.kind != PEER_MEMBERS_DELTA || !e->member_self) return PEER_SEQUENCE;
     for (unsigned i = 0; i < h.count; ++i) if (member_admit(n, &records[i]) != PEER_OK) { n->stats.member_rejected++; return PEER_OK; }
     uint64_t now = monotonic_ms();
     r = peer_members_merge(&n->members, records, h.count, &source, now);
     if (r != PEER_OK) { n->stats.member_rejected++; return PEER_OK; } /* metadata pressure never fences a healthy Actor session */
-    if (h.kind == PEER_MEMBERS_SELF) {
-        e->member_self = true; (void)peer_members_pin(&n->members, &source, true, now);
-    }
+    /* An owner record retried in DELTA after earlier admission pressure is
+     * just as authoritative as SELF. Unknown source records simply do not pin. */
+    (void)peer_members_pin(&n->members, &source, true, now);
+    if (h.kind == PEER_MEMBERS_DELTA) n->stats.delta_received++;
     return PEER_OK;
+}
+/* Reserving before the sequence-changing encoder makes metadata pressure a
+ * harmless refusal. Once committed, normal transport failure semantics apply. */
+static PeerResult write_delta(ServerPeerNetwork *n, uint32_t slot, const PeerFrame *frame) {
+    PeerEnd *e = &n->ends[slot]; size_t size = PEER_FRAME_HEADER+frame->payload_bytes, written = 0;
+    assert(e->info.negotiated.auth == PEER_TLS);
+    ServerMessage *m = NULL;
+    ServerResult reserved = server_reactor_reserve(n->reactor, e->connection, size, &m);
+    if (reserved == SERVER_FULL || reserved == SERVER_NOMEM) { n->stats.delta_dropped++; return PEER_FULL; }
+    if (reserved != SERVER_OK) { end_fail(n, slot, PEER_CLOSED); return PEER_CLOSED; }
+    PeerResult r = peer_session_write(&e->session, frame, server_message_buffer(m), size, &written);
+    if (r != PEER_OK || written != size) {
+        server_reactor_cancel(n->reactor, m);
+        if (r == PEER_BUSY) return r;
+        end_fail(n, slot, r == PEER_OK ? PEER_INVALID : r); return PEER_CLOSED;
+    }
+    if (server_reactor_commit(n->reactor, m) != SERVER_OK) { end_fail(n, slot, PEER_CLOSED); return PEER_CLOSED; }
+    r = peer_session_sent(&e->session);
+    if (r != PEER_OK) end_fail(n, slot, r);
+    else { n->stats.tx_frames++; n->stats.delta_sent++; }
+    return r;
+}
+static void gossip(ServerPeerNetwork *n, uint64_t now) {
+    if (!n->peers->discovery || !n->gossip_pending || now < n->gossip_at) return;
+    uint32_t budget = 3, start = n->gossip_cursor;
+    uint32_t interval = server_peer_discovery_interval(n->peers)/20;
+    if (interval < 10) interval = 10;
+    if (interval > 250) interval = 250;
+    n->gossip_at = after(now, interval); n->gossip_pending = false;
+    for (uint32_t j = 0; j < n->capacity; ++j) {
+        uint32_t slot = (start+j)%n->capacity; PeerEnd *e = &n->ends[slot];
+        if (e->state != END_ACTIVE || !e->member_self) continue;
+        unsigned limit = (e->info.negotiated.max_frame-PEER_FRAME_HEADER-PEER_MEMBERS_HEADER)/PEER_MEMBER_BYTES;
+        if (limit > PEER_MEMBERS_PAGE) limit = PEER_MEMBERS_PAGE;
+        if (!limit) continue;
+        uint64_t *seen = n->member_seen+(size_t)e->peer*n->members.capacity;
+        PeerMemberRecord batch[PEER_MEMBERS_PAGE]; uint16_t indices[PEER_MEMBERS_PAGE], count = 0;
+        for (uint16_t i = 0; i < n->members.capacity; ++i) {
+            PeerMemberEntry *entry = &n->member_entries[i]; uint64_t serial = n->member_versions[i].serial;
+            if (!serial || seen[i] == serial || !entry->used || entry->left || (!entry->connected && entry->expires <= now)) continue;
+            if (peer128_equal(&entry->record.peer, &e->info.peer) && peer128_equal(&entry->record.boot, &e->info.boot)) {
+                seen[i] = serial; continue; /* that exact owner already supplied this record */
+            }
+            if (count == limit) { n->gossip_pending = true; break; }
+            unsigned at = count++;
+            while (at && peer_member_compare(&entry->record, &batch[at-1]) < 0) {
+                batch[at] = batch[at-1]; indices[at] = indices[at-1]; --at;
+            }
+            batch[at] = entry->record; indices[at] = i;
+            batch[at].ttl_ms = entry->connected ? entry->record.ttl_ms : (uint32_t)(entry->expires-now);
+        }
+        if (!count) continue;
+        if (!budget) { n->gossip_pending = true; break; }
+        --budget; n->gossip_cursor = (slot+1)%n->capacity;
+        PeerMembersHeader header = {.kind=PEER_MEMBERS_DELTA, .epoch=n->members.epoch, .count=count, .total=count};
+        uint8_t payload[PEER_MEMBERS_HEADER+PEER_MEMBERS_PAGE*PEER_MEMBER_BYTES]; size_t bytes;
+        PeerResult r = peer_members_digest(batch, count, header.digest);
+        if (r == PEER_OK) r = peer_members_write(&header, batch, payload, sizeof payload, &bytes);
+        if (r != PEER_OK) { n->stats.delta_dropped++; continue; }
+        PeerFrame frame = {.type=PEER_MEMBERS, .payload=payload, .payload_bytes=(uint32_t)bytes};
+        r = write_delta(n, slot, &frame);
+        if (r == PEER_OK) for (unsigned i = 0; i < count; ++i) seen[indices[i]] = n->member_versions[indices[i]].serial;
+        else if (r == PEER_FULL || r == PEER_BUSY) n->gossip_pending = true;
+    }
 }
 #endif
 static void activated(ServerPeerNetwork *n, uint32_t slot) {
@@ -482,6 +599,10 @@ static void activated(ServerPeerNetwork *n, uint32_t slot) {
     e->info = (ServerPeerInfo){.token = {e->peer, e->session.generation, e->session.wire.negotiated.session},
         .peer = e->session.remote.peer, .boot = e->session.remote.boot, .negotiated = e->session.wire.negotiated};
     p->active = slot; p->failures = 0;
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) memset(n->member_seen+(size_t)e->peer*n->members.capacity, 0,
+                                   n->members.capacity*sizeof *n->member_seen);
+#endif
     assert(n->stats.pending); n->stats.pending--; n->stats.active++; n->stats.authenticated++;
     if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) {
         PeerResult result = peer_heartbeat_init(&e->heartbeat, monotonic_ms(), n->heartbeat_ms, n->heartbeat_timeout_ms);
@@ -548,6 +669,7 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
         if (r != PEER_OK) { end_fail(n, slot, r); return; }
         if (e->discovery.committed && !e->sync_counted) {
             e->sync_counted = true; n->stats.discovery_syncs++;
+            if (e->seed_index >= n->peers->seed_count) n->stats.anti_entropy_syncs++;
             if (n->stats.discovery_state == 1) n->stats.discovery_state = 2;
         }
         if (e->discovery.acknowledged) { n->stats.discovery_served++; end_fail(n, slot, PEER_CLOSED); }
@@ -607,6 +729,7 @@ static void pump(ServerPeerNetwork *n, uint64_t now) {
     for (uint32_t i = 0; i < n->capacity; i++) output(n, i);
 #if GOGO_PEER_TLS
     reconcile(n, monotonic_ms());
+    gossip(n, monotonic_ms());
 #endif
 }
 static int shorten(int wait, uint64_t now, uint64_t deadline) {
@@ -668,9 +791,15 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
         if (p->used && p->address.port && p->dialer && p->outbound == UINT32_MAX && p->lease.state == PEER_LEASE_FREE) wait = shorten(wait, now, p->retry_at);
     }
 #if GOGO_PEER_TLS
+    if (n->gossip_pending) wait = shorten(wait, now, n->gossip_at);
     if (available && n->stats.pending < n->peers->max_pending && seed_available(n))
-        for (uint32_t i = 0; i < n->peers->seed_count; ++i)
-            if (n->seeds[i].outbound == UINT32_MAX) wait = shorten(wait, now, n->seeds[i].retry_at);
+        for (uint32_t i = 0; i < n->peers->seed_count+n->peer_capacity; ++i) {
+            ServerPeerSeed contact; SeedState *s = sync_state(n, i);
+            if (s->outbound != UINT32_MAX || !sync_contact(n, i, &contact)) continue;
+            uint64_t deadline = s->retry_at;
+            if (i >= n->peers->seed_count && deadline < n->peer_sync_at) deadline = n->peer_sync_at;
+            wait = shorten(wait, now, deadline);
+        }
 #endif
     if (n->terminal_changed) { wait = 0; n->terminal_changed = false; }
     uint32_t count; uint64_t poll_start = monotonic_ms();
@@ -751,7 +880,7 @@ void server_peer_network_free(ServerPeerNetwork *n) {
     if (n->ends) for (uint32_t i = 0; i < n->capacity; i++) {
         server_peer_tls_connection_free(n->ends[i].tls); free(n->ends[i].discovery_storage);
     }
-    free(n->member_entries); free(n->member_scratch);
+    free(n->member_entries); free(n->member_scratch); free(n->member_versions); free(n->member_seen);
 #endif
     free(n->ends); free(n->remote); free(n->events); free(n);
 }
@@ -777,7 +906,8 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     n->events = calloc(n->watch_count, sizeof *n->events); ServerResult r = SERVER_NOMEM;
     if (!n->ends || !n->remote || !n->events) goto fail;
     for (uint32_t i = 0; i < n->capacity; i++) n->ends[i].fd = -1;
-    for (uint32_t i = 0; i < n->peer_capacity; i++) n->remote[i].outbound = n->remote[i].active = UINT32_MAX;
+    for (uint32_t i = 0; i < n->peer_capacity; i++)
+        n->remote[i].outbound = n->remote[i].active = n->remote[i].sync.outbound = UINT32_MAX;
     for (uint32_t i = 0; i < n->peers->peer_count; i++) {
         Remote *p = &n->remote[i]; p->used = p->fixed = true; p->address = n->peers->peers[i].address;
         (void)peer_lease_init(&p->lease, &n->peers->peers[i].id);
@@ -791,7 +921,9 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
         if (capacity > PEER_MEMBERS_MAX) capacity = PEER_MEMBERS_MAX;
         n->member_entries = calloc(capacity, sizeof *n->member_entries);
         n->member_scratch = calloc(capacity, sizeof *n->member_scratch);
-        if (!n->member_entries || !n->member_scratch) { r = SERVER_NOMEM; goto fail; }
+        n->member_versions = calloc(capacity, sizeof *n->member_versions);
+        n->member_seen = calloc((size_t)n->peer_capacity*capacity, sizeof *n->member_seen);
+        if (!n->member_entries || !n->member_scratch || !n->member_versions || !n->member_seen) { r = SERVER_NOMEM; goto fail; }
         uint32_t ttl = server_peer_member_ttl(n->peers);
         if (peer_members_init(&n->members, n->member_entries, n->member_scratch, (uint16_t)capacity, ttl) != PEER_OK) {
             r = SERVER_INVALID; goto fail;

@@ -429,6 +429,7 @@ static void owned_reactor(ServerPollBackend backend) {
         .max_payload = 4096, .max_producers = 8, .max_sessions = 8};
     Fixture f; CHECK(server_inbox_new(&limits, NULL, &f.in) == SERVER_OK);
     ServerReactorConfig config; server_reactor_defaults(&config); config.max_connections = 2; config.backend = backend;
+    config.per_connection_tx_bytes = server_message_cost(5);
     CHECK(server_reactor_new_owned(&config, 1, &f.r) == SERVER_OK);
     int data[2], watch[2]; pair(data); pair(watch);
     ServerConnection connection = attach(&f, data[0], 0, 1); server_reactor_resume(f.r, connection);
@@ -436,7 +437,15 @@ static void owned_reactor(ServerPollBackend backend) {
     CHECK(server_reactor_watch(f.r, 0, watch[0], generation, SERVER_READ | SERVER_WRITE) == SERVER_OK);
     CHECK(server_reactor_poll(f.r, 0, events, 0, &count) == SERVER_INVALID);
     write_all(watch[1], "x", 1); write_all(data[1], "\003\000abc", 5);
-    CHECK(server_reactor_write(f.r, connection, "\003\000xyz", 5) == SERVER_OK);
+    ServerMessage *reserved = NULL, *refused = NULL; ServerReactorStats stats;
+    CHECK(server_reactor_reserve(f.r, connection, 5, &reserved) == SERVER_OK);
+    server_reactor_stats(f.r, &stats); CHECK(stats.tx_held_bytes == server_message_cost(5));
+    CHECK(server_reactor_reserve(f.r, connection, 5, &refused) == SERVER_FULL && !refused);
+    server_reactor_cancel(f.r, reserved);
+    server_reactor_stats(f.r, &stats); CHECK(!stats.tx_held_bytes);
+    CHECK(server_reactor_reserve(f.r, connection, 5, &reserved) == SERVER_OK);
+    memcpy(server_message_buffer(reserved), "\003\000xyz", 5);
+    CHECK(server_reactor_commit(f.r, reserved) == SERVER_OK);
     bool seen = false; ServerMessage *m = NULL; uint64_t until = now_ms()+3000;
     while (!seen || !m) {
         CHECK(now_ms() < until && server_reactor_poll(f.r, 10, events, 1, &count) == SERVER_OK);
