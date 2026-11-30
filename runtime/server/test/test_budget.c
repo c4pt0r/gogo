@@ -87,6 +87,7 @@ static void test_config(void) {
     CHECK(server_budget_config_set(&c, "domain-rx-items=1k", &field) == SERVER_INVALID && !strcmp(field, "domain-rx-items"));
     CHECK(server_budget_config_set(&c, "max-calls=99999999", &field) == SERVER_INVALID);
     CHECK(server_budget_config_set(&c, "net-rx-bytes=unlimited", &field) == SERVER_INVALID);
+    CHECK(server_budget_config_set(&c, "process-control-bytes=unlimited", &field) == SERVER_INVALID);
     CHECK(server_budget_config_set(&c, "nope=1", &field) == SERVER_INVALID && !strcmp(field, "limit"));
     CHECK(server_budget_config_set(&c, "channel-bytes=", &field) == SERVER_INVALID);
     CHECK(server_budget_config_set(&c, "channel-bytes=12q", &field) == SERVER_INVALID);
@@ -94,7 +95,7 @@ static void test_config(void) {
     CHECK(c.domain_rx_items == 128 && c.channel_bytes == 256u*1024u);
     /* Round trip: format, then parse every line into fresh defaults. */
     char text[2048]; size_t n = server_budget_config_format(&c, text, sizeof text);
-    CHECK(n < sizeof text && strstr(text, "process-control-bytes=unlimited\n"));
+    CHECK(n < sizeof text && strstr(text, "process-control-bytes=auto\n"));
     server_budget_config_defaults(&d);
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"))
         CHECK(server_budget_config_set(&d, line, &field) == SERVER_OK);

@@ -3,14 +3,20 @@
 #ifndef GOGO_SERVER_PEER_BRIDGE_H
 #define GOGO_SERVER_PEER_BRIDGE_H
 #include "peer_network.h"
+#include "budget.h"
 #include "../include/gogo.h"
 #include "../vm/actor.h"
 #if GOGO_WIDE_IDENTITY
 typedef struct ServerPeerBridge ServerPeerBridge;
 /* Explicit capacity, also bounding historical domain IDs per session. */
 #define SERVER_PEER_DOMAINS 32u
+/* Queue, network and dispatch capacities come from the budget config; its
+ * buffers are charged to nodes under process (optional; must outlive the
+ * bridge). Validated with server_budget_config_check(frame_cost()). */
 ServerResult server_peer_bridge_new(const ServerPeerConfig *, const ServerReactorConfig *,
+                                    const ServerBudgetConfig *, ServerBudget *process,
                                     const uint32_t *domains, uint32_t count, ServerPeerBridge **out);
+size_t server_peer_bridge_frame_cost(void); /* largest queued worker frame */
 ServerResult server_peer_bridge_start(ServerPeerBridge *);
 void server_peer_bridge_free(ServerPeerBridge *); /* workers must be joined */
 void server_peer_bridge_stop(ServerPeerBridge *);

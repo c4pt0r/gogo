@@ -67,7 +67,7 @@ const char *server_budget_class_name(ServerBudgetClass budget_class);
  * with no process cap, so behaviour is unchanged unless configured. */
 typedef struct ServerBudgetConfig {
     size_t process_bytes;         /* host-buffer cap; UNLIMITED by default */
-    size_t process_control_bytes; /* headroom for control; UNLIMITED = process_bytes/8 */
+    size_t process_control_bytes; /* headroom for control; UNLIMITED ("auto") = process_bytes/8 */
     size_t total_bytes;           /* optional: VM limits + host cap; 0 = unchecked */
     size_t domain_rx_items, domain_rx_bytes;   /* each worker RX inbox: 256, 2 MiB */
     size_t bridge_tx_items, bridge_tx_bytes;   /* process TX to the I/O owner: 256, 2 MiB */
@@ -80,7 +80,8 @@ typedef struct ServerBudgetConfig {
 } ServerBudgetConfig;
 void server_budget_config_defaults(ServerBudgetConfig *config);
 /* One KEY=VALUE item. Values are decimal with an optional k, m or g binary
- * suffix; "unlimited" is accepted by process-bytes and process-control-bytes.
+ * suffix (byte keys only); process-bytes also accepts "unlimited" and
+ * process-control-bytes "auto" (process-bytes/8), both stored as SIZE_MAX.
  * On failure the config is unchanged and *field names the offending key. */
 ServerResult server_budget_config_set(ServerBudgetConfig *config, const char *item, const char **field);
 /* All keys as KEY=VALUE lines; returns the length that was needed. */

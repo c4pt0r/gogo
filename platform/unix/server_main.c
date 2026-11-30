@@ -5,6 +5,7 @@
 #include "../../runtime/server/peer_config.h"
 #include "../../runtime/server/peer_host.h"
 #include "../../runtime/server/peer_network.h"
+#include "../../runtime/server/peer_bridge.h"
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -52,8 +53,18 @@ static void usage(FILE *out) {
           "  --numa ID:NODE           Linux node CPU affinity; first-touch VM memory\n"
           "  --budget N               Scheduler passes per control check, 1..4096 (default 32)\n"
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
-          "  --stats-ms N             Report domain and I/O probes every N ms\n"
-          "  --help                   Show this help\n"
+          "  --stats-ms N             Report domain and I/O probes every N ms\n", out);
+#if GOGO_WIDE_IDENTITY
+    fputs("  --limit KEY=VALUE        Host buffer capacity (repeatable; k/m/g suffixes):\n"
+          "                           process-bytes process-control-bytes total-bytes\n"
+          "                           domain-rx-items domain-rx-bytes bridge-tx-items\n"
+          "                           bridge-tx-bytes channel-items channel-bytes\n"
+          "                           net-rx-items net-rx-bytes net-tx-items net-tx-bytes\n"
+          "                           connection-tx-bytes tls-connection-bytes\n"
+          "                           max-calls max-watches\n"
+          "  --print-limits           Print the effective limits and exit\n", out);
+#endif
+    fputs("  --help                   Show this help\n"
           "One owner thread per domain; each image runs its own main.\n"
           "SIGINT/SIGTERM stops all domains.\n", out);
 }
@@ -135,6 +146,25 @@ static void output(void *ctx, uint32_t id, uint64_t boot, int stream, const char
         }
     }
 }
+#if GOGO_WIDE_IDENTITY
+static void size_text(size_t v, char out[24]) {
+    if (v == SERVER_BUDGET_UNLIMITED) strcpy(out, "unlimited");
+    else snprintf(out, 24, "%zu", v);
+}
+static void report_budget(ServerRuntime *runtime) {
+    uint32_t cursor = 0; ServerBudgetStats b;
+    while (server_runtime_budget_next(runtime, &cursor, &b)) {
+        char limit[24], items[24]; size_text(b.limits.bytes, limit); size_text(b.limits.items, items);
+        fprintf(stderr, "server budget node=%s parent=%s used=%zu peak=%zu limit=%s control=%zu items=%zu peak_items=%zu item_limit=%s refused_data=%llu refused_control=%llu\n",
+            b.name, b.parent[0] ? b.parent : "-", b.used_bytes, b.peak_bytes, limit, b.limits.control_bytes,
+            b.used_items, b.peak_items, items, (unsigned long long)b.refused_data, (unsigned long long)b.refused_control);
+    }
+    ServerBudgetRefusal r;
+    if (server_runtime_budget_refusal(runtime, &r))
+        fprintf(stderr, "server budget_refusal node=%s class=%s bytes=%zu refusals=%llu\n",
+            r.node, server_budget_class_name(r.budget_class), r.bytes, (unsigned long long)r.serial);
+}
+#endif
 static void report(Output *o, const ServerDomainStats *s) {
     pthread_mutex_lock(&o->mu);
     fprintf(stderr, "server domain=%u boot=%llu state=%s error=%d placement_errno=%d steps=%llu cpu_ns=%llu probe_ack=%llu mem_peak=%llu\n",
@@ -151,6 +181,8 @@ int main(int argc, char **argv) {
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
     ServerPeerConfig peer;
+    ServerBudgetConfig limits; server_budget_config_defaults(&limits);
+    bool print_limits = false;
     if (argc == 3 && !strcmp(argv[1], "--init-peer-id")) {
         Peer128 id; ServerPeerError error;
         if (server_peer_identity_init(argv[2], &id, &error) != SERVER_OK) {
@@ -166,12 +198,20 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *option = argv[i];
         if (!strcmp(option, "--help")) { usage(stdout); result = 0; goto cleanup; }
+#if GOGO_WIDE_IDENTITY
+        if (!strcmp(option, "--print-limits")) { print_limits = true; continue; }
+#endif
         if (i + 1 == argc) { fprintf(stderr, "gogoserver: missing value for %s\n", option); goto cleanup; }
         const char *value = argv[++i];
 #if GOGO_WIDE_IDENTITY
         if (!strcmp(option, "--peer-config")) {
             if (peer_path) goto bad;
             peer_path = value;
+        } else if (!strcmp(option, "--limit")) {
+            const char *field;
+            if (server_budget_config_set(&limits, value, &field) != SERVER_OK) {
+                fprintf(stderr, "gogopeer: invalid --limit %s (key %s)\n", value, field); goto cleanup;
+            }
         } else
 #endif
         if (!strcmp(option, "--domain")) {
@@ -193,6 +233,16 @@ int main(int argc, char **argv) {
 bad:
         fprintf(stderr, "gogoserver: invalid %s option\n", option); goto cleanup;
     }
+#if GOGO_WIDE_IDENTITY
+    if (print_limits) {
+        const char *field;
+        if (server_budget_config_check(&limits, server_peer_bridge_frame_cost(), &field) != SERVER_OK) {
+            fprintf(stderr, "gogopeer: invalid --limit %s\n", field); goto cleanup;
+        }
+        char text[2048]; server_budget_config_format(&limits, text, sizeof text); fputs(text, stdout);
+        result = 0; goto cleanup;
+    }
+#endif
     if (!count || (workers && workers != count)) {
         fputs("gogoserver: worker count must match explicit domains\n", stderr); goto cleanup;
     }
@@ -247,7 +297,12 @@ invalid:
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.ctx = &out; config.write = output;
 #if GOGO_WIDE_IDENTITY
-    config.peer = &peer;
+    config.peer = &peer; config.budget = limits;
+    const char *field;
+    if (server_runtime_budget_check(&config, configs, count, &field) != SERVER_OK) {
+        fprintf(stderr, "gogopeer: invalid --limit %s\n", field);
+        pthread_sigmask(SIG_SETMASK, &old, NULL); pthread_mutex_destroy(&out.mu); goto cleanup;
+    }
 #endif
     ServerRuntime *runtime = NULL;
     ServerResult rc = server_runtime_new(&config, configs, count, &runtime);
@@ -278,8 +333,10 @@ invalid:
             uint64_t serial; ServerReactorStats io;
             (void)server_runtime_io_probe(runtime, &serial); server_runtime_io_stats(runtime, &io);
             pthread_mutex_lock(&out.mu);
-            fprintf(stderr, "server io_probe_ack=%llu active=%u rx_frames=%llu tx_bytes=%llu\n",
-                (unsigned long long)io.probe_ack, io.active, (unsigned long long)io.rx_frames, (unsigned long long)io.tx_bytes);
+            fprintf(stderr, "server io_probe_ack=%llu active=%u rx_frames=%llu tx_bytes=%llu tx_held_bytes=%llu tx_connection_peak=%llu tx_refused_connection=%llu tx_refused_shared=%llu\n",
+                (unsigned long long)io.probe_ack, io.active, (unsigned long long)io.rx_frames, (unsigned long long)io.tx_bytes,
+                (unsigned long long)io.tx_held_bytes, (unsigned long long)io.tx_connection_peak,
+                (unsigned long long)io.tx_refused_connection, (unsigned long long)io.tx_refused_shared);
 #if GOGO_WIDE_IDENTITY
             ServerPeerNetworkStats peers;
             if (server_runtime_peer_stats(runtime, &peers)) {
@@ -301,10 +358,13 @@ invalid:
                     (unsigned long long)local.sent_bytes, (unsigned long long)local.rejected_frames);
             ServerPeerQueueStats queues;
             if (server_runtime_peer_queue_stats(runtime, &queues))
-                fprintf(stderr, "server queue_frames=%zu queue_bytes=%zu queue_channels=%zu channel_rejected=%llu credit_requests=%llu credit_grants=%llu credit_received=%llu credit_waiting=%zu credit_buffers=%zu\n",
+                fprintf(stderr, "server queue_frames=%zu queue_bytes=%zu queue_channels=%zu channel_rejected=%llu queue_rejected=%llu budget_rejected=%llu fenced_full=%llu credit_requests=%llu credit_grants=%llu credit_received=%llu credit_waiting=%zu credit_buffers=%zu\n",
                     queues.held_frames, queues.held_bytes, queues.channels, (unsigned long long)queues.channel_rejected,
+                    (unsigned long long)queues.rejected_full, (unsigned long long)queues.budget_rejected,
+                    (unsigned long long)queues.fenced_full,
                     (unsigned long long)queues.credit_requests, (unsigned long long)queues.credit_grants,
                     (unsigned long long)queues.credit_received, queues.credit_waiting, queues.credit_buffers);
+            report_budget(runtime);
 #endif
             pthread_mutex_unlock(&out.mu);
             next_stats = now_ms() + stats_ms;

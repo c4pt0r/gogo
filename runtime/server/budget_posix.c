@@ -211,32 +211,33 @@ void server_budget_config_defaults(ServerBudgetConfig *c) {
         .max_calls = 1024, .max_watches = 4096 };
 }
 
-typedef struct Key { const char *name; size_t offset; bool unlimited, count; } Key;
+/* special: the word that stands for SIZE_MAX, if the key has one. */
+typedef struct Key { const char *name; size_t offset; const char *special; bool count; } Key;
 #define KEY(n, f, u, c) { n, offsetof(ServerBudgetConfig, f), u, c }
 static const Key keys[] = {
-    KEY("process-bytes", process_bytes, true, false),
-    KEY("process-control-bytes", process_control_bytes, true, false),
-    KEY("total-bytes", total_bytes, false, false),
-    KEY("domain-rx-items", domain_rx_items, false, true),
-    KEY("domain-rx-bytes", domain_rx_bytes, false, false),
-    KEY("bridge-tx-items", bridge_tx_items, false, true),
-    KEY("bridge-tx-bytes", bridge_tx_bytes, false, false),
-    KEY("channel-items", channel_items, false, true),
-    KEY("channel-bytes", channel_bytes, false, false),
-    KEY("net-rx-items", net_rx_items, false, true),
-    KEY("net-rx-bytes", net_rx_bytes, false, false),
-    KEY("net-tx-items", net_tx_items, false, true),
-    KEY("net-tx-bytes", net_tx_bytes, false, false),
-    KEY("connection-tx-bytes", connection_tx_bytes, false, false),
-    KEY("tls-connection-bytes", tls_connection_bytes, false, false),
-    KEY("max-calls", max_calls, false, true),
-    KEY("max-watches", max_watches, false, true),
+    KEY("process-bytes", process_bytes, "unlimited", false),
+    KEY("process-control-bytes", process_control_bytes, "auto", false),
+    KEY("total-bytes", total_bytes, NULL, false),
+    KEY("domain-rx-items", domain_rx_items, NULL, true),
+    KEY("domain-rx-bytes", domain_rx_bytes, NULL, false),
+    KEY("bridge-tx-items", bridge_tx_items, NULL, true),
+    KEY("bridge-tx-bytes", bridge_tx_bytes, NULL, false),
+    KEY("channel-items", channel_items, NULL, true),
+    KEY("channel-bytes", channel_bytes, NULL, false),
+    KEY("net-rx-items", net_rx_items, NULL, true),
+    KEY("net-rx-bytes", net_rx_bytes, NULL, false),
+    KEY("net-tx-items", net_tx_items, NULL, true),
+    KEY("net-tx-bytes", net_tx_bytes, NULL, false),
+    KEY("connection-tx-bytes", connection_tx_bytes, NULL, false),
+    KEY("tls-connection-bytes", tls_connection_bytes, NULL, false),
+    KEY("max-calls", max_calls, NULL, true),
+    KEY("max-watches", max_watches, NULL, true),
 };
 #undef KEY
 enum { BYTES_MAX_SHIFT = 40, ITEMS_MAX = 1u << 20 };
 
 static bool parse_value(const char *s, const Key *k, size_t *out) {
-    if (k->unlimited && !strcmp(s, "unlimited")) { *out = SERVER_BUDGET_UNLIMITED; return true; }
+    if (k->special && !strcmp(s, k->special)) { *out = SERVER_BUDGET_UNLIMITED; return true; }
     if (*s < '0' || *s > '9') return false;
     uint64_t v = 0;
     for (; *s >= '0' && *s <= '9'; s++) {
@@ -281,7 +282,7 @@ size_t server_budget_config_format(const ServerBudgetConfig *c, char *out, size_
     for (size_t i = 0; i < sizeof keys/sizeof *keys; i++) {
         size_t v = *(const size_t *)(const void *)((const char *)c+keys[i].offset);
         char line[96];
-        int n = v == SERVER_BUDGET_UNLIMITED && keys[i].unlimited ? snprintf(line, sizeof line, "%s=unlimited\n", keys[i].name) :
+        int n = v == SERVER_BUDGET_UNLIMITED && keys[i].special ? snprintf(line, sizeof line, "%s=%s\n", keys[i].name, keys[i].special) :
             snprintf(line, sizeof line, "%s=%zu\n", keys[i].name, v);
         if (n > 0 && used+(size_t)n < size) memcpy(out+used, line, (size_t)n+1);
         used += n > 0 ? (size_t)n : 0;

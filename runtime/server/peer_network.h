@@ -32,6 +32,14 @@ typedef struct ServerPeerNetworkConfig {
     int command_fd; /* optional borrowed controller inbox fd, -1 if absent;
                      * readiness wakes step, caller drains/acks its own inbox */
     uint64_t required; /* authenticated mandatory capabilities; includes IDENTITY */
+    /* Optional accounting parent (budget.h). When set, the RX inbox is node
+     * "net.rx" (CONTROL: frames are copied out promptly and their volume is
+     * bounded by credit and the control protocol), each TLS session charges
+     * tls_connection_bytes to "tls" at admission and each discovery exchange
+     * its member storage to "discovery". Refusal ends that connection
+     * attempt with PEER_FULL. The reactor's own budget fields still apply. */
+    struct ServerBudget *budget;
+    size_t tls_connection_bytes;
 } ServerPeerNetworkConfig;
 typedef struct ServerPeerNetworkStats {
     uint64_t dial_attempts, accepted, rejected, authenticated, disconnected, rx_frames, tx_frames;

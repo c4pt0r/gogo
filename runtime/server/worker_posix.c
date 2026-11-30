@@ -53,6 +53,7 @@ struct ServerRuntime {
 #if GOGO_WIDE_IDENTITY
     ServerPeerBridge *peer;
 #endif
+    ServerBudget *budget; /* peer runtime process node; NULL for v1 */
     Domain *domains;
     uint32_t count;
     bool started, stopping;
@@ -150,6 +151,29 @@ void server_runtime_defaults(ServerRuntimeConfig *c) {
     c->reactor.max_write_bytes = 256u * 1024u;
     c->reactor.per_connection_tx_bytes = server_message_cost(c->reactor.max_write_bytes);
     c->max_image_bytes = 64u * 1024u * 1024u;
+    server_budget_config_defaults(&c->budget);
+}
+ServerResult server_runtime_budget_check(const ServerRuntimeConfig *c, const ServerDomainConfig *d, uint32_t n,
+                                         const char **field) {
+    if (field) *field = "limit";
+    if (!c || (n && !d)) return SERVER_INVALID;
+#if GOGO_WIDE_IDENTITY
+    ServerResult r = server_budget_config_check(&c->budget, server_peer_bridge_frame_cost(), field);
+    if (r != SERVER_OK) return r;
+#else
+    ServerResult r = server_budget_config_check(&c->budget, server_message_cost(DIST_FRAME_MAX), field);
+    if (r != SERVER_OK) return r;
+#endif
+    if (!c->budget.total_bytes) return SERVER_OK;
+    if (field) *field = "total-bytes";
+    if (c->budget.process_bytes == SERVER_BUDGET_UNLIMITED || c->budget.process_bytes > c->budget.total_bytes)
+        return SERVER_INVALID;
+    size_t left = c->budget.total_bytes - c->budget.process_bytes;
+    for (uint32_t i = 0; i < n; i++) {
+        if (d[i].vm.mem_limit > left) return SERVER_INVALID;
+        left -= d[i].vm.mem_limit;
+    }
+    return SERVER_OK;
 }
 void server_domain_defaults(ServerDomainConfig *c) {
     memset(c, 0, sizeof *c);
@@ -359,6 +383,9 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
 #endif
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
+#if GOGO_WIDE_IDENTITY
+    if (server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
+#endif
     size_t bytes = 0;
     for (uint32_t i = 0; i < n; i++) {
         const ServerDomainConfig *d = &configs[i];
@@ -410,7 +437,9 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
 #if GOGO_WIDE_IDENTITY
     uint32_t ids[256];
     for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
-    result = server_peer_bridge_new(c->peer, &c->reactor, ids, n, &r->peer);
+    ServerBudgetLimits process = server_budget_config_process(&c->budget);
+    result = server_budget_new(NULL, "process", &process, &r->budget);
+    if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n, &r->peer);
 #else
     result = server_reactor_new(&c->reactor, &r->reactor);
 #endif
@@ -529,6 +558,13 @@ bool server_runtime_local_stats(ServerRuntime *r, ServerLocalStats *stats) {
     if (!r->peer || !stats) return false;
     server_peer_bridge_local_stats(r->peer, stats); return true;
 }
+bool server_runtime_budget_next(ServerRuntime *r, uint32_t *cursor, ServerBudgetStats *stats) {
+    return r && server_budget_next(r->budget, cursor, stats);
+}
+bool server_runtime_budget_refusal(ServerRuntime *r, ServerBudgetRefusal *refusal) {
+    return r && server_budget_last_refusal(r->budget, refusal);
+}
+ServerBudget *server_runtime_budget(ServerRuntime *r) { return r ? r->budget : NULL; }
 bool server_runtime_peer_queue_stats(ServerRuntime *r, ServerPeerQueueStats *stats) {
     if (!r->peer || !stats) return false;
     server_peer_bridge_queue_stats(r->peer, stats); return true;
@@ -560,6 +596,7 @@ void server_runtime_free(ServerRuntime *r) {
     server_peer_bridge_free(r->peer);
 #endif
     server_reactor_free(r->reactor);
+    server_budget_free(r->budget); /* aborts if any host buffer charge leaked */
     for (uint32_t i = 0; i < r->count; i++) {
         Domain *d = &r->domains[i];
         server_inbox_free(d->control);
