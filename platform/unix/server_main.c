@@ -146,7 +146,7 @@ static void output(void *ctx, uint32_t id, uint64_t boot, int stream, const char
     for (size_t i = 0; i < n; i++) {
         e->lines[s][e->used[s]++] = data[i];
         if (data[i] == '\n' || e->used[s] == sizeof e->lines[s]) {
-            pthread_mutex_lock(&o->mu);
+            pthread_mutex_lock(&o->mu); clearerr(out);
             fprintf(out, "[domain %u/%llu] ", id, (unsigned long long)boot);
             fwrite(e->lines[s], 1, e->used[s], out);
             if (data[i] != '\n') fputc('\n', out);
@@ -186,6 +186,7 @@ static bool domain_ready(ServerRuntime *runtime, uint32_t id, uint64_t boot) {
 #endif
 static void report(Output *o, const ServerDomainStats *s) {
     pthread_mutex_lock(&o->mu);
+    clearerr(stderr); /* a failed earlier write must not suppress this one */
     fprintf(stderr, "server domain=%u boot=%llu state=%s error=%d placement_errno=%d steps=%llu cpu_ns=%llu probe_ack=%llu mem_peak=%llu lifecycle=%s drain_timeout=%u drain_pending=%u\n",
         s->id, (unsigned long long)s->boot, server_domain_state_name(s->state), s->error, s->placement_errno,
         (unsigned long long)s->step_calls, (unsigned long long)s->cpu_ns, (unsigned long long)s->probe_ack,
@@ -331,7 +332,13 @@ invalid:
     sigaddset(&signals, SIGHUP);
 #endif
     if (pthread_sigmask(SIG_BLOCK, &signals, &old)) { pthread_mutex_destroy(&out.mu); result = 1; goto cleanup; }
+    /* SA_RESTART: a signal that arrives while the controller is blocked
+     * writing to a full stderr pipe must not fail that write with EINTR.
+     * stdio keeps the stream's error flag afterwards (macOS then refuses
+     * every later fprintf), which silently lost the final drain report. The
+     * loop's nanosleep still returns early, so stops stay prompt. */
     struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
 #if GOGO_WIDE_IDENTITY
     sigaction(SIGHUP, &action, NULL);
@@ -430,7 +437,7 @@ invalid:
         if (stats) {
             uint64_t serial; ServerReactorStats io;
             (void)server_runtime_io_probe(runtime, &serial); server_runtime_io_stats(runtime, &io);
-            pthread_mutex_lock(&out.mu);
+            pthread_mutex_lock(&out.mu); clearerr(stderr);
             fprintf(stderr, "server io_probe_ack=%llu active=%u rx_frames=%llu tx_bytes=%llu tx_held_bytes=%llu tx_connection_peak=%llu tx_refused_connection=%llu tx_refused_shared=%llu\n",
                 (unsigned long long)io.probe_ack, io.active, (unsigned long long)io.rx_frames, (unsigned long long)io.tx_bytes,
                 (unsigned long long)io.tx_held_bytes, (unsigned long long)io.tx_connection_peak,
@@ -495,6 +502,7 @@ invalid:
         struct timespec delay = { .tv_nsec = 10000000 }; nanosleep(&delay, NULL);
     }
     server_runtime_stop(runtime); server_runtime_join(runtime);
+    clearerr(stdout); clearerr(stderr); /* workers are joined: the final report owns stdio */
 #if GOGO_WIDE_IDENTITY
     ServerPeerDrainStats drain; ServerPeerNetworkStats peers;
     if (server_runtime_peer_drain_stats(runtime, &drain) && server_runtime_peer_stats(runtime, &peers))

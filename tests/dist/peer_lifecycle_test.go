@@ -1,6 +1,11 @@
 package disttest
 
 import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -97,6 +102,65 @@ func TestPeerWorkersLifecycleRebuildStall(t *testing.T) {
 		}
 		stopPeerNode(t, client)
 	})
+}
+
+// A stop signal that arrives while the controller is blocked writing stats
+// to a full stderr pipe (a slow log reader) must not lose the final report:
+// the interrupted write used to leave stdio's error flag set, and macOS then
+// failed every later fprintf, so the process exited 0 without its stopped
+// domain lines and drain summary.
+func TestPeerWorkersStopWhileStderrBlocked(t *testing.T) {
+	server, image := os.Getenv("GOGO_PEER_SERVER"), os.Getenv("GOGO_PEER_WORKER_IMAGE")
+	if server == "" || image == "" {
+		t.Skip("make test-peer-server")
+	}
+	root := t.TempDir()
+	state, key := filepath.Join(root, "state"), filepath.Join(root, "key")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte(strings.Repeat("71", 32)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	port := freePort(t)
+	config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\nsecurity=experimental-hmac\npsk-file=%s\n",
+		strings.Repeat("b2", 16), state, port, port, key)
+	path := filepath.Join(root, "peer.conf")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 3; round++ {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(server, "--peer-config", path, "--domain", "1:"+image, "--stats-ms", "1")
+		cmd.Stderr = w // a real pipe that nobody reads yet
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		time.Sleep(400 * time.Millisecond) // stats fill the pipe; the controller blocks in write
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond) // the signal lands during the blocked write
+		var errs strings.Builder
+		copied := make(chan struct{})
+		go func() { io.Copy(&errs, r); close(copied) }()
+		werr := cmd.Wait()
+		<-copied
+		r.Close()
+		text := errs.String()
+		if werr != nil || !strings.Contains(text, "server domain=1 boot=1 state=stopped") ||
+			!strings.Contains(text, "server drain_done=1") {
+			tail := text
+			if len(tail) > 2000 {
+				tail = tail[len(tail)-2000:]
+			}
+			t.Fatalf("round %d: exit %v, final report missing; stderr tail:\n%s", round, werr, tail)
+		}
+	}
 }
 
 func waitDiagnostic(t *testing.T, n *node, text string) {
