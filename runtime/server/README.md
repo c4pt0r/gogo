@@ -170,9 +170,17 @@ all worker queues/routes/pending/watches for that exact session are cleared.
 The controller also waits for old raw inbox buffers and reactor-owned socket/
 TX/RX state to retire. Only then is its lease reusable. New sockets may
 authenticate while fenced, but cannot send READY. Late send/fail/cleanup
-tokens return Stale and cannot act on a replacement. Shutdown closes all
-transports and delivers terminal callbacks without waiting for worker ACKs;
-callback contexts must remain alive through network destruction.
+tokens return Stale and cannot act on a replacement. Immediate `stop` closes
+all transports and delivers terminal callbacks without waiting for worker
+ACKs; callback contexts must remain alive through network destruction.
+For bounded graceful exit, the owner calls `quiesce` to stop accepts/dials/
+discovery, drains accepted outgoing traffic, then calls `leave` to queue the
+exact-owner LEAVE and seal further sends. Continue `step` until `drained`
+(all active sessions closed/fenced and TX storage released), or an absolute
+deadline, then `stop`. Keeping reads active lets the receiver process LEAVE
+before closing. This is not a delivery or execution ACK. The worker bridge
+implements this sequence with configurable `drain-ms`; see the
+[shutdown contract](../../docs/plans/2026-11-29-peer-shutdown.md).
 
 RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
 limits. The minimum RX budget can hold one maximum-size frame. Full RX

@@ -252,6 +252,9 @@ void server_peer_mux_stop(ServerPeerMux *m) {
     if (!m || m->stopped) return;
     m->stopped = true; server_peer_network_stop(m->network);
 }
+void server_peer_mux_quiesce(ServerPeerMux *m) { server_peer_network_quiesce(m->network); }
+void server_peer_mux_leave(ServerPeerMux *m) { server_peer_network_leave(m->network); }
+bool server_peer_mux_drained(ServerPeerMux *m) { return server_peer_network_drained(m->network); }
 void server_peer_mux_free(ServerPeerMux *m) {
     if (!m) return;
     server_peer_mux_stop(m); server_peer_network_free(m->network);

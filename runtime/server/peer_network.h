@@ -45,6 +45,7 @@ typedef struct ServerPeerNetworkStats {
     uint64_t anti_entropy_attempts, anti_entropy_syncs, delta_sent, delta_received, delta_dropped;
     uint32_t members;
     uint8_t discovery_state; /* 0 static, 1 joining, 2 joined, 3 bootstrap */
+    uint64_t leave_sent, leave_received, leave_tombstones, leave_unrecorded;
 } ServerPeerNetworkStats;
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
 /* Binds/listens synchronously, or rolls back all network setup. Borrows
@@ -65,7 +66,7 @@ bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerP
  * Acceptance is not delivery/ACK; never retry an accepted frame on reconnect.
  * Domain/Actor permissions and codec validation remain the worker adapter's
  * responsibility; this layer authenticates the full frame and peer session.
- * PING/PONG/MEMBERS are controller-owned and cannot be submitted here. */
+ * PING/PONG/MEMBERS/LEAVE are controller-owned and cannot be submitted here. */
 PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeerToken *token, const PeerFrame *frame);
 /* Reserve before encoding/sequence assignment. FULL/BUSY/NOMEM means no
  * bytes accepted; caller may retry the same frame on this exact session.
@@ -74,6 +75,15 @@ PeerResult server_peer_network_try_send(ServerPeerNetwork *, const ServerPeerTok
 PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
 PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);
 void server_peer_network_stats(ServerPeerNetwork *network, ServerPeerNetworkStats *out);
+/* Owner-only shutdown stages. Quiesce closes the listener and cancels pending
+ * joins/dials/discovery; active sessions still carry existing Actor traffic.
+ * Leave seals further sends and queues one exact-owner LEAVE per active peer.
+ * Keep stepping until peers close/fail and TX storage is released; drained
+ * does NOT promise delivery or application completion. Caller must enforce
+ * an absolute deadline and stop; an unresponsive peer may never close. */
+void server_peer_network_quiesce(ServerPeerNetwork *);
+void server_peer_network_leave(ServerPeerNetwork *);
+bool server_peer_network_drained(ServerPeerNetwork *);
 void server_peer_network_stop(ServerPeerNetwork *network);
 /* Callback contexts/inboxes remain alive through free. Stops transports and
  * publishes down for every announced session; does not wait for worker ACKs.

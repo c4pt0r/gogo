@@ -213,10 +213,55 @@ static void credit_test(const void *image, size_t bytes) {
     CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers)); CHECK(peers.active == 1 && !peers.disconnected);
     finish(nodes); puts("peer worker: wire credits pause/resume, FIFO and same-session channel progress PASS");
 }
+static void release_capture(Capture *c) {
+    pthread_mutex_lock(&c->mu); CHECK(c->entered); c->release = true;
+    pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu);
+}
+static void drain_test(const void *image, size_t bytes, bool timeout) {
+    Node nodes[3]; setup(nodes);
+    nodes[0].fixture.config.drain_ms = timeout ? 200 : 2000;
+    nodes[1].capture.block = nodes[0].capture.block = true;
+    nodes[0].capture.block_at = "drain first batch";
+    start(&nodes[1], image, bytes, "credit-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "drain-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "drain first batch");
+    uint64_t until = now()+10000; ServerPeerQueueStats sender, receiver;
+    do { CHECK(server_runtime_peer_queue_stats(nodes[1].runtime, &receiver)); CHECK(now() < until); nap(); }
+    while (receiver.held_frames < 48);
+    release_capture(&nodes[0].capture); wait_text(&nodes[0].capture, "drain queued");
+    do {
+        CHECK(server_runtime_peer_queue_stats(nodes[0].runtime, &sender));
+        CHECK(server_runtime_peer_queue_stats(nodes[1].runtime, &receiver)); CHECK(now() < until); nap();
+    } while (!sender.credit_waiting || receiver.held_frames < 60);
+    uint64_t begin = now(); server_runtime_stop(nodes[0].runtime);
+    ServerPeerDrainStats first, final;
+    CHECK(server_runtime_peer_drain_stats(nodes[0].runtime, &first) && first.started);
+    server_runtime_stop(nodes[0].runtime);
+    if (!timeout) release_capture(&nodes[1].capture);
+    server_runtime_join(nodes[0].runtime);
+    CHECK(server_runtime_peer_drain_stats(nodes[0].runtime, &final));
+    CHECK(first.deadline_ms == final.deadline_ms && final.timed_out == timeout && final.done == !timeout);
+    CHECK(now()-begin < 4000);
+    if (timeout) {
+        CHECK(now() >= first.deadline_ms && final.unflushed_frames > 0);
+        release_capture(&nodes[1].capture);
+    } else {
+        CHECK(!final.unflushed_frames && !final.unflushed_wire_bytes);
+        ServerPeerNetworkStats peers;
+        do { CHECK(server_runtime_peer_stats(nodes[1].runtime, &peers)); CHECK(now() < until); nap(); }
+        while (!peers.leave_received);
+        CHECK(peers.leave_received == 1);
+    }
+    CHECK(server_runtime_peer_queue_stats(nodes[0].runtime, &sender) && !sender.held_frames && !sender.held_bytes);
+    finish(nodes);
+    puts(timeout ? "peer worker: absolute transport drain deadline and buffer reclamation PASS" :
+        "peer worker: accepted credit-waiting sends drain after worker stop, then owner LEAVE PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
-    restart_test(image, (size_t)n); overflow_test(image, (size_t)n); free(image); return 0;
+    restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
+    drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true); free(image); return 0;
 }

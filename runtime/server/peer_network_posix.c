@@ -23,7 +23,7 @@ typedef struct PeerEnd {
     uint64_t generation, deadline;
     uint32_t state, peer;
     int fd;
-    bool initialized, prepared, attached, terminal, announced, cleaned;
+    bool initialized, prepared, attached, terminal, announced, cleaned, leave_sent;
     PeerSession session;
     PeerHeartbeat heartbeat;
     ServerConnection connection;
@@ -61,7 +61,8 @@ struct ServerPeerNetwork {
     uint32_t capacity, peer_capacity, watch_count, dial_cursor;
     int listener;
     uint64_t accept_at;
-    bool stopped, stepping, failed, terminal_changed;
+    bool stopped, stepping, failed, terminal_changed, quiesced, leaving;
+    uint64_t leave_revision;
     uint32_t heartbeat_ms, heartbeat_timeout_ms;
     uint64_t last_return;
     ServerPeerNetworkStats stats;
@@ -78,6 +79,8 @@ struct ServerPeerNetwork {
 #endif
 };
 static PeerResult write_frame(ServerPeerNetwork *, uint32_t slot, const PeerFrame *);
+static PeerResult try_frame(ServerPeerNetwork *, PeerEnd *, const PeerFrame *, bool data);
+static void leave_output(ServerPeerNetwork *);
 static uint64_t monotonic_ms(void) {
     struct timespec t; if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
     return (uint64_t)t.tv_sec*1000u + (uint64_t)t.tv_nsec/1000000u;
@@ -229,7 +232,7 @@ void server_peer_network_defaults(ServerPeerNetworkConfig *c) {
     memset(c, 0, sizeof *c); server_reactor_defaults(&c->reactor);
     c->reactor.prefix_bytes = 4; c->reactor.max_frame_bytes = c->reactor.max_write_bytes = PEER_FRAME_MAX;
     c->rx_items = 4096; c->rx_bytes = 16u*1024u*1024u;
-    c->capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64 | PEER_CAP_HEARTBEAT;
+    c->capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64 | PEER_CAP_HEARTBEAT | PEER_CAP_LEAVE;
     c->required = PEER_CAP_IDENTITY;
     c->command_fd = -1;
 }
@@ -661,6 +664,28 @@ static PeerResult heartbeat_frame(ServerPeerNetwork *n, uint32_t slot, const Pee
     PeerFrame pong = {.type = PEER_PONG, .payload = f->payload, .payload_bytes = f->payload_bytes};
     return write_frame(n, slot, &pong);
 }
+static PeerResult leave_frame(ServerPeerNetwork *n, uint32_t slot, const PeerFrame *f) {
+    PeerEnd *e = &n->ends[slot];
+    if (!(e->info.negotiated.capabilities & PEER_CAP_LEAVE)) return PEER_CAPABILITY;
+    if (f->payload_bytes != 40 || !f->payload || f->source || f->source_boot || f->target || f->target_boot)
+        return PEER_INVALID;
+    if (memcmp(f->payload, e->info.peer.bytes, 16) || memcmp(f->payload+16, e->info.boot.bytes, 16)) return PEER_AUTH;
+    uint64_t revision = 0; for (unsigned i = 0; i < 8; ++i) revision |= (uint64_t)f->payload[32+i] << (8*i);
+    if (!revision) return PEER_INVALID;
+#if GOGO_PEER_TLS
+    PeerMemberSource source = {e->info.peer, e->info.boot};
+#endif
+    n->stats.leave_received++;
+    end_fail(n, slot, PEER_CLOSED); /* fence the exact active session, then change metadata */
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) {
+        PeerResult r = peer_members_leave(&n->members, &source, &source, revision, monotonic_ms());
+        if (r == PEER_OK) n->stats.leave_tombstones++;
+        else n->stats.leave_unrecorded++; /* a rejected/missing owner record need not block session retirement */
+    }
+#endif
+    return PEER_OK;
+}
 static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, size_t size) {
     PeerEnd *e = &n->ends[slot]; PeerResult r;
 #if GOGO_PEER_TLS
@@ -698,7 +723,9 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
     activated(n, slot);
     if (has && e->state == END_ACTIVE) {
         n->stats.rx_frames++;
-        if (f.type == PEER_PING || f.type == PEER_PONG) r = heartbeat_frame(n, slot, &f);
+        if (f.type == PEER_LEAVE) r = leave_frame(n, slot, &f);
+        else if (n->leaving) r = PEER_STALE; /* LEAVE is our final application frame */
+        else if (f.type == PEER_PING || f.type == PEER_PONG) r = heartbeat_frame(n, slot, &f);
 #if GOGO_PEER_TLS
         else if (f.type == PEER_MEMBERS) r = member_frame(n, e, &f);
 #endif
@@ -728,9 +755,9 @@ static void pump(ServerPeerNetwork *n, uint64_t now) {
     reap(n);
     for (uint32_t i = 0; i < n->capacity; i++) output(n, i);
 #if GOGO_PEER_TLS
-    reconcile(n, monotonic_ms());
-    gossip(n, monotonic_ms());
+    if (!n->quiesced) { reconcile(n, monotonic_ms()); gossip(n, monotonic_ms()); }
 #endif
+    if (n->leaving) leave_output(n);
 }
 static int shorten(int wait, uint64_t now, uint64_t deadline) {
     uint64_t delay = deadline > now ? deadline-now : 0;
@@ -748,6 +775,7 @@ static void owner_lag(ServerPeerNetwork *n, uint64_t delay) {
     }
 }
 static void heartbeats(ServerPeerNetwork *n, uint64_t now) {
+    if (n->leaving) return;
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i];
         if (e->state != END_ACTIVE || !(e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT)) continue;
@@ -768,9 +796,9 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
     n->stepping = true; uint64_t now = monotonic_ms();
     if (n->last_return && now >= n->last_return) owner_lag(n, now-n->last_return);
     uint64_t work_start = now;
-    pump(n, now); now = monotonic_ms(); owner_lag(n, now-work_start); dial(n, now);
+    pump(n, now); now = monotonic_ms(); owner_lag(n, now-work_start); if (!n->quiesced) dial(n, now);
 #if GOGO_PEER_TLS
-    dial_seeds(n, now);
+    if (!n->quiesced) dial_seeds(n, now);
 #endif
     if (n->accept_at && now >= n->accept_at) {
         n->accept_at = 0;
@@ -780,19 +808,19 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i];
         if (e->state >= END_CONNECTING && e->state <= END_DISCOVERY) wait = shorten(wait, now, e->deadline);
-        if (e->state == END_ACTIVE && (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT))
+        if (!n->leaving && e->state == END_ACTIVE && (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT))
             wait = shorten(wait, now, e->heartbeat.pending ? e->heartbeat.deadline : e->heartbeat.next_probe);
         if (e->state == END_CLOSING && e->attached && !server_reactor_retired(n->reactor, e->connection)) wait = 0;
     }
     bool available = false;
     for (uint32_t i = 0; i < n->capacity; i++) if (!n->ends[i].state && n->ends[i].generation != UINT64_MAX) available = true;
-    if (available && n->stats.pending < n->peers->max_pending) for (uint32_t i = 0; i < n->peer_capacity; i++) {
+    if (!n->quiesced && available && n->stats.pending < n->peers->max_pending) for (uint32_t i = 0; i < n->peer_capacity; i++) {
         Remote *p = &n->remote[i];
         if (p->used && p->address.port && p->dialer && p->outbound == UINT32_MAX && p->lease.state == PEER_LEASE_FREE) wait = shorten(wait, now, p->retry_at);
     }
 #if GOGO_PEER_TLS
-    if (n->gossip_pending) wait = shorten(wait, now, n->gossip_at);
-    if (available && n->stats.pending < n->peers->max_pending && seed_available(n))
+    if (!n->quiesced && n->gossip_pending) wait = shorten(wait, now, n->gossip_at);
+    if (!n->quiesced && available && n->stats.pending < n->peers->max_pending && seed_available(n))
         for (uint32_t i = 0; i < n->peers->seed_count+n->peer_capacity; ++i) {
             ServerPeerSeed contact; SeedState *s = sync_state(n, i);
             if (s->outbound != UINT32_MAX || !sync_contact(n, i, &contact)) continue;
@@ -808,7 +836,7 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
     if (wait >= 0 && now-poll_start > (unsigned)wait) owner_lag(n, now-poll_start-(unsigned)wait);
     for (uint32_t i = 0; i < count; i++) {
         ServerPollEvent event = n->events[i];
-        if (!event.slot) { if (!n->accept_at) accept_ready(n, now); continue; }
+        if (!event.slot) { if (!n->quiesced && !n->accept_at) accept_ready(n, now); continue; }
         if (event.slot > n->capacity) continue; /* RX or external controller inbox */
         uint32_t slot = event.slot-1; PeerEnd *e = &n->ends[slot];
         if (e->generation != event.generation) continue;
@@ -843,13 +871,18 @@ static PeerEnd *find_active(ServerPeerNetwork *n, const ServerPeerToken *t) {
 }
 PeerResult server_peer_network_send(ServerPeerNetwork *n, const ServerPeerToken *t, const PeerFrame *f) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
-    if (f && (f->type == PEER_PING || f->type == PEER_PONG || f->type == PEER_MEMBERS)) return PEER_INVALID; /* controller-owned */
+    if (n->leaving) return PEER_CLOSED;
+    if (f && (f->type == PEER_PING || f->type == PEER_PONG || f->type == PEER_MEMBERS || f->type == PEER_LEAVE)) return PEER_INVALID; /* controller-owned */
     return write_frame(n, (uint32_t)(e-n->ends), f);
 }
 PeerResult server_peer_network_try_send(ServerPeerNetwork *n, const ServerPeerToken *t, const PeerFrame *f) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
+    if (n->leaving) return PEER_CLOSED;
     bool data = f && f->type >= PEER_SEND && f->type <= PEER_KILL;
     if (!f || (!data && f->type != PEER_CREDIT)) return PEER_INVALID;
+    return try_frame(n, e, f, data);
+}
+static PeerResult try_frame(ServerPeerNetwork *n, PeerEnd *e, const PeerFrame *f, bool data) {
     size_t size = PEER_FRAME_HEADER+(size_t)f->payload_bytes+(e->info.negotiated.auth == PEER_HMAC ? PEER_MAC_BYTES : 0);
     if (size > e->info.negotiated.max_frame) return PEER_SIZE;
     ServerMessage *m = NULL; size_t written = 0;
@@ -869,6 +902,46 @@ PeerResult server_peer_network_try_send(ServerPeerNetwork *n, const ServerPeerTo
     if (r != PEER_OK) end_fail(n, (uint32_t)(e-n->ends), r);
     else n->stats.tx_frames++;
     return r;
+}
+static void leave_output(ServerPeerNetwork *n) {
+    uint8_t payload[40]; memcpy(payload, server_peer_host_id(n->host)->bytes, 16);
+    memcpy(payload+16, server_peer_host_boot(n->host)->bytes, 16);
+    for (unsigned j = 0; j < 8; ++j) payload[32+j] = (uint8_t)(n->leave_revision >> (8*j));
+    PeerFrame f = {.type=PEER_LEAVE, .payload=payload, .payload_bytes=sizeof payload};
+    for (uint32_t i = 0; i < n->capacity; ++i) {
+        PeerEnd *e = &n->ends[i]; if (e->state != END_ACTIVE || e->leave_sent) continue;
+        if (!(e->info.negotiated.capabilities & PEER_CAP_LEAVE)) { end_fail(n, i, PEER_CAPABILITY); continue; }
+        if (try_frame(n, e, &f, false) == PEER_OK) { e->leave_sent = true; n->stats.leave_sent++; }
+    }
+}
+void server_peer_network_quiesce(ServerPeerNetwork *n) {
+    if (!n || n->stopped || n->quiesced) return;
+    assert(!n->stepping); n->quiesced = true; n->accept_at = 0;
+    if (n->listener >= 0) {
+        (void)server_reactor_watch(n->reactor, 0, n->listener, 1, 0); close(n->listener); n->listener = -1;
+    }
+    for (uint32_t i = 0; i < n->capacity; ++i) if (n->ends[i].state != END_ACTIVE) end_fail(n, i, PEER_CLOSED);
+}
+void server_peer_network_leave(ServerPeerNetwork *n) {
+    if (!n || n->stopped || n->leaving) return;
+    server_peer_network_quiesce(n); n->leaving = true; n->leave_revision = 1;
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) {
+        n->leave_revision = n->local_member.revision;
+        if (n->leave_revision < UINT64_MAX) n->leave_revision++;
+    }
+#endif
+    leave_output(n);
+}
+bool server_peer_network_drained(ServerPeerNetwork *n) {
+    if (!n || !n->leaving) return false;
+    /* Keep sockets readable until the receiver closes in response to LEAVE.
+     * Closing immediately after the last write can coalesce LEAVE with EOF;
+     * the receiver's terminal-first dispatch would then discard that tail.
+     * A close can also mean failure, so this is not a delivery ACK. */
+    for (uint32_t i = 0; i < n->capacity; ++i)
+        if (n->ends[i].state == END_ACTIVE) return false;
+    ServerReactorStats stats; server_reactor_stats(n->reactor, &stats); return !stats.tx_held_bytes;
 }
 PeerResult server_peer_network_fail(ServerPeerNetwork *n, const ServerPeerToken *t, PeerResult reason) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;

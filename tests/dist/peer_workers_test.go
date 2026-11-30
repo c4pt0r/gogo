@@ -130,7 +130,7 @@ func TestPeerWorkersCredits(t *testing.T) {
 			for _, n := range nodes {
 				waitPeerConnections(t, n, 1)
 			}
-			for _, n := range nodes {
+			for i, n := range nodes {
 				if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)
 				}
@@ -138,8 +138,46 @@ func TestPeerWorkersCredits(t *testing.T) {
 				if n.err != nil || strings.Contains(n.errs, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
 					t.Fatalf("credit shutdown: %v\n%s", n.err, n.errs)
 				}
+				checkPeerDrain(t, n)
+				if i == 0 {
+					waitPeerLeave(t, nodes[1], 1, 0)
+				}
 			}
 		})
+	}
+}
+
+func checkPeerDrain(t *testing.T, n *node) {
+	t.Helper()
+	if !strings.Contains(n.errs, "server drain_done=1 drain_timeout=0 unflushed_frames=0 unflushed_wire_bytes=0") {
+		t.Fatalf("%s did not finish transport drain\n%s", n.name, n.errs)
+	}
+}
+
+func waitPeerLeave(t *testing.T, n *node, received, tombstones uint64) {
+	t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		lines := strings.Split(n.diagnostics(), "\n")
+		for i := len(lines) - 2; i >= 0; i-- {
+			var rx, left, unrecorded uint64
+			if count, _ := fmt.Sscanf(lines[i], "server leave_received=%d leave_tombstones=%d leave_unrecorded=%d", &rx, &left, &unrecorded); count == 3 {
+				if rx >= received && left >= tombstones && unrecorded == 0 {
+					return
+				}
+				break
+			}
+		}
+		select {
+		case <-tick.C:
+		case <-n.done:
+			t.Fatalf("%s exited before owner LEAVE: %v\n%s", n.name, n.err, n.errs)
+		case <-deadline.C:
+			t.Fatalf("%s did not receive owner LEAVE\n%s", n.name, n.diagnostics())
+		}
 	}
 }
 

@@ -53,7 +53,8 @@ PeerResult peer_ref_read(const uint8_t *data, size_t size, PeerRef *out);
 #define PEER_CAP_HEARTBEAT UINT64_C(32)
 #define PEER_CAP_MEMBERS UINT64_C(64)
 #define PEER_CAP_CREDIT UINT64_C(128)
-#define PEER_CAP_KNOWN UINT64_C(255)
+#define PEER_CAP_LEAVE UINT64_C(256)
+#define PEER_CAP_KNOWN UINT64_C(511)
 enum { PEER_DIALER = 1, PEER_ACCEPTOR = 2 };
 enum { PEER_TLS = 1, PEER_HMAC = 2 };
 typedef struct PeerHello {

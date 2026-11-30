@@ -25,6 +25,7 @@ typedef struct ServerPeerConfig {
     /* Zero/zero in programmatic inputs selects 1000/5000 ms defaults.
      * Otherwise 1 <= heartbeat_ms < heartbeat_timeout_ms <= 60000. */
     uint32_t heartbeat_ms, heartbeat_timeout_ms;
+    uint32_t drain_ms; /* zero in programmatic inputs selects 1000 ms */
     uint8_t discovery;
     char peer_name[32];
     uint32_t seed_count, range_count, max_peers, max_discovery, discovery_ms, member_ttl_ms;
@@ -58,6 +59,7 @@ uint32_t server_peer_member_ttl(const ServerPeerConfig *);
  * Optional peer=ID@IP:PORT (repeatable), max-pending (1..256),
  * handshake-ms/connect-ms (1..60000), heartbeat-ms (default 1000),
  * heartbeat-timeout-ms (default 5000, greater than heartbeat-ms, <=60000).
+ * drain-ms (default 1000, 1..60000) bounds transport shutdown flushing.
  * TLS discovery: discovery=join|bootstrap (default static), repeatable
  * seed=[ID@]IP:PORT and allow-peer-cidr=canonical-IPv4/prefix. Join requires
  * a seed; both dynamic modes require explicit allowed CIDRs. Optional

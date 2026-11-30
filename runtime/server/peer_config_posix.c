@@ -126,6 +126,7 @@ ServerResult server_peer_config_validate(const ServerPeerConfig *c, ServerPeerEr
     else if (!c->max_pending || c->max_pending > SERVER_PEER_LIMIT) bad = "max-pending";
     else if (!c->handshake_ms || c->handshake_ms > 60000) bad = "handshake-ms";
     else if (!c->connect_ms || c->connect_ms > 60000) bad = "connect-ms";
+    else if (c->drain_ms > 60000) bad = "drain-ms";
     else if ((c->heartbeat_ms || c->heartbeat_timeout_ms) &&
         (!c->heartbeat_ms || c->heartbeat_ms >= c->heartbeat_timeout_ms || c->heartbeat_timeout_ms > 60000)) bad = "heartbeat-timeout-ms";
     else if (c->peer_count > SERVER_PEER_LIMIT) bad = "peer";
@@ -169,12 +170,12 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
     if (!text || !out || !bytes || bytes > SERVER_PEER_CONFIG_BYTES || memchr(text, 0, bytes))
         return problem(e, SERVER_INVALID, 0, "config", 0);
     ServerPeerConfig c = {.max_pending = 64, .handshake_ms = 5000, .connect_ms = 5000,
-        .heartbeat_ms = 1000, .heartbeat_timeout_ms = 5000};
+        .heartbeat_ms = 1000, .heartbeat_timeout_ms = 5000, .drain_ms = 1000};
     const char *s = text; size_t offset = 0; uint32_t line = 0, seen = 0;
     static const char *const keys[] = {"cluster", "state-dir", "listen", "advertise", "security", "psk-file",
                                       "max-pending", "handshake-ms", "connect-ms", "peer", "heartbeat-ms", "heartbeat-timeout-ms",
                                       "tls-cert-file", "tls-key-file", "tls-ca-file", "discovery", "seed", "allow-peer-cidr",
-                                      "max-peers", "max-discovery", "discovery-ms", "member-ttl-ms", "peer-name"};
+                                      "max-peers", "max-discovery", "discovery-ms", "member-ttl-ms", "peer-name", "drain-ms"};
     while (offset < bytes) {
         size_t end = offset; line++;
         while (end < bytes && s[end] != '\n') end++;
@@ -230,6 +231,7 @@ ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeer
         case 20: ok = number(value, 60000, &c.discovery_ms); break;
         case 21: ok = number(value, 600000, &c.member_ttl_ms); break;
         case 22: ok = strlen(value) < sizeof c.peer_name; if (ok) strcpy(c.peer_name, value); break;
+        case 23: ok = number(value, 60000, &c.drain_ms) && c.drain_ms; break;
         case 9: {
             char *at = strchr(value, '@');
             ok = at && c.peer_count < SERVER_PEER_LIMIT;

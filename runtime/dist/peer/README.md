@@ -119,8 +119,13 @@ Each granted unit reserves a real receiver buffer for the negotiated maximum
 payload; consumed storage must be released before its capacity can be granted
 again. Exact session and domain-instance checks apply to both directions.
 Details and bounds are in the [flow-control implementation](../../../docs/plans/2026-11-29-peer-flow-control.md).
-The network owner handles negotiated PING/PONG and MEMBERS; owner LEAVE wiring
-is still pending. A valid header is not authority to deliver a payload.
+The network owner handles negotiated PING/PONG, MEMBERS and LEAVE. LEAVE
+requires capability 256 and has exactly 40 payload bytes: PeerID[16],
+PeerBoot[16], and nonzero revision:u64 LE. Both identities must match the
+authenticated sender. It fences that exact session before recording the
+owner tombstone; it cannot retire another boot or a third party. The worker
+server requires this capability. See the [bounded shutdown contract](../../../docs/plans/2026-11-29-peer-shutdown.md).
+A valid header is not authority to deliver a payload.
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
 starting at 1; reception must be contiguous. It refuses `UINT64_MAX` rather

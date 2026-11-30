@@ -74,6 +74,9 @@ PeerResult server_peer_mux_fail(ServerPeerMux *mux, const ServerPeerRouteToken *
  * worker adapters MUST process old terminals before new up/data events. */
 PeerResult server_peer_mux_cleaned(ServerPeerMux *mux, const ServerPeerRouteToken *token);
 void server_peer_mux_stats(ServerPeerMux *mux, ServerPeerMuxStats *out);
+void server_peer_mux_quiesce(ServerPeerMux *mux);
+void server_peer_mux_leave(ServerPeerMux *mux);
+bool server_peer_mux_drained(ServerPeerMux *mux);
 void server_peer_mux_stop(ServerPeerMux *mux);
 /* Publishes remaining down callbacks; contexts must remain alive. Does not
  * wait for consumer ACKs: stop/join workers before destroying their inboxes. */

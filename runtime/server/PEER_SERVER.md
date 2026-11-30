@@ -231,8 +231,9 @@ periodic discovery of a later node, multiple seeds, a chain of seed addresses
 converging to a direct mesh, and leaf-to-leaf Actor Calls. The four-process
 case also checks that a bootstrap node with no configured seeds completes
 learned-peer anti-entropy and exchanges DELTAs. Broader discovery fault and
-stability testing is deferred. Owner LEAVE broadcast and name-based service
-lookup remain follow-up work.
+stability testing is deferred. Normal seed departure also checks exact-owner
+LEAVE/tombstones while retaining the other peers' direct connection.
+Name-based service lookup remains follow-up work.
 
 ## Application entry
 
@@ -367,10 +368,25 @@ buffers have been released. A blocked worker can delay reconnection of
 that peer; other peers/domains continue. A domain restart is announced
 without closing the peer's other domains.
 
-`SIGINT`/`SIGTERM` closes admission, wakes owners, stops their VMs, joins
-workers and I/O, then releases host storage and the identity lock. The
-embedding API can stop/restart one domain independently. The CLI currently
-stops the whole process; it does not expose a domain-restart admin API.
+`SIGINT`/`SIGTERM` closes admission and stops the VMs, while I/O drains already
+accepted remote sends using the frozen source instances. Configure
+`drain-ms=1000` in the peer file (1..60000 ms). The owner stops accepts,
+dials and discovery, finishes queued sends, then sends one exact-owner LEAVE
+per active connection and keeps reading until peers close or the deadline
+expires. It then closes transports, joins owners and releases storage and
+the identity lock. Repeated stop does not extend the deadline. LEAVE requires
+capability 256; older worker peers are rejected during negotiation.
+
+Periodic stats report `leave_received`, `leave_tombstones` and
+`leave_unrecorded`; the final line also reports `drain_done`, `drain_timeout`,
+`unflushed_frames`, `unflushed_wire_bytes` and `leave_sent`. Completion means
+transport storage is released, not that remote business completed. At the
+deadline remaining data is discarded, with no replay on a new session.
+Stopping both ends may discard received/local messages. VM/native callbacks
+remain cooperative: the transport deadline cannot cancel a stuck callback.
+The embedding API can stop/restart one domain independently. The CLI currently
+stops the whole process; it does not expose a domain-restart admin API. See the
+[wire, lifecycle and basic validation record](../../docs/plans/2026-11-29-peer-shutdown.md).
 
 ## Validation and limits
 

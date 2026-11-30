@@ -78,6 +78,13 @@ typedef struct ServerPeerQueueStats {
  * include reservations and detached buffers; channels count occupied queue
  * slots rather than all established logical channels. */
 bool server_runtime_peer_queue_stats(ServerRuntime *runtime, ServerPeerQueueStats *stats);
+typedef struct ServerPeerDrainStats {
+    bool started, done, timed_out;
+    uint64_t deadline_ms;
+    size_t unflushed_frames; /* process TX buffers still held at deadline */
+    uint64_t unflushed_wire_bytes; /* charged network TX storage at deadline */
+} ServerPeerDrainStats;
+bool server_runtime_peer_drain_stats(ServerRuntime *runtime, ServerPeerDrainStats *stats);
 #endif
 bool server_domain_terminal(ServerDomainState state);
 const char *server_domain_state_name(ServerDomainState state);

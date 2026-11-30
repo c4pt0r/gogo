@@ -204,13 +204,22 @@ func runPeerWorkersDiscovery(t *testing.T, server, image string, multiple bool) 
 		waitPeerDiscovery(t, a, "joined", 2, 1) // C committed a snapshot from its second seed A
 	}
 	waitPeerDiscovery(t, b, "bootstrap", 2, 1)
-	for _, n := range []*node{a, b, c} {
+	// The seed leaves first. Both joined peers record its exact-owner tombstone
+	// while their direct Actor connection remains usable.
+	for _, n := range []*node{b, a, c} {
 		if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}
 		n.wait()
 		if n.err != nil || strings.Contains(n.errs, "crashed") || strings.Contains(strings.Join(n.output(), "\n"), "FAIL") {
 			t.Fatalf("%s shutdown: %v\n%s", n.name, n.err, n.errs)
+		}
+		checkPeerDrain(t, n)
+		if n == b {
+			for _, observer := range []*node{a, c} {
+				waitPeerLeave(t, observer, 1, 1)
+				waitPeerConnections(t, observer, 1)
+			}
 		}
 	}
 }

@@ -466,15 +466,20 @@ void server_runtime_join(ServerRuntime *r) {
         Domain *d = &r->domains[i];
         if (d->started) { pthread_join(d->thread, NULL); d->started = false; }
     }
+#if GOGO_WIDE_IDENTITY
+    pthread_mutex_lock(&r->mu); bool stopping = r->stopping; pthread_mutex_unlock(&r->mu);
+    if (stopping) server_peer_bridge_join(r->peer);
+#endif
 }
 void server_runtime_stop(ServerRuntime *r) {
+#if GOGO_WIDE_IDENTITY
+    /* Freeze admitted source instances before any worker can detach. */
+    server_peer_bridge_stop(r->peer);
+#endif
     pthread_mutex_lock(&r->mu);
     r->stopping = true;
     for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
     pthread_mutex_unlock(&r->mu);
-#if GOGO_WIDE_IDENTITY
-    server_peer_bridge_stop(r->peer);
-#endif
 }
 ServerResult server_domain_stop(ServerRuntime *r, uint32_t index, uint64_t boot) {
     if (index >= r->count) return SERVER_INVALID;
@@ -524,6 +529,10 @@ bool server_runtime_local_stats(ServerRuntime *r, ServerLocalStats *stats) {
 bool server_runtime_peer_queue_stats(ServerRuntime *r, ServerPeerQueueStats *stats) {
     if (!r->peer || !stats) return false;
     server_peer_bridge_queue_stats(r->peer, stats); return true;
+}
+bool server_runtime_peer_drain_stats(ServerRuntime *r, ServerPeerDrainStats *stats) {
+    if (!r->peer || !stats) return false;
+    server_peer_bridge_drain_stats(r->peer, stats); return true;
 }
 #endif
 void server_runtime_free(ServerRuntime *r) {

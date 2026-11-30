@@ -290,6 +290,9 @@ invalid:
                     (unsigned long long)peers.discovery_failed, (unsigned long long)peers.member_rejected,
                     (unsigned long long)peers.anti_entropy_syncs, (unsigned long long)peers.delta_sent,
                     (unsigned long long)peers.delta_received, (unsigned long long)peers.delta_dropped);
+                fprintf(stderr, "server leave_received=%llu leave_tombstones=%llu leave_unrecorded=%llu\n",
+                    (unsigned long long)peers.leave_received, (unsigned long long)peers.leave_tombstones,
+                    (unsigned long long)peers.leave_unrecorded);
             }
             ServerLocalStats local;
             if (server_runtime_local_stats(runtime, &local))
@@ -309,6 +312,15 @@ invalid:
         if (all) break;
         struct timespec delay = { .tv_nsec = 10000000 }; nanosleep(&delay, NULL);
     }
+    server_runtime_stop(runtime); server_runtime_join(runtime);
+#if GOGO_WIDE_IDENTITY
+    ServerPeerDrainStats drain; ServerPeerNetworkStats peers;
+    if (server_runtime_peer_drain_stats(runtime, &drain) && server_runtime_peer_stats(runtime, &peers))
+        fprintf(stderr, "server drain_done=%u drain_timeout=%u unflushed_frames=%zu unflushed_wire_bytes=%llu leave_sent=%llu leave_received=%llu leave_tombstones=%llu leave_unrecorded=%llu\n",
+            drain.done, drain.timed_out, drain.unflushed_frames, (unsigned long long)drain.unflushed_wire_bytes, (unsigned long long)peers.leave_sent,
+            (unsigned long long)peers.leave_received, (unsigned long long)peers.leave_tombstones,
+            (unsigned long long)peers.leave_unrecorded);
+#endif
     server_runtime_free(runtime);
     for (uint32_t i = 0; i < count; i++) for (unsigned s = 0; s < 2; s++) if (entries[i].used[s])
         output(&out, entries[i].config.id, 1, (int)s + 1, "\n", 1);

@@ -12,7 +12,7 @@ typedef struct View {
     ServerPeerInfo info[3], down[3];
     unsigned ups[3], downs[3], frames[3], command_done;
     PeerResult command_result;
-    bool active[3];
+    bool active[3], drained;
     char last[3][96];
     ServerPeerNetworkStats stats;
 } View;
@@ -29,7 +29,7 @@ typedef struct Node {
     bool hold[3]; /* owner-only */
     int fail_alloc;
 } Node;
-enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_HOLD, CMD_OOM_SEND, CMD_STOP };
+enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_HOLD, CMD_OOM_SEND, CMD_LEAVE, CMD_STOP };
 typedef struct Command { unsigned kind, target; ServerPeerToken token; char text[96]; } Command;
 static uint64_t now_ms(void) {
     struct timespec t; CHECK(!clock_gettime(CLOCK_MONOTONIC, &t)); return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
@@ -81,6 +81,12 @@ static void *run(void *ctx) {
             else if (c->kind == CMD_HOLD) n->hold[c->target] = true;
             else if (c->kind == CMD_ACK) r = server_peer_network_cleaned(n->net, &c->token);
             else if (c->kind == CMD_FAIL) r = server_peer_network_fail(n->net, &c->token, PEER_CLOSED);
+            else if (c->kind == CMD_LEAVE) {
+                server_peer_network_quiesce(n->net);
+                CHECK(send_text(n, n->net, &c->token, "before leave") == PEER_OK);
+                server_peer_network_leave(n->net); server_peer_network_leave(n->net);
+                CHECK(send_text(n, n->net, &c->token, "after leave") == PEER_CLOSED);
+            }
             else {
                 if (c->kind == CMD_OOM_SEND) __atomic_store_n(&n->fail_alloc, 1, __ATOMIC_RELAXED);
                 r = send_text(n, n->net, &c->token, c->text);
@@ -92,7 +98,8 @@ static void *run(void *ctx) {
         if (stopped) break;
         CHECK(server_peer_network_step(n->net, 1000) == SERVER_OK);
         ServerPeerNetworkStats stats; server_peer_network_stats(n->net, &stats);
-        pthread_mutex_lock(&n->mu); n->view.stats = stats; pthread_mutex_unlock(&n->mu);
+        bool drained = server_peer_network_drained(n->net);
+        pthread_mutex_lock(&n->mu); n->view.stats = stats; n->view.drained = drained; pthread_mutex_unlock(&n->mu);
     }
     server_peer_network_stop(n->net);
     CHECK(server_peer_network_step(n->net, 0) == SERVER_CLOSED);
@@ -265,10 +272,27 @@ static void incoming_cleanup_gate(ServerPollBackend backend) {
     stop(a); stop(b);
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+static void owner_leave(ServerPollBackend backend) {
+    Node nodes[3]; prepare(nodes); Node *a = &nodes[0], *b = &nodes[1];
+    a->disk.config.peer_count = b->disk.config.peer_count = 1; start(a, backend); start(b, backend);
+    uint64_t until = now_ms()+10000;
+    while (!view(a).active[1] || !view(b).active[0] || !view(a).frames[1] || !view(b).frames[0]) {
+        CHECK(now_ms() < until); pause_short();
+    }
+    ServerPeerInfo old = view(a).info[1];
+    CHECK(command(a, CMD_LEAVE, 1, &old.token, NULL) == PEER_OK);
+    while (!view(a).drained || !view(b).stats.leave_received) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(view(a).stats.leave_sent == 1 && view(b).stats.leave_received == 1);
+    CHECK(!view(b).active[0] && view(b).downs[0] == 1 && !strcmp(view(b).last[0], "before leave"));
+    CHECK(!view(a).stats.io.tx_held_bytes);
+    stop(a); stop(b);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
 int main(void) {
     mesh(SERVER_POLL_AUTO); mesh(SERVER_POLL_PORTABLE);
     pending_limit(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_PORTABLE);
     refused_and_wrong_key(SERVER_POLL_AUTO); refused_and_wrong_key(SERVER_POLL_PORTABLE); setup_rollback();
     incoming_cleanup_gate(SERVER_POLL_AUTO); incoming_cleanup_gate(SERVER_POLL_PORTABLE);
-    puts("static peer network: 9 groups passed"); return 0;
+    owner_leave(SERVER_POLL_AUTO); owner_leave(SERVER_POLL_PORTABLE);
+    puts("static peer network: 11 groups passed"); return 0;
 }

@@ -156,7 +156,7 @@ flowchart TD
 - [x] host 双向 TLS 1.3，HELLO/READY 处于同一认证 channel，绑定 cluster/身份/版本/能力；独立 `gogopeer-tls` 入口与显式实验 HMAC，无降级。Linux 三进程 Actor 与 sanitizer/TSan 通过。
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
 - [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
-- [ ] owner LEAVE 广播与有界 shutdown drain；核心 tombstone/精确实例权限已实现，服务器生命周期接线待完成。
+- [x] owner LEAVE 广播与有界传输 shutdown drain：冻结源实例、关闭准入、排空已接受发送、按序 LEAVE、到期回收已接通；HMAC/mTLS 正常退出、动态 owner tombstone 和 credit 等待排空基本验证通过。业务停服和 native 回调强制终止不在此项承诺内。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、保留 generation 的动态槽位和拨号预算已接入，面向运维的冲突查询及名称服务待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
@@ -211,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS、自动发现及 09 基本功能已接通；按最新优先级先功能、后异常/稳定性测试 | 成员增量/反熵、同进程内存 transport、宿主通道额度与轮转、wire credit/控制流预留均已通过基本验证；owner LEAVE/drain、服务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：mTLS、自动发现、owner LEAVE/传输 drain 及 09 基本功能已接通；按最新优先级先功能、后异常/稳定性测试 | 成员增量/反熵、同进程内存 transport、通道额度/公平调度、wire credit/控制流预留、正常离开均已通过基本验证；名称/放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -961,3 +961,25 @@ buffer 都受目标队列的真实总额度限制。释放容量唤醒 I/O owner
 按需请求会增加空通道的往返延迟，最大帧 reservation 对小消息占用偏大；不将本次
 功能验收当作性能验收。09 基本功能已接通，下一步继续 08 的 owner LEAVE/有界
 drain 和 10 服务生命周期。跨物理主机、扩展异常、性能与稳定性验收按原范围后补。
+
+### 08 owner LEAVE 与有界传输 drain 里程碑（2026-11-29）
+
+进程 stop 先关闭发送准入并冻结在线源 DomainBoot，再协作式停止 VM。I/O owner
+关闭 listener、拨号和 discovery，保留已接受的远端发送及所需 credit；源 worker
+detach 不会提前丢弃这些数据。队列排空后按序发送精确 owner LEAVE，继续读取直到
+peer 关闭或绝对期限到达。`drain-ms` 默认 1000、文本范围 1..60000；重复 stop 不延期。
+到期直接回收剩余宿主/网络存储，不跨 session 重试。
+
+LEAVE 必须协商能力 256；payload 的 PeerID/PeerBoot 必须与认证 session 完全匹配。
+接收端先终止该 session，再写该 owner 实例 tombstone，不能代退其他 peer/boot。
+CLI 和 C API 暴露 drain 结果、未排空存储及 LEAVE 收发/tombstone 计数。保持读端
+直到对端关闭，修正了立即 close 导致最终 LEAVE 被 EOF 优先清理吞掉的基本时序问题。
+
+基本验证（`GOTOOLCHAIN=go1.27.1`）：worker 7 组、network 11 组、host 9+2 组；
+普通/TLS 进程目标各 4/7 个顶层测试及 seed TLS 2 组通过；协议 9、mux 27、成员
+12 组通过。新增 credit 等待中 stop 后正常排空、200 ms 到期回收、重复 stop 不延期、
+最后数据与 LEAVE 顺序，以及 HMAC/mTLS SIGTERM 和动态 seed 正常离开后的 tombstone。
+
+细节见 [退出设计记录](2026-11-29-peer-shutdown.md)。完成不代表业务执行或持久化
+确认；本地/RX 消息可在 stop 时丢弃，native 回调仍须及时返回。10 的名称与 readiness、
+factory 放置、统一预算、阻塞池和业务生命周期继续开发；扩展异常与长稳验证后补。
