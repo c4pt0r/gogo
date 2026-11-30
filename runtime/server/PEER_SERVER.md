@@ -447,8 +447,9 @@ stability testing remains a later step.
 Workers only encode/decode on their VM owner. I/O sees immutable host
 buffers and exact route/session tokens, never Actor or heap pointers.
 Each worker RX queue and the process TX queue is bounded by 256 items and
-2 MiB including message overhead. Reserved and detached messages remain
-charged. These are host budgets, separate from `--memory-mb` for VM memory.
+2 MiB including message overhead by default (see [Resource budgets](#resource-budgets)).
+Reserved and detached messages remain charged. These are host budgets,
+separate from `--memory-mb` for VM memory.
 
 The bridge groups frames by exact source/destination domain instances and
 route generation. Each channel has a **64-item / 256-KiB** host limit within
@@ -524,6 +525,90 @@ remain cooperative: the transport deadline cannot cancel a stuck callback.
 The embedding API can stop/restart one domain independently. The CLI currently
 stops the whole process; it does not expose a domain-restart admin API. See the
 [wire, lifecycle and basic validation record](../../docs/plans/2026-11-29-peer-shutdown.md).
+
+## Resource budgets
+
+Every host buffer the peer runtime allocates for traffic is charged to a
+node of one budget tree before allocation and released after it is freed:
+
+| Node | Charges | Default limit |
+|------|---------|---------------|
+| `process` | everything below | unlimited (`process-bytes`) |
+| `domain.<id>.rx` | one worker's RX inbox, incl. reserved credit buffers | 256 items, 2 MiB |
+| `bridge.tx` | process TX inbox from workers to the I/O owner | 256 items, 2 MiB |
+| `net.rx` | network RX inbox (framed bytes from sockets) | 4096 items, 16 MiB |
+| `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
+| `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
+| `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
+
+A charge covers header plus reserved capacity, and stays while a buffer is
+reserved, queued, detached for decoding/writing or waiting for credit.
+Actor encoding reserves a full frame before encoding, so codec scratch space
+is charged; decoding reads the charged RX buffer on the target worker. VM
+heap memory (mailboxes, the 1024 pending Calls and 4096 watches per domain)
+stays under `--memory-mb`.
+
+Each queue keeps its own limit, and the process node bounds their sum.
+Traffic is *data* (Actor messages and signals, which share one FIFO per
+channel) or *control* (transport handshakes, heartbeats, credit grants,
+LEAVE, TLS/discovery admission and the network RX queue). Data may not use
+the control headroom of any node: one eighth of `net.tx` and of each
+connection, and `process-control-bytes` (default one eighth of
+`process-bytes`). Peer terminal state, domain stop and probes use
+preallocated flags and need no budget at all. A per-peer limit is each
+connection's TX (`connection-tx-bytes`); Actor traffic is domain × peer, so a
+peer has no node of its own.
+
+The phase-1 policy is unchanged: ordinary sends never block. A frame that
+cannot be queued, whether its queue or the process cap refused it, fences
+the whole peer session (or local domain pair) and fails its Calls and
+watches. RX pressure pauses reading instead. A refused TLS or discovery
+admission ends that attempt with `PEER_FULL`; dialing retries with backoff.
+No `Busy` admission API exists yet.
+
+Capacities are configured with repeatable `--limit KEY=VALUE` options
+(decimal, with `k`/`m`/`g` binary suffixes for byte keys). Defaults equal the
+previous fixed constants, so nothing changes unless configured:
+
+```sh
+build/gogopeer --peer-config peer.conf --domain 1:app.ggb --domain 2:app.ggb \
+  --memory-mb 64 --limit process-bytes=96m --limit total-bytes=256m \
+  --limit domain-rx-bytes=1m --stats-ms 1000
+build/gogopeer --limit process-bytes=96m --print-limits   # effective values
+```
+
+Keys: `process-bytes` (or `unlimited`), `process-control-bytes` (or `auto`),
+`total-bytes` (0 = unchecked; otherwise at least `process-bytes` plus every
+domain's `--memory-mb`), `domain-rx-items`, `domain-rx-bytes`,
+`bridge-tx-items`, `bridge-tx-bytes`, `channel-items` (default 64),
+`channel-bytes` (256 KiB), `net-rx-items`, `net-rx-bytes`, `net-tx-items`,
+`net-tx-bytes`, `connection-tx-bytes` (256 KiB plus header),
+`tls-connection-bytes` and the per-domain VM tables `max-calls`/`max-watches`.
+Startup rejects inconsistent values and names the key: every queue must
+hold one maximum frame (about 4.2 KiB), a channel may not exceed its
+queues, and a connection may not exceed `net-tx-bytes`.
+
+`--stats-ms` prints one line per node:
+
+```text
+server budget node=domain.1.rx parent=process used=0 peak=12600 limit=2097152 control=0 items=0 peak_items=3 item_limit=256 refused_data=0 refused_control=0
+server budget_refusal node=process class=data bytes=4312 refusals=3
+```
+
+A refusal is counted on exactly one node: the queue whose own limit refused,
+or the ancestor that did. `budget_refusal` is the most recent one.
+The queue line adds `queue_rejected`, `budget_rejected` (refused by the
+process cap) and `fenced_full` (sessions/pairs ended by a full queue); the
+I/O line adds `tx_held_bytes`, `tx_connection_peak`, `tx_refused_connection`
+and `tx_refused_shared`. Embedders use `server_runtime_budget_next`,
+`server_runtime_budget_refusal` and `server_runtime_budget` (the process
+node, under which another host component such as a blocking pool adds its
+own child node with `server_budget_new`). A node whose charges were not all
+returned aborts the process when it is freed.
+
+The tree covers host buffers only. OpenSSL's real allocations are estimated
+by `tls-connection-bytes`, kernel socket buffers are not counted, and the
+default process cap is unlimited. See the [budget record](../../docs/plans/2026-11-30-peer-budget.md).
 
 ## Validation and limits
 
