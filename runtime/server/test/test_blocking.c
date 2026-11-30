@@ -351,6 +351,9 @@ static void concurrent(void) {
     Owner owners[4]; pthread_t threads[4];
     for (uint32_t i = 0; i < 4; i++) { owners[i] = (Owner){ p, i, 0, 0, 0 }; CHECK(pthread_create(&threads[i], NULL, owner_run, &owners[i]) == 0); }
     for (uint32_t i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    /* A task cancelled while running stays held until its pool thread
+     * returns; under load that can happen after the owners have closed. */
+    for (int i = 0; i < 5000 && (stats(p).running || stats(p).held_bytes || stats(p).completed); i++) sleep_ms(1);
     ServerBlockingStats s = stats(p);
     uint64_t accepted = 0, settled = 0;
     for (uint32_t i = 0; i < 4; i++) { accepted += owners[i].accepted; settled += owners[i].taken + owners[i].canceled; }
