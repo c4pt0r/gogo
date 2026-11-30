@@ -1,6 +1,7 @@
 /* Compile the exact host implementation with local syscall wrappers. Fault
  * switches exist only in this test TU, never in the production host API. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #include "peer_host_fixture.h"
 static unsigned operation, fail_at, interrupts;
 static bool zero_entropy, short_write;

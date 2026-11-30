@@ -778,8 +778,10 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
 # Optional host-only TLS adapter. Default/MCU builds do not acquire OpenSSL.
-PEER_TLS_CFLAGS ?= $(shell pkg-config --cflags openssl)
-PEER_TLS_LIBS ?= $(shell pkg-config --libs openssl)
+# Without pkg-config (a stock macOS), Homebrew's openssl@3 is used if present.
+OPENSSL_BREW := $(if $(shell command -v pkg-config),,$(shell brew --prefix openssl@3 2>/dev/null))
+PEER_TLS_CFLAGS ?= $(if $(OPENSSL_BREW),-I$(OPENSSL_BREW)/include,$(shell pkg-config --cflags openssl))
+PEER_TLS_LIBS ?= $(if $(OPENSSL_BREW),-L$(OPENSSL_BREW)/lib -lssl -lcrypto,$(shell pkg-config --libs openssl))
 SERVER_PEER_TLS_SRCS = runtime/server/peer_tls_openssl.c runtime/server/peer_config_posix.c $(PEER_SRCS)
 .PHONY: test-peer-tls test-peer-tls-san test-peer-tls-tsan
 $(BUILD)/test_peer_tls: runtime/server/test/test_peer_tls.c runtime/server/test/peer_tls_fixture.h $(SERVER_PEER_TLS_SRCS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)

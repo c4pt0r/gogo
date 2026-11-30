@@ -129,8 +129,8 @@ startup-fault groups: bounded parsing, bad inputs/files, persistent IDs,
 concurrent first startup, real process crash/reopen and exec lock release, 64 fresh-nonce mutual
 handshakes, entropy failure, partial writes and each injected publication
 failure. `test-peer-host-san` and `test-peer-host-tsan` run the same cases.
-Linux has been exercised locally; macOS execution is delegated to CI and
-is not claimed as locally verified.
+Linux and macOS 15 (kqueue, Homebrew OpenSSL 3) have been exercised
+locally; CI runs both.
 
 ## Static peer network controller (implemented library)
 
