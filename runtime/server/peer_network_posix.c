@@ -301,6 +301,10 @@ static void end_uncharge(ServerPeerNetwork *n, PeerEnd *e) {
     e->tls_charge = e->discovery_charge = 0;
 }
 #endif
+/* Actor frames (SEND..KILL) are DATA; handshake, heartbeat, credit, LEAVE,
+ * membership and discovery frames are CONTROL. The type is the first body
+ * byte of a v2 frame; HELLO and discovery bodies start with 'G'. */
+static bool rx_data(uint8_t type) { return type >= PEER_SEND && type <= PEER_KILL; }
 static void reap(ServerPeerNetwork *n) {
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i]; if (e->state != END_CLOSING) continue;
@@ -1066,7 +1070,8 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
 #endif
     ServerInboxLimits l = {.generation = 1, .max_items = c->rx_items, .max_bytes = c->rx_bytes,
         .max_payload = PEER_FRAME_MAX, .max_producers = n->capacity, .max_sessions = n->capacity,
-        .budget_parent = c->budget, .budget_name = c->budget ? "net.rx" : NULL, .budget_class = SERVER_BUDGET_CONTROL};
+        .budget_parent = c->budget, .budget_name = c->budget ? "net.rx" : NULL, .budget_class = SERVER_BUDGET_DATA,
+        .budget_control_bytes = c->budget ? c->rx_bytes/8 : 0, .budget_control_items = c->budget ? c->rx_items/8 : 0};
 #if GOGO_PEER_TLS
     if (c->budget && n->peers->security == PEER_TLS) {
         ServerBudgetLimits tl = {.bytes = c->tls_connection_bytes ? c->tls_connection_bytes*n->capacity : SERVER_BUDGET_UNLIMITED,
@@ -1081,6 +1086,7 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
 #endif
     r = server_inbox_new(&l, c->reactor.allocator, &n->rx); if (r != SERVER_OK) goto fail;
     ServerReactorConfig rc = c->reactor; rc.max_connections = n->capacity;
+    if (c->budget) rc.rx_data = rx_data;
 #if GOGO_PEER_TLS
     if (n->peers->security == PEER_TLS) {
         if (!server_peer_host_tls(h) || rc.map_events || rc.map_ready || rc.pending) { r = SERVER_INVALID; goto fail; }

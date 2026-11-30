@@ -120,7 +120,8 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
     in->allocation = bytes;
     in->refs = 1;
     if (l->budget_name) {
-        ServerBudgetLimits b = { .bytes = l->max_bytes, .items = l->max_items };
+        ServerBudgetLimits b = { .bytes = l->max_bytes, .items = l->max_items,
+            .control_bytes = l->budget_control_bytes, .control_items = l->budget_control_items };
         ServerResult r = server_budget_new(l->budget_parent, l->budget_name, &b, &in->budget);
         if (r != SERVER_OK) { use.free(use.ctx, in, bytes); return r; }
     }
@@ -239,7 +240,16 @@ static uint32_t channel_slot(ServerInbox *in, const ServerTag *t) {
     return empty;
 }
 
+static ServerResult reserve_message(ServerProducer *p, const ServerTag *t, size_t length, int klass, ServerMessage **out);
 ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_t length, ServerMessage **out) {
+    return reserve_message(p, t, length, p ? p->in->limits.budget_class : SERVER_BUDGET_DATA, out);
+}
+ServerResult server_message_reserve_class(ServerProducer *p, const ServerTag *t, size_t length, int klass,
+                                          ServerMessage **out) {
+    if (klass != SERVER_BUDGET_DATA && klass != SERVER_BUDGET_CONTROL) { if (out) *out = NULL; return SERVER_INVALID; }
+    return reserve_message(p, t, length, klass, out);
+}
+static ServerResult reserve_message(ServerProducer *p, const ServerTag *t, size_t length, int klass, ServerMessage **out) {
     if (!out) return SERVER_INVALID;
     *out = NULL;
     if (!p || !t) return SERVER_INVALID;
@@ -258,7 +268,7 @@ ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_
             r = SERVER_FULL; in->stats.rejected_channel++;
         }
     }
-    ServerBudgetClass budget_class = (ServerBudgetClass)in->limits.budget_class;
+    ServerBudgetClass budget_class = (ServerBudgetClass)klass;
     if (r == SERVER_FULL) server_budget_refused(in->budget, budget_class, cost);
     else if (r == SERVER_OK && server_budget_reserve(in->budget, budget_class, cost, 1) != SERVER_OK) {
         r = SERVER_FULL; in->stats.rejected_budget++;

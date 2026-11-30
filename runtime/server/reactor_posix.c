@@ -27,7 +27,7 @@ typedef struct Connection {
     ServerMessage *tx_head, *tx_tail, *rx, *seed;
     size_t tx_offset, tx_retry_size, rx_offset, rx_size, seed_offset;
     uint32_t header_size;
-    uint8_t header[4];
+    uint8_t header[8]; /* length prefix plus an optional class byte */
     bool rx_blocked;
 } Connection;
 
@@ -397,18 +397,35 @@ static void take_tx(ServerReactor *r) {
     }
 }
 
+static uint32_t rx_header(const ServerReactor *r) { return r->config.prefix_bytes + (r->config.rx_data ? 1u : 0u); }
+
 static bool reserve_rx(ServerReactor *r, uint32_t slot) {
     Connection *c = &r->connections[slot];
-    if (c->rx || c->header_size < r->config.prefix_bytes) return true;
-    ServerResult result = server_message_reserve(c->events, &c->tag, c->rx_size, &c->rx);
+    uint32_t header = rx_header(r);
+    if (c->rx || c->header_size < header) return true;
+    ServerResult result = r->config.rx_data ?
+        server_message_reserve_class(c->events, &c->tag, c->rx_size,
+            r->config.rx_data(c->header[r->config.prefix_bytes]) ? SERVER_BUDGET_DATA : SERVER_BUDGET_CONTROL, &c->rx) :
+        server_message_reserve(c->events, &c->tag, c->rx_size, &c->rx);
     c->rx_blocked = result == SERVER_FULL;
     if (result == SERVER_FULL) { COUNT(r, rx_full, 1); return false; }
     if (result != SERVER_OK) {
         fail(r, slot, result == SERVER_NOMEM ? SERVER_END_NOMEM : SERVER_END_LOCAL);
         return false;
     }
-    memcpy(server_message_buffer(c->rx), c->header, r->config.prefix_bytes);
-    c->rx_offset = r->config.prefix_bytes;
+    memcpy(server_message_buffer(c->rx), c->header, header);
+    c->rx_offset = header;
+    return true;
+}
+
+static bool finish_rx(ServerReactor *r, uint32_t slot) {
+    Connection *c = &r->connections[slot];
+    ServerMessage *m = c->rx;
+    c->rx = NULL;
+    c->header_size = 0;
+    c->rx_offset = c->rx_size = 0;
+    if (server_message_publish(m) != SERVER_OK) { fail(r, slot, SERVER_END_LOCAL); return false; }
+    COUNT(r, rx_frames, 1);
     return true;
 }
 
@@ -418,9 +435,14 @@ static void read_ready(ServerReactor *r, uint32_t slot) {
     for (unsigned frames = 0; frames < 16 && budget; ) {
         bool resumed;
         if (!alive(r, slot, &resumed) || !resumed || !reserve_rx(r, slot)) return;
+        if (c->rx && c->rx_offset == c->rx_size) { /* the class byte was the whole body */
+            if (!finish_rx(r, slot)) return;
+            frames++;
+            continue;
+        }
         void *buffer;
         size_t wanted;
-        if (!c->rx) { buffer = c->header + c->header_size; wanted = r->config.prefix_bytes - c->header_size; }
+        if (!c->rx) { buffer = c->header + c->header_size; wanted = rx_header(r) - c->header_size; }
         else { buffer = (uint8_t *)server_message_buffer(c->rx) + c->rx_offset; wanted = c->rx_size - c->rx_offset; }
         if (wanted > budget) wanted = budget;
         ssize_t n;
@@ -450,7 +472,7 @@ static void read_ready(ServerReactor *r, uint32_t slot) {
         budget -= (size_t)n;
         if (!c->rx) {
             c->header_size += (uint32_t)n;
-            if (c->header_size == r->config.prefix_bytes) {
+            if (c->header_size >= r->config.prefix_bytes && !c->rx_size) {
                 uint64_t body = 0;
                 for (uint32_t i = 0; i < r->config.prefix_bytes; i++) body |= (uint64_t)c->header[i] << (8u * i);
                 if (!body || body > r->config.max_frame_bytes - r->config.prefix_bytes) {
@@ -462,12 +484,7 @@ static void read_ready(ServerReactor *r, uint32_t slot) {
         } else {
             c->rx_offset += (size_t)n;
             if (c->rx_offset == c->rx_size) {
-                ServerMessage *m = c->rx;
-                c->rx = NULL;
-                c->header_size = 0;
-                c->rx_offset = c->rx_size = 0;
-                if (server_message_publish(m) != SERVER_OK) { fail(r, slot, SERVER_END_LOCAL); return; }
-                COUNT(r, rx_frames, 1);
+                if (!finish_rx(r, slot)) return;
                 frames++;
             }
         }

@@ -44,6 +44,8 @@ typedef struct ServerInboxLimits {
     struct ServerBudget *budget_parent;
     const char *budget_name;
     int budget_class;
+    /* Node headroom that DATA reservations may not use (below the limits). */
+    size_t budget_control_bytes, budget_control_items;
 } ServerInboxLimits;
 
 #define SERVER_NO_SESSION UINT32_MAX
@@ -98,6 +100,10 @@ size_t server_message_cost(size_t payload); /* SIZE_MAX on overflow */
  * host structs. Decode bytewise or memcpy into an aligned local object. */
 ServerResult server_message_reserve(ServerProducer *producer, const ServerTag *tag,
                                     size_t length, ServerMessage **out);
+/* As reserve, but charges the budget as budget_class (a ServerBudgetClass)
+ * instead of the inbox default; for producers that classify each frame. */
+ServerResult server_message_reserve_class(ServerProducer *producer, const ServerTag *tag,
+                                          size_t length, int budget_class, ServerMessage **out);
 void *server_message_buffer(ServerMessage *message);
 ServerResult server_message_publish(ServerMessage *message);
 void server_message_cancel(ServerMessage *message);

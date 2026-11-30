@@ -531,6 +531,50 @@ static void process_budget(void) {
     server_budget_free(root);
 }
 
+/* With rx_data, the reactor reads the type byte before reserving: DATA
+ * frames stop at the control headroom (reads pause, nothing fails) while a
+ * CONTROL frame on another connection is still admitted from it. */
+static bool data_frame(uint8_t type) { return type == 'D'; }
+static void rx_classes(void) {
+    size_t cost = server_message_cost(2+16);
+    ServerBudgetLimits pl = { 3*cost, SERVER_BUDGET_UNLIMITED, 2*cost, 0 };
+    ServerBudget *root; CHECK(server_budget_new(NULL, "process", &pl, &root) == SERVER_OK);
+    ServerInboxLimits l = { .generation = 7, .max_items = 8, .max_bytes = 128 * 1024,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8,
+        .budget_parent = root, .budget_name = "net.rx", .budget_class = SERVER_BUDGET_DATA };
+    Fixture f; CHECK(server_inbox_new(&l, NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig c; server_reactor_defaults(&c); c.max_connections = 4; c.rx_data = data_frame;
+    CHECK(server_reactor_new(&c, &f.r) == SERVER_OK);
+    int a[2], b[2]; pair(a); pair(b);
+    ServerConnection ca = attach(&f, a[0], 0, 1), cb = attach(&f, b[0], 1, 1);
+    server_reactor_resume(f.r, ca); server_reactor_resume(f.r, cb);
+    uint8_t frame[18] = { 16, 0, 'D' };
+    write_all(a[1], frame, sizeof frame); write_all(a[1], frame, sizeof frame);
+    ServerMessage *first = message(&f);
+    CHECK(((const uint8_t *)server_message_data(first))[2] == 'D' && server_message_length(first) == 18);
+    uint64_t until = now_ms() + 3000;
+    while (!rstats(&f).rx_full) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(!server_inbox_take(f.in, 1, SIZE_MAX)); /* second DATA frame paused */
+    frame[2] = 'C'; write_all(b[1], frame, sizeof frame);
+    ServerMessage *control = message(&f);
+    CHECK(((const uint8_t *)server_message_data(control))[2] == 'C');
+    ServerBudgetStats s; server_budget_stats(root, &s);
+    CHECK(s.used_bytes == 2*cost && s.refused_data && !s.refused_control);
+    /* One-byte body: the class byte is the whole frame. */
+    uint8_t tiny[3] = { 1, 0, 'C' }; write_all(b[1], tiny, sizeof tiny);
+    ServerMessage *small = message(&f); CHECK(server_message_length(small) == 3);
+    server_message_release(small);
+    /* Headroom is measured on total use: data resumes once usage drops below it. */
+    server_message_release(first); server_message_release(control); server_reactor_kick(f.r);
+    ServerMessage *second = message(&f); CHECK(((const uint8_t *)server_message_data(second))[2] == 'D');
+    server_message_release(second);
+    CHECK(!rstats(&f).failures);
+    server_reactor_close(f.r, ca); server_reactor_close(f.r, cb);
+    close(a[1]); close(b[1]); finish(&f);
+    server_budget_stats(root, &s); CHECK(!s.used_bytes);
+    server_budget_free(root);
+}
+
 int main(void) {
     poller_test(SERVER_POLL_PORTABLE);
     poller_test(SERVER_POLL_AUTO);
@@ -547,6 +591,7 @@ int main(void) {
     attach_refusal_keeps_ownership();
     owned_reactor(SERVER_POLL_PORTABLE); owned_reactor(SERVER_POLL_AUTO);
     process_budget();
-    puts("server reactor: 16 passed, 0 failed");
+    rx_classes();
+    puts("server reactor: 17 passed, 0 failed");
     return 0;
 }

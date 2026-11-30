@@ -315,7 +315,8 @@ ServerResult server_budget_config_check(const ServerBudgetConfig *c, size_t fram
     if (c->channel_bytes < frame || c->channel_bytes > c->domain_rx_bytes || c->channel_bytes > c->bridge_tx_bytes)
         BAD("channel-bytes");
     if (!c->net_rx_items) BAD("net-rx-items");
-    if (c->net_rx_bytes < frame) BAD("net-rx-bytes");
+    /* Actor frames may not use the network RX's 1/8 control headroom. */
+    if (c->net_rx_bytes-c->net_rx_bytes/8 < frame) BAD("net-rx-bytes");
     /* The transport keeps 1/8 of its TX for control traffic. */
     if (c->net_tx_items < 8) BAD("net-tx-items");
     if (c->net_tx_bytes-c->net_tx_bytes/8 < frame) BAD("net-tx-bytes");

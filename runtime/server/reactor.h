@@ -45,6 +45,11 @@ typedef struct ServerReactorConfig {
      * CONTROL. An ancestor refusal is SERVER_FULL, like the local limits. */
     struct ServerBudget *budget_parent;
     const char *budget_name;
+    /* Optional RX classification: the reactor reads the first body byte
+     * before reserving and charges the frame as DATA when this returns true,
+     * else CONTROL (server_message_reserve_class). NULL keeps the inbox's
+     * default class. Pure function of the byte; called on the I/O thread. */
+    bool (*rx_data)(uint8_t first_body_byte);
 } ServerReactorConfig;
 
 typedef struct ServerReactorStats {
