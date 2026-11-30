@@ -2,6 +2,7 @@
  * Session/controller work stays outside the I/O thread; no VM/Actor routing
  * is claimed by this test. Every read/write is deliberately fragmented. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #include "session_fixture.h"
 #include "reactor.h"
 #include <arpa/inet.h>

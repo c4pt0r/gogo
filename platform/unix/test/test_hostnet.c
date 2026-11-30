@@ -1,5 +1,6 @@
 /* Real sockets in separate VMs must never share a connection slot. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #include "test.h"
 #include "hostnet.h"
 #include "actor.h"

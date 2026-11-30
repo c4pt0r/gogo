@@ -2,6 +2,7 @@
  * The bounded transport adapter below is test controller glue, not the
  * unfinished production server listener/domain-mux integration. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #include "value_fixture.h"
 #include "dispatch.h"
 #include "session.h"
