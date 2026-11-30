@@ -32,12 +32,17 @@ pin=
 if command -v taskset >/dev/null 2>&1; then
 	pin="taskset -c ${SOAK_CPUS:-0-7}"
 fi
+# $pin and $san are intentionally split into words (or nothing).
+# shellcheck disable=SC2086
 set -- $pin nice -n 5 "$out/peersoak" -bin "$out/gogopeer-tls" -image "$out/peersoak.ggb" -out "$out" $san "$@"
 if [ "${SOAK_FOREGROUND:-0}" = 1 ]; then
 	status=0
-	"$@" 2>&1 | tee "$out/driver.log" || status=$?
+	"$@" >"$out/driver.log" 2>&1 </dev/null || status=$?
+	echo $status >"$out/exit-status"
+	cat "$out/summary.txt" 2>/dev/null || tail -20 "$out/driver.log"
 	exit $status
 fi
-setsid nohup sh -c '"$@" >"$0/driver.log" 2>&1 </dev/null; echo $? >"$0/exit-status"' "$out" "$@" &
+# shellcheck disable=SC2016 # expanded by the inner shell
+setsid nohup sh -c '"$@" >"$0/driver.log" 2>&1 </dev/null; echo $? >"$0/exit-status"' "$out" "$@" >/dev/null 2>&1 </dev/null &
 echo "peersoak started: pid $! out $out"
 echo "follow: tail -f $out/driver.log; result: $out/summary.txt and $out/exit-status"
