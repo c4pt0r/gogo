@@ -76,12 +76,13 @@ make test-peer-multihost
 ## Part 2: network namespaces (workstation, Linux 6.17)
 
 `tools/peer-netns-faults.sh` builds the binaries, compiles the test binary and
-runs it with sudo. Each scenario run creates namespaces `<prefix><n>-hub`
-(a bridge) and `<prefix><n>-n0..3` (one veth each, 10.231.n.0/24). netem
+runs it with sudo. Each scenario run creates namespaces `<prefix>t<n>-hub`
+(a bridge) and `<prefix>t<n>-n0..3` (one veth each, 10.231.n.0/24). netem
 qdiscs and iptables rules are added only inside those namespaces; nothing on
 the host's interfaces, routes, firewall or qdiscs changes. The test deletes
 its namespaces in `t.Cleanup`, and the script's `trap` kills any process left
-in `<prefix>*` namespaces and deletes them on every exit. `ip netns list` was
+in namespaces named exactly `<prefix>t<n>-hub` or `<prefix>t<n>-n<i>` and
+deletes them on every exit (the prefix is 4–6 characters, `[a-z][a-z0-9]*`). `ip netns list` was
 empty after every run. Timing used: `heartbeat-ms=250`,
 `heartbeat-timeout-ms=1500`, `handshake-ms=1000`, `connect-ms=1000`.
 

@@ -19,13 +19,16 @@ if [ "${SAN:-0}" = 1 ]; then
 	EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -DGOGO_DEBUG=1"
 fi
 PREFIX=${GOGO_NETNS_PREFIX:-gf$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')}
-case $PREFIX in *[!a-z0-9]*|'') echo "bad GOGO_NETNS_PREFIX" >&2; exit 2;; esac
-[ ${#PREFIX} -le 6 ] || { echo "GOGO_NETNS_PREFIX: at most 6 characters" >&2; exit 2; }
+# Lab namespaces are named ${PREFIX}t<n>-hub and ${PREFIX}t<n>-n<i>
+# (tests/dist/peer_netns_test.go); only names of exactly that form are
+# ever cleaned up, so a prefix cannot select unrelated namespaces.
+echo "$PREFIX" | grep -Eqx '[a-z][a-z0-9]{3,5}' ||
+	{ echo "GOGO_NETNS_PREFIX: 4-6 characters, a lowercase letter then [a-z0-9]" >&2; exit 2; }
 make BUILD="$BUILD" EXTRA_CFLAGS="$EXTRA" peer-server peer-server-tls peer-worker-images >/dev/null
 go test -c -o "$BUILD/dist-netns.test" ./tests/dist
 
 cleanup() {
-	for ns in $(ip netns list | awk '{print $1}' | grep "^$PREFIX" || true); do
+	for ns in $(ip netns list | awk '{print $1}' | grep -Ex "${PREFIX}t[0-9]+-(hub|n[0-9]+)" || true); do
 		sudo ip netns pids "$ns" 2>/dev/null | xargs -r sudo kill -9 2>/dev/null || true
 		sudo ip netns del "$ns" || true
 	done

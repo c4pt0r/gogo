@@ -4,11 +4,11 @@ package disttest
 // needs root and is skipped unless GOGO_PEER_NETNS=1; run it through
 // tools/peer-netns-faults.sh, which also removes leftover namespaces.
 // Every veth, bridge, netem qdisc and iptables rule is created inside
-// namespaces named GOGO_NETNS_PREFIX<n>-*; the host's own interfaces,
+// namespaces named <GOGO_NETNS_PREFIX>t<n>-hub and -n<i>; the host's own interfaces,
 // routes, firewall and qdiscs are never touched.
 //
 //	GOGO_PEER_NETNS=1               enable
-//	GOGO_NETNS_PREFIX=gf12ab        namespace/interface prefix (<= 6 chars)
+//	GOGO_NETNS_PREFIX=gf12ab        namespace/interface prefix (4-6 chars)
 //	GOGO_NETNS_REPEAT=3             runs of each scenario
 //	GOGO_NETNS_ONLY=a,b             only these scenarios
 //	GOGO_PEER_SERVER, GOGO_PEER_TLS_SERVER, GOGO_PEER_WORKER_IMAGE as usual
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -74,11 +75,12 @@ func newNetLab(t *testing.T, n int) *netLab {
 		rand.Read(tag[:])
 		base = "g" + hex.EncodeToString(tag[:])
 	}
-	if len(base) > 6 {
-		t.Fatal("GOGO_NETNS_PREFIX must be at most 6 characters")
+	if !regexp.MustCompile(`^[a-z][a-z0-9]{3,5}$`).MatchString(base) {
+		t.Fatal("GOGO_NETNS_PREFIX: 4-6 characters, a lowercase letter then [a-z0-9]")
 	}
 	netnsSerial++
-	prefix := fmt.Sprintf("%s%d", base, netnsSerial%100)
+	// tools/peer-netns-faults.sh removes exactly <base>t<n>-(hub|n<i>).
+	prefix := fmt.Sprintf("%st%d", base, netnsSerial%100)
 	l := &netLab{t: t, prefix: prefix, hub: prefix + "-hub"}
 	t.Cleanup(func() { // after the processes (registered later, cleaned first)
 		for _, ns := range append(append([]string{}, l.nodes...), l.hub) {
