@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -21,8 +22,10 @@
 
 enum { END_FREE, END_CONNECTING, END_TLS, END_UNKNOWN, END_HANDSHAKE, END_DISCOVERY, END_ACTIVE, END_CLOSING };
 typedef struct PeerEnd {
-    uint64_t generation, deadline;
+    uint64_t generation, deadline, started;
+    ServerPeerAddress address; /* dial target, seed contact or accepted source */
     uint32_t state, peer;
+    uint8_t role; /* SERVER_PEER_ROLE_*, diagnostics only */
     int fd;
     bool initialized, prepared, attached, terminal, announced, cleaned, leave_sent;
     PeerSession session;
@@ -40,7 +43,13 @@ typedef struct PeerEnd {
     bool seed_dial, sync_counted, member_self;
 #endif
 } PeerEnd;
-typedef struct SeedState { uint32_t outbound, failures; uint64_t retry_at; } SeedState;
+/* Last observed outcome and dial decision, diagnostics only. */
+typedef struct Outcome {
+    int32_t result; /* -1 until the first terminal outcome */
+    uint8_t decision, reason;
+    uint64_t result_at, decision_at;
+} Outcome;
+typedef struct SeedState { uint32_t outbound, failures; uint64_t retry_at; Outcome seen; } SeedState;
 typedef struct MemberVersion { uint8_t digest[32]; uint64_t serial; } MemberVersion;
 typedef struct Remote {
     PeerSessionLease lease;
@@ -49,7 +58,25 @@ typedef struct Remote {
     bool dialer, used, fixed;
     ServerPeerAddress address;
     SeedState sync;
+    Outcome seen;
+    uint8_t source; /* SERVER_PEER_SOURCE_* of address */
 } Remote;
+typedef struct Rival {
+    Peer128 peer, active, rival; /* rival boot zero when rejected before HELLO */
+    ServerPeerAddress address;
+    uint64_t first, last, count;
+    uint64_t proven_from; /* first observation against an ACTIVE first party */
+    uint8_t state;
+    bool authenticated; /* PeerID proven by the channel certificate */
+    bool claimed; /* first party was an authenticating claimant, not active */
+} Rival;
+typedef struct Decision {
+    Peer128 peer;
+    ServerPeerAddress address;
+    uint64_t first, last, count;
+    int32_t result;
+    uint8_t decision, reason, role;
+} Decision;
 struct ServerPeerNetwork {
     const ServerPeerHost *host;
     const ServerPeerConfig *peers;
@@ -68,6 +95,9 @@ struct ServerPeerNetwork {
     uint32_t heartbeat_ms, heartbeat_timeout_ms;
     uint64_t last_return;
     ServerPeerNetworkStats stats;
+    Rival rivals[SERVER_PEER_RIVALS];
+    Decision decisions[SERVER_PEER_DECISIONS];
+    uint64_t diag_serial;
 #if GOGO_PEER_TLS
     PeerMembers members;
     PeerMemberEntry *member_entries, *member_scratch;
@@ -94,6 +124,136 @@ static uint32_t remote_find(ServerPeerNetwork *n, const Peer128 *id) {
         if (n->remote[i].used && peer128_equal(&n->remote[i].lease.peer, id)) return i;
     return UINT32_MAX;
 }
+/* Diagnostics are bounded observations. Nothing below changes admission,
+ * dialing or session state; it only records what those paths decided. */
+static void diag_changed(ServerPeerNetwork *n) { ++n->diag_serial; }
+/* Aggregate by peer/decision/reason/result/role/IP; the least recently seen
+ * entry is replaced when full. Periodic re-evaluations refresh last only. */
+static void decision_log(ServerPeerNetwork *n, const Peer128 *peer, const ServerPeerAddress *a, uint8_t role,
+                         uint8_t decision, uint8_t reason, int32_t result, bool periodic, uint64_t now) {
+    static const Peer128 none_peer; static const ServerPeerAddress none_address;
+    if (!peer) peer = &none_peer;
+    if (!a) a = &none_address;
+    Decision *slot = NULL, *victim = NULL;
+    for (unsigned i = 0; i < SERVER_PEER_DECISIONS && !slot; ++i) {
+        Decision *d = &n->decisions[i];
+        if (d->count && d->decision == decision && d->reason == reason && d->result == result && d->role == role &&
+            peer128_equal(&d->peer, peer) && !memcmp(d->address.ip, a->ip, 4)) slot = d;
+        else if (!victim || (victim->count && (!d->count || d->last < victim->last))) victim = d;
+    }
+    if (!slot) {
+        slot = victim;
+        *slot = (Decision){.peer=*peer, .first=now, .result=result, .decision=decision, .reason=reason, .role=role};
+    } else if (periodic) { slot->last = now; return; }
+    slot->address = *a; slot->last = now;
+    if (slot->count < UINT64_MAX) slot->count++;
+    diag_changed(n);
+}
+/* A candidate's decision is logged when it changes; every allowed dial is an event. */
+static void candidate_decide(ServerPeerNetwork *n, uint32_t peer, uint8_t decision, uint8_t reason, uint64_t now) {
+    Remote *p = &n->remote[peer];
+    if (decision != SERVER_PEER_DECISION_ALLOWED && p->seen.decision == decision && p->seen.reason == reason) return;
+    p->seen.decision = decision; p->seen.reason = reason; p->seen.decision_at = now;
+    if (decision == SERVER_PEER_DECISION_DEFERRED) n->stats.dial_deferred++;
+    if (decision == SERVER_PEER_DECISION_REFUSED) n->stats.dial_refused++;
+    decision_log(n, &p->lease.peer, &p->address, SERVER_PEER_ROLE_DIAL, decision, reason, -1, false, now);
+}
+static void outcome(Outcome *o, PeerResult why, uint64_t now) { o->result = (int32_t)why; o->result_at = now; }
+static bool rival_match(const Rival *r, const Peer128 *peer, const Peer128 *active, const Peer128 *rival,
+                        const ServerPeerAddress *a) {
+    return r->count && peer128_equal(&r->peer, peer) && peer128_equal(&r->active, active) &&
+        peer128_equal(&r->rival, rival) && (peer128_valid(rival) || !memcmp(r->address.ip, a->ip, 4));
+}
+/* A connection claiming a PeerID whose lease is active or claimed. The
+ * caller rejects it exactly as before; this records both instances. A rival
+ * boot is known only after HELLO (HMAC, unauthenticated claim); mutual TLS
+ * authenticates the PeerID but rejects before HELLO, so its boot is zero.
+ * While the lease is only claimed, the first party is the authenticating
+ * claimant; such an observation never proves concurrency by itself.
+ * Unauthenticated (HMAC) rivals use at most half of the table and never
+ * evict an authenticated entry; when that half is full they replace the
+ * least recently seen unauthenticated entry, preferring one-shot claims. */
+static void rival_seen(ServerPeerNetwork *n, uint32_t peer, const Peer128 *boot, bool authenticated,
+                       const ServerPeerAddress *a, uint64_t now) {
+    Remote *p = &n->remote[peer]; Peer128 active = {{0}}, rival = {{0}}; bool claimed = p->active == UINT32_MAX;
+    if (!claimed) active = n->ends[p->active].info.boot;
+    else for (uint32_t i = 0; i < n->capacity; ++i) {
+        PeerEnd *e = &n->ends[i];
+        if (e->peer == peer && e->state == END_HANDSHAKE && e->initialized && e->session.generation &&
+            e->session.generation == p->lease.generation && peer128_valid(&e->session.remote.boot)) {
+            active = e->session.remote.boot; break;
+        }
+    }
+    if (boot) rival = *boot;
+    n->stats.identity_conflicts++;
+    Rival *slot = NULL, *empty = NULL, *old_single = NULL, *old_unverified = NULL, *old_verified = NULL;
+    unsigned unverified = 0;
+    for (unsigned i = 0; i < SERVER_PEER_RIVALS && !slot; ++i) {
+        Rival *r = &n->rivals[i];
+        if (rival_match(r, &p->lease.peer, &active, &rival, a) && r->authenticated == authenticated) { slot = r; break; }
+        if (!r->count) { if (!empty) empty = r; continue; }
+        Rival **oldest = r->authenticated ? &old_verified : &old_unverified;
+        if (!*oldest || r->last < (*oldest)->last) *oldest = r;
+        if (!r->authenticated && r->count == 1 && (!old_single || r->last < old_single->last)) old_single = r;
+        unverified += !r->authenticated;
+    }
+    if (!slot) {
+        /* One-shot unverified claims go first, so a flood of random boots
+         * cannot displace a rival that keeps reconnecting. */
+        Rival *unverified_victim = old_single ? old_single : old_unverified;
+        if (authenticated) slot = empty ? empty : unverified_victim ? unverified_victim : old_verified;
+        else slot = unverified >= SERVER_PEER_RIVALS/2 || !empty ? unverified_victim : empty;
+        if (!slot) { n->stats.conflicts_dropped++; diag_changed(n); return; } /* never evict a verified entry */
+        if (slot->count) n->stats.conflicts_dropped++;
+        *slot = (Rival){.peer=p->lease.peer, .active=active, .rival=rival, .first=now, .claimed=claimed,
+            .authenticated=authenticated,
+            .state = peer128_valid(&rival) && peer128_equal(&rival, &active) ? SERVER_PEER_CONFLICT_SAME_BOOT : SERVER_PEER_CONFLICT_SUSPECT};
+    }
+    /* Only an observation against an ACTIVE first party can start a proof. */
+    if (!claimed && !slot->proven_from) slot->proven_from = now;
+    slot->address = *a; slot->last = now;
+    if (slot->count < UINT64_MAX) slot->count++;
+    diag_changed(n);
+}
+/* Called on an exact matching PONG: the probe left after the rival was seen
+ * against this active session, so both were alive at once. A rival whose
+ * claimed identity is only an unauthenticated HELLO is marked UNVERIFIED,
+ * never CONCURRENT, and a rival with the active boot is not a duplicate. */
+static void rival_alive(ServerPeerNetwork *n, const ServerPeerInfo *info, uint64_t probe_sent) {
+    for (unsigned i = 0; i < SERVER_PEER_RIVALS; ++i) {
+        Rival *r = &n->rivals[i];
+        if (!r->count || r->state != SERVER_PEER_CONFLICT_SUSPECT || !r->proven_from || probe_sent < r->proven_from ||
+            !peer128_equal(&r->peer, &info->peer) || !peer128_equal(&r->active, &info->boot) ||
+            (peer128_valid(&r->rival) && peer128_equal(&r->rival, &r->active))) continue;
+        if (r->authenticated) { r->state = SERVER_PEER_CONFLICT_CONCURRENT; n->stats.conflicts_concurrent++; }
+        else { r->state = SERVER_PEER_CONFLICT_UNVERIFIED; n->stats.conflicts_unverified++; }
+        diag_changed(n);
+    }
+}
+static void rival_session(ServerPeerNetwork *n, const ServerPeerInfo *info, bool up) {
+    for (unsigned i = 0; i < SERVER_PEER_RIVALS; ++i) {
+        Rival *r = &n->rivals[i];
+        if (!r->count || !peer128_equal(&r->peer, &info->peer)) continue;
+        bool suspect = r->state == SERVER_PEER_CONFLICT_SUSPECT || r->state == SERVER_PEER_CONFLICT_ENDED;
+        if (!up) {
+            if (r->state != SERVER_PEER_CONFLICT_SUSPECT || !peer128_equal(&r->active, &info->boot)) continue;
+            r->state = SERVER_PEER_CONFLICT_ENDED;
+        } else if (peer128_valid(&r->rival) && peer128_equal(&r->rival, &info->boot)) {
+            /* The rival instance itself became active: a restart/takeover,
+             * never a concurrent duplicate of itself. */
+            r->claimed = false;
+            if (!suspect) continue;
+            r->state = SERVER_PEER_CONFLICT_REPLACED; n->stats.conflicts_replaced++;
+        } else if (r->claimed && (!peer128_valid(&r->active) || peer128_equal(&r->active, &info->boot))) {
+            /* The claimant activated. The rival was never seen against an
+             * active session, so a later PONG proves nothing about it. */
+            r->active = info->boot; r->claimed = false;
+        } else if (!peer128_equal(&r->active, &info->boot) && suspect) {
+            r->claimed = false; r->state = SERVER_PEER_CONFLICT_REPLACED; n->stats.conflicts_replaced++;
+        } else continue;
+        diag_changed(n);
+    }
+}
 #if GOGO_PEER_TLS
 static uint32_t remote_admit(ServerPeerNetwork *n, const Peer128 *id) {
     uint32_t found = remote_find(n, id); if (found != UINT32_MAX) return found;
@@ -103,9 +263,12 @@ static uint32_t remote_admit(ServerPeerNetwork *n, const Peer128 *id) {
         uint64_t generation = p->lease.generation, next_dial = p->lease.next_dial;
         memset(p, 0, sizeof *p); p->used = true; p->outbound = p->active = p->sync.outbound = UINT32_MAX;
         p->lease = (PeerSessionLease){.peer=*id, .generation=generation, .next_dial=next_dial};
+        p->seen.result = p->sync.seen.result = -1; p->source = SERVER_PEER_SOURCE_INBOUND; diag_changed(n);
         p->dialer = peer128_compare(server_peer_host_id(n->host), id) < 0; return i;
     }
-    n->stats.member_rejected++; return UINT32_MAX;
+    n->stats.member_rejected++;
+    decision_log(n, id, NULL, SERVER_PEER_ROLE_DIAL, SERVER_PEER_DECISION_REFUSED, SERVER_PEER_REASON_PEER_SLOTS, -1, true, monotonic_ms());
+    return UINT32_MAX;
 }
 static PeerResult member_admit(ServerPeerNetwork *n, const PeerMemberRecord *r) {
     for (unsigned i = 0; i < r->address_count; ++i)
@@ -124,6 +287,16 @@ static bool candidate(ServerPeerNetwork *n, const Peer128 *id, uint64_t now) {
     }
     return false;
 }
+static uint64_t candidates_hash(const ServerPeerNetwork *n) {
+    uint64_t h = 1469598103934665603u;
+    for (uint32_t i = 0; i < n->peer_capacity; ++i) {
+        const Remote *p = &n->remote[i];
+        uint8_t key[8] = {p->used, p->source, p->address.ip[0], p->address.ip[1], p->address.ip[2], p->address.ip[3],
+            (uint8_t)p->address.port, (uint8_t)(p->address.port >> 8)};
+        for (unsigned j = 0; j < sizeof key; ++j) h = (h ^ key[j])*1099511628211u;
+    }
+    return h;
+}
 static void reconcile(ServerPeerNetwork *n, uint64_t now) {
     if (!n->peers->discovery) return;
     if (peer_members_merge(&n->members, NULL, 0, NULL, now) != PEER_OK) { n->stats.member_rejected++; return; }
@@ -136,9 +309,9 @@ static void reconcile(ServerPeerNetwork *n, uint64_t now) {
             PeerEnd *end = &n->ends[j];
             if (end->state && (end->peer == i || (end->seed_dial && end->seed_index == n->peers->seed_count+i))) retained = true;
         }
-        if (!retained) p->used = false; /* keep lease counters even across PeerID reuse */
+        if (!retained) { p->used = false; diag_changed(n); } /* keep lease counters even across PeerID reuse */
     }
-    n->stats.members = 0;
+    n->stats.members = 0; uint64_t before = candidates_hash(n);
     for (unsigned i = 0; i < n->members.capacity; ++i) {
         PeerMemberEntry *e = &n->member_entries[i];
         if (!e->used || e->left || (!e->connected && e->expires <= now)) continue;
@@ -149,8 +322,10 @@ static void reconcile(ServerPeerNetwork *n, uint64_t now) {
         bool exact_active = p->active != UINT32_MAX && peer128_equal(&e->record.boot, &n->ends[p->active].info.boot);
         if (!p->fixed && (exact_active || (p->active == UINT32_MAX && p->outbound == UINT32_MAX))) {
             memcpy(p->address.ip, e->record.addresses[0].ip, 4); p->address.port = e->record.addresses[0].port;
+            p->source = e->verified ? SERVER_PEER_SOURCE_OWNER : SERVER_PEER_SOURCE_RELAY;
         }
     }
+    if (candidates_hash(n) != before) diag_changed(n); /* two boots may rewrite one slot within a pass */
     if (n->gossip_epoch != n->members.epoch) {
         n->gossip_epoch = n->members.epoch;
         for (unsigned i = 0; i < n->members.capacity; ++i) {
@@ -254,8 +429,11 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
     PeerEnd *e = &n->ends[slot];
     if (e->state == END_FREE || e->state == END_CLOSING) return;
     if (why == PEER_PROFILE) n->stats.profile_rejected++;
-    if (e->state != END_ACTIVE) { assert(n->stats.pending); n->stats.pending--; }
-    else {
+    uint64_t now = monotonic_ms(); diag_changed(n);
+    if (e->state != END_ACTIVE) {
+        assert(n->stats.pending); n->stats.pending--;
+        if (why == PEER_TIMEOUT) n->stats.pending_timeouts++;
+    } else {
         assert(n->stats.active); n->stats.active--;
         if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) n->stats.heartbeat_active--;
 #if GOGO_PEER_TLS
@@ -276,19 +454,35 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
         Remote *p = &n->remote[e->peer];
         if (p->outbound == slot) { p->outbound = UINT32_MAX; retry(n, e->peer); }
         if (p->active == slot) p->active = UINT32_MAX;
+        if (p->outbound == UINT32_MAX && p->active == UINT32_MAX) outcome(&p->seen, why, now);
     }
     if (e->announced) {
         n->stats.disconnected++; n->stats.cleanup_waiting++;
+        rival_session(n, &e->info, false);
         n->callbacks.down(n->callbacks.ctx, n, &e->info, why);
     } else {
+        bool failed = true;
 #if GOGO_PEER_TLS
         bool synced = e->discovery.committed || e->discovery.acknowledged;
+        failed = !synced;
         if (!synced) n->stats.rejected++;
         if ((e->seed_dial || e->discovery.initialized) && !synced) n->stats.discovery_failed++;
+        if (e->seed_dial) {
+            SeedState *s = sync_state(n, e->seed_index);
+            if (s && s->outbound == slot) outcome(&s->seen, synced ? PEER_OK : why, now);
+        }
         seed_retry(n, e);
 #else
         n->stats.rejected++;
 #endif
+        if (failed) {
+            const Peer128 *id = e->peer < n->peer_capacity ? &n->remote[e->peer].lease.peer : NULL;
+#if GOGO_PEER_TLS
+            Peer128 learned;
+            if (!id && e->tls && server_peer_tls_identity(e->tls, &learned)) id = &learned;
+#endif
+            decision_log(n, id, &e->address, e->role, SERVER_PEER_DECISION_FAILED, SERVER_PEER_REASON_RESULT, (int32_t)why, false, now);
+        }
     }
     /* Raw TLS/connect failures have no framed inbox terminal. A reactor
      * wake alone is drained at poll entry, so retain this owner-side latch. */
@@ -323,7 +517,7 @@ static void reap(ServerPeerNetwork *n) {
         end_uncharge(n, e);
 #endif
         uint64_t generation = e->generation;
-        memset(e, 0, sizeof *e); e->generation = generation; e->fd = -1;
+        memset(e, 0, sizeof *e); e->generation = generation; e->fd = -1; diag_changed(n);
     }
 }
 static uint32_t end_new(ServerPeerNetwork *n, uint32_t state, uint32_t peer, uint64_t now) {
@@ -331,7 +525,10 @@ static uint32_t end_new(ServerPeerNetwork *n, uint32_t state, uint32_t peer, uin
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i];
         if (e->state || e->generation == UINT64_MAX) continue;
-        e->generation++; e->state = state; e->peer = peer; e->fd = -1;
+        e->generation++; e->state = state; e->peer = peer; e->fd = -1; e->started = now;
+        e->role = state == END_CONNECTING ? SERVER_PEER_ROLE_DIAL : SERVER_PEER_ROLE_ACCEPT;
+        if (peer < n->peer_capacity) e->address = n->remote[peer].address;
+        diag_changed(n);
 #if GOGO_PEER_TLS
         e->network = n; e->seed_index = UINT32_MAX;
 #endif
@@ -373,7 +570,7 @@ static void discovery_start(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
         .client=e->seed_dial, .ctx=e, .admit=discovery_admit, .send=discovery_send};
     PeerResult r = server_peer_discovery_init(&e->discovery, &c, now);
     if (r != PEER_OK) { end_fail(n, slot, r); return; }
-    e->state = END_DISCOVERY; e->deadline = e->discovery.deadline;
+    e->state = END_DISCOVERY; e->deadline = e->discovery.deadline; diag_changed(n);
     int fd = e->fd;
     (void)server_reactor_watch(n->reactor, slot+1, fd, e->generation, 0); e->fd = -1;
     (void)attach(n, slot, fd);
@@ -399,17 +596,19 @@ static void tls_progress(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
         e->peer = peer;
     }
     PeerSessionLease *lease = &n->remote[e->peer].lease;
-    if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) { end_fail(n, slot, PEER_CONFLICT); return; }
+    if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) {
+        rival_seen(n, e->peer, NULL, true, &e->address, now); end_fail(n, slot, PEER_CONFLICT); return;
+    }
     r = server_peer_host_session_tls(n->host, lease, e->tls, n->config.capabilities, n->config.required, now, &e->session);
     if (r != PEER_OK) { end_fail(n, slot, r); return; }
-    e->initialized = true; e->state = END_HANDSHAKE;
+    e->initialized = true; e->state = END_HANDSHAKE; diag_changed(n);
     e->session.deadline = e->deadline; /* one deadline covers TLS and HELLO/READY */
     int fd = e->fd;
     (void)server_reactor_watch(n->reactor, slot+1, fd, e->generation, 0); e->fd = -1;
     (void)attach(n, slot, fd);
 }
 static void tls_start(ServerPeerNetwork *n, uint32_t slot, int fd, bool dialer, uint64_t now) {
-    PeerEnd *e = &n->ends[slot]; e->fd = fd; e->tls_fd = fd; e->state = END_TLS;
+    PeerEnd *e = &n->ends[slot]; e->fd = fd; e->tls_fd = fd; e->state = END_TLS; diag_changed(n);
     e->deadline = after(now, n->peers->handshake_ms);
     int one = 1;
     ServerResult result = SERVER_IO;
@@ -442,18 +641,30 @@ static void connected(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
     PeerResult result = server_peer_host_session_init_required(n->host, &n->remote[e->peer].lease,
         n->config.capabilities, n->config.required, now, &e->session);
     if (result != PEER_OK) { close(fd); end_fail(n, slot, result); return; }
-    e->initialized = true; e->state = END_HANDSHAKE; e->deadline = e->session.deadline;
+    e->initialized = true; e->state = END_HANDSHAKE; e->deadline = e->session.deadline; diag_changed(n);
     (void)attach(n, slot, fd);
 }
 static void dial(ServerPeerNetwork *n, uint64_t now) {
     /* Round-robin start, at most eight new attempts per pass. An inbound
      * flood cannot consume the whole owner pass or trigger unbounded dials. */
     uint32_t count = n->peer_capacity, start = n->dial_cursor, started = 0;
-    for (uint32_t j = 0; j < count && started < 8; j++) {
+    uint8_t blocked = SERVER_PEER_REASON_NONE;
+    for (uint32_t j = 0; j < count; j++) {
         uint32_t peer = (start+j) % count; Remote *p = &n->remote[peer];
-        n->dial_cursor = (peer+1) % count;
-        if (!p->used || !p->address.port || !p->dialer || p->outbound != UINT32_MAX || p->lease.state != PEER_LEASE_FREE || now < p->retry_at) continue;
-        uint32_t slot = end_new(n, END_CONNECTING, peer, now); if (slot == UINT32_MAX) break;
+        if (!blocked && started == 8) blocked = SERVER_PEER_REASON_PASS_LIMIT;
+        if (!blocked) n->dial_cursor = (peer+1) % count;
+        if (!p->used || !p->address.port || !p->dialer || p->outbound != UINT32_MAX || p->active != UINT32_MAX) continue;
+        /* Once the budget stops this pass, only record why the rest wait;
+         * the dial order and cursor stay exactly as before. */
+        if (p->lease.state != PEER_LEASE_FREE) { candidate_decide(n, peer, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_REASON_CLEANUP, now); continue; }
+        if (now < p->retry_at) { candidate_decide(n, peer, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_REASON_BACKOFF, now); continue; }
+        if (blocked) { candidate_decide(n, peer, SERVER_PEER_DECISION_DEFERRED, blocked, now); continue; }
+        uint32_t slot = end_new(n, END_CONNECTING, peer, now);
+        if (slot == UINT32_MAX) {
+            blocked = n->stats.pending >= n->peers->max_pending ? SERVER_PEER_REASON_PENDING_FULL : SERVER_PEER_REASON_SLOTS_FULL;
+            candidate_decide(n, peer, SERVER_PEER_DECISION_DEFERRED, blocked, now); continue;
+        }
+        candidate_decide(n, peer, SERVER_PEER_DECISION_ALLOWED, SERVER_PEER_REASON_NONE, now);
         p->outbound = slot; n->stats.dial_attempts++; started++;
         PeerEnd *e = &n->ends[slot]; e->fd = new_socket();
         if (e->fd < 0) { end_fail(n, slot, PEER_CLOSED); continue; }
@@ -471,17 +682,40 @@ static bool seed_available(ServerPeerNetwork *n) {
         if (n->ends[i].state && n->ends[i].state != END_CLOSING && n->ends[i].seed_dial) ++attempts;
     return attempts < server_peer_discovery_capacity(n->peers);
 }
+/* Decisions are recorded for configured seeds; learned anti-entropy contacts
+ * report through their candidate entry instead of flooding the journal. */
+static void seed_decide(ServerPeerNetwork *n, uint32_t index, uint8_t decision, uint8_t reason, uint64_t now) {
+    if (index >= n->peers->seed_count) return;
+    SeedState *s = &n->seeds[index]; const ServerPeerSeed *c = &n->peers->seeds[index];
+    if (decision != SERVER_PEER_DECISION_ALLOWED && s->seen.decision == decision && s->seen.reason == reason) return;
+    s->seen.decision = decision; s->seen.reason = reason; s->seen.decision_at = now;
+    if (decision == SERVER_PEER_DECISION_DEFERRED) n->stats.dial_deferred++;
+    decision_log(n, &c->id, &c->address, SERVER_PEER_ROLE_SEED, decision, reason, -1, false, now);
+}
 static void dial_seeds(ServerPeerNetwork *n, uint64_t now) {
-    if (!seed_available(n)) return;
+    if (!seed_available(n)) {
+        for (uint32_t i = 0; n->peers->discovery && i < n->peers->seed_count; ++i)
+            if (n->seeds[i].outbound == UINT32_MAX && now >= n->seeds[i].retry_at)
+                seed_decide(n, i, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_REASON_DISCOVERY_FULL, now);
+        return;
+    }
     uint32_t count = n->peers->seed_count+n->peer_capacity, start = n->seed_cursor;
     for (uint32_t j = 0; j < count; ++j) {
         uint32_t i = (start+j)%count; SeedState *s = sync_state(n, i); ServerPeerSeed contact;
         n->seed_cursor = (i+1)%count;
         if (i >= n->peers->seed_count && now < n->peer_sync_at) continue;
         if (!sync_contact(n, i, &contact)) continue;
-        if (s->outbound != UINT32_MAX || now < s->retry_at) continue;
-        uint32_t slot = end_new(n, END_CONNECTING, UINT32_MAX, now); if (slot == UINT32_MAX) return;
+        if (s->outbound != UINT32_MAX) continue;
+        if (now < s->retry_at) { seed_decide(n, i, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_REASON_BACKOFF, now); continue; }
+        uint32_t slot = end_new(n, END_CONNECTING, UINT32_MAX, now);
+        if (slot == UINT32_MAX) {
+            seed_decide(n, i, SERVER_PEER_DECISION_DEFERRED, n->stats.pending >= n->peers->max_pending ?
+                SERVER_PEER_REASON_PENDING_FULL : SERVER_PEER_REASON_SLOTS_FULL, now);
+            return;
+        }
+        seed_decide(n, i, SERVER_PEER_DECISION_ALLOWED, SERVER_PEER_REASON_NONE, now);
         PeerEnd *e = &n->ends[slot]; e->seed_dial = true; e->seed_index = i; s->outbound = slot;
+        e->role = SERVER_PEER_ROLE_SEED; e->address = contact.address;
         e->fd = new_socket(); n->stats.discovery_attempts++;
         if (i >= n->peers->seed_count) {
             uint32_t interval = (server_peer_discovery_interval(n->peers)+2)/3;
@@ -513,9 +747,21 @@ static void accept_ready(ServerPeerNetwork *n, uint64_t now) {
             (void)server_reactor_watch(n->reactor, 0, n->listener, 1, 0); return;
         }
         n->stats.accepted++;
-        if (!server_peer_address_allowed(n->peers, (const uint8_t *)&remote_address.sin_addr)) { close(fd); n->stats.rejected++; continue; }
+        ServerPeerAddress source = {.port = ntohs(remote_address.sin_port)};
+        memcpy(source.ip, &remote_address.sin_addr, 4);
+        if (!server_peer_address_allowed(n->peers, source.ip)) {
+            close(fd); n->stats.rejected++; n->stats.accept_refused++;
+            decision_log(n, NULL, &source, SERVER_PEER_ROLE_ACCEPT, SERVER_PEER_DECISION_REFUSED, SERVER_PEER_REASON_ADDRESS, -1, false, now);
+            continue;
+        }
         uint32_t slot = end_new(n, END_UNKNOWN, UINT32_MAX, now);
-        if (slot == UINT32_MAX) { close(fd); n->stats.rejected++; continue; }
+        if (slot == UINT32_MAX) {
+            close(fd); n->stats.rejected++; n->stats.accept_refused++;
+            decision_log(n, NULL, &source, SERVER_PEER_ROLE_ACCEPT, SERVER_PEER_DECISION_REFUSED,
+                n->stats.pending >= n->peers->max_pending ? SERVER_PEER_REASON_PENDING_FULL : SERVER_PEER_REASON_SLOTS_FULL, -1, false, now);
+            continue;
+        }
+        n->ends[slot].address = source;
 #if GOGO_PEER_TLS
         if (n->peers->security == PEER_TLS) { tls_start(n, slot, fd, false, now); continue; }
 #endif
@@ -628,7 +874,8 @@ static void activated(ServerPeerNetwork *n, uint32_t slot) {
     e->state = END_ACTIVE; e->announced = true;
     e->info = (ServerPeerInfo){.token = {e->peer, e->session.generation, e->session.wire.negotiated.session},
         .peer = e->session.remote.peer, .boot = e->session.remote.boot, .negotiated = e->session.wire.negotiated};
-    p->active = slot; p->failures = 0;
+    p->active = slot; p->failures = 0; outcome(&p->seen, PEER_OK, monotonic_ms());
+    rival_session(n, &e->info, true); diag_changed(n);
 #if GOGO_PEER_TLS
     if (n->peers->discovery) memset(n->member_seen+(size_t)e->peer*n->members.capacity, 0,
                                    n->members.capacity*sizeof *n->member_seen);
@@ -683,7 +930,7 @@ static PeerResult heartbeat_frame(ServerPeerNetwork *n, uint32_t slot, const Pee
     if (r == PEER_STALE) { n->stats.pongs_stale++; return PEER_OK; }
     if (r != PEER_OK) return r;
     if (f->type == PEER_PONG) {
-        n->stats.pongs_received++;
+        n->stats.pongs_received++; rival_alive(n, &e->info, e->heartbeat.sent_at);
         if (e->heartbeat.last_rtt > n->stats.heartbeat_rtt_max_ms) n->stats.heartbeat_rtt_max_ms = e->heartbeat.last_rtt;
         return PEER_OK;
     }
@@ -736,13 +983,15 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
         if (peer == UINT32_MAX || n->remote[peer].dialer || hello.role != PEER_DIALER ||
             !peer128_equal(&hello.cluster, &n->peers->cluster)) { end_fail(n, slot, PEER_AUTH); return; }
         PeerSessionLease *lease = &n->remote[peer].lease;
-        if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) { end_fail(n, slot, PEER_CONFLICT); return; }
+        if (lease->state == PEER_LEASE_ACTIVE || lease->state == PEER_LEASE_CLAIMED) {
+            rival_seen(n, peer, &hello.boot, false, &e->address, monotonic_ms()); end_fail(n, slot, PEER_CONFLICT); return;
+        }
         e->peer = peer;
         r = server_peer_host_session_init_required(n->host, lease, n->config.capabilities,
             n->config.required, monotonic_ms(), &e->session);
         if (r != PEER_OK) { end_fail(n, slot, r); return; }
         /* Accept deadline covers the initial untrusted HELLO too. */
-        e->session.deadline = e->deadline; e->initialized = true; e->state = END_HANDSHAKE;
+        e->session.deadline = e->deadline; e->initialized = true; e->state = END_HANDSHAKE; diag_changed(n);
     }
     PeerFrame f; bool has;
     r = peer_session_receive(&e->session, data, size, &f, &has);
@@ -982,6 +1231,174 @@ PeerResult server_peer_network_cleaned(ServerPeerNetwork *n, const ServerPeerTok
     }
     return PEER_STALE;
 }
+static uint32_t diag_seeds(const ServerPeerNetwork *n) {
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) return n->peers->seed_count;
+#endif
+    (void)n; return 0;
+}
+static uint32_t diag_members(const ServerPeerNetwork *n) {
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) return n->members.capacity;
+#endif
+    (void)n; return 0;
+}
+uint32_t server_peer_diag_capacity(const ServerPeerConfig *c) {
+    uint32_t peers = server_peer_capacity(c), members = 0, seeds = 0;
+#if GOGO_PEER_TLS
+    if (c->discovery) { members = 2*peers+1 < PEER_MEMBERS_MAX ? 2*peers+1 : PEER_MEMBERS_MAX; seeds = c->seed_count; }
+#endif
+    return peers+seeds+2*members+peers+c->max_pending+SERVER_PEER_RIVALS+SERVER_PEER_DECISIONS;
+}
+uint32_t server_peer_network_diag_capacity(const ServerPeerNetwork *n) {
+    uint32_t total = n->peer_capacity+diag_seeds(n)+2*diag_members(n)+n->capacity+SERVER_PEER_RIVALS+SERVER_PEER_DECISIONS;
+    assert(total <= server_peer_diag_capacity(n->peers)); return total;
+}
+uint64_t server_peer_network_diag_version(const ServerPeerNetwork *n) {
+#if GOGO_PEER_TLS
+    if (n->peers->discovery) return n->diag_serial+n->members.epoch;
+#endif
+    return n->diag_serial;
+}
+static bool diag_candidate(ServerPeerNetwork *n, uint32_t i, uint64_t now, ServerPeerDiag *d) {
+    Remote *p = &n->remote[i]; if (!p->used) return false;
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_CANDIDATE, .slot=i, .peer=p->lease.peer, .address=p->address,
+        .source=p->fixed ? SERVER_PEER_SOURCE_STATIC : p->source, .result=p->seen.result, .last_ms=p->seen.result_at,
+        .decision=p->seen.decision, .reason=p->seen.reason, .first_ms=p->seen.decision_at,
+        .failures=p->failures, .deadline_ms=p->retry_at};
+    if (p->active != UINT32_MAX) { d->state = SERVER_PEER_CAND_ACTIVE; d->connected = true; d->boot = n->ends[p->active].info.boot; }
+    else if (p->outbound != UINT32_MAX) d->state = SERVER_PEER_CAND_DIALING;
+    else if (p->lease.state != PEER_LEASE_FREE) d->state = SERVER_PEER_CAND_CLEANUP;
+    else if (!p->address.port) d->state = SERVER_PEER_CAND_NO_ADDRESS;
+    else if (!p->dialer) d->state = SERVER_PEER_CAND_INBOUND;
+    else if (now < p->retry_at) d->state = SERVER_PEER_CAND_BACKOFF;
+    else d->state = SERVER_PEER_CAND_IDLE;
+    return true;
+}
+static bool diag_pending(ServerPeerNetwork *n, uint32_t i, ServerPeerDiag *d) {
+    static const uint8_t states[] = {[END_CONNECTING]=SERVER_PEER_PEND_CONNECTING, [END_TLS]=SERVER_PEER_PEND_TLS,
+        [END_UNKNOWN]=SERVER_PEER_PEND_HELLO, [END_HANDSHAKE]=SERVER_PEER_PEND_HANDSHAKE, [END_DISCOVERY]=SERVER_PEER_PEND_DISCOVERY};
+    PeerEnd *e = &n->ends[i]; if (e->state < END_CONNECTING || e->state > END_DISCOVERY) return false;
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_PENDING, .state=states[e->state], .role=e->role, .slot=i,
+        .address=e->address, .first_ms=e->started, .deadline_ms=e->deadline, .result=-1};
+    if (e->peer < n->peer_capacity) d->peer = n->remote[e->peer].lease.peer;
+    if (e->initialized && peer128_valid(&e->session.remote.boot)) d->boot = e->session.remote.boot;
+    return true;
+}
+#if GOGO_PEER_TLS
+static bool diag_seed(ServerPeerNetwork *n, uint32_t i, uint64_t now, ServerPeerDiag *d) {
+    SeedState *s = &n->seeds[i]; const ServerPeerSeed *c = &n->peers->seeds[i];
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_SEED, .slot=i, .peer=c->id, .address=c->address, .source=SERVER_PEER_SOURCE_SEED,
+        .result=s->seen.result, .last_ms=s->seen.result_at, .decision=s->seen.decision, .reason=s->seen.reason,
+        .first_ms=s->seen.decision_at, .failures=s->failures, .deadline_ms=s->retry_at,
+        .state=s->outbound != UINT32_MAX ? SERVER_PEER_CAND_DIALING : now < s->retry_at ? SERVER_PEER_CAND_BACKOFF : SERVER_PEER_CAND_IDLE};
+    return true;
+}
+static void diag_record(const PeerMemberRecord *r, Peer128 *boot, char name[32], ServerPeerAddress *a) {
+    *boot = r->boot; memcpy(name, r->name, 32);
+    if (r->address_count) { memcpy(a->ip, r->addresses[0].ip, 4); a->port = r->addresses[0].port; }
+}
+static bool member_live(const PeerMemberEntry *e, uint64_t now) { return e->used && !e->left && (e->connected || e->expires > now); }
+static bool diag_member(ServerPeerNetwork *n, uint32_t i, ServerPeerDiag *d) {
+    PeerMemberEntry *e = &n->member_entries[i]; if (!e->used) return false;
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_MEMBER, .slot=i, .peer=e->record.peer, .revision=e->record.revision,
+        .verified=e->verified, .connected=e->connected, .left=e->left, .result=-1,
+        .deadline_ms=e->connected ? 0 : e->expires, .count=e->record.address_count};
+    diag_record(&e->record, &d->boot, d->name, &d->address); return true;
+}
+/* Two verified, live owner instances of one PeerID; at most two boots exist. */
+static bool diag_boots(ServerPeerNetwork *n, uint32_t i, uint64_t now, ServerPeerDiag *d) {
+    PeerMemberEntry *a = &n->member_entries[i];
+    if (!a->verified || !member_live(a, now)) return false;
+    for (uint32_t j = i+1; j < n->members.capacity; ++j) {
+        PeerMemberEntry *b = &n->member_entries[j];
+        if (!b->verified || !member_live(b, now) || !peer128_equal(&a->record.peer, &b->record.peer)) continue;
+        *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_CONFLICT, .role=SERVER_PEER_CONFLICT_BOOT, .state=SERVER_PEER_CONFLICT_LIVE,
+            .slot=i, .peer=a->record.peer, .other_peer=b->record.peer, .revision=a->record.revision, .count=1,
+            .verified=true, .connected=a->connected || b->connected, .result=-1};
+        diag_record(&a->record, &d->boot, d->name, &d->address);
+        diag_record(&b->record, &d->other_boot, d->other_name, &d->other_address);
+        return true;
+    }
+    return false;
+}
+#endif
+static bool diag_rival(ServerPeerNetwork *n, uint32_t i, ServerPeerDiag *d) {
+    Rival *r = &n->rivals[i]; if (!r->count) return false;
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_CONFLICT, .role=SERVER_PEER_CONFLICT_PEER, .state=r->state, .slot=i,
+        .peer=r->peer, .boot=r->active, .other_peer=r->peer, .other_boot=r->rival, .other_address=r->address,
+        .first_ms=r->first, .last_ms=r->last, .count=r->count, .verified=r->authenticated, .result=PEER_CONFLICT};
+    uint32_t peer = remote_find(n, &r->peer);
+    if (peer != UINT32_MAX) d->address = n->remote[peer].address;
+    return true;
+}
+static bool diag_decision(ServerPeerNetwork *n, uint32_t i, ServerPeerDiag *d) {
+    Decision *x = &n->decisions[i]; if (!x->count) return false;
+    *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_DECISION, .decision=x->decision, .reason=x->reason, .role=x->role,
+        .result=x->result, .slot=i, .peer=x->peer, .address=x->address, .first_ms=x->first, .last_ms=x->last, .count=x->count};
+    return true;
+}
+bool server_peer_network_diag_next(ServerPeerNetwork *n, uint32_t *cursor, ServerPeerDiag *out) {
+    if (!n || !cursor || !out) return false;
+    uint64_t now = monotonic_ms(); uint32_t seeds = diag_seeds(n), members = diag_members(n);
+    uint32_t capacity = server_peer_network_diag_capacity(n);
+    (void)seeds; (void)members;
+    while (*cursor < capacity) {
+        uint32_t i = (*cursor)++; ServerPeerDiag d; bool found;
+        if (i < n->peer_capacity) found = diag_candidate(n, i, now, &d);
+#if GOGO_PEER_TLS
+        else if ((i -= n->peer_capacity) < seeds) found = diag_seed(n, i, now, &d);
+        else if ((i -= seeds) < members) found = diag_member(n, i, &d);
+        else if ((i -= members) < members) found = diag_boots(n, i, now, &d);
+        else if ((i -= members) < n->capacity) found = diag_pending(n, i, &d);
+#else
+        else if ((i -= n->peer_capacity) < n->capacity) found = diag_pending(n, i, &d);
+#endif
+        else if ((i -= n->capacity) < SERVER_PEER_RIVALS) found = diag_rival(n, i, &d);
+        else found = diag_decision(n, i-SERVER_PEER_RIVALS, &d);
+        if (found) { *out = d; return true; }
+    }
+    return false;
+}
+static const char *diag_name(const char *const *names, size_t count, unsigned value) {
+    return value < count && names[value] ? names[value] : "-";
+}
+#define DIAG_NAME(table, value) diag_name(table, sizeof table/sizeof *table, value)
+void server_peer_diag_format(const ServerPeerDiag *d, uint64_t now, char *out, size_t size) {
+    static const char *const kinds[] = {NULL, "candidate", "seed", "member", "pending", "conflict", "decision"};
+    static const char *const sources[] = {NULL, "static", "seed", "owner", "relay", "inbound"};
+    static const char *const candidate[] = {NULL, "idle", "backoff", "dialing", "active", "cleanup", "inbound", "no-address"};
+    static const char *const pending[] = {NULL, "connecting", "tls", "hello", "handshake", "discovery"};
+    static const char *const roles[] = {NULL, "dial", "accept", "seed"};
+    static const char *const conflicts[] = {NULL, "peer-id", "boot", "name"};
+    static const char *const conflict[] = {NULL, "suspect", "concurrent", "replaced", "ended", "same-boot", "live",
+        "unverified"};
+    static const char *const decisions[] = {NULL, "allowed", "deferred", "refused", "failed"};
+    static const char *const reasons[] = {"none", "backoff", "pass-limit", "pending-full", "slots-full", "cleanup",
+        "discovery-full", "pacing", "peer-slots", "address", "result"};
+    static const char *const results[] = {"ok", "invalid", "version", "capability", "cluster", "conflict", "auth", "size",
+        "sequence", "closed", "exhausted", "full", "stale", "unknown-route", "forged", "busy", "nomem", "bad-value",
+        "bad-code", "quota", "timeout"};
+    char peer[33], boot[33], other_peer[33], other_boot[33];
+    server_peer_id_format(&d->peer, peer); server_peer_id_format(&d->boot, boot);
+    server_peer_id_format(&d->other_peer, other_peer); server_peer_id_format(&d->other_boot, other_boot);
+    const char *state = d->kind == SERVER_PEER_DIAG_PENDING ? DIAG_NAME(pending, d->state) :
+        d->kind == SERVER_PEER_DIAG_CONFLICT ? DIAG_NAME(conflict, d->state) :
+        d->kind == SERVER_PEER_DIAG_MEMBER || d->kind == SERVER_PEER_DIAG_DECISION ? "-" : DIAG_NAME(candidate, d->state);
+    const char *role = d->kind == SERVER_PEER_DIAG_CONFLICT ? DIAG_NAME(conflicts, d->role) : DIAG_NAME(roles, d->role);
+    long long age = d->last_ms ? (long long)(now >= d->last_ms ? now-d->last_ms : 0) : -1;
+    long long since = d->first_ms ? (long long)(now >= d->first_ms ? now-d->first_ms : 0) : -1;
+    long long left = d->deadline_ms ? (long long)(d->deadline_ms > now ? d->deadline_ms-now : 0) : -1;
+    snprintf(out, size, "kind=%s state=%s role=%s source=%s decision=%s reason=%s result=%s peer=%s boot=%s name=%s "
+        "addr=%u.%u.%u.%u:%u other_peer=%s other_boot=%s other_name=%s other_addr=%u.%u.%u.%u:%u verified=%u "
+        "connected=%u left=%u revision=%llu count=%llu failures=%u since_ms=%lld age_ms=%lld due_ms=%lld",
+        DIAG_NAME(kinds, d->kind), state, role, DIAG_NAME(sources, d->source), DIAG_NAME(decisions, d->decision),
+        d->decision ? DIAG_NAME(reasons, d->reason) : "-", d->result < 0 ? "-" : DIAG_NAME(results, (unsigned)d->result),
+        peer, boot, d->name[0] ? d->name : "-", d->address.ip[0], d->address.ip[1], d->address.ip[2], d->address.ip[3],
+        d->address.port, other_peer, other_boot, d->other_name[0] ? d->other_name : "-", d->other_address.ip[0],
+        d->other_address.ip[1], d->other_address.ip[2], d->other_address.ip[3], d->other_address.port, d->verified,
+        d->connected, d->left, (unsigned long long)d->revision, (unsigned long long)d->count, d->failures, since, age, left);
+}
 void server_peer_network_stats(ServerPeerNetwork *n, ServerPeerNetworkStats *out) {
     *out = n->stats; server_reactor_stats(n->reactor, &out->io);
 }
@@ -1032,10 +1449,13 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     n->events = calloc(n->watch_count, sizeof *n->events); ServerResult r = SERVER_NOMEM;
     if (!n->ends || !n->remote || !n->events) goto fail;
     for (uint32_t i = 0; i < n->capacity; i++) n->ends[i].fd = -1;
-    for (uint32_t i = 0; i < n->peer_capacity; i++)
+    for (uint32_t i = 0; i < n->peer_capacity; i++) {
         n->remote[i].outbound = n->remote[i].active = n->remote[i].sync.outbound = UINT32_MAX;
+        n->remote[i].seen.result = n->remote[i].sync.seen.result = -1;
+    }
     for (uint32_t i = 0; i < n->peers->peer_count; i++) {
         Remote *p = &n->remote[i]; p->used = p->fixed = true; p->address = n->peers->peers[i].address;
+        p->source = SERVER_PEER_SOURCE_STATIC;
         (void)peer_lease_init(&p->lease, &n->peers->peers[i].id);
         p->dialer = peer128_compare(server_peer_host_id(h), &p->lease.peer) < 0;
     }
@@ -1064,7 +1484,7 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
             peer_members_pin(&n->members, &local, true, now) != PEER_OK) { r = SERVER_INVALID; goto fail; }
         n->stats.members = 1;
         n->stats.discovery_state = n->peers->discovery == SERVER_DISCOVERY_JOIN ? 1 : 3;
-        for (uint32_t i = 0; i < n->peers->seed_count; ++i) n->seeds[i].outbound = UINT32_MAX;
+        for (uint32_t i = 0; i < n->peers->seed_count; ++i) { n->seeds[i].outbound = UINT32_MAX; n->seeds[i].seen.result = -1; }
     }
 #else
     if (n->peers->discovery) { r = SERVER_INVALID; goto fail; }

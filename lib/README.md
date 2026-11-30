@@ -121,6 +121,6 @@ declares `peer` (absence is returned by the API as Unsupported). Book chapter
 | `gogo/sound` | library | actor, audio, errors, fs, port, wav | none (opens `mic` for Record and `speaker` for Play without requiring them: `//gogo:optional mic speaker`) |
 | `gogo/irproto` | library | bytes | none |
 | `gogo/node` | library | actor, bytes, net, peer, port, strconv, strings, sys | none (compact: v1 star; wide: peer service facade with explicit domain names; legacy drivers optional) |
-| `gogo/peer` | library | actor, errors, port, strconv, strings | none (optional peer host port; wide server service lookup, domain status and readiness; functions compiled on demand) |
+| `gogo/peer` | library | actor, errors, port, strconv, strings | none (optional peer host port; wide server service lookup, domain status, readiness and identity diagnostics; functions compiled on demand) |
 | `gogo/tui` | library | actor, bytes, gpio, kbd, port, screen, strconv | `gpio`, `screen` (opens `kbd` without requiring it: `//gogo:optional kbd`) |
 | `gogo/ble` | library | actor, bytes, errors, port | `ble` (the Bluetooth LE peripheral port; its types are library types over the generic `port.Host` / `port.Post`, so no reserved type: `runtime/ble/ble.h` is the other half of its encoding) |

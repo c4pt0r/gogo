@@ -112,6 +112,13 @@ struct ServerPeerBridge {
     ServerReactorStats stats;
     ServerPeerNetworkStats network_stats;
     ServerLocalStats local_stats;
+    /* Identity/candidate diagnostics, published under mu. The I/O owner fills
+     * diag_stage and swaps it with diag_view; both are preallocated to the
+     * configuration bound plus one name conflict per peer. */
+    ServerPeerDiag *diag_view, *diag_stage; /* view under mu; stage I/O owner only */
+    uint32_t diag_count, diag_capacity;
+    uint64_t diag_version, diag_at; /* I/O owner only */
+    bool diag_names; /* I/O owner only: names changed since the last refresh */
     /* I/O owner only. */
     ServerPeerMux *mux;
     uint64_t *announced;
@@ -306,6 +313,7 @@ static void mux_status(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *val
             NamedPeer *n = &b->names[value->connection.token.peer];
             n->peer = value->connection.peer; n->boot = value->connection.boot;
             memcpy(n->name, value->name, sizeof n->name); n->known = true;
+            b->diag_names = true; /* I/O owner callback */
         }
     }
     pthread_mutex_unlock(&b->mu);
@@ -580,6 +588,36 @@ static void local_routes(ServerPeerBridge *b) {
     if (changed) routes_changed_locked(b);
     pthread_mutex_unlock(&b->mu);
 }
+static NamedPeer *named(ServerPeerBridge *b, uint32_t slot, NamedPeer *local) {
+    if (slot) return &b->names[slot-1];
+    local->peer = *server_peer_host_id(b->host); local->boot = *server_peer_host_boot(b->host); local->known = true;
+    memcpy(local->name, server_peer_host_config(b->host)->peer_name, sizeof local->name); return local;
+}
+/* I/O owner only, WITHOUT mu: the stage buffer, the network and the name
+ * table are written only by this thread (readers use the published view).
+ * The O(members^2 + peers^2) build happens outside the lock that VM owners
+ * share; mu is held only to swap. Name conflicts pair each later instance
+ * with the first earlier instance announcing that name: one per peer. */
+static void diag_refresh(ServerPeerBridge *b, uint64_t now) {
+    ServerPeerNetwork *net = server_peer_mux_network(b->mux); uint32_t count = 0, cursor = 0;
+    while (count < b->diag_capacity && server_peer_network_diag_next(net, &cursor, &b->diag_stage[count])) count++;
+    for (uint32_t j = 1; j <= b->peer_capacity && count < b->diag_capacity; ++j) {
+        NamedPeer *y = &b->names[j-1]; if (!y->known || !y->name[0]) continue;
+        for (uint32_t i = 0; i < j; ++i) {
+            NamedPeer local, *x = named(b, i, &local);
+            if (!x->known || strcmp(x->name, y->name) || (peer128_equal(&x->peer, &y->peer) && peer128_equal(&x->boot, &y->boot))) continue;
+            ServerPeerDiag *d = &b->diag_stage[count++];
+            *d = (ServerPeerDiag){.kind=SERVER_PEER_DIAG_CONFLICT, .role=SERVER_PEER_CONFLICT_NAME, .state=SERVER_PEER_CONFLICT_LIVE,
+                .slot=j, .peer=x->peer, .boot=x->boot, .other_peer=y->peer, .other_boot=y->boot, .count=1,
+                .verified=true, .connected=true, .result=-1};
+            memcpy(d->name, x->name, 32); memcpy(d->other_name, y->name, 32); break;
+        }
+    }
+    pthread_mutex_lock(&b->mu);
+    ServerPeerDiag *view = b->diag_view; b->diag_view = b->diag_stage; b->diag_stage = view; b->diag_count = count;
+    pthread_mutex_unlock(&b->mu);
+    b->diag_version = server_peer_network_diag_version(net); b->diag_at = now; b->diag_names = false;
+}
 static void *run_io(void *ctx) {
     ServerPeerBridge *b = ctx; ServerPeerMuxCallbacks cb = {b, mux_up, mux_frame, mux_down, mux_credit, mux_status};
     ServerResult rc = server_peer_mux_new(b->host, &b->config, &cb, &b->mux);
@@ -617,11 +655,15 @@ static void *run_io(void *ctx) {
         ServerPeerMuxStats stats; server_peer_mux_stats(b->mux, &stats);
         pthread_mutex_lock(&b->mu); b->stats = stats.network.io; b->stats.probe_ack = probe;
         b->network_stats = stats.network;
+        bool names_changed = false;
         for (uint32_t i = 0; i < b->peer_capacity; ++i) {
-            ServerPeerInfo info; NamedPeer *n = &b->names[i];
+            ServerPeerInfo info; NamedPeer *n = &b->names[i], old = *n;
             n->known = server_peer_mux_peer_name(b->mux, i, &info, n->name);
             if (n->known) { n->peer = info.peer; n->boot = info.boot; }
+            names_changed |= n->known != old.known || (n->known && (strcmp(n->name, old.name) ||
+                !peer128_equal(&n->peer, &old.peer) || !peer128_equal(&n->boot, &old.boot)));
         }
+        b->diag_names |= names_changed;
         b->credit_snapshot = (ServerPeerQueueStats){.credit_requests=b->credit_requests,
             .credit_grants=b->credit_grants, .credit_received=b->credit_received};
         for (uint32_t i = 0; i < FLOW_SLOTS; ++i) if (b->egress[i].used)
@@ -630,6 +672,9 @@ static void *run_io(void *ctx) {
             if (b->endpoints[i].ingress[j].used) b->credit_snapshot.credit_buffers += b->endpoints[i].ingress[j].granted;
         if (rc != SERVER_OK) b->failed = b->stopping = true;
         pthread_mutex_unlock(&b->mu); if (rc != SERVER_OK) break;
+        uint64_t now = now_ms();
+        if (b->diag_names || now-b->diag_at >= 1000 ||
+            server_peer_network_diag_version(server_peer_mux_network(b->mux)) != b->diag_version) diag_refresh(b, now);
         if (leaving && server_peer_mux_drained(b->mux)) {
             pthread_mutex_lock(&b->mu); b->stopping = true; b->drain_stats.done = true; pthread_mutex_unlock(&b->mu); break;
         }
@@ -637,7 +682,7 @@ static void *run_io(void *ctx) {
     local_routes(b);
     server_peer_mux_stop(b->mux); ServerPeerMuxStats final; server_peer_mux_stats(b->mux, &final);
     pthread_mutex_lock(&b->mu); b->network_stats = final.network; b->stats = final.network.io;
-    pthread_mutex_unlock(&b->mu);
+    pthread_mutex_unlock(&b->mu); diag_refresh(b, now_ms());
     server_peer_mux_free(b->mux); b->mux = NULL;
     server_inbox_close(b->commands, SERVER_CLOSED); wake_owners(b);
     flows_clean(b);
@@ -712,7 +757,9 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->config.network.rx_items = budget->net_rx_items; b->config.network.rx_bytes = budget->net_rx_bytes;
     b->config.network.budget = process; b->config.network.tls_connection_bytes = budget->tls_connection_bytes;
     b->names = calloc(b->peer_capacity ? b->peer_capacity : 1, sizeof *b->names);
-    if (!b->names) { rc = SERVER_NOMEM; goto failed; }
+    b->diag_capacity = server_peer_diag_capacity(c)+b->peer_capacity;
+    b->diag_view = calloc(b->diag_capacity, sizeof *b->diag_view); b->diag_stage = calloc(b->diag_capacity, sizeof *b->diag_stage);
+    if (!b->names || !b->diag_view || !b->diag_stage) { rc = SERVER_NOMEM; goto failed; }
     b->config.network.capabilities &= ~PEER_CAP_REF48;
     /* Wide identity profile: a compact peer fails the handshake with PEER_PROFILE. */
     b->config.network.capabilities |= PEER_CAP_WIDE | PEER_CAP_CREDIT | PEER_CAP_DOMAIN_STATUS | PEER_CAP_DIRECTORY;
@@ -759,7 +806,7 @@ void server_peer_bridge_free(ServerPeerBridge *b) {
         free(e->routes); free(e->pending); free(e->cleaned); free(e->ingress);
     }
     server_inbox_free(b->commands); server_peer_host_close(b->host);
-    free(b->announced); free(b->endpoints); free(b->routes); free(b->names);
+    free(b->announced); free(b->endpoints); free(b->routes); free(b->names); free(b->diag_view); free(b->diag_stage);
     pthread_cond_destroy(&b->started_cv); pthread_mutex_destroy(&b->mu); free(b);
 }
 ServerResult server_peer_bridge_probe(ServerPeerBridge *b, uint64_t *serial) {
@@ -823,6 +870,11 @@ static bool domain_info(ServerPeerBridge *b, uint32_t slot, ServerPeerDomainInfo
 bool server_peer_bridge_domain_next(ServerPeerBridge *b, uint32_t *cursor, ServerPeerDomainInfo *out) {
     pthread_mutex_lock(&b->mu); bool found = false;
     while (*cursor < b->count+b->network_capacity && !found) found = domain_info(b, (*cursor)++, out);
+    pthread_mutex_unlock(&b->mu); return found;
+}
+bool server_peer_bridge_diag_next(ServerPeerBridge *b, uint32_t *cursor, ServerPeerDiag *out) {
+    pthread_mutex_lock(&b->mu); bool found = *cursor < b->diag_count;
+    if (found) *out = b->diag_view[(*cursor)++];
     pthread_mutex_unlock(&b->mu); return found;
 }
 bool server_peer_bridge_name_next(ServerPeerBridge *b, uint32_t *cursor, ServerPeerNameInfo *out) {
@@ -1256,6 +1308,14 @@ static bool status_command(Endpoint *e, Vm *vm, Port *p, char *text) {
         else if (!server_peer_bridge_name_next(e->bridge, &cursor, &d)) port_text(vm, p, "");
         else { char result[128]; snprintf(result, sizeof result, "%u|%s/%s/%s/%u", cursor,
             d.peer_id, d.peer_boot, d.name, d.local); port_text(vm, p, result); }
+        return true;
+    }
+    if (!strncmp(text, "diag/", 5)) {
+        uint32_t cursor; ServerPeerDiag d;
+        if (!number32(text+5, &cursor)) port_code(vm, p, GOGO_E_BADARG);
+        else if (!server_peer_bridge_diag_next(e->bridge, &cursor, &d)) port_text(vm, p, "");
+        else { char line[640], result[656]; server_peer_diag_format(&d, now_ms(), line, sizeof line);
+            snprintf(result, sizeof result, "%u|%s", cursor, line); port_text(vm, p, result); }
         return true;
     }
     if (!strncmp(text, "next/", 5)) {

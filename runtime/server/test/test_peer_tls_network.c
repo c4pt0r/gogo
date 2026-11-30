@@ -124,6 +124,14 @@ static void raw_handshake(Node *n, ServerPeerTLSConnection *raw) {
         CHECK(r == PEER_BUSY && now_ms() < until);
     }
 }
+/* Owner-thread scan for one certificate-authenticated rival entry. */
+static bool tls_rival(Node *n, const Peer128 *peer, uint8_t state, ServerPeerDiag *out) {
+    uint32_t cursor = 0; ServerPeerDiag d;
+    while (server_peer_network_diag_next(n->net, &cursor, &d))
+        if (d.kind == SERVER_PEER_DIAG_CONFLICT && d.role == SERVER_PEER_CONFLICT_PEER && peer128_equal(&d.peer, peer) &&
+            d.state == state) { *out = d; return true; }
+    return false;
+}
 static void rejection(ServerPollBackend backend) {
     TLSFixture f; Node n[2]; nodes_new(&f, n, backend); active(n, 1);
     int fd = connect_to(&n[1]); ServerPeerTLSConnection *raw;
@@ -136,6 +144,12 @@ static void rejection(ServerPollBackend backend) {
     uint64_t until = now_ms()+3000;
     while (stats(&n[1]).rejected == rejected) { step(n); CHECK(now_ms() < until); }
     CHECK(n[1].active && !n[1].downs); server_peer_tls_connection_free(raw); close(fd);
+    /* A second TLS connection for an active PeerID is an authenticated rival:
+     * unknown boot (rejected before HELLO), then CONCURRENT after a PONG. */
+    ServerPeerDiag rival;
+    while (!tls_rival(&n[1], &f.id[0], SERVER_PEER_CONFLICT_CONCURRENT, &rival)) { step(n); CHECK(now_ms() < until); }
+    CHECK(rival.verified && !peer128_valid(&rival.other_boot) && peer128_equal(&rival.boot, &n[1].info.boot));
+    CHECK(stats(&n[1]).conflicts_concurrent == 1 && !stats(&n[1]).conflicts_unverified && n[1].active && !n[1].downs);
     node_stop(&n[0]); while (n[1].active) { step(n); CHECK(now_ms() < until); }
     /* Same verified certificate, forged HELLO identity inside TLS. */
     rejected = stats(&n[1]).rejected; fd = connect_to(&n[1]);

@@ -397,6 +397,16 @@ static void name_conflict_test(const void *image, size_t bytes) {
     CHECK(!memcmp(&d, &before, sizeof d));
     ServerPeerNetworkStats peers; CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers));
     CHECK(peers.active == 2 && !peers.disconnected);
+    uint32_t diag_cursor = 0, name_conflicts = 0, candidates = 0; ServerPeerDiag diag;
+    while (server_runtime_peer_diag_next(nodes[0].runtime, &diag_cursor, &diag)) {
+        if (diag.kind == SERVER_PEER_DIAG_CANDIDATE) { candidates++; CHECK(diag.state == SERVER_PEER_CAND_ACTIVE && diag.connected); }
+        if (diag.kind != SERVER_PEER_DIAG_CONFLICT || diag.role != SERVER_PEER_CONFLICT_NAME) continue;
+        name_conflicts++;
+        CHECK(!strcmp(diag.name, "worker") && !strcmp(diag.other_name, "worker") && !peer128_equal(&diag.peer, &diag.other_peer));
+        CHECK((peer128_equal(&diag.peer, &nodes[1].id) || peer128_equal(&diag.peer, &nodes[2].id)) &&
+              (peer128_equal(&diag.other_peer, &nodes[1].id) || peer128_equal(&diag.other_peer, &nodes[2].id)));
+    }
+    CHECK(name_conflicts == 1 && candidates == 2);
     for (unsigned i = 0; i < 2; ++i) CHECK(server_domain_stop(nodes[2].runtime, i, 1) == SERVER_OK);
     uint64_t until = now()+5000;
     for (;;) {

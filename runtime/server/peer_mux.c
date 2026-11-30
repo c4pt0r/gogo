@@ -333,6 +333,7 @@ PeerResult server_peer_mux_cleaned(ServerPeerMux *m, const ServerPeerRouteToken 
     assert(p->routes && m->stats.retiring_routes);
     r->used = false; p->routes--; m->stats.retiring_routes--; peer_cleaned(m, p); return PEER_OK;
 }
+ServerPeerNetwork *server_peer_mux_network(ServerPeerMux *m) { return m->network; }
 void server_peer_mux_stats(ServerPeerMux *m, ServerPeerMuxStats *out) {
     *out = m->stats; server_peer_network_stats(m->network, &out->network);
 }

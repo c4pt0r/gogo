@@ -933,6 +933,19 @@ rebuilt:
   link queue, a full table, a receiver over its memory limit) without the
   sender knowing; the link stays up (frames carry their number, gaps are
   accepted). The counters (`dist_stats`) are visible to C only.
+- **Peer server identity diagnostics are observations, not decisions**
+  (`gogopeer`, `peer.Diagnostics`). Nothing evicts or chooses between
+  two processes sharing a PeerID: the first authenticated session stays
+  and the other keeps being rejected with backoff. A rival is only seen by
+  peers it dials (or through discovery metadata), an HMAC rival's boot is
+  an unauthenticated HELLO claim, and mTLS rejects a rival before HELLO,
+  so its boot shows as zeros. With HMAC a real duplicate therefore reads
+  `unverified`, never `concurrent`: anyone in the allowed CIDRs who knows
+  the cluster ID can send such HELLOs. `concurrent` needs an mTLS rival
+  and a heartbeat round trip after it; without heartbeats a duplicate stays
+  `suspect`. Fake HELLOs are confined to half of the 16-entry rival table
+  (one-shot claims evicted first), but can still push out other HMAC
+  observations (`conflicts_dropped`). Pages are not an atomic snapshot.
 - **Remote link and monitor notes are made when they fire.** The VM
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it

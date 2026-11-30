@@ -56,7 +56,70 @@ typedef struct ServerPeerNetworkStats {
     uint8_t discovery_state; /* 0 static, 1 joining, 2 joined, 3 bootstrap */
     uint64_t leave_sent, leave_received, leave_tombstones, leave_unrecorded;
     uint64_t profile_rejected; /* connections ended by PEER_PROFILE (compact/wide identity mismatch) */
+    /* Identity/candidate diagnostics; see server_peer_network_diag_next. */
+    uint64_t dial_deferred, dial_refused, accept_refused, pending_timeouts;
+    uint64_t identity_conflicts, conflicts_concurrent, conflicts_replaced, conflicts_dropped, conflicts_unverified;
 } ServerPeerNetworkStats;
+
+/* Bounded owner-local identity and candidate diagnostics. These are
+ * observations only: recording or reading them never admits, evicts, fences
+ * or reorders a session. Times are absolute CLOCK_MONOTONIC milliseconds
+ * (zero means absent); readers subtract their own now_ms. */
+#define SERVER_PEER_RIVALS 16u    /* rejected connections for an active PeerID */
+#define SERVER_PEER_DECISIONS 32u /* aggregated dial/admission decisions and outcomes */
+enum { SERVER_PEER_DIAG_CANDIDATE = 1, SERVER_PEER_DIAG_SEED, SERVER_PEER_DIAG_MEMBER,
+       SERVER_PEER_DIAG_PENDING, SERVER_PEER_DIAG_CONFLICT, SERVER_PEER_DIAG_DECISION };
+/* Candidate address source. */
+enum { SERVER_PEER_SOURCE_STATIC = 1, SERVER_PEER_SOURCE_SEED, SERVER_PEER_SOURCE_OWNER,
+       SERVER_PEER_SOURCE_RELAY, SERVER_PEER_SOURCE_INBOUND };
+/* Candidate state, computed when read. */
+enum { SERVER_PEER_CAND_IDLE = 1, SERVER_PEER_CAND_BACKOFF, SERVER_PEER_CAND_DIALING,
+       SERVER_PEER_CAND_ACTIVE, SERVER_PEER_CAND_CLEANUP, SERVER_PEER_CAND_INBOUND,
+       SERVER_PEER_CAND_NO_ADDRESS };
+/* Pending connection state and role. */
+enum { SERVER_PEER_PEND_CONNECTING = 1, SERVER_PEER_PEND_TLS, SERVER_PEER_PEND_HELLO,
+       SERVER_PEER_PEND_HANDSHAKE, SERVER_PEER_PEND_DISCOVERY };
+enum { SERVER_PEER_ROLE_DIAL = 1, SERVER_PEER_ROLE_ACCEPT, SERVER_PEER_ROLE_SEED };
+/* Conflict kind (role field) and state. PEER: a connection for a PeerID that
+ * already has an active/claimed session; BOOT: two verified, live owner
+ * instances of one PeerID in metadata; NAME: two instances announce one name
+ * (reported by the worker bridge). CONCURRENT means the active session proved
+ * liveness after an authenticated rival appeared; UNVERIFIED is the same
+ * evidence for a rival known only from an unauthenticated HMAC HELLO;
+ * REPLACED means a different boot (possibly the rival itself) later became
+ * active, as in a restart; ENDED means the active session ended. A rival seen
+ * while the lease was only claimed is never proven by a later PONG. */
+enum { SERVER_PEER_CONFLICT_PEER = 1, SERVER_PEER_CONFLICT_BOOT, SERVER_PEER_CONFLICT_NAME };
+enum { SERVER_PEER_CONFLICT_SUSPECT = 1, SERVER_PEER_CONFLICT_CONCURRENT, SERVER_PEER_CONFLICT_REPLACED,
+       SERVER_PEER_CONFLICT_ENDED, SERVER_PEER_CONFLICT_SAME_BOOT, SERVER_PEER_CONFLICT_LIVE,
+       SERVER_PEER_CONFLICT_UNVERIFIED };
+enum { SERVER_PEER_DECISION_ALLOWED = 1, SERVER_PEER_DECISION_DEFERRED, SERVER_PEER_DECISION_REFUSED,
+       SERVER_PEER_DECISION_FAILED };
+enum { SERVER_PEER_REASON_NONE, SERVER_PEER_REASON_BACKOFF, SERVER_PEER_REASON_PASS_LIMIT,
+       SERVER_PEER_REASON_PENDING_FULL, SERVER_PEER_REASON_SLOTS_FULL, SERVER_PEER_REASON_CLEANUP,
+       SERVER_PEER_REASON_DISCOVERY_FULL, SERVER_PEER_REASON_PACING, SERVER_PEER_REASON_PEER_SLOTS,
+       SERVER_PEER_REASON_ADDRESS, SERVER_PEER_REASON_RESULT /* see result */ };
+typedef struct ServerPeerDiag {
+    uint8_t kind, state, source, role, decision, reason;
+    bool verified, connected, left; /* MEMBER flags; verified also marks an authenticated rival */
+    int32_t result; /* last PeerResult outcome; -1 when none */
+    uint32_t slot, failures;
+    uint64_t count, revision; /* observations / owner revision */
+    uint64_t first_ms, last_ms, deadline_ms; /* deadline: retry, timeout or TTL expiry */
+    Peer128 peer, boot, other_peer, other_boot; /* conflict: active/first vs rival/second */
+    ServerPeerAddress address, other_address;
+    char name[32], other_name[32];
+} ServerPeerDiag;
+/* Owner-only. Cursor starts at 0; skips empty slots; false ends. Every
+ * section has a fixed bound, see server_peer_network_diag_capacity. */
+bool server_peer_network_diag_next(ServerPeerNetwork *, uint32_t *cursor, ServerPeerDiag *out);
+uint32_t server_peer_network_diag_capacity(const ServerPeerNetwork *);
+/* Upper bound of the above for any network built from this configuration. */
+uint32_t server_peer_diag_capacity(const ServerPeerConfig *);
+/* Changes whenever a diagnostic entry may have changed (except clock ages). */
+uint64_t server_peer_network_diag_version(const ServerPeerNetwork *);
+/* Stable key=value text, one line without newline; truncates safely. */
+void server_peer_diag_format(const ServerPeerDiag *, uint64_t now_ms, char *out, size_t size);
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
 /* Binds/listens synchronously, or rolls back all network setup. Borrows
  * host (must outlive network) and callback context. No thread is created:

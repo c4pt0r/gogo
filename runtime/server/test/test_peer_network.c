@@ -30,6 +30,8 @@ typedef struct Node {
     bool hold[3]; /* owner-only */
     int fail_alloc;
     bool wide; /* advertise and require the wide identity profile */
+    ServerPeerDiag diag[128]; /* guarded by mu, refreshed by the owner */
+    unsigned diag_count;
 } Node;
 enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_HOLD, CMD_OOM_SEND, CMD_LEAVE, CMD_STOP };
 typedef struct Command { unsigned kind, target; ServerPeerToken token; char text[96]; } Command;
@@ -101,7 +103,12 @@ static void *run(void *ctx) {
         CHECK(server_peer_network_step(n->net, 1000) == SERVER_OK);
         ServerPeerNetworkStats stats; server_peer_network_stats(n->net, &stats);
         bool drained = server_peer_network_drained(n->net);
-        pthread_mutex_lock(&n->mu); n->view.stats = stats; n->view.drained = drained; pthread_mutex_unlock(&n->mu);
+        uint32_t cursor = 0, capacity = server_peer_network_diag_capacity(n->net); ServerPeerDiag d;
+        pthread_mutex_lock(&n->mu); n->view.stats = stats; n->view.drained = drained; n->diag_count = 0;
+        while (server_peer_network_diag_next(n->net, &cursor, &d)) {
+            CHECK(n->diag_count < 128 && cursor <= capacity); n->diag[n->diag_count++] = d;
+        }
+        pthread_mutex_unlock(&n->mu);
     }
     server_peer_network_stop(n->net);
     CHECK(server_peer_network_step(n->net, 0) == SERVER_CLOSED);
@@ -332,6 +339,211 @@ static void owner_leave(ServerPollBackend backend) {
     stop(a); stop(b);
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+typedef bool (*DiagMatch)(const ServerPeerDiag *, const void *);
+static bool diag_find(Node *n, DiagMatch match, const void *arg, ServerPeerDiag *out, unsigned *total) {
+    pthread_mutex_lock(&n->mu); bool found = false; unsigned count = 0;
+    for (unsigned i = 0; i < n->diag_count; ++i) {
+        if (match(&n->diag[i], arg)) { if (!found && out) *out = n->diag[i]; found = true; count++; }
+    }
+    pthread_mutex_unlock(&n->mu); if (total) *total = count; return found;
+}
+static ServerPeerDiag diag_wait(Node *n, DiagMatch match, const void *arg) {
+    uint64_t until = now_ms()+10000; ServerPeerDiag d;
+    while (!diag_find(n, match, arg, &d, NULL)) { CHECK(now_ms() < until); pause_short(); }
+    return d;
+}
+static bool is_kind(const ServerPeerDiag *d, const void *kind) { return d->kind == *(const uint8_t *)kind; }
+typedef struct RivalQuery { Peer128 peer, rival; uint8_t state; } RivalQuery;
+static bool rival_match(const ServerPeerDiag *d, const void *arg) {
+    const RivalQuery *q = arg;
+    return d->kind == SERVER_PEER_DIAG_CONFLICT && d->role == SERVER_PEER_CONFLICT_PEER && peer128_equal(&d->peer, &q->peer) &&
+        peer128_equal(&d->other_boot, &q->rival) && (!q->state || d->state == q->state);
+}
+static bool rival_match_any(const ServerPeerDiag *d, const void *arg) {
+    return d->kind == SERVER_PEER_DIAG_CONFLICT && d->role == SERVER_PEER_CONFLICT_PEER &&
+        peer128_equal(&d->peer, &((const RivalQuery *)arg)->peer);
+}
+static void send_hello(Node *n, unsigned id, uint8_t boot) {
+    int fd = raw_connect(n->disk.config.listen.port);
+    PeerHello h = {.role = PEER_DIALER, .auth = PEER_HMAC, .capabilities = 7, .required = 1, .max_frame = PEER_FRAME_MAX,
+        .cluster = n->disk.config.cluster, .peer = {{id}}, .boot = {{boot}}, .nonce = {1}};
+    uint8_t data[PEER_HELLO_BYTES]; CHECK(peer_hello_write(&h, data, sizeof data) == PEER_OK);
+    CHECK(write(fd, data, sizeof data) == sizeof data);
+    struct pollfd p = {.fd = fd, .events = POLLIN}; CHECK(poll(&p, 1, 5000) == 1);
+    CHECK(read(fd, data, sizeof data) <= 0); close(fd);
+}
+/* A rival HELLO for an active PeerID is diagnosed with both instances and
+ * never evicts the healthy session. A matching PONG for a probe issued after
+ * the rival appeared proves the active side alive; because an HMAC HELLO is
+ * unauthenticated the rival is UNVERIFIED, never CONCURRENT. Otherwise an
+ * ended, then replaced active session reads as a restart. Unverified rivals
+ * use half the table, and one-shot floods cannot displace a recurring rival. */
+static void identity_diagnostics(ServerPollBackend backend) {
+    Node nodes[3]; prepare(nodes); Node *a = &nodes[0], *b = &nodes[1];
+    a->disk.config.peer_count = b->disk.config.peer_count = 1;
+    a->disk.config.heartbeat_ms = b->disk.config.heartbeat_ms = 20;
+    a->disk.config.heartbeat_timeout_ms = b->disk.config.heartbeat_timeout_ms = 2000;
+    start(a, backend); start(b, backend);
+    uint64_t until = now_ms()+10000;
+    while (!view(a).active[1] || !view(b).active[0] || !view(a).frames[1] || !view(b).frames[0]) { CHECK(now_ms() < until); pause_short(); }
+    ServerPeerInfo healthy = view(b).info[0];
+    send_hello(b, 1, 17);
+    RivalQuery q = {.peer = {{1}}, .rival = {{17}}, .state = SERVER_PEER_CONFLICT_UNVERIFIED};
+    ServerPeerDiag d = diag_wait(b, rival_match, &q);
+    CHECK(peer128_equal(&d.boot, &healthy.boot) && !d.verified && d.count == 1 && d.first_ms && d.last_ms >= d.first_ms);
+    CHECK(view(b).stats.identity_conflicts == 1 && view(b).stats.conflicts_unverified == 1 && !view(b).stats.conflicts_concurrent);
+    send_hello(b, 1, 17); send_hello(b, 1, 17); /* a recurring rival */
+    CHECK(view(b).ups[0] == 1 && !view(b).downs[0] && view(a).ups[1] == 1 && !view(a).downs[1]);
+    CHECK(command(b, CMD_SEND, 0, &healthy.token, "still healthy") == PEER_OK); expect_text(a, 1, "still healthy");
+    uint8_t kind = SERVER_PEER_DIAG_CANDIDATE; d = diag_wait(b, is_kind, &kind);
+    CHECK(d.state == SERVER_PEER_CAND_ACTIVE && d.connected && d.source == SERVER_PEER_SOURCE_STATIC &&
+          peer128_equal(&d.boot, &healthy.boot) && d.result == PEER_OK);
+    /* Churn: forty one-shot claims stay within the unverified half. */
+    for (unsigned i = 0; i < 40; ++i) send_hello(b, 1, (uint8_t)(100+i));
+    until = now_ms()+5000;
+    while (view(b).stats.identity_conflicts < 43) { CHECK(now_ms() < until); pause_short(); }
+    uint8_t conflict = SERVER_PEER_DIAG_CONFLICT, decision = SERVER_PEER_DIAG_DECISION; unsigned rivals = 0, decisions = 0;
+    until = now_ms()+5000;
+    while (rivals != SERVER_PEER_RIVALS/2) {
+        CHECK(now_ms() < until); pause_short();
+        (void)diag_find(b, is_kind, &conflict, NULL, &rivals); (void)diag_find(b, is_kind, &decision, NULL, &decisions);
+        CHECK(rivals <= SERVER_PEER_RIVALS && decisions <= SERVER_PEER_DECISIONS);
+    }
+    CHECK(view(b).stats.conflicts_dropped >= 33 && !view(b).stats.conflicts_concurrent);
+    q.state = 0; d = diag_wait(b, rival_match, &q); CHECK(d.count == 3); /* recurring rival survives */
+    CHECK(view(b).ups[0] == 1 && !view(b).downs[0] && view(b).active[0]);
+    stop(a); stop(b);
+    /* Restart: no probe completes between the rival and the end of the active
+     * session, so the rival is not proven concurrent; a new boot replaces it. */
+    for (unsigned i = 0; i < 2; ++i) {
+        nodes[i].disk.config.heartbeat_ms = 5000; nodes[i].disk.config.heartbeat_timeout_ms = 10000;
+        memset(&nodes[i].view, 0, sizeof nodes[i].view);
+    }
+    start(a, backend); start(b, backend); until = now_ms()+10000;
+    while (!view(a).active[1] || !view(b).active[0]) { CHECK(now_ms() < until); pause_short(); }
+    ServerPeerInfo old = view(b).info[0];
+    send_hello(b, 1, 18); q = (RivalQuery){.peer = {{1}}, .rival = {{18}}, .state = SERVER_PEER_CONFLICT_SUSPECT};
+    d = diag_wait(b, rival_match, &q); CHECK(peer128_equal(&d.boot, &old.boot));
+    stop(a); await_down(b, 0, 1);
+    q.state = SERVER_PEER_CONFLICT_ENDED; (void)diag_wait(b, rival_match, &q);
+    start(a, backend); until = now_ms()+10000;
+    while (!view(b).active[0]) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(!peer128_equal(&view(b).info[0].boot, &old.boot));
+    q.state = SERVER_PEER_CONFLICT_REPLACED; (void)diag_wait(b, rival_match, &q);
+    CHECK(view(b).stats.conflicts_replaced == 1 && !view(b).stats.conflicts_concurrent && !view(b).stats.conflicts_unverified);
+    stop(a); stop(b);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
+static size_t read_record(int fd, uint8_t *data, size_t capacity) {
+    size_t have = 0, need = 4;
+    while (have < need) {
+        struct pollfd p = {.fd = fd, .events = POLLIN}; CHECK(poll(&p, 1, 5000) == 1);
+        ssize_t r = read(fd, data+have, need-have); CHECK(r > 0); have += (size_t)r;
+        if (have == 4) { need = 4+((size_t)data[0] | (size_t)data[1] << 8 | (size_t)data[2] << 16 | (size_t)data[3] << 24); CHECK(need <= capacity); }
+    }
+    return have;
+}
+/* A genuine PSK holder claiming PeerID 1 completes HELLO and AUTH, so the
+ * acceptor claims the lease and sends READY, then freezes. Returns the socket. */
+static int frozen_claim(Node *n, const char *key_path, uint8_t boot, PeerSession *s, PeerSessionLease *l) {
+    char text[65] = {0}; FILE *f = fopen(key_path, "r"); CHECK(f && fread(text, 1, 64, f) == 64); fclose(f);
+    uint8_t psk[PEER_PSK_BYTES];
+    for (unsigned i = 0; i < 32; ++i) { unsigned v; CHECK(sscanf(text+2*i, "%2x", &v) == 1); psk[i] = (uint8_t)v; }
+    Peer128 acceptor = {{2}}; CHECK(peer_lease_init(l, &acceptor) == PEER_OK);
+    ServerPeerNetworkConfig defaults; server_peer_network_defaults(&defaults);
+    PeerHello h = {.role = PEER_DIALER, .auth = PEER_HMAC, .capabilities = defaults.capabilities, .required = PEER_CAP_IDENTITY,
+        .max_frame = PEER_FRAME_MAX, .cluster = n->disk.config.cluster, .peer = {{1}}, .boot = {{boot}}};
+    CHECK(!getentropy(h.nonce, sizeof h.nonce));
+    CHECK(peer_session_init(s, l, &h, psk, now_ms(), 10000) == PEER_OK);
+    int fd = raw_connect(n->disk.config.listen.port); uint8_t data[PEER_FRAME_MAX]; size_t size;
+    for (unsigned received = 0; received < 3;) {
+        CHECK(peer_session_output(s, data, sizeof data, &size) == PEER_OK);
+        if (size) {
+            CHECK(write(fd, data, size) == (ssize_t)size && peer_session_sent(s) == PEER_OK);
+            if (size == PEER_AUTH_BYTES) { while (received < 3) { (void)read_record(fd, data, sizeof data); received++; } break; }
+            continue;
+        }
+        size = read_record(fd, data, sizeof data); received++;
+        PeerFrame frame; bool has; CHECK(peer_session_receive(s, data, size, &frame, &has) == PEER_OK && !has);
+    }
+    return fd; /* HELLO, AUTH and the acceptor's READY have arrived: lease is CLAIMED */
+}
+/* A rival seen while the lease is only CLAIMED is attributed to the claimant
+ * boot. When the claimant times out and the rival's own boot then becomes
+ * active, it reads as REPLACED and later PONGs never make it a duplicate. */
+static void claimed_rival(ServerPollBackend backend) {
+    Node nodes[3]; prepare(nodes); Node *a = &nodes[0], *b = &nodes[1];
+    a->disk.config.peer_count = b->disk.config.peer_count = 1; b->disk.config.handshake_ms = 700;
+    a->disk.config.heartbeat_ms = b->disk.config.heartbeat_ms = 20;
+    a->disk.config.heartbeat_timeout_ms = b->disk.config.heartbeat_timeout_ms = 2000;
+    start(b, backend);
+    PeerSession claimant; PeerSessionLease lease; int fd = frozen_claim(b, nodes[0].disk.key, 21, &claimant, &lease);
+    start(a, backend); /* A dials B while the frozen claim holds the lease */
+    RivalQuery any = {.peer = {{1}}}; ServerPeerDiag d;
+    uint64_t until = now_ms()+10000;
+    for (;;) {
+        if (diag_find(b, rival_match_any, &any, &d, NULL)) break;
+        CHECK(now_ms() < until && !view(b).active[0]); pause_short();
+    }
+    Peer128 claim = {{21}};
+    CHECK(peer128_equal(&d.boot, &claim) && peer128_valid(&d.other_boot) && d.state == SERVER_PEER_CONFLICT_SUSPECT);
+    while (!view(b).active[0]) { CHECK(now_ms() < until); pause_short(); }
+    ServerPeerInfo active = view(b).info[0]; CHECK(peer128_equal(&active.boot, &d.other_boot));
+    uint64_t pongs = view(b).stats.pongs_received;
+    while (view(b).stats.pongs_received < pongs+5) { CHECK(now_ms() < until); pause_short(); }
+    RivalQuery replaced = {.peer = {{1}}, .rival = active.boot, .state = SERVER_PEER_CONFLICT_REPLACED};
+    (void)diag_wait(b, rival_match, &replaced);
+    CHECK(!view(b).stats.conflicts_concurrent && !view(b).stats.conflicts_unverified && view(b).stats.conflicts_replaced >= 1);
+    CHECK(view(b).ups[0] == 1);
+    peer_session_fail(&claimant, PEER_CLOSED); close(fd);
+    stop(a); stop(b);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
+typedef struct CandidateQuery { Peer128 peer; uint8_t decision, reason; } CandidateQuery;
+static bool candidate_match(const ServerPeerDiag *d, const void *arg) {
+    const CandidateQuery *q = arg;
+    return d->kind == SERVER_PEER_DIAG_CANDIDATE && peer128_equal(&d->peer, &q->peer) &&
+        (!q->decision || (d->decision == q->decision && d->reason == q->reason));
+}
+static bool pending_handshake(const ServerPeerDiag *d, const void *arg) {
+    (void)arg; return d->kind == SERVER_PEER_DIAG_PENDING && d->state == SERVER_PEER_PEND_HANDSHAKE &&
+        d->role == SERVER_PEER_ROLE_DIAL && d->deadline_ms > d->first_ms;
+}
+static bool timeout_outcome(const ServerPeerDiag *d, const void *arg) {
+    (void)arg; return d->kind == SERVER_PEER_DIAG_DECISION && d->decision == SERVER_PEER_DECISION_FAILED &&
+        d->result == PEER_TIMEOUT && d->role == SERVER_PEER_ROLE_DIAL;
+}
+/* Two silent listeners accept TCP but never answer HELLO. With one pending
+ * slot the second candidate is visibly deferred by the dial budget, and the
+ * first attempt's handshake deadline and timeout outcome are observable. */
+static void dial_budget_diagnostics(ServerPollBackend backend) {
+    Node nodes[3]; prepare(nodes); Node *a = &nodes[0]; int silent[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        silent[i] = socket(AF_INET, SOCK_STREAM, 0); CHECK(silent[i] >= 0);
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}}; socklen_t len = sizeof addr;
+        CHECK(!bind(silent[i], (struct sockaddr *)&addr, sizeof addr) && !listen(silent[i], 8) &&
+              !getsockname(silent[i], (struct sockaddr *)&addr, &len));
+        a->disk.config.peers[i] = (ServerPeerSeed){{{(uint8_t)(5+i)}}, {{127,0,0,1}, ntohs(addr.sin_port)}};
+    }
+    a->disk.config.peer_count = 2; a->disk.config.max_pending = 1; a->disk.config.handshake_ms = 300;
+    start(a, backend);
+    ServerPeerDiag pending = diag_wait(a, pending_handshake, NULL);
+    /* One deadline: connect_ms (fixture 1000) then handshake_ms from connect. */
+    CHECK(pending.deadline_ms-pending.first_ms <= 1300 && (pending.peer.bytes[0] == 5 || pending.peer.bytes[0] == 6));
+    CandidateQuery other = {.peer = {{(uint8_t)(pending.peer.bytes[0] == 5 ? 6 : 5)}},
+        .decision = SERVER_PEER_DECISION_DEFERRED, .reason = SERVER_PEER_REASON_PENDING_FULL};
+    ServerPeerDiag d = diag_wait(a, candidate_match, &other);
+    CHECK(d.source == SERVER_PEER_SOURCE_STATIC && d.state != SERVER_PEER_CAND_ACTIVE && view(a).stats.dial_deferred);
+    (void)diag_wait(a, timeout_outcome, NULL);
+    CHECK(view(a).stats.pending_timeouts && view(a).stats.pending <= 1 && !view(a).stats.authenticated);
+    CandidateQuery first = {.peer = pending.peer}; d = diag_wait(a, candidate_match, &first);
+    uint64_t until = now_ms()+5000;
+    while (d.result != PEER_TIMEOUT || !d.failures) {
+        CHECK(now_ms() < until); pause_short(); CHECK(diag_find(a, candidate_match, &first, &d, NULL));
+    }
+    stop(a); close(silent[0]); close(silent[1]);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
 int main(void) {
     mesh(SERVER_POLL_AUTO); mesh(SERVER_POLL_PORTABLE);
     pending_limit(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_PORTABLE);
@@ -339,5 +551,8 @@ int main(void) {
     incoming_cleanup_gate(SERVER_POLL_AUTO); incoming_cleanup_gate(SERVER_POLL_PORTABLE);
     owner_leave(SERVER_POLL_AUTO); owner_leave(SERVER_POLL_PORTABLE);
     profile_mismatch(SERVER_POLL_AUTO); profile_mismatch(SERVER_POLL_PORTABLE);
-    puts("static peer network: 13 groups passed"); return 0;
+    identity_diagnostics(SERVER_POLL_AUTO); identity_diagnostics(SERVER_POLL_PORTABLE);
+    claimed_rival(SERVER_POLL_AUTO); claimed_rival(SERVER_POLL_PORTABLE);
+    dial_budget_diagnostics(SERVER_POLL_AUTO); dial_budget_diagnostics(SERVER_POLL_PORTABLE);
+    puts("static peer network: 19 groups passed"); return 0;
 }

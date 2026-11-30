@@ -615,6 +615,9 @@ bool server_runtime_peer_event_stats(ServerRuntime *r, ServerPeerEventStats *sta
 bool server_runtime_peer_domain_next(ServerRuntime *r, uint32_t *cursor, ServerPeerDomainInfo *out) {
     return r->peer && cursor && out && server_peer_bridge_domain_next(r->peer, cursor, out);
 }
+bool server_runtime_peer_diag_next(ServerRuntime *r, uint32_t *cursor, ServerPeerDiag *out) {
+    return r->peer && cursor && out && server_peer_bridge_diag_next(r->peer, cursor, out);
+}
 bool server_runtime_peer_name_next(ServerRuntime *r, uint32_t *cursor, ServerPeerNameInfo *out) {
     return r->peer && cursor && out && server_peer_bridge_name_next(r->peer, cursor, out);
 }

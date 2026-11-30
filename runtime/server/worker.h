@@ -132,6 +132,13 @@ typedef struct ServerPeerNameInfo {
  * GOGO_E_EXISTS reports conflict, GOGO_E_BUSY means not business-ready. */
 bool server_runtime_peer_domain_next(ServerRuntime *, uint32_t *cursor, ServerPeerDomainInfo *);
 bool server_runtime_peer_name_next(ServerRuntime *, uint32_t *cursor, ServerPeerNameInfo *);
+/* Identity/candidate diagnostics (peer_network.h ServerPeerDiag): candidates,
+ * seeds, members with owner revisions, pending connections, PeerID/boot/name
+ * conflicts with both parties, and aggregated dial decisions. Thread-safe
+ * reads of a bounded snapshot refreshed by the I/O owner on change (at least
+ * every second); like the other pages it is not an atomic membership view. */
+struct ServerPeerDiag;
+bool server_runtime_peer_diag_next(ServerRuntime *, uint32_t *cursor, struct ServerPeerDiag *);
 int server_runtime_peer_resolve(ServerRuntime *, const char *name, uint32_t domain,
                                 bool require_ready, ServerPeerDomainInfo *);
 #endif
