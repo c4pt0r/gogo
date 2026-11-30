@@ -94,6 +94,7 @@ typedef struct Endpoint {
     OwnerRoute *routes;
     Port *directory_port;
     uint32_t watch_scan, drain_waiters, drain_scan;
+    bool drain_notify; /* this boot's drain began (set by the owner's drain_begin) */
     ServiceEntry *services; /* VM-charged, VM-owner-only fixed table, allocated on first registration */
 } Endpoint;
 struct ServerPeerBridge {
@@ -949,7 +950,7 @@ int server_peer_bridge_attach(ServerPeerBridge *b, uint32_t index, Vm *vm, uint6
     if (peer_dispatch_install(vm, &c, &e->dispatch) != PEER_OK || !port_add_source(vm, &bridge_source, e)) return GOGO_ENOMEM;
     pthread_mutex_lock(&b->mu); e->boot = boot; e->attached = true; e->business_ready = false;
     e->app_draining = false; e->app_deadline = 0; memset(e->participants, 0, sizeof e->participants);
-    pthread_mutex_unlock(&b->mu); e->drain_waiters = e->drain_scan = 0; return GOGO_OK;
+    pthread_mutex_unlock(&b->mu); e->drain_waiters = e->drain_scan = 0; e->drain_notify = false; return GOGO_OK;
 }
 void server_peer_bridge_online(ServerPeerBridge *b, uint32_t index) {
     pthread_mutex_lock(&b->mu); b->endpoints[index].online = b->endpoints[index].dirty = true;
@@ -1312,8 +1313,9 @@ static uint32_t drain_begin_locked(Endpoint *e, uint64_t deadline) {
     return drain_pending_locked(e);
 }
 uint32_t server_peer_bridge_drain_begin(ServerPeerBridge *b, uint32_t index, uint64_t deadline_ms) {
-    pthread_mutex_lock(&b->mu); uint32_t n = drain_begin_locked(&b->endpoints[index], deadline_ms);
-    pthread_mutex_unlock(&b->mu); return n;
+    Endpoint *e = &b->endpoints[index];
+    pthread_mutex_lock(&b->mu); uint32_t n = drain_begin_locked(e, deadline_ms);
+    pthread_mutex_unlock(&b->mu); e->drain_notify = true; return n;
 }
 uint32_t server_peer_bridge_drain_all(ServerPeerBridge *b, uint64_t deadline_ms) {
     uint32_t n = 0; pthread_mutex_lock(&b->mu);
@@ -1342,7 +1344,8 @@ static bool drain_poll(Endpoint *e, Port *p) {
     port_text(e->vm, p, text); return true;
 }
 static void drains_notify(Endpoint *e) {
-    if (!e->drain_waiters) return;
+    /* Owner-only flags: no port scan or bridge mutex until this boot drains. */
+    if (!e->drain_notify || !e->drain_waiters) return;
     uint32_t budget = DRAIN_ITEMS, count = e->vm->port_n;
     for (uint32_t i = 0; i < count && budget && e->drain_waiters; ++i) {
         if (e->drain_scan >= count) e->drain_scan = 0;

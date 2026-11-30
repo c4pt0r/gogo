@@ -52,7 +52,8 @@ void server_peer_bridge_detach(ServerPeerBridge *, uint32_t index);
  * refuses new participants and notifies joined ones stage by stage. Repeated
  * calls keep the earliest absolute monotonic deadline. Both return the
  * participants still to acknowledge (closing a participant port counts as
- * acknowledging); drain_all covers every online domain. */
+ * acknowledging); drain_all covers every online domain (any thread), while
+ * drain_begin runs on the domain's VM owner and also enables notification. */
 uint32_t server_peer_bridge_drain_begin(ServerPeerBridge *, uint32_t index, uint64_t deadline_ms);
 uint32_t server_peer_bridge_drain_all(ServerPeerBridge *, uint64_t deadline_ms);
 uint32_t server_peer_bridge_drain_pending(ServerPeerBridge *, uint32_t index);
