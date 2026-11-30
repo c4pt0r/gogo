@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "inbox_posix.h"
+#include "budget.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +35,7 @@ struct ServerInbox {
     ServerInboxStats stats;
     ServerMessage *head, *tail;
     Channel *channels;
+    ServerBudget *budget;
     size_t refs, allocation;
     int pipe[2];
     uint32_t terminal_cursor, channel_cursor;
@@ -78,6 +80,7 @@ static void destroy(ServerInbox *in) {
     close(in->pipe[0]);
     close(in->pipe[1]);
     pthread_mutex_destroy(&in->mu);
+    server_budget_free(in->budget); /* every charged buffer held a reference */
     if (in->channels) a.free(a.ctx, in->channels, (size_t)in->limits.max_channels*sizeof(Channel));
     a.free(a.ctx, in, bytes);
 }
@@ -103,7 +106,9 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
         (l->max_channels && (!l->channel_items || l->channel_items > l->max_items ||
             l->channel_bytes < sizeof(ServerMessage) || l->channel_bytes > l->max_bytes)) ||
         (!l->max_channels && (l->channel_items || l->channel_bytes)) ||
-        (a && (!a->alloc || !a->free))) return SERVER_INVALID;
+        (a && (!a->alloc || !a->free)) ||
+        (l->budget_name && l->budget_class != SERVER_BUDGET_DATA && l->budget_class != SERVER_BUDGET_CONTROL))
+        return SERVER_INVALID;
     ServerAllocator use = a ? *a : (ServerAllocator){ NULL, default_alloc, default_free };
     size_t bytes = sizeof(ServerInbox) + (size_t)l->max_sessions * sizeof(Session);
     ServerInbox *in = use.alloc(use.ctx, bytes);
@@ -111,22 +116,30 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
     memset(in, 0, bytes);
     in->allocator = use;
     in->limits = *l;
+    in->limits.budget_name = NULL; /* copied by the node */
     in->allocation = bytes;
     in->refs = 1;
+    if (l->budget_name) {
+        ServerBudgetLimits b = { .bytes = l->max_bytes, .items = l->max_items };
+        ServerResult r = server_budget_new(l->budget_parent, l->budget_name, &b, &in->budget);
+        if (r != SERVER_OK) { use.free(use.ctx, in, bytes); return r; }
+    }
     if (l->max_channels) {
         size_t channel_bytes = (size_t)l->max_channels*sizeof(Channel);
         in->channels = use.alloc(use.ctx, channel_bytes);
-        if (!in->channels) { use.free(use.ctx, in, bytes); return SERVER_NOMEM; }
+        if (!in->channels) { server_budget_free(in->budget); use.free(use.ctx, in, bytes); return SERVER_NOMEM; }
         memset(in->channels, 0, channel_bytes);
     }
     if (pthread_mutex_init(&in->mu, NULL) != 0) {
         if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
+        server_budget_free(in->budget);
         use.free(use.ctx, in, bytes);
         return SERVER_NOMEM;
     }
     if (pipe(in->pipe) != 0) {
         pthread_mutex_destroy(&in->mu);
         if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
+        server_budget_free(in->budget);
         use.free(use.ctx, in, bytes);
         return SERVER_IO;
     }
@@ -208,6 +221,7 @@ static void uncharge(ServerInbox *in, const ServerTag *t, uint32_t channel, size
         assert(s->held && s->generation == t->session_generation);
         s->held--;
     }
+    server_budget_release(in->budget, cost, 1);
     pthread_mutex_unlock(&in->mu);
     unref(in);
 }
@@ -243,6 +257,11 @@ ServerResult server_message_reserve(ServerProducer *p, const ServerTag *t, size_
             cost > in->limits.channel_bytes - in->channels[channel].bytes) {
             r = SERVER_FULL; in->stats.rejected_channel++;
         }
+    }
+    ServerBudgetClass budget_class = (ServerBudgetClass)in->limits.budget_class;
+    if (r == SERVER_FULL) server_budget_refused(in->budget, budget_class, cost);
+    else if (r == SERVER_OK && server_budget_reserve(in->budget, budget_class, cost, 1) != SERVER_OK) {
+        r = SERVER_FULL; in->stats.rejected_budget++;
     }
     if (r == SERVER_OK) {
         if (channel != UINT32_MAX) {
@@ -507,6 +526,7 @@ void server_inbox_ack(ServerInbox *in) {
 }
 
 int server_inbox_fd(const ServerInbox *in) { return in->pipe[0]; }
+ServerBudget *server_inbox_budget(ServerInbox *in) { return in ? in->budget : NULL; }
 
 static uint64_t monotonic_ms(void) {
     struct timespec t;

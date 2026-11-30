@@ -38,12 +38,21 @@ typedef struct ServerReactorConfig {
     uint32_t (*map_events)(void *ctx, int fd, uint32_t application_events);
     uint32_t (*map_ready)(void *ctx, int fd, uint32_t fd_events);
     bool (*pending)(void *ctx, int fd);
+    /* Optional accounting (budget.h): a node named budget_name with the
+     * tx_items/tx_bytes limits and control_tx_* headroom, created under
+     * budget_parent (NULL: a new root) and freed with the reactor. Every TX
+     * charge also charges it: reserve_data as DATA, the other writes as
+     * CONTROL. An ancestor refusal is SERVER_FULL, like the local limits. */
+    struct ServerBudget *budget_parent;
+    const char *budget_name;
 } ServerReactorConfig;
 
 typedef struct ServerReactorStats {
     uint64_t accepted, closed, rx_frames, rx_bytes, tx_bytes, partial_writes, rx_full, failures;
     uint64_t tx_held_bytes; /* accepted/reserved data still charged, including takeover prefix */
     uint64_t probe_ack; /* advanced only by the I/O thread */
+    uint64_t tx_connection_peak; /* largest charge held by one connection */
+    uint64_t tx_refused_connection, tx_refused_shared; /* per-connection vs shared/budget limit */
     uint32_t active;
     ServerPollBackend backend;
 } ServerReactorStats;
