@@ -178,8 +178,11 @@ static void outage(ServerPollBackend backend, unsigned mode) {
     if (mode == 1) {
         /* Opposite-direction application traffic is alive throughout the
          * first part of the outage; it must not satisfy the pending probe. */
+        /* A slow host may reach the 600 ms timeout before all 20 sends:
+         * a refused send is fine once that session is already down. */
         for (unsigned j = 0; j < 20; j++) {
-            CHECK(command(&n[1], (Command){.kind = CMD_SEND, .value = PEER_SEND, .token = b.info[0].token}) == PEER_OK);
+            PeerResult r = command(&n[1], (Command){.kind = CMD_SEND, .value = PEER_SEND, .token = b.info[0].token});
+            if (r != PEER_OK) { CHECK(j && view(&n[1]).downs[0] >= 1); break; }
             pause_ms(5);
         }
         CHECK(view(&n[0]).frames[1] > a.frames[1]);
