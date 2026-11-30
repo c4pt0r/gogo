@@ -56,13 +56,21 @@ static VmParams resolve(const char *k, const void *unused) {
     return p;
 }
 
+/* Field by field: VmParams has tail padding (8 + 7 x 4 bytes), which a
+ * struct copy need not preserve (memcmp failed with GCC 14 -O2). */
+static bool params_same(const VmParams *a, const VmParams *b) {
+    return a->memory == b->memory && a->actor_memory == b->actor_memory && a->max_actors == b->max_actors &&
+           a->max_ports == b->max_ports && a->max_links == b->max_links && a->code_mem == b->code_mem &&
+           a->bytes_handles == b->bytes_handles && a->bytes_per_actor == b->bytes_per_actor;
+}
+
 /* Defaults; a key; a flag over the key; K / M / G; bad values said and
  * ignored; out of range clamped and said. */
 TEST(params_precedence) {
     VmParams d, p;
     vm_params_default(&d);
     p = resolve(NULL, NULL);
-    CHECK(memcmp(&p, &d, sizeof p) == 0);
+    CHECK(params_same(&p, &d));
     CHECK_EQ(said_n, 0);
     CHECK_EQ(d.actor_memory, GOGO_DEFAULT_MAX_WORDS * 4u);
     CHECK_EQ(d.code_mem, GOGO_CODE_MEM_DEFAULT);
