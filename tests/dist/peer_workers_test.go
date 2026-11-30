@@ -159,6 +159,15 @@ func runPeerWorkersPair(t *testing.T, clientApp, serverApp, pass string) {
 			for _, n := range nodes {
 				waitPeerConnections(t, n, 1)
 			}
+			for _, n := range nodes {
+				// One live TLS session is charged to the "tls" budget node.
+				waitBudget(t, n, func(b map[string]map[string]string) bool {
+					if mode.name == "tls" {
+						return b["tls"] != nil && b["tls"]["items"] == "1" && b["tls"]["parent"] == "process"
+					}
+					return b["process"] != nil && b["tls"] == nil
+				})
+			}
 			for i, n := range nodes {
 				if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)
