@@ -156,7 +156,8 @@ flowchart TD
 - [ ] host 双向 TLS，认证 transcript 绑定 cluster/身份/版本/能力；明确实验 HMAC 模式。
 - [ ] 多 seed、分页成员摘要、增量与反熵；别人报告 down 不切断健康直连。
 - [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。
-- [ ] transport 心跳、退避+jitter、domain 探针；旧 session 清理确认后才给新流量 credit。静态 controller 已有有界退避/phase jitter 和清理 ACK gate，heartbeat、worker ACK 汇总和 channel credit 未完成。
+- [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
+- [ ] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；旧 session 清理确认后才给新流量 credit。I/O mux 已汇总 route ACK，真实 worker adapter 与 channel 配额仍需完成。
 
 验收：冷启动、seed 全断、黑洞、分区恢复、误报、错证书/cluster、重连风暴与过载；任何状态都不暗示业务共识。
 
@@ -207,7 +208,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；server dispatcher 和完整跨 peer 验收未完成 |
 | 07 | 进行中：会话、消息、Actor 信号、host 启动、静态 controller 已提交；domain mux 已验证 | session 6 组；dispatcher 5、signals 10、三 VM TCP 2 组；host 8+2；controller 9、mux 27、reactor 15、inbox 10；sanitizer/TSan 与 v1 reactor 回归；worker 和 server 入口接线未完成 |
-| 08–11 | 进行中：HMAC 会话与 host CSPRNG/持久身份已有基础 | mTLS/证书绑定、发现恢复、domain 消息复用和最终性能验收尚未完成 |
+| 08–11 | 进行中：HMAC 会话、host CSPRNG/持久身份、传输心跳与黑洞检测已有基础 | 心跳状态 5、真实 TCP 34 组及 sanitizer/TSan 通过；mTLS/证书绑定、成员发现、worker/channel 配额和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -727,3 +728,22 @@ route DOWN 先 fence 准入，再调用可靠 terminal 回调。旧 route 必须
 复查修正了新 route 发布回调返回 STALE 时的错误分类：它必须终止会话并清理已部分发布的 route，不能沿用普通迟到 frame 的无害丢弃规则；回归同时覆盖 NOMEM 与 STALE 的 up 失败。
 
 日志：`/tmp/gogo-peer-mux-{native,san,tsan,compat,globals}.log`。target 已加入 `make test` 与 Linux/macOS CI；实际执行为 Linux，本轮没有 macOS、真实多进程 Actor、跨机器或硬件验收。当前仍须完成 VM owner adapter、语言可用的 domain door 寻址与 server 入口；channel credits、公平性、同进程传输、mTLS、发现/心跳、性能与 24h 验证继续保留。
+
+### 08 传输心跳与黑洞检测里程碑
+
+`heartbeat.{h,c}` 实现无分配的会话内探测状态，`peer_network_posix.c` 在现有 I/O owner 上处理 PING/PONG 和截止时间。新增 HEARTBEAT capability（bit 5）；低层 network 默认提供、可与未提供该能力的实验 peer 互通并在指标中显示未启用，domain mux 默认将其设为 HELLO 必需能力。控制 payload 严格为 8-byte 非零递增 serial，header domain 字段全零，沿用认证/序号校验。应用不能通过 network send 注入 controller 的 PING/PONG。
+
+每个 session 最多一个未确认探测，只有对应 PONG 才清除 pending；旧/错误/重复 PONG 不改变它，乱序/重复 PING 或畸形控制帧断开会话。业务流量和对端 PING 不替代往返确认，因此忙连接和单向故障也能被探测。默认就绪或上次匹配 PONG 后 1 s 发起探测，提交后 5 s 未响应超时；`heartbeat-ms` / `heartbeat-timeout-ms` 可配置（1 <= interval < timeout <= 60000）。配置文件给默认值；程序构造的零/零配置沿用默认，部分零拒绝。
+
+在一次 poll/接收推进之后判定超时，先消费已到达的响应。检测到 owner 调度间隙或超出 poll 截止时间的延迟时，给当前探测至多一个 timeout 的总宽限；反复停顿无法无限延后。指标含探测/PONG、stale PONG、timeout、启用心跳的 active 连接数、最大观察 RTT、owner lag 次数和时长。RTT 包含本地编码、排队与调度；这不是网络 RTT 保证，也不能代替 worker 调度探针。
+
+| 检查 | 结果 |
+|---|---|
+| 心跳状态机 | 5 组通过：计时/单 pending、错误/重复响应、有限宽限、畸形控制、serial 与时间饱和边界 |
+| 真实 TCP | 34 组通过，epoll/poll、7-byte 写与 17-byte I/O budget；双向丢弃、单向丢弃且反向业务仍活动、长期 EAGAIN、A-C 不受 B 失联影响、清理 ACK 后新 session 恢复、owner 暂停、兼容能力协商、认证后的异常控制、探测提交 OOM |
+| 调度证据 | 网络测试使用 `step(-1)`，无测试调用方定时轮询；controller 自行安排下一心跳/超时 deadline |
+| ASan/UBSan/LSan / Clang 18 TSan | 状态 5 + 网络 34 组通过，无报告 |
+| 既有回归 | host 8+2、network 9、mux 27、wire/registry 9、session 6 和 TCP session 2 组通过 |
+| globals / diff | heartbeat、network、config 无 mutable global/weak symbol；diff 检查通过 |
+
+日志：`/tmp/gogo-peer-heartbeat-{native,san,tsan,compat,protocol,globals}.log`。新测试加入标准目标与 Linux/macOS CI，本机证据仍仅为 Linux。控制流当前共享有界 TCP TX 队列，OOM/满额会 fence 整个精确会话；预留 channel/control credit、公平性和阻塞 domain 的独立健康判断仍在 09/10。长时间 owner 停顿或 TCP HOL 仍可能终止健康远端会话，不把超时当业务共识。成员发现、mTLS、跨主机/设备、性能和 24h 验收继续保持待完成。

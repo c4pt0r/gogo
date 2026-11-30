@@ -17,6 +17,9 @@ typedef struct ServerPeerConfig {
     uint8_t security; /* explicit PEER_HMAC only until the TLS adapter exists */
     uint32_t peer_count, max_pending, handshake_ms, connect_ms;
     ServerPeerSeed peers[SERVER_PEER_LIMIT];
+    /* Zero/zero in programmatic inputs selects 1000/5000 ms defaults.
+     * Otherwise 1 <= heartbeat_ms < heartbeat_timeout_ms <= 60000. */
+    uint32_t heartbeat_ms, heartbeat_timeout_ms;
 } ServerPeerConfig;
 typedef struct ServerPeerError {
     ServerResult result;
@@ -35,7 +38,9 @@ bool server_peer_address_parse(const char *text, bool wildcard, ServerPeerAddres
  * Paths are absolute without empty, dot or dot-dot components; state-dir
  * and all parents are provisioned/trusted by the host operator.
  * Optional peer=ID@IP:PORT (repeatable), max-pending (1..256),
- * handshake-ms/connect-ms (1..60000). No inline comments or substitutions.
+ * handshake-ms/connect-ms (1..60000), heartbeat-ms (default 1000),
+ * heartbeat-timeout-ms (default 5000, greater than heartbeat-ms, <=60000).
+ * No inline comments or substitutions.
  * Outputs remain unchanged on failure, except the optional error. */
 ServerResult server_peer_config_parse(const void *text, size_t bytes, ServerPeerConfig *out, ServerPeerError *error);
 /* File is regular, owned by root or effective uid, not group/world writable.

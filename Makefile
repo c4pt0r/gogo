@@ -777,7 +777,22 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
 SERVER_PEER_HOST_SRCS = runtime/server/peer_config_posix.c runtime/server/peer_host_posix.c $(PEER_SESSION_SRCS)
-SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
+SERVER_PEER_NETWORK_SRCS = runtime/server/peer_network_posix.c runtime/dist/peer/heartbeat.c $(SERVER_PEER_HOST_SRCS) $(SERVER_REACTOR_SRCS)
+.PHONY: test-peer-heartbeat test-peer-heartbeat-san test-peer-heartbeat-tsan
+test: test-peer-heartbeat
+$(BUILD)/test_peer_heartbeat: runtime/dist/peer/test/test_heartbeat.c runtime/dist/peer/heartbeat.c $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ runtime/dist/peer/test/test_heartbeat.c runtime/dist/peer/heartbeat.c
+$(BUILD)/test_peer_heartbeat_net: runtime/server/test/test_peer_heartbeat.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_NETWORK_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_heartbeat.c $(SERVER_PEER_NETWORK_SRCS)
+test-peer-heartbeat: $(BUILD)/test_peer_heartbeat $(BUILD)/test_peer_heartbeat_net
+	$(BUILD)/test_peer_heartbeat
+	$(BUILD)/test_peer_heartbeat_net
+test-peer-heartbeat-san:
+	ASAN_OPTIONS=detect_leaks=1 $(MAKE) BUILD=build/peer-heartbeat-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-heartbeat
+test-peer-heartbeat-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-heartbeat-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-heartbeat
 SERVER_PEER_MUX_SRCS = runtime/server/peer_mux.c $(SERVER_PEER_NETWORK_SRCS)
 .PHONY: test-peer-mux test-peer-mux-san test-peer-mux-tsan
 test: test-peer-mux

@@ -28,7 +28,7 @@ typedef struct ServerPeerCallbacks {
 typedef struct ServerPeerNetworkConfig {
     ServerReactorConfig reactor;
     size_t rx_items, rx_bytes;
-    uint64_t capabilities; /* actual host codec, mandatory identity + Ref64 */
+    uint64_t capabilities; /* implemented codec/transport features; identity + Ref64 mandatory */
     int command_fd; /* optional borrowed controller inbox fd, -1 if absent;
                      * readiness wakes step, caller drains/acks its own inbox */
     uint64_t required; /* authenticated mandatory capabilities; includes IDENTITY */
@@ -38,6 +38,9 @@ typedef struct ServerPeerNetworkStats {
     uint32_t active, pending, cleanup_waiting;
     int listener_errno;
     ServerReactorStats io;
+    uint64_t heartbeat_sent, heartbeat_received, pongs_received, pongs_stale, heartbeat_timeouts;
+    uint64_t heartbeat_rtt_max_ms, owner_lag_events, owner_lag_ms;
+    uint32_t heartbeat_active; /* active connections with negotiated heartbeat */
 } ServerPeerNetworkStats;
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
 /* Binds/listens synchronously, or rolls back all network setup. Borrows
@@ -55,7 +58,8 @@ bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerP
 /* Accept complete frame into bounded transport or close this connection.
  * Acceptance is not delivery/ACK; never retry an accepted frame on reconnect.
  * Domain/Actor permissions and codec validation remain the worker adapter's
- * responsibility; this layer authenticates the full frame and peer session. */
+ * responsibility; this layer authenticates the full frame and peer session.
+ * PING/PONG are controller-owned and cannot be submitted through this API. */
 PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeerToken *token, const PeerFrame *frame);
 PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
 PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);

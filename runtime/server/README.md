@@ -40,13 +40,18 @@ peer=e60f94255c234e0a8121d503c6a47cda@10.0.0.2:4371
 max-pending=64
 handshake-ms=5000
 connect-ms=5000
+heartbeat-ms=1000
+heartbeat-timeout-ms=5000
 ```
 
 The first six fields are required, even for an isolated bootstrap with no
 `peer` lines. IDs are 32 hexadecimal digits and nonzero. Addresses are
 numeric IPv4 with a port in 1..65535; wildcard is permitted only for listen.
 DNS/IPv6 are not supported by this initial adapter. `max-pending` is 1..256;
-both timeouts are 1..60000 ms. These values are validated here and enforced
+connect and handshake timeouts are 1..60000 ms. Heartbeat defaults are
+1000/5000 ms, with `1 <= heartbeat-ms < heartbeat-timeout-ms <= 60000`.
+Programmatic zero/zero heartbeat fields select those defaults; a partial
+zero configuration is invalid. These values are validated here and enforced
 by the static network controller. Paths are absolute, without empty, dot or
 dot-dot components. File loading rejects a symlink final component,
 nonregular files, owners other than effective uid/root, and group/world
@@ -161,8 +166,37 @@ RX items/bytes, TX items/bytes and per-connection TX bytes are explicit
 limits. The minimum RX budget can hold one maximum-size frame. Full RX
 storage pauses socket reads; complete-frame release permits progress.
 Current failure scope is a whole peer connection. Per-domain credit,
-fairness, heartbeat/blackhole detection, dynamic discovery and mTLS remain
+fairness, dynamic discovery and mTLS remain
 later work; this static HMAC library does not claim those features.
+
+Transport heartbeat runs on that same I/O owner. Network defaults offer it
+as an optional capability; the domain mux defaults require it in HELLO.
+Legacy peers can still use the lower-level network library when it is not
+required; `heartbeat_active` explicitly reports which active connections
+have it. Application `send` cannot inject controller-owned PING/PONG.
+Every peer has at most one outstanding probe, normally one second after
+activation or the last matching PONG. Periodic probes also run during busy
+application traffic, so incoming traffic cannot hide an outbound blackhole.
+A missing PONG normally closes the session five seconds after submission;
+the existing reliable down/consumer-cleanup gate controls reconnection.
+
+An observed local owner stall grants at most one extra timeout per probe;
+queued responses are processed before timeout decisions. Owner-lag events
+and elapsed milliseconds, probe/PONG counts, stale PONGs, timeout counts,
+active heartbeat sessions and maximum observed RTT are exposed in network
+stats. RTT includes local queues and owner scheduling. Long local stalls or
+TCP head-of-line blocking can still terminate a healthy remote session;
+this bounded failure detector does not assert business consensus or VM
+health. Per-domain scheduling probes remain separate. Control traffic still
+shares bounded TX capacity; failure to accept it fences the session.
+
+`make test-peer-heartbeat` runs five deterministic state groups and 34 real
+TCP groups on epoll/poll, including bidirectional and asymmetric loss without
+EOF, blocked writes, independent A-C survival when B fails, cleanup-gated
+reconnect, finite local-stall tolerance, legacy capability negotiation,
+authenticated malformed controls, stale PONGs and heartbeat submission OOM.
+Tests drive `step(-1)` to verify deadlines without caller polling. Normal,
+ASan/UBSan/LSan and Clang 18 TSan pass on Linux; macOS remains pending CI.
 
 `make test-peer-network` covers nine groups on Linux epoll/poll: three
 independent host instances and I/O-owner threads on real loopback TCP,
@@ -186,8 +220,8 @@ reactor distribution regressions also run after the shared-engine change.
 catalog and exact route tokens. One peer connection carries every domain;
 the mux creates no threads and never accesses a VM. `DOMAIN_MUX` is offered
 and **required in the authenticated HELLO**, so an incompatible peer fails
-before READY. The network configuration now exposes `required`; its default
-remains `IDENTITY` for existing transport users.
+before READY. Mux defaults also require HEARTBEAT. The network configuration
+exposes `required`; its default remains `IDENTITY` for lower-level transport users.
 
 After a local domain can receive, the owner calls `local_up(id, boot)`. All
 current peers receive DOMAIN_UP, and each new connection receives the current

@@ -147,6 +147,7 @@ static PeerResult network_frame(void *ctx, ServerPeerNetwork *net, const ServerP
 void server_peer_mux_defaults(ServerPeerMuxConfig *c) {
     memset(c, 0, sizeof *c); server_peer_network_defaults(&c->network);
     c->network.capabilities |= PEER_CAP_DOMAIN_MUX; c->network.required |= PEER_CAP_DOMAIN_MUX;
+    c->network.required |= PEER_CAP_HEARTBEAT;
     c->max_local_domains = c->max_peer_domains = 256; c->max_routes = 4096;
 }
 ServerResult server_peer_mux_new(const ServerPeerHost *host, const ServerPeerMuxConfig *c,

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "peer_network.h"
 #include "inbox_posix.h"
+#include "../dist/peer/heartbeat.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +22,7 @@ typedef struct PeerEnd {
     int fd;
     bool initialized, prepared, attached, terminal, announced, cleaned;
     PeerSession session;
+    PeerHeartbeat heartbeat;
     ServerConnection connection;
     ServerPeerInfo info;
 } PeerEnd;
@@ -44,6 +46,8 @@ struct ServerPeerNetwork {
     int listener;
     uint64_t accept_at;
     bool stopped, stepping, failed;
+    uint32_t heartbeat_ms, heartbeat_timeout_ms;
+    uint64_t last_return;
     ServerPeerNetworkStats stats;
 };
 static uint64_t monotonic_ms(void) {
@@ -76,7 +80,7 @@ void server_peer_network_defaults(ServerPeerNetworkConfig *c) {
     memset(c, 0, sizeof *c); server_reactor_defaults(&c->reactor);
     c->reactor.prefix_bytes = 4; c->reactor.max_frame_bytes = c->reactor.max_write_bytes = PEER_FRAME_MAX;
     c->rx_items = 4096; c->rx_bytes = 16u*1024u*1024u;
-    c->capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64;
+    c->capabilities = PEER_CAP_IDENTITY | PEER_CAP_REF48 | PEER_CAP_REF64 | PEER_CAP_HEARTBEAT;
     c->required = PEER_CAP_IDENTITY;
     c->command_fd = -1;
 }
@@ -95,7 +99,10 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
     PeerEnd *e = &n->ends[slot];
     if (e->state == END_FREE || e->state == END_CLOSING) return;
     if (e->state != END_ACTIVE) { assert(n->stats.pending); n->stats.pending--; }
-    else { assert(n->stats.active); n->stats.active--; }
+    else {
+        assert(n->stats.active); n->stats.active--;
+        if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) n->stats.heartbeat_active--;
+    }
     e->state = END_CLOSING;
     if (e->fd >= 0) {
         (void)server_reactor_watch(n->reactor, slot+1, e->fd, e->generation, 0);
@@ -211,6 +218,10 @@ static void activated(ServerPeerNetwork *n, uint32_t slot) {
         .peer = e->session.remote.peer, .boot = e->session.remote.boot, .negotiated = e->session.wire.negotiated};
     p->active = slot; p->failures = 0;
     assert(n->stats.pending); n->stats.pending--; n->stats.active++; n->stats.authenticated++;
+    if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) {
+        PeerResult result = peer_heartbeat_init(&e->heartbeat, monotonic_ms(), n->heartbeat_ms, n->heartbeat_timeout_ms);
+        assert(result == PEER_OK); (void)result; n->stats.heartbeat_active++;
+    }
     PeerResult r = n->callbacks.up(n->callbacks.ctx, n, &e->info);
     if (r != PEER_OK) end_fail(n, slot, r);
 }
@@ -227,6 +238,30 @@ static void output(ServerPeerNetwork *n, uint32_t slot) {
         if (r != PEER_OK) { end_fail(n, slot, r); return; }
     }
     activated(n, slot);
+}
+static PeerResult write_frame(ServerPeerNetwork *n, uint32_t slot, const PeerFrame *f) {
+    PeerEnd *e = &n->ends[slot]; uint8_t data[PEER_FRAME_MAX]; size_t size;
+    PeerResult r = peer_session_write(&e->session, f, data, sizeof data, &size);
+    if (r == PEER_OK && server_reactor_write(n->reactor, e->connection, data, size) != SERVER_OK) r = PEER_CLOSED;
+    if (r == PEER_OK) r = peer_session_sent(&e->session);
+    if (r != PEER_OK) end_fail(n, slot, r);
+    else n->stats.tx_frames++;
+    return r;
+}
+static PeerResult heartbeat_frame(ServerPeerNetwork *n, uint32_t slot, const PeerFrame *f) {
+    PeerEnd *e = &n->ends[slot];
+    if (!(e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT)) return PEER_CAPABILITY;
+    PeerResult r = peer_heartbeat_receive(&e->heartbeat, f->type, f->payload, f->payload_bytes, monotonic_ms());
+    if (r == PEER_STALE) { n->stats.pongs_stale++; return PEER_OK; }
+    if (r != PEER_OK) return r;
+    if (f->type == PEER_PONG) {
+        n->stats.pongs_received++;
+        if (e->heartbeat.last_rtt > n->stats.heartbeat_rtt_max_ms) n->stats.heartbeat_rtt_max_ms = e->heartbeat.last_rtt;
+        return PEER_OK;
+    }
+    n->stats.heartbeat_received++;
+    PeerFrame pong = {.type = PEER_PONG, .payload = f->payload, .payload_bytes = f->payload_bytes};
+    return write_frame(n, slot, &pong);
 }
 static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, size_t size) {
     PeerEnd *e = &n->ends[slot]; PeerResult r;
@@ -253,7 +288,8 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
     activated(n, slot);
     if (has && e->state == END_ACTIVE) {
         n->stats.rx_frames++;
-        r = n->callbacks.frame(n->callbacks.ctx, n, &e->info, &f);
+        r = f.type == PEER_PING || f.type == PEER_PONG ? heartbeat_frame(n, slot, &f) :
+            n->callbacks.frame(n->callbacks.ctx, n, &e->info, &f);
         if (r != PEER_OK && r != PEER_STALE) end_fail(n, slot, r);
     }
 }
@@ -284,11 +320,38 @@ static int shorten(int wait, uint64_t now, uint64_t deadline) {
     int bounded = delay > INT_MAX ? INT_MAX : (int)delay;
     return wait < 0 || bounded < wait ? bounded : wait;
 }
+static void owner_lag(ServerPeerNetwork *n, uint64_t delay) {
+    if (delay <= n->heartbeat_ms) return;
+    n->stats.owner_lag_events++;
+    n->stats.owner_lag_ms = n->stats.owner_lag_ms > UINT64_MAX-delay ? UINT64_MAX : n->stats.owner_lag_ms+delay;
+    for (uint32_t i = 0; i < n->capacity; i++) {
+        PeerEnd *e = &n->ends[i];
+        if (e->state == END_ACTIVE && (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT))
+            peer_heartbeat_grace(&e->heartbeat, delay);
+    }
+}
+static void heartbeats(ServerPeerNetwork *n, uint64_t now) {
+    for (uint32_t i = 0; i < n->capacity; i++) {
+        PeerEnd *e = &n->ends[i];
+        if (e->state != END_ACTIVE || !(e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT)) continue;
+        if (peer_heartbeat_expired(&e->heartbeat, now)) {
+            n->stats.heartbeat_timeouts++; end_fail(n, i, PEER_TIMEOUT); continue;
+        }
+        uint8_t payload[PEER_HEARTBEAT_BYTES];
+        PeerResult r = peer_heartbeat_probe(&e->heartbeat, now, payload);
+        if (r == PEER_BUSY) continue;
+        if (r != PEER_OK) { end_fail(n, i, r); continue; }
+        PeerFrame ping = {.type = PEER_PING, .payload = payload, .payload_bytes = sizeof payload};
+        if (write_frame(n, i, &ping) == PEER_OK) n->stats.heartbeat_sent++;
+    }
+}
 ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
     if (!n || n->stepping) return SERVER_INVALID;
     if (n->stopped) return SERVER_CLOSED;
     n->stepping = true; uint64_t now = monotonic_ms();
-    pump(n, now); dial(n, now);
+    if (n->last_return && now >= n->last_return) owner_lag(n, now-n->last_return);
+    uint64_t work_start = now;
+    pump(n, now); now = monotonic_ms(); owner_lag(n, now-work_start); dial(n, now);
     if (n->accept_at && now >= n->accept_at) {
         n->accept_at = 0;
         if (server_reactor_watch(n->reactor, 0, n->listener, 1, SERVER_READ) != SERVER_OK) goto fatal;
@@ -297,6 +360,8 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i];
         if (e->state >= END_CONNECTING && e->state <= END_HANDSHAKE) wait = shorten(wait, now, e->deadline);
+        if (e->state == END_ACTIVE && (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT))
+            wait = shorten(wait, now, e->heartbeat.pending ? e->heartbeat.deadline : e->heartbeat.next_probe);
         if (e->state == END_CLOSING && e->attached && !server_reactor_retired(n->reactor, e->connection)) wait = 0;
     }
     bool available = false;
@@ -305,9 +370,10 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
         Remote *p = &n->remote[i];
         if (p->dialer && p->outbound == UINT32_MAX && p->lease.state == PEER_LEASE_FREE) wait = shorten(wait, now, p->retry_at);
     }
-    uint32_t count;
+    uint32_t count; uint64_t poll_start = monotonic_ms();
     if (server_reactor_poll(n->reactor, wait, n->events, n->watch_count, &count) != SERVER_OK) goto fatal;
     now = monotonic_ms();
+    if (wait >= 0 && now-poll_start > (unsigned)wait) owner_lag(n, now-poll_start-(unsigned)wait);
     for (uint32_t i = 0; i < count; i++) {
         ServerPollEvent event = n->events[i];
         if (!event.slot) { if (!n->accept_at) accept_ready(n, now); continue; }
@@ -319,7 +385,10 @@ ServerResult server_peer_network_step(ServerPeerNetwork *n, int wait) {
         else connected(n, slot, now);
     }
     if (n->failed) goto fatal;
-    pump(n, now); n->stepping = false; return SERVER_OK;
+    work_start = now; pump(n, now); now = monotonic_ms(); owner_lag(n, now-work_start);
+    /* Drain already queued socket responses before deciding timeouts. A
+     * local owner stall must not discard a PONG waiting in the kernel. */
+    heartbeats(n, now); n->last_return = monotonic_ms(); n->stepping = false; return SERVER_OK;
 fatal:
     n->stepping = false; server_peer_network_stop(n); return SERVER_IO;
 }
@@ -338,13 +407,8 @@ static PeerEnd *find_active(ServerPeerNetwork *n, const ServerPeerToken *t) {
 }
 PeerResult server_peer_network_send(ServerPeerNetwork *n, const ServerPeerToken *t, const PeerFrame *f) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
-    uint8_t data[PEER_FRAME_MAX]; size_t size;
-    PeerResult r = peer_session_write(&e->session, f, data, sizeof data, &size);
-    if (r == PEER_OK && server_reactor_write(n->reactor, e->connection, data, size) != SERVER_OK) r = PEER_CLOSED;
-    if (r == PEER_OK) r = peer_session_sent(&e->session);
-    if (r != PEER_OK) end_fail(n, (uint32_t)(e-n->ends), r);
-    else n->stats.tx_frames++;
-    return r;
+    if (f && (f->type == PEER_PING || f->type == PEER_PONG)) return PEER_INVALID; /* controller-owned */
+    return write_frame(n, (uint32_t)(e-n->ends), f);
 }
 PeerResult server_peer_network_fail(ServerPeerNetwork *n, const ServerPeerToken *t, PeerResult reason) {
     PeerEnd *e = find_active(n, t); if (!e) return PEER_STALE;
@@ -391,6 +455,8 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
         return SERVER_INVALID;
     ServerPeerNetwork *n = calloc(1, sizeof *n); if (!n) return SERVER_NOMEM;
     n->host = h; n->peers = server_peer_host_config(h); n->config = *c; n->callbacks = *cb; n->listener = -1;
+    n->heartbeat_ms = n->peers->heartbeat_ms ? n->peers->heartbeat_ms : 1000;
+    n->heartbeat_timeout_ms = n->peers->heartbeat_timeout_ms ? n->peers->heartbeat_timeout_ms : 5000;
     n->config.reactor.allocator = NULL; /* both inboxes copy the callbacks */
     n->capacity = n->peers->peer_count + n->peers->max_pending; n->watch_count = n->capacity+3;
     n->ends = calloc(n->capacity, sizeof *n->ends); n->remote = calloc(n->peers->peer_count+1, sizeof *n->remote);

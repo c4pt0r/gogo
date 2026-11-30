@@ -59,8 +59,8 @@ alone cannot admit traffic.
 | PeerBoot | 64 | 16 bytes |
 | Nonce | 80 | 32 nonzero-as-a-whole bytes |
 
-Capabilities currently assign bits 0–4 to full identities, Ref48, Ref64,
-domain multiplexing, and float values. Unknown optional bits are ignored;
+Capabilities currently assign bits 0–5 to full identities, Ref48, Ref64,
+domain multiplexing, float values, and transport heartbeat. Unknown optional bits are ignored;
 unknown required bits fail negotiation. Both sides must offer full
 identities and at least one shared Ref width. Negotiation intersects known
 capabilities and picks Ref64 when shared, otherwise Ref48. A host may only
@@ -105,7 +105,7 @@ rejection. `runtime/server/peer_mux.c` handles DOMAIN_UP/DOWN with an exact
 12-byte payload (DomainID:u32 LE, DomainBoot:u64 LE). The authenticated
 session supplies PeerID/PeerBoot; all four header domain fields remain zero.
 DOMAIN_MUX is a mandatory negotiated capability for that controller.
-Membership/heartbeat/leave handlers remain unfinished. A valid header is not
+The network owner handles negotiated PING/PONG; membership/leave handlers remain unfinished. A valid header is not
 authority to deliver a payload.
 
 `PeerWire` has one owner, the reactor. Directions have independent sequences
@@ -179,8 +179,36 @@ merely preparing output cannot activate the session. The submission API is
 error. There is no retry or sequence rollback after preparing/submitting a
 frame. Only complete records enter `receive`; early business frames, repeated
 READY, wrong proofs, gaps/replays and malformed records close the session.
-The owner services an absolute handshake deadline; heartbeat scheduling
-after ACTIVE is still future work.
+The owner services an absolute handshake deadline. After ACTIVE,
+`runtime/server/peer_network_posix.c` schedules the negotiated heartbeat;
+the socket-independent session core does not run timers itself.
+
+### Transport heartbeat
+
+`heartbeat.c` supplies deterministic, allocation-free probe state. Negotiated
+`PEER_CAP_HEARTBEAT` gives PING/PONG an exact eight-byte nonzero u64 LE serial
+payload. Header domain fields remain zero. Each direction's request serial
+starts at one, increases contiguously, and never wraps. PONG echoes the exact
+request payload. Invalid length, zero/exhausted serial, or repeated/skipped
+PING is a protocol failure. A stale, duplicate or unsolicited PONG is ignored
+and cannot clear a different pending probe. Authentication and replay checks
+remain those of the enclosing session frame.
+
+Each session has at most one outstanding probe. Only its matching PONG
+establishes a round trip; incoming application traffic and peer-initiated
+PING do not satisfy it. Probes continue during active application traffic to
+detect asymmetric failures. Scheduling/encoding/timeout belongs to the same
+I/O owner as sockets and security, with no VM callback. The timer starts when
+preparing a probe for bounded queue submission, so measured RTT includes local queue/scheduling
+time, not just wire latency. Submission failure fences the exact session.
+
+The owner drains available socket responses before declaring a probe timeout.
+Detected owner scheduling delays can extend a pending deadline by at most
+one configured timeout in total; repeated stalls cannot extend it forever.
+Stats expose observed RTT, local lag, probes, stale PONGs and timeouts.
+This is transport liveness, not worker/application readiness or a perfect
+failure detector. Current probes share the connection's bounded queue;
+reserved control credit/fairness is still part of the domain-channel work.
 
 Failure fences the exact `(lease generation, SessionID)`. The generation
 and outbound-attempt counters never wrap. The lease becomes reusable only

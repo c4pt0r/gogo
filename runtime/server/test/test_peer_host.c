@@ -17,6 +17,7 @@ static void test_config(void) {
     CHECK(server_peer_config_parse(valid_config, sizeof valid_config-1, &c, &e) == SERVER_OK);
     CHECK(c.peer_count == 1 && c.peers[0].id.bytes[0] == 16 && c.max_pending == 64);
     CHECK(c.listen.port == 4371 && c.listen.ip[0] == 0 && c.handshake_ms == 5000);
+    CHECK(c.heartbeat_ms == 1000 && c.heartbeat_timeout_ms == 5000);
     static const char *const bad[] = {
         "cluster=123456789abcdef0123456789abcdef0\n", "security=experimental-hmac\n", "unknown=secret\n",
         "peer=10000000000000000000000000000000@127.0.0.1:4373\n",
@@ -28,7 +29,9 @@ static void test_config(void) {
         "peer=20000000000000000000000000000000@127.0.0.1:65536\n",
         "peer=00000000000000000000000000000000@127.0.0.1:4374\n",
         "max-pending=257\n", "max-pending=0\n", "connect-ms=-1\n", "handshake-ms=60001\n",
-        "connect-ms=99999999999999999999999\n", "peer=x@y\n"
+        "connect-ms=99999999999999999999999\n", "peer=x@y\n",
+        "heartbeat-ms=0\n", "heartbeat-ms=60001\n", "heartbeat-timeout-ms=-1\n",
+        "heartbeat-timeout-ms=60001\n", "heartbeat-ms=20\nheartbeat-ms=30\n"
     };
     for (unsigned i = 0; i < sizeof bad/sizeof *bad; i++) {
         char buf[2048]; snprintf(buf, sizeof buf, "%s%s", valid_config, bad[i]); c = untouched;
@@ -44,6 +47,15 @@ static void test_config(void) {
     memset(buf, 'x', sizeof buf);
     CHECK(server_peer_config_parse(buf, sizeof buf, &c, &e) == SERVER_INVALID && e.line == 1);
     CHECK(server_peer_config_parse(valid_config, sizeof valid_config-1, &c, &e) == SERVER_OK);
+    snprintf(buf, sizeof buf, "%sheartbeat-ms=50\nheartbeat-timeout-ms=500\n", valid_config);
+    CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_OK && c.heartbeat_ms == 50 && c.heartbeat_timeout_ms == 500);
+    snprintf(buf, sizeof buf, "%sheartbeat-ms=5000\nheartbeat-timeout-ms=5000\n", valid_config);
+    CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_INVALID && !strcmp(e.field, "heartbeat-timeout-ms"));
+    c.heartbeat_ms = c.heartbeat_timeout_ms = 0;
+    CHECK(server_peer_config_validate(&c, &e) == SERVER_OK); /* programmatic defaults */
+    c.heartbeat_timeout_ms = 500;
+    CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID);
+    c.heartbeat_ms = 50;
     static const char *const bad_paths[] = {"/", "/tmp/state/", "/tmp//state", "/tmp/./state", "/tmp/state/.."};
     for (unsigned i = 0; i < sizeof bad_paths/sizeof *bad_paths; i++) {
         strcpy(c.state_dir, bad_paths[i]); CHECK(server_peer_config_validate(&c, &e) == SERVER_INVALID);

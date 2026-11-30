@@ -106,15 +106,17 @@ jobs:
           make test-peer-host-san
           make test-peer-network-san
           make test-peer-mux-san
+          make test-peer-heartbeat-san
           tools/globals.sh --allow /dev/null runtime/server/peer_mux.c runtime/server/peer_network_posix.c runtime/server/reactor_posix.c
           make test-peer-san
           make test-peer-session-san
           make test-peer-dispatch-san
           tools/globals.sh --allow /dev/null runtime/dist/peer/protocol.c runtime/dist/peer/registry.c runtime/dist/peer/value.c runtime/dist/peer/vm.c
           tools/globals.sh --allow /dev/null runtime/dist/peer/session.c
+          tools/globals.sh --allow /dev/null runtime/dist/peer/heartbeat.c
           GLOBALS_CFLAGS='-std=c99 -DGOGO_WIDE_IDENTITY=1 -DGOGO_WORDS_16=0' tools/globals.sh --allow /dev/null runtime/dist/peer/dispatch.c
       - name: Peer session reactor thread checks
-        run: make CC=clang test-peer-host-tsan test-peer-network-tsan test-peer-mux-tsan test-peer-session-tsan test-peer-dispatch-tsan
+        run: make CC=clang test-peer-host-tsan test-peer-network-tsan test-peer-mux-tsan test-peer-heartbeat-tsan test-peer-session-tsan test-peer-dispatch-tsan
       - name: Peer VM codec bounded fuzz
         if: runner.os == 'Linux'
         run: make FUZZ_SECONDS=10 fuzz-peer-value fuzz-wide-codec
