@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "reactor.h"
+#include "thread_name.h"
 #include "inbox_posix.h"
 #include "budget.h"
 #include <assert.h>
@@ -603,6 +604,7 @@ static void finish(ServerReactor *r) {
 }
 
 static void *run(void *ctx) {
+    server_thread_name("gogo-reactor");
     ServerReactor *r = ctx;
     uint32_t count;
     while (poll_once(r, -1, NULL, &count) == SERVER_OK) {}

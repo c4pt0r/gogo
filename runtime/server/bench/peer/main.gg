@@ -1,0 +1,369 @@
+// Peer runtime benchmark fixture (tools/peerbench). Build with
+// -actor-identity wide and run in gogopeer; each domain's role comes from
+// its --set bench.* settings:
+//
+//	bench.role=server   the main Actor is the door; "echo" spawns an echo Actor
+//	bench.role=client   Call workload against bench.target / bench.domains
+//	bench.role=cpu      independent CPU loops, no messages (scaling check)
+//	bench.role=idle     nothing (a domain that only exists)
+//
+// Latency is read with sys.Config("server.clock_us"), a synchronous host
+// clock of the peer server; its own cost is reported as clock_ns. A client
+// prints one "BENCH ..." line with a sparse latency histogram that the
+// driver merges across domains and processes.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+const buckets = 512
+
+func cfg(key, def string) string {
+	v, ok := sys.Config(key)
+	if !ok {
+		return def
+	}
+	return v
+}
+
+func cfgInt(key string, def int) int {
+	v, ok := sys.Config(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		panic("bad setting " + key)
+	}
+	return n
+}
+
+// nowUs is the host monotonic clock in microseconds.
+func nowUs() int64 {
+	v, _ := sys.Config("server.clock_us")
+	var n int64
+	for i := 0; i < len(v); i++ {
+		n = n*10 + int64(v[i]-'0')
+	}
+	return n
+}
+
+// bucket: exact below 32 us, then 16 sub-buckets per power of two.
+func bucket(us int64) int {
+	if us < 32 {
+		if us < 0 {
+			return 0
+		}
+		return int(us)
+	}
+	e := 0
+	for us >= 32 {
+		us = us >> 1
+		e++
+	}
+	b := 32 + (e-1)*16 + int(us-16)
+	if b >= buckets {
+		return buckets - 1
+	}
+	return b
+}
+
+type Start struct {
+	T0, WarmEnd, End int64
+}
+
+type Ticket struct {
+	Sched, Issued int64
+}
+
+type Idle struct {
+	Index int
+}
+
+type Result struct {
+	Hist                                   []int
+	Attempted, Ok, Failed, Timeouts, Other int
+	Ops                                    int64
+}
+
+func newHist() []int {
+	h := make([]int, buckets)
+	return h
+}
+
+func payload(n int) string {
+	s := ""
+	for len(s) < n {
+		s += "x"
+	}
+	return s
+}
+
+func spin(work int) int {
+	x := 0
+	for i := 0; i < work; i++ {
+		x = (x*31 + i) % 1000003
+	}
+	return x
+}
+
+func echo(work int) {
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			if work > 0 {
+				spin(work)
+			}
+			actor.Reply(req, req.Body)
+		}
+	}
+}
+
+func record(r *Result, start, end int64, err error) {
+	r.Attempted++
+	r.Hist[bucket(end-start)]++
+	if err == nil {
+		r.Ok++
+	} else if err == errors.Timeout {
+		r.Failed++
+		r.Timeouts++
+	} else {
+		r.Failed++
+		r.Other++
+	}
+}
+
+// closed: one Call in flight per Actor, back to back.
+func closedClient(svc actor.PID, body string, timeout int, boss actor.PID) {
+	st := actor.Receive().(Start)
+	r := Result{Hist: newHist()}
+	for {
+		s := nowUs()
+		if s >= st.End {
+			break
+		}
+		_, err := actor.Call(svc, body, timeout)
+		e := nowUs()
+		if s >= st.WarmEnd {
+			record(&r, s, e, err)
+		}
+	}
+	actor.Send(boss, r)
+}
+
+// open: run tickets from the pacer. The pacer never queues: a ticket due
+// while every worker is busy is counted as capped (failed), so overload
+// shows up as failures instead of being hidden by coordinated omission.
+// Latency counts from the moment the pacer issued the ticket (including
+// the local hand-off to this worker); the pacer's own lateness against the
+// schedule (timer granularity is 1 ms) is reported separately.
+func openClient(index int, svc actor.PID, body string, timeout int, boss, pacer actor.PID) {
+	st := actor.Receive().(Start)
+	r := Result{Hist: newHist()}
+	for {
+		switch m := actor.Receive().(type) {
+		case Ticket:
+			_, err := actor.Call(svc, body, timeout)
+			e := nowUs()
+			if m.Sched >= st.WarmEnd && m.Sched < st.End {
+				record(&r, m.Issued, e, err)
+			}
+			actor.Send(pacer, Idle{Index: index})
+		case string:
+			actor.Send(boss, r)
+			return
+		}
+	}
+}
+
+func cpuLoop(boss actor.PID) {
+	st := actor.Receive().(Start)
+	var ops int64
+	x := 0
+	for {
+		now := nowUs()
+		if now >= st.End {
+			break
+		}
+		for i := 0; i < 2000; i++ {
+			x = (x*31 + i) % 1000003
+		}
+		if now >= st.WarmEnd {
+			ops += 2000
+		}
+	}
+	actor.Send(boss, Result{Hist: newHist(), Ops: ops, Ok: x & 1})
+}
+
+func splitInts(s string) []int {
+	var out []int
+	n, have := 0, false
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ',' {
+			if have {
+				out = append(out, n)
+			}
+			n, have = 0, false
+		} else {
+			n = n*10 + int(s[i]-'0')
+			have = true
+		}
+	}
+	return out
+}
+
+func coordinator(role string) {
+	conc := cfgInt("bench.conc", 1)
+	ms := cfgInt("bench.ms", 3000)
+	warm := cfgInt("bench.warm_ms", 500)
+	timeout := cfgInt("bench.timeout_ms", 1000)
+	mode := cfg("bench.mode", "closed")
+	rate := cfgInt("bench.rate", 1000)
+	body := payload(cfgInt("bench.size", 64))
+	tag := cfg("bench.tag", "")
+	self, _ := sys.Config("peer.id")
+	domainID, _ := sys.Config("domain.id")
+	target := cfg("bench.target", self)
+	domains := splitInts(cfg("bench.domains", domainID))
+	boss := actor.Self()
+
+	// Clock cost: a batch of reads, reported per read.
+	c0 := nowUs()
+	for i := 0; i < 1000; i++ {
+		nowUs()
+	}
+	clockNs := int(nowUs()-c0) // us per 1000 reads == ns per read
+
+	var workers []actor.PID
+	if role == "cpu" {
+		for i := 0; i < conc; i++ {
+			workers = append(workers, actor.Spawn(func() { cpuLoop(boss) }))
+		}
+	} else {
+		doors := make([]actor.PID, len(domains))
+		for i, d := range domains {
+			p, err := peer.Door(target, d, 30000)
+			if err != nil {
+				println("BENCH-ERROR door", err.Error())
+				return
+			}
+			doors[i] = p
+		}
+		for i := 0; i < conc; i++ {
+			v, err := actor.Call(doors[i%len(doors)], "echo", 30000)
+			if err != nil {
+				println("BENCH-ERROR echo", err.Error())
+				return
+			}
+			svc := v.(actor.PID)
+			index := i
+			if mode == "open" {
+				workers = append(workers, actor.Spawn(func() { openClient(index, svc, body, timeout, boss, boss) }))
+			} else {
+				workers = append(workers, actor.Spawn(func() { closedClient(svc, body, timeout, boss) }))
+			}
+		}
+	}
+	t0 := nowUs() + 20000
+	st := Start{T0: t0, WarmEnd: t0 + int64(warm)*1000, End: t0 + int64(warm+ms)*1000}
+	for _, w := range workers {
+		actor.Send(w, st)
+	}
+	println("BENCH-READY", tag)
+	capped, late, lateSum, lateN := 0, int64(0), int64(0), 0
+	if mode == "open" && role != "cpu" {
+		idle := make([]int, 0, conc)
+		for i := conc - 1; i >= 0; i-- {
+			idle = append(idle, i)
+		}
+		var issued int64
+		for {
+			now := nowUs()
+			if now >= st.End {
+				break
+			}
+			if now >= t0 {
+				due := (now - t0) * int64(rate) / 1000000
+				for issued < due {
+					sched := t0 + issued*1000000/int64(rate)
+					if len(idle) > 0 {
+						w := idle[len(idle)-1]
+						idle = idle[:len(idle)-1]
+						actor.Send(workers[w], Ticket{Sched: sched, Issued: nowUs()})
+						if sched >= st.WarmEnd && sched < st.End {
+							lateSum += now - sched
+							lateN++
+							if now-sched > late {
+								late = now - sched
+							}
+						}
+					} else if sched >= st.WarmEnd {
+						capped++
+					}
+					issued++
+				}
+			}
+			m, ok := actor.ReceiveTimeout(1)
+			for ok {
+				if w, isIdle := m.(Idle); isIdle {
+					idle = append(idle, w.Index)
+				}
+				m, ok = actor.ReceiveTimeout(0)
+			}
+		}
+		for _, w := range workers {
+			actor.Send(w, "stop")
+		}
+	}
+	total := Result{Hist: newHist()}
+	for got := 0; got < len(workers); {
+		m := actor.Receive()
+		if r, ok := m.(Result); ok {
+			for i := 0; i < buckets; i++ {
+				total.Hist[i] += r.Hist[i]
+			}
+			total.Attempted += r.Attempted
+			total.Ok += r.Ok
+			total.Failed += r.Failed
+			total.Timeouts += r.Timeouts
+			total.Other += r.Other
+			total.Ops += r.Ops
+			got++
+		}
+	}
+	line := "BENCH tag=" + tag + " role=" + role + " domain=" + domainID + " mode=" + mode +
+		" conc=" + strconv.Itoa(conc) + " rate=" + strconv.Itoa(rate) + " size=" + strconv.Itoa(len(body)) +
+		" ms=" + strconv.Itoa(ms) + " attempted=" + strconv.Itoa(total.Attempted+capped) +
+		" ok=" + strconv.Itoa(total.Ok) + " failed=" + strconv.Itoa(total.Failed+capped) +
+		" timeouts=" + strconv.Itoa(total.Timeouts) + " other=" + strconv.Itoa(total.Other) +
+		" capped=" + strconv.Itoa(capped) + " pacer_late_us=" + strconv.FormatInt64(late, 10) + " pacer_late_sum_us=" + strconv.FormatInt64(lateSum, 10) +
+		" pacer_issued=" + strconv.Itoa(lateN) +
+		" ops=" + strconv.FormatInt64(total.Ops, 10) + " clock_ns=" + strconv.Itoa(clockNs) + " hist="
+	sep := ""
+	for i := 0; i < buckets; i++ {
+		if total.Hist[i] != 0 {
+			line += sep + strconv.Itoa(i) + ":" + strconv.Itoa(total.Hist[i])
+			sep = ","
+		}
+	}
+	println(line)
+}
+
+func main() {
+	role := cfg("bench.role", "server")
+	work := cfgInt("bench.work", 0)
+	if role == "client" || role == "cpu" {
+		actor.Spawn(func() { coordinator(role) })
+	}
+	for {
+		if req, ok := actor.Receive().(actor.Request); ok {
+			if s, isString := req.Body.(string); isString && s == "echo" {
+				actor.Reply(req, actor.Spawn(func() { echo(work) }))
+			}
+		}
+	}
+}

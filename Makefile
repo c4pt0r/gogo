@@ -774,6 +774,14 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ runtime/server/bench/bench_vm.c runtime/dist/hmac.c $(VM_SRCS)
 
+# Peer runtime matrix (tools/peerbench; docs/plans/2026-11-30-peer-performance.md).
+# PEERBENCH_ARGS, e.g. -matrix full -reps 2 -out build/peerbench.jsonl.
+.PHONY: peer-bench bench-peer
+peer-bench: peer-server peer-server-tls gogo-cmd
+	$(BUILD)/gogo build -actor-identity wide runtime/server/bench/peer -o $(BUILD)/peer-bench.ggb
+bench-peer: peer-bench
+	go run ./tools/peerbench $(PEERBENCH_ARGS)
+
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
 # LeakSanitizer exists only on Linux; Apple's ASan aborts if asked for it.

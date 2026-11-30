@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "peer_bridge.h"
+#include "thread_name.h"
 #include "peer_mux.h"
 #include "worker.h"
 #include "inbox_posix.h"
@@ -639,6 +640,7 @@ static void diag_refresh(ServerPeerBridge *b, uint64_t now) {
     b->diag_version = server_peer_network_diag_version(net); b->diag_at = now; b->diag_names = false;
 }
 static void *run_io(void *ctx) {
+    server_thread_name("gogo-io");
     ServerPeerBridge *b = ctx; ServerPeerMuxCallbacks cb = {b, mux_up, mux_frame, mux_down, mux_credit, mux_status};
     ServerResult rc = server_peer_mux_new(b->host, &b->config, &cb, &b->mux);
     ServerPeerMuxStats initial = {0};

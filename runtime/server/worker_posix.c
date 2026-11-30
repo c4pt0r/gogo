@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "worker.h"
+#include "thread_name.h"
 #include "inbox_posix.h"
 #include "../embed/embed.h"
 #include "../../platform/unix/hostnet.h"
@@ -64,6 +65,7 @@ struct ServerRuntime {
     bool app_draining; /* process stop in its application phase, before stopping */
     uint64_t app_deadline;
     uint32_t app_drain_ms;
+    uint64_t clock_base_ns; /* server.clock_us origin */
 };
 
 static const PortDriver *const ports[] = { &hostnet_tcp_driver, &hostnet_listen_driver, &dist_node_driver,
@@ -119,6 +121,14 @@ static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *ou
         return config_value(hex, out, cap);
     }
 #endif
+    /* Measurement aid: monotonic microseconds since the runtime was
+     * created, read synchronously on the owner (no message round trip).
+     * Comparable between domains of one process only; not a wall clock. */
+    if (len == 15 && !memcmp(key, "server.clock_us", len)) {
+        snprintf(value, sizeof value, "%llu",
+            (unsigned long long)((clock_ns(CLOCK_MONOTONIC) - d->runtime->clock_base_ns) / 1000u));
+        return config_value(value, out, cap);
+    }
     if (len == 9 && !memcmp(key, "domain.id", len)) {
         snprintf(value, sizeof value, "%u", d->config.id);
         return config_value(value, out, cap);
@@ -361,6 +371,9 @@ static void *run_domain(void *ctx) {
     Domain *d = ctx;
     ServerRuntime *r = d->runtime;
     int error = GOGO_OK, placement = 0;
+    char thread_name[16];
+    snprintf(thread_name, sizeof thread_name, "gogo-d%u", d->config.id);
+    server_thread_name(thread_name);
     bool installed = false, stopped = false, resolving = false;
     struct pollfd *fds = NULL;
     uint64_t cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
@@ -547,6 +560,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     }
     ServerRuntime *r = calloc(1, sizeof *r);
     if (!r) return SERVER_NOMEM;
+    r->clock_base_ns = clock_ns(CLOCK_MONOTONIC);
     if (pthread_mutex_init(&r->mu, NULL)) { free(r); return SERVER_NOMEM; }
     r->config = *c;
     r->config.reactor.allocator = NULL; /* reactor_new copies allocator */
