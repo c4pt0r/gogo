@@ -299,6 +299,25 @@ func conflictClient(id string) {
 		cursor = next
 	}
 	require(named == 2, "peer name conflict diagnostics")
+	// Identity diagnostics report the same conflict once, with both
+	// instances; observing it never disconnects either session.
+	conflicts := 0
+	for conflicts == 0 {
+		cursor = 0
+		for cursor >= 0 {
+			page, next, e := peer.Diagnostics(cursor, 64)
+			require(e == nil && len(page) <= 64, "bounded diagnostic page")
+			for _, d := range page {
+				if d.Kind == "conflict" && d.Role == "name" && d.Name == "worker" && d.OtherName == "worker" &&
+					d.PeerID != d.OtherPeer && d.Connected && d.Verified {
+					conflicts++
+				}
+			}
+			cursor = next
+		}
+		actor.Sleep(10)
+	}
+	require(conflicts == 1, "one name conflict with both parties")
 	roundtrip(getWorker(door(id, 1)))
 	_, err = node.Whereis("worker/1", "echo", 1000)
 	require(err == errors.Exists, "node name conflict")

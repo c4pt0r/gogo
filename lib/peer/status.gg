@@ -275,3 +275,150 @@ func Peers(cursor, limit int) (entries []PeerStatus, next int, err error) {
 	}
 	return entries, cursor, nil
 }
+
+// Diagnostic is one bounded identity/candidate observation from the I/O
+// owner. Kind selects which fields apply:
+//
+//   - "candidate": a direct-dial PeerID with Addr, Source (static, owner,
+//     relay or inbound), State (idle, backoff, dialing, active, cleanup,
+//     inbound, no-address), the last Decision/Reason and terminal Result.
+//   - "seed": a configured discovery seed, with the same fields.
+//   - "member": discovery metadata for one exact PeerID/PeerBoot with its
+//     owner Revision; Verified means an authenticated owner statement,
+//     Connected a pinned live session, Left an owner LEAVE tombstone.
+//   - "pending": an unauthenticated connection with State (connecting, tls,
+//     hello, handshake, discovery), Role and DueMs until its deadline.
+//   - "conflict": Role "peer-id" (a rival connection for an active PeerID;
+//     State suspect, concurrent, replaced, ended or same-boot), "boot" (two
+//     verified live boots of one PeerID) or "name" (two instances announcing
+//     one name). PeerID/PeerBoot/Name are the first party, Other* the second.
+//   - "decision": an aggregated dial/admission Decision (allowed, deferred,
+//     refused, failed) with Reason and Result, observed Count times.
+//
+// Entries are observations only; none of them evicts or prefers a session.
+// Absent text fields are "-", unknown boots are all zeros, and AgeMs,
+// SinceMs and DueMs are -1 when absent.
+type Diagnostic struct {
+	Kind, State, Role, Source, Decision, Reason, Result string
+	PeerID, PeerBoot, Name, Addr                        string
+	OtherPeer, OtherBoot, OtherName, OtherAddr          string
+	Verified, Connected, Left                           bool
+	Revision, Count                                     uint64
+	Failures                                            int
+	SinceMs, AgeMs, DueMs                               int64
+}
+
+func parseDiagnostic(text string) (Diagnostic, error) {
+	var d Diagnostic
+	fields := strings.Split(text, " ")
+	if len(fields) != 24 {
+		return d, errors.BadFormat
+	}
+	for _, f := range fields {
+		key, value, ok := strings.Cut(f, "=")
+		if !ok {
+			return d, errors.BadFormat
+		}
+		var err error
+		switch key {
+		case "kind":
+			d.Kind = value
+		case "state":
+			d.State = value
+		case "role":
+			d.Role = value
+		case "source":
+			d.Source = value
+		case "decision":
+			d.Decision = value
+		case "reason":
+			d.Reason = value
+		case "result":
+			d.Result = value
+		case "peer":
+			d.PeerID = value
+		case "boot":
+			d.PeerBoot = value
+		case "name":
+			d.Name = value
+		case "addr":
+			d.Addr = value
+		case "other_peer":
+			d.OtherPeer = value
+		case "other_boot":
+			d.OtherBoot = value
+		case "other_name":
+			d.OtherName = value
+		case "other_addr":
+			d.OtherAddr = value
+		case "verified":
+			d.Verified = value == "1"
+		case "connected":
+			d.Connected = value == "1"
+		case "left":
+			d.Left = value == "1"
+		case "revision":
+			d.Revision, err = strconv.ParseUint(value, 10, 64)
+		case "count":
+			d.Count, err = strconv.ParseUint(value, 10, 64)
+		case "failures":
+			d.Failures, err = strconv.Atoi(value)
+		case "since_ms", "age_ms", "due_ms":
+			n, ok := strconv.ParseInt64(value, 10)
+			if !ok {
+				return d, errors.BadFormat
+			}
+			if key == "since_ms" {
+				d.SinceMs = n
+			} else if key == "age_ms" {
+				d.AgeMs = n
+			} else {
+				d.DueMs = n
+			}
+		default:
+			return d, errors.BadFormat
+		}
+		if err != nil {
+			return d, err
+		}
+	}
+	return d, nil
+}
+
+// Diagnostics pages identity and candidate diagnostics with the same
+// cursor/limit (1..64) contract as Domains. The host refreshes its bounded
+// snapshot whenever an entry changes and at least once a second, so a page
+// is a recent observation, not an atomic view: later pages may skip or
+// repeat entries if the snapshot changes between calls.
+func Diagnostics(cursor, limit int) (entries []Diagnostic, next int, err error) {
+	if cursor < 0 || limit < 1 || limit > 64 {
+		return nil, -1, errors.BadArg
+	}
+	for i := 0; i < limit; i++ {
+		v, e := hostQuery("diag/"+strconv.Itoa(cursor), 1000)
+		if e != nil {
+			return entries, cursor, e
+		}
+		if c, ok := v.(int); ok {
+			return entries, cursor, errors.Code(c)
+		}
+		text := v.(string)
+		if text == "" {
+			return entries, -1, nil
+		}
+		c, record, ok := strings.Cut(text, "|")
+		if !ok {
+			return entries, cursor, errors.BadFormat
+		}
+		cursor, e = strconv.Atoi(c)
+		if e != nil {
+			return entries, cursor, e
+		}
+		d, e := parseDiagnostic(record)
+		if e != nil {
+			return entries, cursor, e
+		}
+		entries = append(entries, d)
+	}
+	return entries, cursor, nil
+}

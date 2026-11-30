@@ -53,6 +53,10 @@ static void usage(FILE *out) {
           "  --budget N               Scheduler passes per control check, 1..4096 (default 32)\n"
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
           "  --stats-ms N             Report domain and I/O probes every N ms\n"
+#if GOGO_WIDE_IDENTITY
+          "  --peer-diag MODE         With --stats-ms: conflicts (default) or all\n"
+          "                           peer candidate/member/pending/decision entries\n"
+#endif
           "  --help                   Show this help\n"
           "One owner thread per domain; each image runs its own main.\n"
           "SIGINT/SIGTERM stops all domains.\n", out);
@@ -150,6 +154,7 @@ int main(int argc, char **argv) {
     uint64_t workers = 0, budget = 32, memory_mb = 64, stats_ms = 0;
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
+    bool peer_diag_all = false;
     ServerPeerConfig peer;
     if (argc == 3 && !strcmp(argv[1], "--init-peer-id")) {
         Peer128 id; ServerPeerError error;
@@ -172,6 +177,9 @@ int main(int argc, char **argv) {
         if (!strcmp(option, "--peer-config")) {
             if (peer_path) goto bad;
             peer_path = value;
+        } else if (!strcmp(option, "--peer-diag")) {
+            if (!strcmp(value, "all")) peer_diag_all = true;
+            else if (strcmp(value, "conflicts")) goto bad;
         } else
 #endif
         if (!strcmp(option, "--domain")) {
@@ -293,6 +301,22 @@ invalid:
                 fprintf(stderr, "server leave_received=%llu leave_tombstones=%llu leave_unrecorded=%llu\n",
                     (unsigned long long)peers.leave_received, (unsigned long long)peers.leave_tombstones,
                     (unsigned long long)peers.leave_unrecorded);
+                /* Conflicts are always listed; other entries only on request. */
+                uint32_t cursor = 0, candidates = 0, pending = 0, conflicts = 0; ServerPeerDiag d;
+                char line[640]; uint64_t now = now_ms();
+                while (server_runtime_peer_diag_next(runtime, &cursor, &d)) {
+                    candidates += d.kind == SERVER_PEER_DIAG_CANDIDATE; pending += d.kind == SERVER_PEER_DIAG_PENDING;
+                    conflicts += d.kind == SERVER_PEER_DIAG_CONFLICT;
+                    if (!peer_diag_all && d.kind != SERVER_PEER_DIAG_CONFLICT) continue;
+                    server_peer_diag_format(&d, now, line, sizeof line); fprintf(stderr, "server diag %s\n", line);
+                }
+                fprintf(stderr, "server diag_summary candidates=%u pending=%u conflicts=%u dial_attempts=%llu dial_deferred=%llu dial_refused=%llu accept_refused=%llu pending_timeouts=%llu identity_conflicts=%llu concurrent=%llu replaced=%llu conflicts_dropped=%llu authenticated=%llu disconnected=%llu\n",
+                    candidates, pending, conflicts, (unsigned long long)peers.dial_attempts,
+                    (unsigned long long)peers.dial_deferred, (unsigned long long)peers.dial_refused,
+                    (unsigned long long)peers.accept_refused, (unsigned long long)peers.pending_timeouts,
+                    (unsigned long long)peers.identity_conflicts, (unsigned long long)peers.conflicts_concurrent,
+                    (unsigned long long)peers.conflicts_replaced, (unsigned long long)peers.conflicts_dropped,
+                    (unsigned long long)peers.authenticated, (unsigned long long)peers.disconnected);
             }
             ServerLocalStats local;
             if (server_runtime_local_stats(runtime, &local))

@@ -1171,8 +1171,16 @@ static uint32_t diag_members(const ServerPeerNetwork *n) {
 #endif
     (void)n; return 0;
 }
+uint32_t server_peer_diag_capacity(const ServerPeerConfig *c) {
+    uint32_t peers = server_peer_capacity(c), members = 0, seeds = 0;
+#if GOGO_PEER_TLS
+    if (c->discovery) { members = 2*peers+1 < PEER_MEMBERS_MAX ? 2*peers+1 : PEER_MEMBERS_MAX; seeds = c->seed_count; }
+#endif
+    return peers+seeds+2*members+peers+c->max_pending+SERVER_PEER_RIVALS+SERVER_PEER_DECISIONS;
+}
 uint32_t server_peer_network_diag_capacity(const ServerPeerNetwork *n) {
-    return n->peer_capacity+diag_seeds(n)+2*diag_members(n)+n->capacity+SERVER_PEER_RIVALS+SERVER_PEER_DECISIONS;
+    uint32_t total = n->peer_capacity+diag_seeds(n)+2*diag_members(n)+n->capacity+SERVER_PEER_RIVALS+SERVER_PEER_DECISIONS;
+    assert(total <= server_peer_diag_capacity(n->peers)); return total;
 }
 uint64_t server_peer_network_diag_version(const ServerPeerNetwork *n) {
 #if GOGO_PEER_TLS

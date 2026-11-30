@@ -29,6 +29,8 @@ void server_peer_bridge_event_stats(ServerPeerBridge *, struct ServerPeerEventSt
 struct ServerPeerDomainInfo;
 bool server_peer_bridge_domain_next(ServerPeerBridge *, uint32_t *, struct ServerPeerDomainInfo *);
 int server_peer_bridge_resolve(ServerPeerBridge *, const char *, uint32_t, bool, struct ServerPeerDomainInfo *);
+/* Live paged diagnostics snapshot; cursor indexes the current snapshot. */
+bool server_peer_bridge_diag_next(ServerPeerBridge *, uint32_t *, ServerPeerDiag *);
 struct ServerPeerNameInfo;
 bool server_peer_bridge_name_next(ServerPeerBridge *, uint32_t *, struct ServerPeerNameInfo *);
 void server_peer_bridge_identity(ServerPeerBridge *, uint32_t index, uint64_t boot, gogo_wide_identity *);

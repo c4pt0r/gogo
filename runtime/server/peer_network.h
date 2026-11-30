@@ -100,6 +100,8 @@ typedef struct ServerPeerDiag {
  * section has a fixed bound, see server_peer_network_diag_capacity. */
 bool server_peer_network_diag_next(ServerPeerNetwork *, uint32_t *cursor, ServerPeerDiag *out);
 uint32_t server_peer_network_diag_capacity(const ServerPeerNetwork *);
+/* Upper bound of the above for any network built from this configuration. */
+uint32_t server_peer_diag_capacity(const ServerPeerConfig *);
 /* Changes whenever a diagnostic entry may have changed (except clock ages). */
 uint64_t server_peer_network_diag_version(const ServerPeerNetwork *);
 /* Stable key=value text, one line without newline; truncates safely. */

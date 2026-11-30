@@ -93,6 +93,8 @@ PeerResult server_peer_mux_fail(ServerPeerMux *mux, const ServerPeerRouteToken *
  * worker adapters MUST process old terminals before new up/data events. */
 PeerResult server_peer_mux_cleaned(ServerPeerMux *mux, const ServerPeerRouteToken *token);
 void server_peer_mux_stats(ServerPeerMux *mux, ServerPeerMuxStats *out);
+/* Owner-only read access for network diagnostics; never step/send through it. */
+ServerPeerNetwork *server_peer_mux_network(ServerPeerMux *mux);
 void server_peer_mux_quiesce(ServerPeerMux *mux);
 void server_peer_mux_leave(ServerPeerMux *mux);
 bool server_peer_mux_drained(ServerPeerMux *mux);
