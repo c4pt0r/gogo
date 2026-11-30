@@ -729,7 +729,7 @@ int gpio_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32
     p->state[1] = (uint32_t)mode << 4 | (uint32_t)edge << 6 | (uint32_t)deb << 16;   /* deb: gpio_event */
     s->vm = vm;
     s->index = index;
-    s->gen = p->gen;
+    s->gen = port_event_generation(vm, p);
     s->debounce_ms = h->raw_edges ? 0 : deb;   /* the bounce filter's window */
     s->mode = (uint8_t)mode;
     s->edge = (uint8_t)edge;
@@ -817,7 +817,10 @@ bool gpio_edge(const GpioHal *hal, uint32_t pin, int level, uint32_t now_ms) {
 
 It never locks and never allocates, so it is safe in an interrupt handler.
 The event names the port by index and generation: if the port was closed
-in the meantime, the VM finds a stale generation and drops the event. The
+in the meantime, the VM finds a stale generation and drops the event.
+The generation is the one `port_event_generation` returned at open: on a
+server VM with wide identity it is the slot's full, never-reused
+incarnation, not the port's compact `gen` field. The
 scheduler turns each event into the driver's `event_type` struct with the
 two ints `{a, b}`, here `gpio.Edge{Pin: a, Value: b}`, and queues it on the
 owner; but `gpio` has an `event` hook, so the scheduler hands it each
