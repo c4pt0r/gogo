@@ -418,6 +418,9 @@ static bool source_pending(const Vm *vm, void *ctx) { (void)vm; (void)ctx; retur
 static void source_drain(Vm *vm, void *ctx, uint64_t now) { (void)vm; (void)ctx; (void)now; }
 static bool source_live(const Vm *vm, void *ctx) { return vm->live && ((PeerDispatch *)ctx)->accepting; }
 static const PortSource source = {.pending = source_pending, .drain = source_drain, .any_live = source_live};
+uint64_t peer_dispatch_table_bytes(uint32_t calls, uint32_t watches) {
+    return (uint64_t)calls*sizeof(Pending) + (uint64_t)watches*sizeof(Watch);
+}
 PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *c, PeerDispatch **out) {
     VmWide *w = wide_state(vm);
     if (!w || !c || !out || !c->max_routes || !c->max_calls || !c->transport.ready ||

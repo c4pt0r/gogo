@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include "inbox_posix.h"
+#include "budget.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -563,12 +564,84 @@ static void channel_byte_credits(void) {
     server_producer_free(p); server_inbox_free(in);
 }
 
+static size_t node_count(ServerBudget *tree) {
+    uint32_t cursor = 0; size_t n = 0; ServerBudgetStats s;
+    while (server_budget_next(tree, &cursor, &s)) n++;
+    return n;
+}
+
+static ServerBudgetStats node_stats(ServerBudget *b) { ServerBudgetStats s; server_budget_stats(b, &s); return s; }
+
+/* Budget nodes mirror the inbox's own charge exactly: header + payload,
+ * reserved before allocation, held while detached, returned after free. */
+static void budget_accounting(void) {
+    FaultHeap h; heap_init(&h);
+    size_t cost = server_message_cost(100);
+    ServerBudgetLimits pl = { 3*cost, SERVER_BUDGET_UNLIMITED, cost, 0 };
+    ServerBudget *root; CHECK(server_budget_new(NULL, "process", &pl, &root) == SERVER_OK);
+    ServerInboxLimits l = limits();
+    l.budget_parent = root; l.budget_name = "a.rx"; l.budget_class = SERVER_BUDGET_DATA;
+    ServerInbox *a = fault_inbox(&h, l);
+    l.budget_name = "b.ctl"; l.budget_class = SERVER_BUDGET_CONTROL;
+    ServerInbox *b = fault_inbox(&h, l);
+    l.budget_name = "c.rx"; l.budget_class = SERVER_BUDGET_DATA; l.max_items = 1;
+    ServerInbox *c = fault_inbox(&h, l);
+    l.budget_class = 7;
+    ServerInbox *bad = NULL; CHECK(server_inbox_new(&l, NULL, &bad) == SERVER_INVALID && !bad);
+    ServerInbox *unbudgeted = make_inbox(limits());
+    CHECK(node_count(root) == 4 && server_inbox_budget(a) && !server_inbox_budget(unbudgeted));
+    server_inbox_free(unbudgeted);
+    size_t baseline;
+    ServerProducer *pa = producer(a, 10), *pb = producer(b, 10), *pc = producer(c, 10);
+    pthread_mutex_lock(&h.mu); baseline = h.bytes; pthread_mutex_unlock(&h.mu);
+    unsigned char data[100] = {0};
+    ServerMessage *m;
+    CHECK(server_message_reserve(pa, &plain, 100, &m) == SERVER_OK);
+    CHECK(server_inbox_post(pa, &plain, data, 100) == SERVER_OK);
+    /* Root has one more cost of room, but it is control headroom. */
+    CHECK(server_inbox_post(pa, &plain, data, 100) == SERVER_FULL);
+    CHECK(stats(a).rejected_full == 1 && stats(a).rejected_budget == 1 && node_stats(root).refused_data == 1);
+    CHECK(server_inbox_post(pb, &plain, data, 100) == SERVER_OK);
+    CHECK(server_inbox_post(pb, &plain, data, 100) == SERVER_FULL && node_stats(root).refused_control == 1);
+    pthread_mutex_lock(&h.mu); size_t live = h.bytes-baseline; pthread_mutex_unlock(&h.mu);
+    CHECK(node_stats(root).used_bytes == 3*cost && live == 3*cost && node_stats(root).used_items == 3);
+    CHECK(node_stats(server_inbox_budget(a)).used_bytes == stats(a).used_bytes && stats(a).used_bytes == 2*cost);
+    ServerBudgetRefusal r; CHECK(server_budget_last_refusal(root, &r) && !strcmp(r.node, "process"));
+    CHECK(r.budget_class == SERVER_BUDGET_CONTROL && r.bytes == cost);
+    /* Cancel and a detached batch: the charge follows the memory. */
+    server_message_cancel(m);
+    CHECK(node_stats(root).used_bytes == 2*cost);
+    ServerMessage *taken = server_inbox_take(a, 1, SIZE_MAX); CHECK(taken);
+    CHECK(node_stats(root).used_bytes == 2*cost);
+    /* The node survives inbox_free while a detached message is held. */
+    server_producer_free(pa); server_inbox_free(a);
+    CHECK(node_count(root) == 4 && node_stats(root).used_bytes == 2*cost);
+    server_message_release(taken);
+    CHECK(node_count(root) == 3 && node_stats(root).used_bytes == cost);
+    /* A local inbox limit is attributed to its own node, not the parent. */
+    CHECK(server_inbox_post(pc, &plain, data, 100) == SERVER_OK);
+    CHECK(server_inbox_post(pc, &plain, data, 100) == SERVER_FULL && !stats(c).rejected_budget);
+    ServerBudgetStats cs = node_stats(server_inbox_budget(c));
+    CHECK(cs.refused_data == 1 && cs.limits.items == 1 && cs.limits.bytes == l.max_bytes && !strcmp(cs.parent, "process"));
+    CHECK(node_stats(root).refused_data == 1);
+    /* Allocation failure returns the whole charge. */
+    release_batch(server_inbox_take(c, 4, SIZE_MAX));
+    heap_fail(&h);
+    CHECK(server_inbox_post(pc, &plain, data, 100) == SERVER_NOMEM);
+    CHECK(node_stats(root).used_bytes == cost && !node_stats(server_inbox_budget(c)).used_bytes);
+    server_producer_free(pb); server_producer_free(pc);
+    server_inbox_free(b); server_inbox_free(c);
+    CHECK(node_count(root) == 1 && !node_stats(root).used_bytes && !node_stats(root).used_items);
+    server_budget_free(root);
+    heap_finish(&h);
+}
+
 int main(void) {
     void (*tests[])(void) = { validation, budget_and_ownership, allocation_rollback,
         terminal_under_pressure, close_during_reservation, release_before_credit,
         detached_lifetime_and_generation, wake_latch, concurrent_fifo_and_wake, concurrent_close,
-        fair_channels, channel_credits, channel_byte_credits };
+        fair_channels, channel_credits, channel_byte_credits, budget_accounting };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) tests[i]();
-    puts("server inbox: 13 passed, 0 failed");
+    puts("server inbox: 14 passed, 0 failed");
     return 0;
 }

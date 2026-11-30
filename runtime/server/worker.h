@@ -2,6 +2,7 @@
 #ifndef GOGO_SERVER_WORKER_H
 #define GOGO_SERVER_WORKER_H
 #include "reactor.h"
+#include "budget.h"
 #include "../include/gogo.h"
 
 typedef struct ServerRuntime ServerRuntime;
@@ -18,7 +19,8 @@ typedef struct ServerDomainConfig {
     int cpu, numa_node; /* -1: OS placement; explicit binding supported on Linux */
 } ServerDomainConfig;
 typedef struct ServerRuntimeConfig {
-    ServerReactorConfig reactor;
+    ServerReactorConfig reactor; /* v1 transport; the peer runtime takes TX limits from budget */
+    ServerBudgetConfig budget;   /* peer runtime host-buffer capacities (budget.h) */
     const struct ServerPeerConfig *peer; /* optional; copied by new; wide build only */
     size_t max_image_bytes; /* sum of copied images */
     void *ctx;
@@ -40,6 +42,11 @@ typedef struct ServerDomainStats {
 } ServerDomainStats;
 
 void server_runtime_defaults(ServerRuntimeConfig *config);
+/* Peer runtime: budget structure plus the optional process total
+ * (total-bytes >= process-bytes + every domain's vm.mem_limit, which needs
+ * a finite process-bytes). On failure *field names the configuration key. */
+ServerResult server_runtime_budget_check(const ServerRuntimeConfig *config, const ServerDomainConfig *domains,
+                                         uint32_t count, const char **field);
 void server_domain_defaults(ServerDomainConfig *config);
 /* Copies images and settings; 1..256 explicit domains, unique IDs.
  * vm.grant/fs_root are currently unsupported: no shared filesystem roots.
@@ -71,6 +78,10 @@ bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats)
 typedef struct ServerPeerQueueStats {
     size_t held_frames, held_bytes, channels;
     uint64_t channel_rejected;
+    uint64_t rejected_full;   /* queue refusals, including channel and budget */
+    uint64_t budget_rejected; /* subset of rejected_full refused by the process budget */
+    uint64_t fenced_full;     /* sessions/pairs the bridge fenced because a queue/budget was full */
+    uint64_t fenced_nomem;    /* sessions/pairs fenced because buffer allocation failed */
     uint64_t credit_requests, credit_grants, credit_received;
     size_t credit_waiting, credit_buffers;
 } ServerPeerQueueStats;
@@ -78,6 +89,14 @@ typedef struct ServerPeerQueueStats {
  * include reservations and detached buffers; channels count occupied queue
  * slots rather than all established logical channels. */
 bool server_runtime_peer_queue_stats(ServerRuntime *runtime, ServerPeerQueueStats *stats);
+/* Budget tree (process cap and its queue/TLS/discovery nodes), sampled per
+ * node: cursor starts at 0, false ends. refusal reports the latest refusal.
+ * server_runtime_budget is the process node, an extension point for other
+ * host components (e.g. a blocking pool) to add a child node with
+ * server_budget_new; such a child must be freed before server_runtime_free. */
+bool server_runtime_budget_next(ServerRuntime *runtime, uint32_t *cursor, ServerBudgetStats *stats);
+bool server_runtime_budget_refusal(ServerRuntime *runtime, ServerBudgetRefusal *refusal);
+ServerBudget *server_runtime_budget(ServerRuntime *runtime);
 typedef struct ServerPeerDrainStats {
     bool started, done, timed_out;
     uint64_t deadline_ms;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "worker.h"
 #include "peer_network.h"
+#include "peer_bridge.h"
 #include "peer_host_fixture.h"
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -53,34 +54,45 @@ static uint16_t free_port(void) {
     CHECK(!bind(fd, (struct sockaddr *)&a, sizeof a)); socklen_t n = sizeof a;
     CHECK(!getsockname(fd, (struct sockaddr *)&a, &n)); CHECK(!close(fd)); return ntohs(a.sin_port);
 }
-static void setup(Node nodes[3]) {
-    memset(nodes, 0, sizeof(Node)*3);
-    for (unsigned i = 0; i < 3; i++) {
+static void setup_n(Node *nodes, unsigned count) {
+    memset(nodes, 0, sizeof(Node)*count);
+    for (unsigned i = 0; i < count; i++) {
         Node *n = &nodes[i]; fixture_new(&n->fixture); n->id.bytes[0] = (uint8_t)(i+1);
         char text[64], path[2048]; id_text(&n->id, text); fixture_path(&n->fixture, "peer.id", path); put_file(path, text, strlen(text));
         n->fixture.config.listen.port = n->fixture.config.advertise.port = free_port();
         strcpy(n->fixture.config.psk_file, nodes[0].fixture.key);
         CHECK(!pthread_mutex_init(&n->capture.mu, NULL)); CHECK(!pthread_cond_init(&n->capture.cv, NULL));
     }
-    for (unsigned i = 0; i < 3; i++) for (unsigned j = 0; j < 3; j++) if (i != j) {
+    for (unsigned i = 0; i < count; i++) for (unsigned j = 0; j < count; j++) if (i != j) {
         ServerPeerConfig *c = &nodes[i].fixture.config;
         c->peers[c->peer_count++] = (ServerPeerSeed){nodes[j].id, nodes[j].fixture.config.listen};
     }
 }
-static void start(Node *n, const void *image, size_t bytes, const char *mode, const Peer128 *target) {
+static void setup(Node nodes[3]) { setup_n(nodes, 3); }
+/* second: optional mode for domain 2 (same target), else the defaults. */
+static void start_modes(Node *n, const void *image, size_t bytes, const char *mode, const char *second,
+                        const Peer128 *target, const ServerBudgetConfig *budget) {
     char target_text[33]; server_peer_id_format(target, target_text);
     ServerSetting settings[] = {{"test.mode", mode}, {"test.target", target_text}};
-    ServerSetting probe_settings[] = {{"test.mode", "probe"}, {"test.target", target_text}};
+    ServerSetting probe_settings[] = {{"test.mode", second ? second : "probe"}, {"test.target", target_text}};
     ServerDomainConfig d[2];
     for (unsigned i = 0; i < 2; i++) {
         server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = image; d[i].image_bytes = bytes;
         if (!i) { d[i].settings = settings; d[i].setting_count = 2; }
-        else if (!strcmp(mode, "credit-client")) { d[i].settings = probe_settings; d[i].setting_count = 2; }
+        else if (second || !strcmp(mode, "credit-client")) { d[i].settings = probe_settings; d[i].setting_count = 2; }
     }
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+    if (budget) config.budget = *budget;
     CHECK(server_runtime_new(&config, d, 2, &n->runtime) == SERVER_OK);
     CHECK(server_runtime_start(n->runtime) == SERVER_OK);
+}
+static void start_budget(Node *n, const void *image, size_t bytes, const char *mode, const Peer128 *target,
+                         const ServerBudgetConfig *budget) {
+    start_modes(n, image, bytes, mode, NULL, target, budget);
+}
+static void start(Node *n, const void *image, size_t bytes, const char *mode, const Peer128 *target) {
+    start_budget(n, image, bytes, mode, target, NULL);
 }
 static ServerDomainStats stats(Node *n, unsigned index) {
     ServerDomainStats s; CHECK(server_domain_stats(n->runtime, index, &s) == SERVER_OK); return s;
@@ -94,10 +106,11 @@ static void probe(Node *n, unsigned index) {
     do { server_runtime_io_stats(n->runtime, &io); CHECK(now() < until); nap(); } while (io.probe_ack < serial);
 }
 static void stop(Node *n) { server_runtime_free(n->runtime); n->runtime = NULL; }
-static void finish(Node nodes[3]) {
-    for (unsigned i = 0; i < 3; i++) { stop(&nodes[i]); CHECK(!pthread_cond_destroy(&nodes[i].capture.cv)); CHECK(!pthread_mutex_destroy(&nodes[i].capture.mu)); }
-    for (unsigned i = 0; i < 3; i++) remove_tree(nodes[i].fixture.root);
+static void finish_n(Node *nodes, unsigned count) {
+    for (unsigned i = 0; i < count; i++) { stop(&nodes[i]); CHECK(!pthread_cond_destroy(&nodes[i].capture.cv)); CHECK(!pthread_mutex_destroy(&nodes[i].capture.mu)); }
+    for (unsigned i = 0; i < count; i++) remove_tree(nodes[i].fixture.root);
 }
+static void finish(Node nodes[3]) { finish_n(nodes, 3); }
 static void restart_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes);
     start(&nodes[1], image, bytes, "serve", &nodes[0].id);
@@ -147,6 +160,11 @@ static void failed_start_test(const void *image, size_t bytes) {
     d[0].vm.mem_limit = 1024;
     ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
     c.write = capture; c.ctx = &nodes[0].capture;
+    /* Default dispatch tables cannot fit half of 1 KiB: startup rejects them. */
+    const char *field;
+    CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_INVALID);
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_INVALID && strstr(field, "max-calls"));
+    c.budget.max_calls = c.budget.max_watches = 1; /* tiny tables: the VM itself fails to start */
     CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_OK);
     CHECK(server_runtime_start(nodes[0].runtime) == SERVER_OK);
     uint64_t until = now()+5000;
@@ -405,6 +423,162 @@ static void status_high_test(const void *image, size_t bytes) {
     wait_text(&n->capture, "high status pass"); finish(nodes);
     puts("peer worker: full uint32 domain identity in status and named resolution PASS");
 }
+static bool budget_node(Node *n, const char *name, ServerBudgetStats *out) {
+    uint32_t cursor = 0;
+    while (server_runtime_budget_next(n->runtime, &cursor, out)) if (!strcmp(out->name, name)) return true;
+    return false;
+}
+/* One sample: children sum to the process node, and bridge queue nodes equal
+ * the inboxes' own byte counts. Charges move leaf-first, so equality is only
+ * expected at quiescent points; callers retry until it holds. */
+static bool budget_consistent(Node *n) {
+    uint32_t cursor = 0; ServerBudgetStats s, process = {0}; size_t children = 0, queues = 0;
+    while (server_runtime_budget_next(n->runtime, &cursor, &s)) {
+        CHECK(s.used_bytes <= s.limits.bytes && s.peak_bytes <= s.limits.bytes && s.used_items <= s.limits.items);
+        if (!s.parent[0]) process = s;
+        else {
+            CHECK(!strcmp(s.parent, "process")); children += s.used_bytes;
+            if (!strcmp(s.name, "bridge.tx") || !strncmp(s.name, "domain.", 7)) queues += s.used_bytes;
+        }
+    }
+    ServerPeerQueueStats q; CHECK(server_runtime_peer_queue_stats(n->runtime, &q));
+    return !strcmp(process.name, "process") && process.used_bytes == children && queues == q.held_bytes;
+}
+static void budget_settled(Node *n) {
+    uint64_t until = now()+5000;
+    while (!budget_consistent(n)) { CHECK(now() < until); nap(); }
+}
+static void budget_zero(Node *n) {
+    uint32_t cursor = 0; ServerBudgetStats s; unsigned nodes = 0;
+    while (server_runtime_budget_next(n->runtime, &cursor, &s)) {
+        if (s.used_bytes || s.used_items) fprintf(stderr, "budget %s still holds %zu bytes\n", s.name, s.used_bytes);
+        CHECK(!s.used_bytes && !s.used_items); nodes++;
+    }
+    /* After join the transport has freed net.* (and tls/discovery) nodes;
+     * freeing aborts on a leaked charge. The queue nodes remain until free. */
+    CHECK(nodes >= 4);
+}
+/* Configured capacities reach the enforcing queues; every charge is owned by
+ * a live buffer during RPC traffic and returns to zero after stop. */
+static void budget_ownership_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    ServerBudgetConfig b; server_budget_config_defaults(&b);
+    const char *items[] = { "process-bytes=64m", "domain-rx-items=128", "domain-rx-bytes=1m", "bridge-tx-items=200",
+        "bridge-tx-bytes=1536k", "channel-items=48", "channel-bytes=200k", "net-rx-items=2048", "net-rx-bytes=8m",
+        "net-tx-items=4096", "net-tx-bytes=16m", "connection-tx-bytes=128k", "max-calls=512", "max-watches=1024" };
+    for (unsigned i = 0; i < sizeof items/sizeof *items; i++) CHECK(server_budget_config_set(&b, items[i], NULL) == SERVER_OK);
+    start(&nodes[1], image, bytes, "serve", &nodes[0].id);
+    start_budget(&nodes[0], image, bytes, "probe", &nodes[1].id, &b);
+    wait_text(&nodes[0].capture, "probe ok");
+    struct { const char *name; size_t limit, items, control; } expect[] = {
+        {"process", 64u<<20, SERVER_BUDGET_UNLIMITED, 8u<<20}, {"bridge.tx", 1536u<<10, 200, 0},
+        {"domain.1.rx", 1u<<20, 128, 0}, {"domain.2.rx", 1u<<20, 128, 0},
+        {"net.rx", 8u<<20, 2048, 1u<<20}, {"net.tx", 16u<<20, 4096, 2u<<20} };
+    for (unsigned i = 0; i < sizeof expect/sizeof *expect; i++) {
+        ServerBudgetStats s; CHECK(budget_node(&nodes[0], expect[i].name, &s));
+        CHECK(s.limits.bytes == expect[i].limit && s.limits.items == expect[i].items && s.limits.control_bytes == expect[i].control);
+    }
+    ServerBudgetStats s; CHECK(!budget_node(&nodes[0], "tls", &s)); /* HMAC: no TLS sessions */
+    unsigned before = occurrences(&nodes[0].capture, "probe ok"); uint64_t until = now()+5000;
+    while (occurrences(&nodes[0].capture, "probe ok") < before+3) { CHECK(now() < until); nap(); }
+    budget_settled(&nodes[0]); budget_settled(&nodes[1]);
+    CHECK(budget_node(&nodes[0], "net.tx", &s) && s.peak_bytes);
+    CHECK(budget_node(&nodes[1], "domain.2.rx", &s) && s.peak_bytes); /* RPC requests were charged */
+    ServerBudgetRefusal r; CHECK(!server_runtime_budget_refusal(nodes[0].runtime, &r));
+    server_runtime_stop(nodes[0].runtime); server_runtime_join(nodes[0].runtime);
+    budget_zero(&nodes[0]);
+    server_runtime_stop(nodes[1].runtime); server_runtime_join(nodes[1].runtime);
+    budget_zero(&nodes[1]);
+    finish(nodes); puts("peer worker: configured budgets reach their queues, charges follow buffers and return to zero PASS");
+}
+/* A process cap below the channel limits ends the flooded session with a
+ * process refusal; control (probes, heartbeats, credit, the unrelated peer)
+ * keeps progressing, and every charge is returned at teardown. */
+static void budget_pressure_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); nodes[1].capture.block = true;
+    ServerBudgetConfig b; server_budget_config_defaults(&b);
+    CHECK(server_budget_config_set(&b, "process-bytes=160k", NULL) == SERVER_OK);
+    start(&nodes[1], image, bytes, "blocked", &nodes[0].id);
+    start_budget(&nodes[0], image, bytes, "flood", &nodes[1].id, &b);
+    start(&nodes[2], image, bytes, "probe", &nodes[0].id);
+    wait_text(&nodes[0].capture, "overflow pass"); wait_text(&nodes[2].capture, "probe ok");
+    ServerBudgetStats process; CHECK(budget_node(&nodes[0], "process", &process));
+    CHECK(process.refused_data && process.peak_bytes <= process.limits.bytes);
+    CHECK(process.peak_bytes > process.limits.bytes-process.limits.control_bytes-server_peer_bridge_frame_cost());
+    ServerPeerQueueStats q; CHECK(server_runtime_peer_queue_stats(nodes[0].runtime, &q));
+    CHECK(q.budget_rejected && q.fenced_full && !q.channel_rejected);
+    ServerBudgetRefusal r; CHECK(server_runtime_budget_refusal(nodes[0].runtime, &r));
+    CHECK(!strcmp(r.node, "process") && r.budget_class == SERVER_BUDGET_DATA);
+    /* Control still progresses on the pressured process and its peers. */
+    probe(&nodes[0], 0); probe(&nodes[0], 1); probe(&nodes[2], 0);
+    unsigned before = occurrences(&nodes[2].capture, "probe ok"); uint64_t until = now()+5000;
+    while (occurrences(&nodes[2].capture, "probe ok") < before+2) { CHECK(now() < until); nap(); }
+    ServerPeerNetworkStats peers; CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers));
+    CHECK(peers.active >= 1 && !peers.heartbeat_timeouts);
+    budget_settled(&nodes[0]);
+    release_capture(&nodes[1].capture);
+    server_runtime_stop(nodes[0].runtime); server_runtime_join(nodes[0].runtime);
+    budget_zero(&nodes[0]);
+    finish(nodes); puts("peer worker: process cap ends the flooded session with a reason while control progresses PASS");
+}
+/* Inbound and outbound data pressure together under a process cap: node 1
+ * floods node 0's blocked domain while node 0 floods node 3. Inbound Actor
+ * frames are DATA, so they cannot take the control reserve: no control
+ * reservation is refused, heartbeats keep the sessions alive and the
+ * unrelated peer (node 2) keeps completing RPCs to node 0. */
+static void budget_inbound_test(const void *image, size_t bytes) {
+    Node nodes[4]; setup_n(nodes, 4); nodes[0].capture.block = true;
+    ServerBudgetConfig b; server_budget_config_defaults(&b);
+    CHECK(server_budget_config_set(&b, "process-bytes=160k", NULL) == SERVER_OK);
+    start(&nodes[3], image, bytes, "serve", &nodes[0].id);
+    start_modes(&nodes[0], image, bytes, "blocked", "flood", &nodes[3].id, &b);
+    start(&nodes[1], image, bytes, "flood", &nodes[0].id);
+    start(&nodes[2], image, bytes, "probe", &nodes[0].id);
+    wait_text(&nodes[0].capture, "overflow pass"); wait_text(&nodes[1].capture, "overflow pass");
+    wait_text(&nodes[2].capture, "probe ok");
+    unsigned before = occurrences(&nodes[2].capture, "probe ok"); uint64_t until = now()+5000;
+    while (occurrences(&nodes[2].capture, "probe ok") < before+3) { CHECK(now() < until); nap(); }
+    ServerBudgetStats process, rx; CHECK(budget_node(&nodes[0], "process", &process) && budget_node(&nodes[0], "net.rx", &rx));
+    CHECK(process.refused_data && !process.refused_control && !rx.refused_control);
+    CHECK(process.peak_bytes <= process.limits.bytes && rx.limits.control_bytes == rx.limits.bytes/8);
+    ServerPeerNetworkStats peers;
+    for (unsigned i = 0; i < 3; i += 2) {
+        CHECK(server_runtime_peer_stats(nodes[i].runtime, &peers)); CHECK(!peers.heartbeat_timeouts);
+    }
+    probe(&nodes[0], 1); probe(&nodes[2], 0);
+    release_capture(&nodes[0].capture);
+    server_runtime_stop(nodes[0].runtime); server_runtime_join(nodes[0].runtime);
+    budget_zero(&nodes[0]);
+    finish_n(nodes, 4); puts("peer worker: inbound and outbound floods under a process cap leave control and an unrelated peer alive PASS");
+}
+/* Startup validation of budgets that could never admit: a TLS session must
+ * fit the control reserve, dispatch tables must fit VM memory and a total
+ * cannot cover an uncapped VM. */
+static void budget_validation_test(void) {
+    ServerPeerConfig peer; memset(&peer, 0, sizeof peer); ServerDomainConfig d[2]; const char *field;
+    for (unsigned i = 0; i < 2; i++) server_domain_defaults(&d[i]);
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &peer;
+    CHECK(server_budget_config_set(&c.budget, "process-bytes=160k", NULL) == SERVER_OK);
+    peer.security = PEER_HMAC;
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK);
+    peer.security = PEER_TLS; /* 20 KiB reserve < 64 KiB per session */
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_INVALID);
+    CHECK(strstr(field, "process-control-bytes") && strstr(field, "tls-connection-bytes"));
+    CHECK(server_budget_config_set(&c.budget, "process-bytes=1m", NULL) == SERVER_OK);
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK); /* 128 KiB reserve */
+    CHECK(server_budget_config_set(&c.budget, "tls-connection-bytes=124k", NULL) == SERVER_OK);
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_INVALID); /* no room for handshake frames */
+    CHECK(server_budget_config_set(&c.budget, "tls-connection-bytes=64k", NULL) == SERVER_OK);
+    CHECK(server_budget_config_set(&c.budget, "max-watches=1048576", NULL) == SERVER_OK);
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_INVALID && strstr(field, "max-watches"));
+    d[0].vm.mem_limit = 0; d[1].vm.mem_limit = 0; /* uncapped VMs take any table size */
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK);
+    CHECK(server_budget_config_set(&c.budget, "total-bytes=1g", NULL) == SERVER_OK);
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_INVALID && strstr(field, "total-bytes"));
+    d[0].vm.mem_limit = d[1].vm.mem_limit = 64u<<20; c.budget.max_watches = 4096;
+    CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK);
+    puts("peer worker: budget startup validation (TLS reserve, VM tables, uncapped total) PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -415,5 +589,7 @@ int main(void) {
     events_test(image, (size_t)n); events_gap_test(image, (size_t)n);
     factory_test(image, (size_t)n);
     node_anonymous_test(image, (size_t)n); node_facade_test(image, (size_t)n); services_test(image, (size_t)n); status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
+    budget_ownership_test(image, (size_t)n); budget_pressure_test(image, (size_t)n);
+    budget_inbound_test(image, (size_t)n); budget_validation_test();
     free(image); return 0;
 }

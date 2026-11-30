@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "peer_network.h"
 #include "inbox_posix.h"
+#include "budget.h"
 #include "../dist/peer/heartbeat.h"
 #if GOGO_PEER_TLS
 #include "peer_discovery.h"
@@ -34,6 +35,7 @@ typedef struct PeerEnd {
     ServerPeerNetwork *network;
     ServerPeerDiscovery discovery;
     PeerMemberRecord *discovery_storage;
+    size_t tls_charge, discovery_charge; /* budget charges held by this end */
     uint32_t seed_index;
     bool seed_dial, sync_counted, member_self;
 #endif
@@ -76,6 +78,7 @@ struct ServerPeerNetwork {
     uint64_t gossip_serial, gossip_epoch, gossip_at, peer_sync_at;
     uint32_t discovery_live, seed_cursor, gossip_cursor;
     bool gossip_pending;
+    ServerBudget *tls_budget, *discovery_budget;
 #endif
 };
 static PeerResult write_frame(ServerPeerNetwork *, uint32_t slot, const PeerFrame *);
@@ -290,6 +293,18 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
      * wake alone is drained at poll entry, so retain this owner-side latch. */
     n->terminal_changed = true;
 }
+#if GOGO_PEER_TLS
+/* Charged before allocation, returned after the TLS object/storage is freed. */
+static void end_uncharge(ServerPeerNetwork *n, PeerEnd *e) {
+    if (e->tls_charge) server_budget_release(n->tls_budget, e->tls_charge, 1);
+    if (e->discovery_charge) server_budget_release(n->discovery_budget, e->discovery_charge, 1);
+    e->tls_charge = e->discovery_charge = 0;
+}
+#endif
+/* Actor frames (SEND..KILL) are DATA; handshake, heartbeat, credit, LEAVE,
+ * membership and discovery frames are CONTROL. The type is the first body
+ * byte of a v2 frame; HELLO and discovery bodies start with 'G'. */
+static bool rx_data(uint8_t type) { return type >= PEER_SEND && type <= PEER_KILL; }
 static void reap(ServerPeerNetwork *n) {
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i]; if (e->state != END_CLOSING) continue;
@@ -304,6 +319,7 @@ static void reap(ServerPeerNetwork *n) {
 #if GOGO_PEER_TLS
         server_peer_tls_connection_free(e->tls);
         if (e->discovery_storage) { free(e->discovery_storage); assert(n->discovery_live); --n->discovery_live; }
+        end_uncharge(n, e);
 #endif
         uint64_t generation = e->generation;
         memset(e, 0, sizeof *e); e->generation = generation; e->fd = -1;
@@ -342,6 +358,11 @@ fail:
 static void discovery_start(ServerPeerNetwork *n, uint32_t slot, uint64_t now) {
     PeerEnd *e = &n->ends[slot];
     if (!n->peers->discovery || n->discovery_live >= server_peer_discovery_capacity(n->peers)) { end_fail(n, slot, PEER_FULL); return; }
+    size_t storage = n->members.capacity*sizeof *e->discovery_storage;
+    if (n->discovery_budget && server_budget_reserve(n->discovery_budget, SERVER_BUDGET_CONTROL, storage, 1) != SERVER_OK) {
+        end_fail(n, slot, PEER_FULL); return;
+    }
+    if (n->discovery_budget) e->discovery_charge = storage;
     e->discovery_storage = calloc(n->members.capacity, sizeof *e->discovery_storage);
     if (!e->discovery_storage) { end_fail(n, slot, PEER_NOMEM); return; }
     ++n->discovery_live;
@@ -391,6 +412,11 @@ static void tls_start(ServerPeerNetwork *n, uint32_t slot, int fd, bool dialer, 
     e->deadline = after(now, n->peers->handshake_ms);
     int one = 1;
     ServerResult result = SERVER_IO;
+    size_t charge = n->config.tls_connection_bytes;
+    if (n->tls_budget && charge && server_budget_reserve(n->tls_budget, SERVER_BUDGET_CONTROL, charge, 1) != SERVER_OK) {
+        end_fail(n, slot, PEER_FULL); return; /* end_fail closes the fd */
+    }
+    if (n->tls_budget) e->tls_charge = charge;
     if (!socket_flags(fd) && !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) {
         if (e->seed_dial) {
             ServerPeerSeed contact;
@@ -976,7 +1002,9 @@ void server_peer_network_free(ServerPeerNetwork *n) {
 #if GOGO_PEER_TLS
     if (n->ends) for (uint32_t i = 0; i < n->capacity; i++) {
         server_peer_tls_connection_free(n->ends[i].tls); free(n->ends[i].discovery_storage);
+        end_uncharge(n, &n->ends[i]);
     }
+    server_budget_free(n->tls_budget); server_budget_free(n->discovery_budget);
     free(n->member_entries); free(n->member_scratch); free(n->member_versions); free(n->member_seen);
 #endif
     free(n->ends); free(n->remote); free(n->events); free(n);
@@ -1041,9 +1069,24 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     if (n->peers->discovery) { r = SERVER_INVALID; goto fail; }
 #endif
     ServerInboxLimits l = {.generation = 1, .max_items = c->rx_items, .max_bytes = c->rx_bytes,
-        .max_payload = PEER_FRAME_MAX, .max_producers = n->capacity, .max_sessions = n->capacity};
+        .max_payload = PEER_FRAME_MAX, .max_producers = n->capacity, .max_sessions = n->capacity,
+        .budget_parent = c->budget, .budget_name = c->budget ? "net.rx" : NULL, .budget_class = SERVER_BUDGET_DATA,
+        .budget_control_bytes = c->budget ? c->rx_bytes/8 : 0, .budget_control_items = c->budget ? c->rx_items/8 : 0};
+#if GOGO_PEER_TLS
+    if (c->budget && n->peers->security == PEER_TLS) {
+        ServerBudgetLimits tl = {.bytes = c->tls_connection_bytes ? c->tls_connection_bytes*n->capacity : SERVER_BUDGET_UNLIMITED,
+            .items = n->capacity};
+        r = server_budget_new(c->budget, "tls", &tl, &n->tls_budget); if (r != SERVER_OK) goto fail;
+    }
+    if (c->budget && n->peers->discovery) {
+        uint32_t live = server_peer_discovery_capacity(n->peers);
+        ServerBudgetLimits dl = {.bytes = (size_t)live*n->members.capacity*sizeof(PeerMemberRecord), .items = live};
+        r = server_budget_new(c->budget, "discovery", &dl, &n->discovery_budget); if (r != SERVER_OK) goto fail;
+    }
+#endif
     r = server_inbox_new(&l, c->reactor.allocator, &n->rx); if (r != SERVER_OK) goto fail;
     ServerReactorConfig rc = c->reactor; rc.max_connections = n->capacity;
+    if (c->budget) rc.rx_data = rx_data;
 #if GOGO_PEER_TLS
     if (n->peers->security == PEER_TLS) {
         if (!server_peer_host_tls(h) || rc.map_events || rc.map_ready || rc.pending) { r = SERVER_INVALID; goto fail; }

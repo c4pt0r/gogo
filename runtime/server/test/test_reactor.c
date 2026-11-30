@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include "reactor.h"
+#include "budget.h"
 #include "inbox_posix.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -478,6 +479,102 @@ static void owned_reactor(ServerPollBackend backend) {
     server_inbox_free(f.in); close(data[1]); close(watch[0]); close(watch[1]);
 }
 
+/* The reactor charges a process budget as well as its own limits: data
+ * reservations stop at the process control headroom, control traffic may
+ * use it, and a refused write ends the connection with SERVER_END_FULL. */
+static void process_budget(void) {
+    size_t cost = server_message_cost(100);
+    ServerBudgetLimits pl = { 4*cost, SERVER_BUDGET_UNLIMITED, 2*cost, 0 };
+    ServerBudget *root; CHECK(server_budget_new(NULL, "process", &pl, &root) == SERVER_OK);
+    ServerInboxLimits l = { .generation = 7, .max_items = 8, .max_bytes = 128 * 1024,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8 };
+    Fault fault = { .bad_fd = -1, .stall = 1 };
+    ServerAllocator a = { &fault, allocate, deallocate };
+    Fixture f; CHECK(server_inbox_new(&l, NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig c; server_reactor_defaults(&c);
+    c.max_connections = 4; c.socket_ops = (ServerSocketOps){ .ctx = &fault, .write = short_write }; c.allocator = &a;
+    c.control_tx_items = 1; c.budget_parent = root; c.budget_name = "net.tx";
+    CHECK(server_reactor_new(&c, &f.r) == SERVER_OK);
+    ServerBudgetStats s; uint32_t cursor = 0; bool found = false;
+    while (!found && server_budget_next(root, &cursor, &s)) found = !strcmp(s.name, "net.tx");
+    CHECK(found && !strcmp(s.parent, "process") && s.limits.bytes == c.tx_bytes && s.limits.items == c.tx_items && s.limits.control_items == 1);
+    int fd[2]; pair(fd); __atomic_store_n(&fault.bad_fd, fd[0], __ATOMIC_RELAXED);
+    ServerConnection conn = attach(&f, fd[0], 0, 1);
+    server_reactor_resume(f.r, conn);
+    ServerMessage *m[5];
+    CHECK(server_reactor_reserve_data(f.r, conn, 100, &m[0]) == SERVER_OK);
+    CHECK(server_reactor_reserve_data(f.r, conn, 100, &m[1]) == SERVER_OK);
+    CHECK(server_reactor_reserve_data(f.r, conn, 100, &m[4]) == SERVER_FULL);
+    ServerBudgetStats ps; server_budget_stats(root, &ps);
+    CHECK(ps.refused_data == 1 && rstats(&f).tx_refused_shared == 1 && !rstats(&f).tx_refused_connection);
+    CHECK(server_reactor_reserve(f.r, conn, 100, &m[2]) == SERVER_OK);
+    CHECK(server_reactor_reserve(f.r, conn, 100, &m[3]) == SERVER_OK);
+    CHECK(server_reactor_reserve(f.r, conn, 100, &m[4]) == SERVER_FULL);
+    server_budget_stats(root, &ps);
+    CHECK(ps.refused_control == 1 && ps.used_bytes == 4*cost && rstats(&f).tx_held_bytes == 4*cost);
+    CHECK(rstats(&f).tx_connection_peak == 4*cost);
+    for (unsigned i = 0; i < 4; i++) {
+        memset(server_message_buffer(m[i]), 'a'+(int)i, 100);
+        CHECK(server_reactor_commit(f.r, m[i]) == SERVER_OK);
+    }
+    uint8_t data[100] = {0};
+    CHECK(server_reactor_write(f.r, conn, data, sizeof data) == SERVER_FULL);
+    ServerTerminal end = terminal(&f);
+    CHECK(end.session_slot == 0 && end.reason == SERVER_END_FULL);
+    uint64_t until = now_ms() + 3000;
+    while (rstats(&f).tx_held_bytes) { CHECK(now_ms() < until); pause_short(); }
+    server_budget_stats(root, &ps); CHECK(!ps.used_bytes && !ps.used_items && ps.peak_bytes == 4*cost);
+    ServerBudgetRefusal r; CHECK(server_budget_last_refusal(root, &r) && !strcmp(r.node, "process") && r.serial == 3);
+    close(fd[1]); finish(&f);
+    cursor = 0; unsigned n = 0; while (server_budget_next(root, &cursor, &s)) n++;
+    CHECK(n == 1); /* the reactor freed its node */
+    server_budget_free(root);
+}
+
+/* With rx_data, the reactor reads the type byte before reserving: DATA
+ * frames stop at the control headroom (reads pause, nothing fails) while a
+ * CONTROL frame on another connection is still admitted from it. */
+static bool data_frame(uint8_t type) { return type == 'D'; }
+static void rx_classes(void) {
+    size_t cost = server_message_cost(2+16);
+    ServerBudgetLimits pl = { 3*cost, SERVER_BUDGET_UNLIMITED, 2*cost, 0 };
+    ServerBudget *root; CHECK(server_budget_new(NULL, "process", &pl, &root) == SERVER_OK);
+    ServerInboxLimits l = { .generation = 7, .max_items = 8, .max_bytes = 128 * 1024,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8,
+        .budget_parent = root, .budget_name = "net.rx", .budget_class = SERVER_BUDGET_DATA };
+    Fixture f; CHECK(server_inbox_new(&l, NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig c; server_reactor_defaults(&c); c.max_connections = 4; c.rx_data = data_frame;
+    CHECK(server_reactor_new(&c, &f.r) == SERVER_OK);
+    int a[2], b[2]; pair(a); pair(b);
+    ServerConnection ca = attach(&f, a[0], 0, 1), cb = attach(&f, b[0], 1, 1);
+    server_reactor_resume(f.r, ca); server_reactor_resume(f.r, cb);
+    uint8_t frame[18] = { 16, 0, 'D' };
+    write_all(a[1], frame, sizeof frame); write_all(a[1], frame, sizeof frame);
+    ServerMessage *first = message(&f);
+    CHECK(((const uint8_t *)server_message_data(first))[2] == 'D' && server_message_length(first) == 18);
+    uint64_t until = now_ms() + 3000;
+    while (!rstats(&f).rx_full) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(!server_inbox_take(f.in, 1, SIZE_MAX)); /* second DATA frame paused */
+    frame[2] = 'C'; write_all(b[1], frame, sizeof frame);
+    ServerMessage *control = message(&f);
+    CHECK(((const uint8_t *)server_message_data(control))[2] == 'C');
+    ServerBudgetStats s; server_budget_stats(root, &s);
+    CHECK(s.used_bytes == 2*cost && s.refused_data && !s.refused_control);
+    /* One-byte body: the class byte is the whole frame. */
+    uint8_t tiny[3] = { 1, 0, 'C' }; write_all(b[1], tiny, sizeof tiny);
+    ServerMessage *small = message(&f); CHECK(server_message_length(small) == 3);
+    server_message_release(small);
+    /* Headroom is measured on total use: data resumes once usage drops below it. */
+    server_message_release(first); server_message_release(control); server_reactor_kick(f.r);
+    ServerMessage *second = message(&f); CHECK(((const uint8_t *)server_message_data(second))[2] == 'D');
+    server_message_release(second);
+    CHECK(!rstats(&f).failures);
+    server_reactor_close(f.r, ca); server_reactor_close(f.r, cb);
+    close(a[1]); close(b[1]); finish(&f);
+    server_budget_stats(root, &s); CHECK(!s.used_bytes);
+    server_budget_free(root);
+}
+
 int main(void) {
     poller_test(SERVER_POLL_PORTABLE);
     poller_test(SERVER_POLL_AUTO);
@@ -493,6 +590,8 @@ int main(void) {
     close_during_submission();
     attach_refusal_keeps_ownership();
     owned_reactor(SERVER_POLL_PORTABLE); owned_reactor(SERVER_POLL_AUTO);
-    puts("server reactor: 15 passed, 0 failed");
+    process_budget();
+    rx_classes();
+    puts("server reactor: 17 passed, 0 failed");
     return 0;
 }

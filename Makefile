@@ -51,7 +51,7 @@ PEER_DISPATCH_SRCS = runtime/dist/peer/dispatch.c
 PEER_HDRS = $(wildcard runtime/dist/peer/*.h) runtime/dist/hmac.h runtime/vm/term.h
 # Host-only transport. Define before executable prerequisites are expanded;
 # MCU firmware uses its own source list and does not link these files.
-SERVER_INBOX_SRCS = runtime/server/inbox_posix.c
+SERVER_INBOX_SRCS = runtime/server/inbox_posix.c runtime/server/budget_posix.c
 SERVER_REACTOR_SRCS = $(SERVER_INBOX_SRCS) runtime/server/poller_posix.c runtime/server/reactor_posix.c
 SERVER_HDRS = $(wildcard runtime/server/*.h)
 # Board ports (runtime/board/board_ports.c, gogo.h GOGO_BOARD_PORT): every
@@ -872,13 +872,18 @@ test-dist-reactor: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
 	GOGO_DIST_REACTOR=1 GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
 test: test-server
 
-test-server: $(BUILD)/test_server_inbox $(BUILD)/test_server_reactor
+test-server: $(BUILD)/test_server_budget $(BUILD)/test_server_inbox $(BUILD)/test_server_reactor
+	$(BUILD)/test_server_budget
 	$(BUILD)/test_server_inbox
 	$(BUILD)/test_server_reactor
 
 $(BUILD)/test_server_reactor: runtime/server/test/test_reactor.c $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_reactor.c $(SERVER_REACTOR_SRCS)
+
+$(BUILD)/test_server_budget: runtime/server/test/test_budget.c $(SERVER_INBOX_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_budget.c $(SERVER_INBOX_SRCS)
 
 $(BUILD)/test_server_inbox: runtime/server/test/test_inbox.c $(SERVER_INBOX_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -888,7 +893,8 @@ test-server-san:
 	$(MAKE) BUILD=build/server-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server
 
 test-server-tsan:
-	$(MAKE) BUILD=build/server-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/server-tsan/test_server_inbox build/server-tsan/test_server_reactor
+	$(MAKE) BUILD=build/server-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/server-tsan/test_server_budget build/server-tsan/test_server_inbox build/server-tsan/test_server_reactor
+	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_budget
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_inbox
 	TSAN_OPTIONS=halt_on_error=1 build/server-tsan/test_server_reactor
 

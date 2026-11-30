@@ -412,6 +412,42 @@ terminal delivery under OOM/full conditions, generation reuse, post-owner
 buffer lifetimes, six concurrent producers with FIFO checks, wake races,
 and concurrent publication versus shutdown.
 
+## Budget nodes (implemented)
+
+`budget.h` provides hierarchical host-buffer accounting. A node has byte and
+item limits plus control headroom; `server_budget_reserve` charges the node
+and every ancestor or nothing, and `server_budget_release` returns the
+charge. DATA may not use any level's control headroom; CONTROL may. Owners
+reserve before allocating and release after freeing, so a node's usage is
+an upper bound on the live buffers it accounts for. Reserve/release are
+lock-free (one CAS per level, rolled back on refusal) and may run under an
+inbox or reactor lock; tree membership and the last-refusal record use one
+leaf mutex. A rollback can make a concurrent reservation fail within one
+frame of a limit, never exceed one. Each refusal is counted on exactly one
+node; owners attribute refusals of their own equivalent limit with
+`server_budget_refused`. Freeing a node that still holds a charge or a
+child aborts.
+
+An inbox with `budget_name` creates its own node (its item/byte limits)
+under `budget_parent` and charges it with `budget_class`; the node lives
+until the last inbox reference, so detached buffers that outlive
+`server_inbox_free` stay accounted. `rejected_budget` counts ancestor
+refusals. A reactor with `budget_name` creates a node from its TX limits and
+control headroom: `reserve_data` charges DATA, the other writes CONTROL.
+Without a name nothing changes; v1 `gogoserver` and `gogovm` pass none.
+`budget_control_bytes/items` give an inbox node its own control headroom,
+and `server_message_reserve_class` overrides the class per message. A
+reactor with `rx_data` reads the first body byte before reserving each RX
+frame and charges it DATA or CONTROL accordingly (the peer network marks
+Actor frames DATA), so an inbound data flood cannot take control headroom.
+
+`ServerBudgetConfig` holds the peer runtime's capacities with
+`server_budget_config_set/format/check` for `KEY=VALUE` text; its defaults
+equal the earlier constants. `gogopeer` exposes it as `--limit`, see
+[resource budgets](PEER_SERVER.md#resource-budgets). Tests:
+`make test-server` (`test_server_budget`, including an 8-thread
+reserve/release run under TSan) and the budget groups of `test-peer-worker`.
+
 ## Connected-socket reactor (implemented, opt-in)
 
 `server_reactor_new_owned` exposes the same engine without creating a thread.

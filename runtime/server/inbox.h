@@ -35,6 +35,17 @@ typedef struct ServerInboxLimits {
      * Limits include the message header and supplement the inbox limits. */
     uint32_t max_channels;
     size_t channel_items, channel_bytes;
+    /* Optional accounting (budget.h). A non-NULL budget_name creates a node
+     * with this inbox's item/byte limits under budget_parent (NULL: a new
+     * root), charged as budget_class (ServerBudgetClass) together with its
+     * ancestors under the same before-allocation/after-free rules. An
+     * ancestor refusal is SERVER_FULL. The node lives until the last inbox
+     * reference; budget_parent must outlive it. The name is copied. */
+    struct ServerBudget *budget_parent;
+    const char *budget_name;
+    int budget_class;
+    /* Node headroom that DATA reservations may not use (below the limits). */
+    size_t budget_control_bytes, budget_control_items;
 } ServerInboxLimits;
 
 #define SERVER_NO_SESSION UINT32_MAX
@@ -62,6 +73,7 @@ typedef struct ServerInboxStats {
     uint32_t used_channels, peak_channels;
     uint64_t published, rejected_full, rejected_closed, rejected_stale, rejected_oom, discarded;
     uint64_t rejected_channel; /* subset of rejected_full: per-channel/table limit */
+    uint64_t rejected_budget;  /* subset of rejected_full: an ancestor budget refused */
     bool closed;
     int32_t close_reason;
 } ServerInboxStats;
@@ -88,6 +100,10 @@ size_t server_message_cost(size_t payload); /* SIZE_MAX on overflow */
  * host structs. Decode bytewise or memcpy into an aligned local object. */
 ServerResult server_message_reserve(ServerProducer *producer, const ServerTag *tag,
                                     size_t length, ServerMessage **out);
+/* As reserve, but charges the budget as budget_class (a ServerBudgetClass)
+ * instead of the inbox default; for producers that classify each frame. */
+ServerResult server_message_reserve_class(ServerProducer *producer, const ServerTag *tag,
+                                          size_t length, int budget_class, ServerMessage **out);
 void *server_message_buffer(ServerMessage *message);
 ServerResult server_message_publish(ServerMessage *message);
 void server_message_cancel(ServerMessage *message);
@@ -142,6 +158,8 @@ bool server_message_current(const ServerMessage *message);
 void server_inbox_close(ServerInbox *in, int32_t reason);
 void server_inbox_free(ServerInbox *in);
 void server_inbox_stats(ServerInbox *in, ServerInboxStats *out);
+/* The inbox's own budget node, or NULL; valid while a reference is held. */
+struct ServerBudget *server_inbox_budget(ServerInbox *in);
 
 /* Latched wake integrates timers/external work. Consumer acknowledges
  * AFTER a bounded drain; pending data/terminals/close immediately rearm
