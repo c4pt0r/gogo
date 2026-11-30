@@ -166,3 +166,82 @@ func main() { if !sys.WideIdentity() { node.Subscribe(); node.Disconnect() } }`)
 		t.Fatalf("unused legacy branch: %v", err)
 	}
 }
+
+// A compact image carries nothing of the wide profile's code paths: no type
+// rows for types only an unused on-demand function or a pruned wide branch
+// names (gogo/node's peer adapter imports all of gogo/peer), and no dead
+// "return nil" tail after a profile if whose selected branch returns. So a
+// v1 program's image does not grow because the libraries gained a wide path.
+func TestIdentityProfileCompactImage(t *testing.T) {
+	sys, err := lib.StubFS.ReadFile("sys/sys.gg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libs := fakeLibs(t, map[string]string{
+		"sys/sys.gg": string(sys),
+		"branch/branch.gg": `//gogo:ondemand
+package branch
+import "gogo/sys"
+type WideOnly struct{ A int }
+type Compact struct{ A int }
+type Unused struct{ A int }
+func Make() any {
+	if sys.WideIdentity() {
+		return mkWide()
+	} else {
+		return Compact{A: 1}
+	}
+}
+func mkWide() any { return WideOnly{A: 2} }
+func unused() any { return Unused{A: 3} }
+`,
+	})
+	p, err := LoadWith(writeProg(t, `package main
+import "gogo/branch"
+func main() { println(branch.Make() != nil) }
+`), libs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wide := range []bool{false, true} {
+		img, err := CompileWithOptions(p, CompileOptions{WideIdentity: wide})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(img, []byte("branch.Compact")) == wide {
+			t.Errorf("wide=%v: row for branch.Compact present=%v", wide, wide)
+		}
+		if bytes.Contains(img, []byte("branch.WideOnly")) != wide {
+			t.Errorf("wide=%v: row for branch.WideOnly present=%v", wide, !wide)
+		}
+		if bytes.Contains(img, []byte("branch.Unused")) {
+			t.Errorf("wide=%v: row for a type only an unused on-demand function names", wide)
+		}
+		dis, err := Disassemble(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body, _ := strings.Cut(dis, "func branch.Make (")
+		body, _, _ = strings.Cut(body, "\nfunc ")
+		if n := strings.Count(body, " RET "); !wide && n != 1 {
+			t.Errorf("compact branch.Make has %d RETs (a dead tail after the profile if):\n%s", n, body)
+		}
+	}
+
+	p, err = Load(writeProg(t, `package main
+import "gogo/node"
+func main() { println(node.Connect("10.0.0.1:4369", "b") == nil) }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := Compile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"peer.DomainStatus", "peer.Event", "peer.FactoryOptions", "node.EventsLost"} {
+		if bytes.Contains(img, []byte(name)) {
+			t.Errorf("compact gogo/node image has a row for %s, which only the wide adapter uses", name)
+		}
+	}
+}
