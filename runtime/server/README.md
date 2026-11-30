@@ -4,6 +4,9 @@ The optional [TLS transport adapter](../../docs/plans/2026-11-29-peer-tls.md)
 provides TLS 1.3, mutual certificates and PeerID/cluster SAN binding on the
 I/O owner. It is connected to the `gogopeer-tls` entry; see
 [TLS provisioning and configuration](PEER_SERVER.md#mutual-tls).
+An internal opt-in TLS API also separates discovery channels and can learn
+an unknown seed's certified PeerID. The server still uses static peers;
+membership exchange and dynamic discovery integration remain pending.
 
 The server runtime uses fixed VM ownership: only a VM's worker accesses its
 Actors, allocator, mailbox, ports and codec. The code in this directory is

@@ -208,7 +208,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通；成员发现核心已验证，动态接线待完成 | TLS 组件 9、网络 4、进程/配置 2 组及 sanitizer/TSan；成员核心 12 组、sanitizer 和 297 万次 fuzz 通过；多 seed/controller、worker/channel 配额和最终性能验收尚未完成 |
+| 08–11 | 进行中：mTLS/证书绑定与三进程 Actor 已接通；成员核心与 seed TLS 隔离已验证，动态接线待完成 | TLS 组件 14、网络 4、进程/配置 2 组及 sanitizer/TSan；成员核心 12 组、sanitizer 和 297 万次 fuzz；Go 进程测试 race 下 20 轮通过；多 seed/controller、worker/channel 配额和最终性能验收尚未完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -817,3 +817,22 @@ Clang 静态分析、无可变 globals 检查通过；fuzz 2,971,703 次/46 秒�
 地址准入和拨号额度、join/bootstrap 状态、周期反熵以及真实冷启动/seed 退出
 尚待接入与验收。08 两项发现 checkbox 保持未完成；同进程 transport、
 channel credit、公平性、配额/生命周期和 11 最终验收均保持原范围。
+
+### 08 seed TLS 通道隔离里程碑
+
+内部 TLS 配置新增显式 `allow_discovery`，默认关闭。seed 连接单独使用
+`gogo-discovery/1`，可在不知道目标 PeerID 时用 cluster CA 与 canonical SAN
+验证并学习身份；已知 ID 可继续 pin。Actor 拨号仍必须指定 ID，且只允许
+`gogo-peer/2`；两类 typed channel 检查互斥，发现连接不能进入旧 Actor 会话
+工厂。规范 Actor 拨号方向、lease 与 worker 清理规则不变，seed 可双向拨号。
+
+Linux TLS 组件扩展为 14 组，native、ASan/UBSan/LSan、Clang TSan 通过；
+涵盖协议/身份/cluster 拒绝、共享连接额度、并发 owner、短写和 poll/epoll
+背压。静态 TLS network 4 组、TLS-enabled server 4 个 Go 测试的内存与线程
+检查通过，Go race 下连续 20 轮通过。修正进程测试的时序假设：等待实际两条
+连接的完整 stats 行后再注入下一次故障或关闭，不把 A-B 应用恢复当作 B-C
+已完成重连。Clang 静态分析、globals、Go vet 与 diff 检查通过。
+
+host/CLI 尚不启用该内部发现选项；SELF/boot 绑定、成员交换、多个 seed 的
+join/bootstrap、地址策略和动态 peer 槽位仍待接入。[TLS 记录](2026-11-29-peer-tls.md#discovery-transport-boundary-implemented-internal-api)
+说明当前契约和测试证据；08–11 原范围及未完成 checkbox 保持。

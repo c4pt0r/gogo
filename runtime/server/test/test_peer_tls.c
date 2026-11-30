@@ -80,14 +80,15 @@ static void basic_and_retry(void) {
     server_peer_tls_connection_free(a); server_peer_tls_connection_free(b);
     CHECK(fcntl(fd[0], F_GETFD) >= 0 && fcntl(fd[1], F_GETFD) >= 0); close(fd[0]); close(fd[1]); fixture_free(&f);
 }
-static void wrong_identity(void) {
+static void wrong_identity(bool discovery) {
     TLSFixture f; fixture_new(&f);
+    if (discovery) { fixture_discovery(&f, 0); fixture_discovery(&f, 1); }
     for (unsigned i = 0; i < 3; i++) {
         int fd[2]; tcp_pair(fd); ServerPeerTLSConnection *a, *b; Peer128 expected = f.id[1];
         ServerPeerTLS *other = NULL;
         if (!i) expected.bytes[1] = 1;
         if (i == 1) {
-            ServerPeerTLSConfig c = config(&f, 1); c.cluster.bytes[0]++;
+            ServerPeerTLSConfig c = config(&f, 1); c.allow_discovery = discovery; c.cluster.bytes[0]++;
             TLSFixture copy = f; copy.cluster = c.cluster;
             char san[128]; uri(&copy, 1, san, sizeof san);
             X509 *x = certificate(f.keys[1], f.root, f.ca_key, san, "clientAuth,serverAuth", false);
@@ -95,12 +96,15 @@ static void wrong_identity(void) {
             CHECK(server_peer_tls_new(&c, &other, NULL) == SERVER_OK);
         }
         if (i == 2) {
-            ServerPeerTLSConfig c = config(&f, 1); c.peer = f.id[0]; c.certificate_file = f.cert[0]; c.private_key_file = f.key[0];
+            ServerPeerTLSConfig c = config(&f, 1); c.allow_discovery = discovery;
+            c.peer = f.id[0]; c.certificate_file = f.cert[0]; c.private_key_file = f.key[0];
             CHECK(server_peer_tls_new(&c, &other, NULL) == SERVER_OK);
         }
-        CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &expected, NULL, &a) == SERVER_OK);
+        if (discovery) CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], i ? NULL : &expected, NULL, &a) == SERVER_OK);
+        else CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &expected, NULL, &a) == SERVER_OK);
         CHECK(server_peer_tls_connection_new(other ? other : f.tls[1], fd[1], false, NULL, NULL, &b) == SERVER_OK);
         handshake(a, b, false);
+        CHECK(server_peer_tls_mode(a) == SERVER_PEER_TLS_UNVERIFIED || server_peer_tls_mode(b) == SERVER_PEER_TLS_UNVERIFIED);
         server_peer_tls_connection_free(a); server_peer_tls_connection_free(b); CHECK(server_peer_tls_free(other) == SERVER_OK);
         close(fd[0]); close(fd[1]);
     }
@@ -130,15 +134,16 @@ static void limits_and_eof(void) {
  * adapter's local credential checks; it deliberately accepts our certificate. */
 static int test_alpn(SSL *ssl, const unsigned char **out, unsigned char *n,
                      const unsigned char *in, unsigned len, void *ctx) {
-    (void)ssl; (void)in; (void)len; (void)ctx;
-    *out = (const unsigned char *)"gogo-peer/2"; *n = 11; return SSL_TLSEXT_ERR_OK;
+    (void)ssl; (void)in; (void)len;
+    *out = ctx; *n = (unsigned char)strlen(ctx); return SSL_TLSEXT_ERR_OK;
 }
-static void wire_policy(void) {
+static void wire_policy(bool discovery) {
     TLSFixture f; fixture_new(&f);
-    for (unsigned which = 0; which < 8; which++) {
+    if (discovery) fixture_discovery(&f, 0);
+    for (unsigned which = 0; which < 10; which++) {
         int fd[2]; tcp_pair(fd);
-        bool client = which == 4 || which == 5 || which == 7;
-        bool success = which == 4 || which == 5;
+        bool client = which == 4 || which == 5 || which == 7 || which == 8;
+        bool success = which == 4 || which == 5 || which == 9;
         SSL_CTX *ctx = SSL_CTX_new(TLS_method()); CHECK(ctx);
         CHECK(SSL_CTX_set_min_proto_version(ctx, which == 2 ? TLS1_2_VERSION : TLS1_3_VERSION));
         CHECK(SSL_CTX_set_max_proto_version(ctx, which == 2 ? TLS1_2_VERSION : TLS1_3_VERSION));
@@ -150,16 +155,20 @@ static void wire_policy(void) {
             CHECK(SSL_CTX_use_certificate(ctx, foreign)); X509_free(foreign);
         }
         SSL_CTX_set_num_tickets(ctx, 0);
-        if (client) SSL_CTX_set_alpn_select_cb(ctx, test_alpn, NULL);
+        bool select_discovery = which == 8 ? !discovery : discovery;
+        if (client) SSL_CTX_set_alpn_select_cb(ctx, test_alpn, select_discovery ? (void *)"gogo-discovery/1" : (void *)"gogo-peer/2");
         SSL *raw = SSL_new(ctx); CHECK(raw && SSL_set_fd(raw, fd[1]));
-        static const unsigned char good[] = "\x0b" "gogo-peer/2", bad[] = "\x02" "h2";
+        static const unsigned char good[] = "\x0b" "gogo-peer/2", seed[] = "\x10" "gogo-discovery/1", bad[] = "\x02" "h2";
+        static const unsigned char both[] = "\x10" "gogo-discovery/1" "\x0b" "gogo-peer/2";
         if (client) SSL_set_accept_state(raw);
         else {
-            if (which != 6) CHECK(!SSL_set_alpn_protos(raw, which == 1 ? bad : good, which == 1 ? sizeof bad-1 : sizeof good-1));
+            if (which != 6) CHECK(!SSL_set_alpn_protos(raw, which == 9 ? both : which == 1 ? bad : discovery ? seed : good,
+                which == 9 ? sizeof both-1 : which == 1 ? sizeof bad-1 : discovery ? sizeof seed-1 : sizeof good-1));
             SSL_set_connect_state(raw);
         }
         ServerPeerTLSConnection *a;
-        CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], client, client ? &f.id[1] : NULL, NULL, &a) == SERVER_OK);
+        if (discovery && client) CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], NULL, NULL, &a) == SERVER_OK);
+        else CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], client, client ? &f.id[1] : NULL, NULL, &a) == SERVER_OK);
         uint64_t until = now_ms()+5000; bool complete = false;
         for (;;) {
             PeerResult r = server_peer_tls_handshake(a);
@@ -172,6 +181,7 @@ static void wire_policy(void) {
         }
         if (complete) {
             CHECK(SSL_version(raw) == TLS1_3_VERSION);
+            CHECK(server_peer_tls_mode(a) == (discovery && which != 9 ? SERVER_PEER_TLS_DISCOVERY : SERVER_PEER_TLS_ACTOR));
             if (which == 4) {
                 ERR_clear_error(); CHECK(SSL_shutdown(raw) >= 0);
                 char byte; ssize_t n;
@@ -194,6 +204,77 @@ static void wire_policy(void) {
     fixture_free(&f);
 }
 
+static void discovery_channels(void) {
+    TLSFixture f; fixture_new(&f); int fd[2]; tcp_pair(fd); ServerPeerTLSConnection *a, *b;
+    CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], NULL, NULL, &a) == SERVER_INVALID && !a);
+    fixture_discovery(&f, 0);
+    /* Explicit discovery on the client cannot fall back against a static-only listener. */
+    CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], NULL, NULL, &a) == SERVER_OK);
+    CHECK(server_peer_tls_connection_new(f.tls[1], fd[1], false, NULL, NULL, &b) == SERVER_OK);
+    handshake(a, b, false); server_peer_tls_connection_free(a); server_peer_tls_connection_free(b);
+    close(fd[0]); close(fd[1]); fixture_discovery(&f, 1);
+    CHECK(server_peer_tls_mode(NULL) == SERVER_PEER_TLS_UNVERIFIED);
+    for (unsigned i = 0; i < 2; i++) {
+        tcp_pair(fd); TLSFault fault = {.chunk=7, .alternate=true}; ServerSocketOps raw = {.ctx=&fault, .write=fault_write};
+        CHECK(server_peer_tls_connection_new(f.tls[i], fd[0], true, NULL, NULL, &a) == SERVER_INVALID);
+        /* Unknown remote identity works in either PeerID order. */
+        CHECK(server_peer_tls_seed_new(f.tls[i], fd[0], NULL, &raw, &a) == SERVER_OK);
+        CHECK(server_peer_tls_connection_new(f.tls[1-i], fd[1], false, NULL, NULL, &b) == SERVER_OK);
+        Peer128 id = {{0x55}}, saved = id;
+        CHECK(!server_peer_tls_discovery_channel(a, f.tls[i], &id) && peer128_equal(&id, &saved));
+        CHECK(server_peer_tls_mode(a) == SERVER_PEER_TLS_UNVERIFIED);
+        handshake(a, b, true);
+        CHECK(server_peer_tls_mode(a) == SERVER_PEER_TLS_DISCOVERY && server_peer_tls_mode(b) == SERVER_PEER_TLS_DISCOVERY);
+        CHECK(server_peer_tls_discovery_channel(a, f.tls[i], &id) && peer128_equal(&id, &f.id[1-i]));
+        CHECK(server_peer_tls_discovery_channel(b, f.tls[1-i], &id) && peer128_equal(&id, &f.id[i]));
+        saved = id;
+        CHECK(!server_peer_tls_channel(a, f.tls[i], &id) && peer128_equal(&id, &saved));
+        ServerPeerTLSConfig c = config(&f, i); c.allow_discovery = true; ServerPeerTLS *clone;
+        CHECK(server_peer_tls_new(&c, &clone, NULL) == SERVER_OK);
+        CHECK(!server_peer_tls_discovery_channel(a, clone, &id) && peer128_equal(&id, &saved));
+        CHECK(server_peer_tls_free(clone) == SERVER_OK && server_peer_tls_free(f.tls[i]) == SERVER_BUSY);
+        /* Discovery uses the same nonblocking authenticated byte transport. */
+        uint64_t until = now_ms()+5000; char data[] = "member bytes", got[sizeof data]; size_t sent = 0, read = 0;
+        while (sent < sizeof data || read < sizeof got) {
+            if (sent < sizeof data) {
+                ssize_t n = server_peer_tls_write(a, data+sent, sizeof data-sent);
+                if (n < 0) CHECK(errno == EAGAIN); else sent += (size_t)n;
+            }
+            if (read < sizeof got) {
+                ssize_t n = server_peer_tls_read(b, got+read, sizeof got-read);
+                if (n < 0) CHECK(errno == EAGAIN); else { CHECK(n > 0); read += (size_t)n; }
+            }
+            CHECK(now_ms() < until);
+        }
+        CHECK(!memcmp(data, got, sizeof data));
+        server_peer_tls_connection_free(a); server_peer_tls_connection_free(b); close(fd[0]); close(fd[1]);
+    }
+    /* Both connection kinds share the same hard context pool limit. */
+    tcp_pair(fd); ServerPeerTLSConnection *connections[8], *extra;
+    for (unsigned i = 0; i < 8; i++) {
+        if (i & 1) CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], NULL, NULL, &connections[i]) == SERVER_OK);
+        else CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &f.id[1], NULL, &connections[i]) == SERVER_OK);
+    }
+    CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], NULL, NULL, &extra) == SERVER_FULL && !extra);
+    CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &f.id[1], NULL, &extra) == SERVER_FULL && !extra);
+    for (unsigned i = 0; i < 8; i++) server_peer_tls_connection_free(connections[i]);
+    close(fd[0]); close(fd[1]);
+    /* A seed dial must not change the shared context's Actor ALPN, and an
+     * explicitly pinned seed remains supported in the same context. */
+    for (unsigned i = 0; i < 2; i++) {
+        tcp_pair(fd);
+        if (i) CHECK(server_peer_tls_seed_new(f.tls[0], fd[0], &f.id[1], NULL, &a) == SERVER_OK);
+        else CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &f.id[1], NULL, &a) == SERVER_OK);
+        CHECK(server_peer_tls_connection_new(f.tls[1], fd[1], false, NULL, NULL, &b) == SERVER_OK);
+        handshake(a, b, true); Peer128 id;
+        CHECK(server_peer_tls_channel(a, f.tls[0], &id) == !i);
+        CHECK(server_peer_tls_discovery_channel(a, f.tls[0], &id) == !!i);
+        CHECK(peer128_equal(&id, &f.id[1]));
+        server_peer_tls_connection_free(a); server_peer_tls_connection_free(b); close(fd[0]); close(fd[1]);
+    }
+    fixture_free(&f);
+}
+
 typedef struct EncryptedIO { int fd[2]; ServerPeerTLSConnection *tls[2]; } EncryptedIO;
 static ServerPeerTLSConnection *by_fd(void *ctx, int fd) {
     EncryptedIO *io = ctx;
@@ -205,12 +286,19 @@ static ssize_t encrypted_write(void *ctx, int fd, const void *data, size_t n) { 
 static uint32_t encrypted_events(void *ctx, int fd, uint32_t app) { return server_peer_tls_events(by_fd(ctx, fd), app); }
 static uint32_t encrypted_ready(void *ctx, int fd, uint32_t events) { return server_peer_tls_ready(by_fd(ctx, fd), events); }
 static bool encrypted_pending(void *ctx, int fd) { return server_peer_tls_pending(by_fd(ctx, fd)); }
-static void reactor_transport(ServerPollBackend backend) {
+static void reactor_transport(ServerPollBackend backend, bool discovery) {
     TLSFixture f; fixture_new(&f); EncryptedIO io; tcp_pair(io.fd);
+    if (discovery) { fixture_discovery(&f, 0); fixture_discovery(&f, 1); }
     TLSFault fault = { .chunk=7, .alternate=true }; ServerSocketOps raw = { .ctx=&fault, .write=fault_write };
-    CHECK(server_peer_tls_connection_new(f.tls[0], io.fd[0], true, &f.id[1], &raw, &io.tls[0]) == SERVER_OK);
+    if (discovery) CHECK(server_peer_tls_seed_new(f.tls[0], io.fd[0], NULL, &raw, &io.tls[0]) == SERVER_OK);
+    else CHECK(server_peer_tls_connection_new(f.tls[0], io.fd[0], true, &f.id[1], &raw, &io.tls[0]) == SERVER_OK);
     CHECK(server_peer_tls_connection_new(f.tls[1], io.fd[1], false, NULL, NULL, &io.tls[1]) == SERVER_OK);
     handshake(io.tls[0], io.tls[1], true);
+    for (unsigned i = 0; i < 2; i++) {
+        Peer128 id;
+        CHECK(server_peer_tls_channel(io.tls[i], f.tls[i], &id) == !discovery);
+        CHECK(server_peer_tls_discovery_channel(io.tls[i], f.tls[i], &id) == discovery);
+    }
     ServerReactorConfig c; server_reactor_defaults(&c);
     c.backend = backend; c.max_connections = 2; c.prefix_bytes = 4; c.io_bytes_per_pass = 17;
     c.socket_ops = (ServerSocketOps){ &io, encrypted_read, encrypted_write };
@@ -264,7 +352,7 @@ static void reactor_transport(ServerPollBackend backend) {
     fixture_free(&f);
 }
 static void *independent_thread(void *unused) {
-    (void)unused; basic_and_retry(); return NULL;
+    (void)unused; basic_and_retry(); discovery_channels(); return NULL;
 }
 static void independent_owners(void) {
     pthread_t threads[3];
@@ -273,7 +361,9 @@ static void independent_owners(void) {
 }
 
 int main(void) {
-    startup(); certificates_rejected(); basic_and_retry(); wrong_identity(); limits_and_eof();
-    wire_policy(); reactor_transport(SERVER_POLL_PORTABLE); reactor_transport(SERVER_POLL_AUTO); independent_owners();
-    puts("peer TLS: 9 passed, 0 failed"); return 0;
+    startup(); certificates_rejected(); basic_and_retry(); wrong_identity(false); limits_and_eof();
+    wire_policy(false); reactor_transport(SERVER_POLL_PORTABLE, false); reactor_transport(SERVER_POLL_AUTO, false);
+    discovery_channels(); wrong_identity(true); wire_policy(true);
+    reactor_transport(SERVER_POLL_PORTABLE, true); reactor_transport(SERVER_POLL_AUTO, true); independent_owners();
+    puts("peer TLS: 14 passed, 0 failed"); return 0;
 }

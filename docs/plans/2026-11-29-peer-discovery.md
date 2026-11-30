@@ -14,7 +14,9 @@ that its tests enforce.
    digest/pagination, owner revisions, expiry, conflict observations and
    assembly deadlines. Tests include missing/reordered pages, partial/full
    rejection, poisoned relay revisions and exact-instance LEAVE.
-2. **Pending: TLS seed channels and dynamic controller integration.** Multi-seed
+2. **In progress: TLS seed channels and dynamic controller integration.** The
+   opt-in TLS transport now supports unknown/pinned seed identities and
+   separate discovery ALPN/handler checks (see [TLS boundary](2026-11-29-peer-tls.md#discovery-transport-boundary-implemented-internal-api)). Multi-seed
    join/bootstrap, explicit candidate admission/address policy, bounded
    discovery connections and dial budgets, incremental updates and periodic
    anti-entropy. Seed control channels must work in either PeerID ordering;
@@ -208,12 +210,13 @@ stable dynamic slots, and auditable generation retirement across all three
 layers; simply appending learned addresses is insufficient.
 
 A seed is a regular server, not an Actor relay or identity issuer. The
-planned TLS-only discovery channel has its own ALPN and admits membership
-control only. It can authenticate a seed whose PeerID is not known before
-dialing, then learns that identity from its certificate. It never weakens
+TLS discovery transport now has its own ALPN; its future application handler
+must admit membership control only. It can authenticate a seed whose PeerID
+is not known before dialing, then learns that identity from its certificate. It never weakens
 the pinned-identity requirement of normal Actor TLS connections. Explicit
 discovery mode grants cluster-CA membership; the default static mode keeps
-its configured allowlist. Candidate address ranges, connection/dial quotas
+its configured allowlist. The server host does not yet enable this internal
+transport option. Candidate address ranges, connection/dial quotas
 and join deadlines must be configured and enforced before enabling this.
 
 Experimental HMAC remains an explicit static mode. Runtime discovery

@@ -27,6 +27,38 @@ func TestPeerWorkersTLSProcesses(t *testing.T) {
 	runPeerWorkersProcesses(t, server, image, true)
 }
 
+// Applications can finish A-B recovery before B-C completes its independent
+// reconnect. Observe the actual current I/O connection count before injecting
+// the next failure or shutting down, instead of assuming a 25 ms stats sample
+// happened while the final mesh was up.
+func waitPeerConnections(t *testing.T, n *node, want int) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		lines := strings.Split(n.diagnostics(), "\n")
+		for i := len(lines) - 2; i >= 0; i-- { // complete diagnostic lines only
+			var probe uint64
+			var active int
+			if count, _ := fmt.Sscanf(lines[i], "server io_probe_ack=%d active=%d", &probe, &active); count == 2 {
+				if active == want {
+					return
+				}
+				break
+			}
+		}
+		select {
+		case <-tick.C:
+		case <-n.done:
+			t.Fatalf("%s exited before %d peer connections: %v\n%s", n.name, want, n.err, n.errs)
+		case <-deadline.C:
+			t.Fatalf("%s did not reach %d peer connections\n%s", n.name, want, n.diagnostics())
+		}
+	}
+}
+
 func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 	root := t.TempDir()
 	key := filepath.Join(root, "key")
@@ -82,6 +114,7 @@ func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 		if phase > 0 {
 			a.waitLine(fmt.Sprintf("[domain 1/1] waiting %d", phase))
 		}
+		waitPeerConnections(t, b, 2)
 		signal := syscall.SIGKILL
 		if phase > 0 {
 			signal = syscall.SIGTERM
@@ -109,6 +142,9 @@ func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 	out, err := exec.Command(server, "--peer-config", configs[0], "--domain", "1:"+image).CombinedOutput()
 	if err == nil {
 		t.Fatalf("duplicate identity lock accepted: %s", out)
+	}
+	for _, n := range []*node{a, b, c} {
+		waitPeerConnections(t, n, 2)
 	}
 	for _, n := range []*node{a, b, c} {
 		if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {

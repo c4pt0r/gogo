@@ -25,15 +25,30 @@ const token = "a long shared test token"
 
 // node is one VM process.
 type node struct {
-	t     *testing.T
-	name  string
-	cmd   *exec.Cmd
-	mu    sync.Mutex
-	lines []string
-	more  chan struct{}
-	done  chan struct{}
-	err   error
-	errs  string // stderr (crash reports), logged on failure
+	t      *testing.T
+	name   string
+	cmd    *exec.Cmd
+	mu     sync.Mutex
+	lines  []string
+	more   chan struct{}
+	done   chan struct{}
+	err    error
+	errs   string          // stderr (crash reports), logged on failure
+	stderr strings.Builder // live diagnostics, protected by mu
+}
+
+type nodeStderr struct{ node *node }
+
+func (w nodeStderr) Write(data []byte) (int, error) {
+	w.node.mu.Lock()
+	defer w.node.mu.Unlock()
+	return w.node.stderr.Write(data)
+}
+
+func (n *node) diagnostics() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stderr.String()
 }
 
 func build(t *testing.T, prog string) string {
@@ -109,8 +124,7 @@ func launch(t *testing.T, name string, cmd *exec.Cmd) *node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr strings.Builder
-	n.cmd.Stderr = &stderr
+	n.cmd.Stderr = nodeStderr{n}
 	if err := n.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +140,7 @@ func launch(t *testing.T, name string, cmd *exec.Cmd) *node {
 			}
 		}
 		n.err = n.cmd.Wait()
-		n.errs = stderr.String()
+		n.errs = n.diagnostics()
 		close(n.done)
 	}()
 	t.Cleanup(func() {

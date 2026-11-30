@@ -7,12 +7,12 @@ do not link them. They now encode/decode real VM values and deliver mailbox
 blocks, authenticate experimental HMAC sessions with mutual READY, and install
 native-wide messaging and remote Actor signal hooks with explicit route/export/pending admission.
 Three real VMs run compiled Actor programs over TCP in the integration test.
-The [host startup library](../../server/README.md#peer-host-startup-implemented-library-server-wiring-pending)
+The [host startup library](../../server/README.md#peer-host-startup)
 now parses static peer configuration and owns persistent identity/OS entropy.
 The [static network controller](../../server/README.md#static-peer-network-controller-implemented-library)
 performs real listening/dialing and authentication on one process I/O owner.
 The domain/worker adapter is available through `gogopeer` and its optional
-`gogopeer-tls` build; see [server usage](../../../PEER_SERVER.md).
+`gogopeer-tls` build; see [server usage](../../server/PEER_SERVER.md).
 `gogoserver` still uses v1. Static mTLS is implemented; the independent
 [membership core](../../../docs/plans/2026-11-29-peer-discovery.md) provides
 candidate records, owner revisions and transactional paged snapshots, but

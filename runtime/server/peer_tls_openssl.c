@@ -18,6 +18,7 @@
 
 #define TLS_FILE_MAX (64u * 1024u)
 static const unsigned char alpn[] = "\x0b" "gogo-peer/2";
+static const unsigned char discovery_alpn[] = "\x10" "gogo-discovery/1";
 static const char identity_prefix[] = "urn:gogo:peer:";
 
 struct ServerPeerTLS {
@@ -25,6 +26,7 @@ struct ServerPeerTLS {
     BIO_METHOD *bio;
     Peer128 cluster, peer;
     uint32_t limit, live;
+    bool allow_discovery;
 };
 struct ServerPeerTLSConnection {
     ServerPeerTLS *owner;
@@ -33,6 +35,7 @@ struct ServerPeerTLSConnection {
     int fd;
     Peer128 expected, remote;
     bool check_peer, ready, failed, eof;
+    ServerPeerTLSMode requested, negotiated;
     uint32_t handshake_want, read_want, write_want;
     const void *write_data;
     size_t write_size;
@@ -177,15 +180,22 @@ static bool verify_local(SSL_CTX *ssl, STACK_OF(X509) *chain, int purpose, Serve
 
 static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *size,
                        const unsigned char *in, unsigned n, void *arg) {
-    (void)ssl; (void)arg;
-    /* No alternate protocol on this listener, and no default on omission. */
+    (void)ssl; const ServerPeerTLS *tls = arg;
+    const unsigned char *actor = NULL, *discovery = NULL;
+    /* Validate the entire vector before selecting. Each native dialer offers
+     * one protocol only. If a foreign client offers both, prefer Actor; the
+     * selected mode still gates the appropriate application handler. */
     for (unsigned i = 0; i < n;) {
         unsigned len = in[i++];
         if (!len || len > n-i) return SSL_TLSEXT_ERR_ALERT_FATAL;
-        if (len == sizeof alpn-2 && !memcmp(in+i, alpn+1, len)) { *out = in+i; *size = (unsigned char)len; return SSL_TLSEXT_ERR_OK; }
+        if (len == sizeof alpn-2 && !memcmp(in+i, alpn+1, len)) actor = in+i;
+        if (tls->allow_discovery && len == sizeof discovery_alpn-2 && !memcmp(in+i, discovery_alpn+1, len)) discovery = in+i;
         i += len;
     }
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
+    if (!actor && !discovery) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = actor ? actor : discovery;
+    *size = actor ? sizeof alpn-2 : sizeof discovery_alpn-2;
+    return SSL_TLSEXT_ERR_OK;
 }
 static int bio_create(BIO *b) { BIO_set_init(b, 1); BIO_set_data(b, NULL); return 1; }
 static int bio_destroy(BIO *b) { if (b) BIO_set_data(b, NULL); return 1; }
@@ -224,6 +234,7 @@ ServerResult server_peer_tls_new(const ServerPeerTLSConfig *config, ServerPeerTL
     ServerPeerTLS *tls = calloc(1, sizeof *tls);
     if (!tls) return SERVER_NOMEM;
     tls->cluster = config->cluster; tls->peer = config->peer; tls->limit = config->max_connections;
+    tls->allow_discovery = config->allow_discovery;
     unsigned char *bytes = NULL; size_t size = 0;
     STACK_OF(X509) *chain = NULL, *roots = NULL;
     EVP_PKEY *key = NULL;
@@ -244,7 +255,7 @@ ServerResult server_peer_tls_new(const ServerPeerTLSConfig *config, ServerPeerTL
     if (!SSL_CTX_set_num_tickets(tls->ssl, 0) || !SSL_CTX_set_max_early_data(tls->ssl, 0)) goto failed;
     SSL_CTX_set_read_ahead(tls->ssl, 0);
     SSL_CTX_set_mode(tls->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_AUTO_RETRY);
-    SSL_CTX_set_alpn_select_cb(tls->ssl, select_alpn, NULL);
+    SSL_CTX_set_alpn_select_cb(tls->ssl, select_alpn, tls);
     if (SSL_CTX_set_alpn_protos(tls->ssl, alpn, sizeof alpn-1)) goto failed;
     field = "ca-file";
     result = file_read(config->ca_file, false, &bytes, &size, error, field);
@@ -286,11 +297,12 @@ ServerResult server_peer_tls_free(ServerPeerTLS *tls) {
     if (tls->live) return SERVER_BUSY;
     SSL_CTX_free(tls->ssl); BIO_meth_free(tls->bio); free(tls); return SERVER_OK;
 }
-ServerResult server_peer_tls_connection_new(ServerPeerTLS *tls, int fd, bool dialer, const Peer128 *expected,
-                                           const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
+static ServerResult connection_new(ServerPeerTLS *tls, int fd, bool dialer, ServerPeerTLSMode mode,
+                                   const Peer128 *expected, const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
     if (!out) return SERVER_INVALID;
     *out = NULL;
-    if (!tls || fd < 0 || (dialer && !expected) || (expected &&
+    if (!tls || fd < 0 || (dialer && mode == SERVER_PEER_TLS_ACTOR && !expected) ||
+        (mode == SERVER_PEER_TLS_DISCOVERY && !tls->allow_discovery) || (expected &&
         (!peer128_valid(expected) || peer128_equal(expected, &tls->peer)))) return SERVER_INVALID;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || !(flags & O_NONBLOCK)) return SERVER_INVALID;
@@ -302,6 +314,7 @@ ServerResult server_peer_tls_connection_new(ServerPeerTLS *tls, int fd, bool dia
     ServerPeerTLSConnection *c = calloc(1, sizeof *c);
     if (!c) return SERVER_NOMEM;
     c->owner = tls; c->fd = fd; c->check_peer = expected != NULL;
+    c->requested = dialer ? mode : SERVER_PEER_TLS_UNVERIFIED;
     if (expected) c->expected = *expected;
     if (raw) c->raw = *raw;
     c->read_want = SERVER_READ; c->write_want = SERVER_WRITE;
@@ -309,9 +322,20 @@ ServerResult server_peer_tls_connection_new(ServerPeerTLS *tls, int fd, bool dia
     c->ssl = SSL_new(tls->ssl);
     BIO *bio = BIO_new(tls->bio);
     if (!c->ssl || !bio) { SSL_free(c->ssl); BIO_free(bio); free(c); return SERVER_NOMEM; }
+    if (dialer && mode == SERVER_PEER_TLS_DISCOVERY && SSL_set_alpn_protos(c->ssl, discovery_alpn, sizeof discovery_alpn-1)) {
+        SSL_free(c->ssl); BIO_free(bio); free(c); return SERVER_NOMEM;
+    }
     BIO_set_data(bio, c); SSL_set_bio(c->ssl, bio, bio);
     if (dialer) SSL_set_connect_state(c->ssl); else SSL_set_accept_state(c->ssl);
     tls->live++; *out = c; return SERVER_OK;
+}
+ServerResult server_peer_tls_connection_new(ServerPeerTLS *tls, int fd, bool dialer, const Peer128 *expected,
+                                           const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
+    return connection_new(tls, fd, dialer, SERVER_PEER_TLS_ACTOR, expected, raw, out);
+}
+ServerResult server_peer_tls_seed_new(ServerPeerTLS *tls, int fd, const Peer128 *expected,
+                                     const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
+    return connection_new(tls, fd, true, SERVER_PEER_TLS_DISCOVERY, expected, raw, out);
 }
 void server_peer_tls_connection_free(ServerPeerTLSConnection *c) {
     if (!c) return;
@@ -340,22 +364,31 @@ PeerResult server_peer_tls_handshake(ServerPeerTLSConnection *c) {
     if (n != 1) { c->handshake_want = io_error(c, n, false, "handshake"); return c->failed ? PEER_AUTH : PEER_BUSY; }
     const unsigned char *selected; unsigned len;
     SSL_get0_alpn_selected(c->ssl, &selected, &len);
+    ServerPeerTLSMode mode = SERVER_PEER_TLS_UNVERIFIED;
+    if (len == sizeof alpn-2 && !memcmp(selected, alpn+1, len)) mode = SERVER_PEER_TLS_ACTOR;
+    if (c->owner->allow_discovery && len == sizeof discovery_alpn-2 && !memcmp(selected, discovery_alpn+1, len)) mode = SERVER_PEER_TLS_DISCOVERY;
     X509 *cert = SSL_get1_peer_certificate(c->ssl);
     bool ok = SSL_get_verify_result(c->ssl) == X509_V_OK && !SSL_session_reused(c->ssl) &&
-        len == sizeof alpn-2 && !memcmp(selected, alpn+1, len) &&
+        mode != SERVER_PEER_TLS_UNVERIFIED && (!c->requested || c->requested == mode) &&
         certificate_identity(cert, &c->owner->cluster, &c->remote) && !peer128_equal(&c->remote, &c->owner->peer) &&
         (!c->check_peer || peer128_equal(&c->expected, &c->remote));
     X509_free(cert);
     if (!ok) { fatal(c, "remote-identity", 0); return PEER_AUTH; }
-    c->ready = true; c->handshake_want = 0; return PEER_OK;
+    c->negotiated = mode; c->ready = true; c->handshake_want = 0; return PEER_OK;
 }
 uint32_t server_peer_tls_handshake_events(const ServerPeerTLSConnection *c) { return c && !c->failed ? c->handshake_want : 0; }
 bool server_peer_tls_identity(const ServerPeerTLSConnection *c, Peer128 *out) {
     if (!c || !c->ready || c->failed || !out) return false;
     *out = c->remote; return true;
 }
+ServerPeerTLSMode server_peer_tls_mode(const ServerPeerTLSConnection *c) {
+    return c && c->ready && !c->failed ? c->negotiated : SERVER_PEER_TLS_UNVERIFIED;
+}
 bool server_peer_tls_channel(const ServerPeerTLSConnection *c, const ServerPeerTLS *owner, Peer128 *out) {
-    return owner && c && c->owner == owner && server_peer_tls_identity(c, out);
+    return owner && c && c->owner == owner && server_peer_tls_mode(c) == SERVER_PEER_TLS_ACTOR && server_peer_tls_identity(c, out);
+}
+bool server_peer_tls_discovery_channel(const ServerPeerTLSConnection *c, const ServerPeerTLS *owner, Peer128 *out) {
+    return owner && c && c->owner == owner && server_peer_tls_mode(c) == SERVER_PEER_TLS_DISCOVERY && server_peer_tls_identity(c, out);
 }
 ssize_t server_peer_tls_read(ServerPeerTLSConnection *c, void *data, size_t size) {
     if (!c || !data || !size || size > INT_MAX) { errno = EINVAL; return -1; }

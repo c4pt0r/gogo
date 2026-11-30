@@ -79,6 +79,11 @@ static inline void fixture_new(TLSFixture *f) {
         CHECK(server_peer_tls_new(&c, &f->tls[i], &error) == SERVER_OK);
     }
 }
+static inline void fixture_discovery(TLSFixture *f, unsigned i) {
+    CHECK(server_peer_tls_free(f->tls[i]) == SERVER_OK);
+    ServerPeerTLSConfig c = config(f, i); c.allow_discovery = true;
+    CHECK(server_peer_tls_new(&c, &f->tls[i], NULL) == SERVER_OK);
+}
 static inline void fixture_free(TLSFixture *f) {
     for (unsigned i = 0; i < 2; i++) {
         CHECK(server_peer_tls_free(f->tls[i]) == SERVER_OK);
