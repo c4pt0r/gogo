@@ -246,7 +246,14 @@ static void sustained_churn(ValueImage image) {
     connect_to(&a, &b.domain, epoch); connect_to(&a, &c.domain, epoch); connect_to(&b, &a.domain, epoch);
     connect_to(&b, &c.domain, epoch); connect_to(&c, &a.domain, epoch); connect_to(&c, &b.domain, epoch);
     unsigned rounds = 2048 * scale, restarts = 0, reconnects = 0;
-    size_t warm_a = 0, warm_b = 0, peak_a = 0, peak_b = 0, warm_host = 0, peak_host = 0, checkpoints = 0;
+    /* Checkpoints alternate between C freshly restarted (phase 0) and C after
+     * 128 rounds of work (phase 1). Every later checkpoint must equal the
+     * first one of its phase exactly: VM allocator bytes of A, B and C, and
+     * host bytes of all three VMs together. Every C instance must also reach
+     * its teardown with exactly the first instance's bytes, and free all of
+     * them (value_finish checks zero host bytes). */
+    size_t first[2][4] = {{0}}, deviation = 0, checkpoints = 0, c_end[2] = {0};
+    bool seen[2] = {false, false};
     uint64_t sent_messages = 0; double started = seconds();
     for (unsigned round = 1; round <= rounds; round++) {
         Vm *vb = &b.value.g->vm, *vc = &c.value.g->vm;
@@ -274,6 +281,9 @@ static void sustained_churn(ValueImage image) {
             connect_to(&a, &b.domain, epoch); connect_to(&b, &a.domain, epoch);
         }
         if (!(round % 256)) { /* restart C: a new domain instance (origin) for A and B */
+            size_t end_used = used(&c), end_host = c.value.allocated;
+            if (!restarts) { c_end[0] = end_used; c_end[1] = end_host; }
+            CHECK(end_used == c_end[0] && end_host == c_end[1]);
             disconnect_from(&a, 3); disconnect_from(&b, 3); finish_fixture(&c);
             init_instance(&c, image, 3, ++c_boot, 4); restarts++;
             connect_to(&c, &a.domain, epoch); connect_to(&c, &b.domain, epoch);
@@ -281,24 +291,23 @@ static void sustained_churn(ValueImage image) {
         }
         if (!(round % 128)) {
             CHECK(!peer_dispatch_pending(a.dispatch) && !peer_dispatch_pending(b.dispatch));
-            size_t ua = used(&a), ub = used(&b), host = a.value.allocated + b.value.allocated;
-            if (++checkpoints <= 2) {
-                if (ua > warm_a) warm_a = ua;
-                if (ub > warm_b) warm_b = ub;
-                if (host > warm_host) warm_host = host;
-            } else {
-                if (ua > peak_a) peak_a = ua;
-                if (ub > peak_b) peak_b = ub;
-                if (host > peak_host) peak_host = host;
-                CHECK(ua <= warm_a && ub <= warm_b && host <= warm_host); /* no per-Actor/origin/session growth */
+            size_t now[4] = {used(&a), used(&b), used(&c), a.value.allocated + b.value.allocated + c.value.allocated};
+            unsigned phase = (round / 128) % 2; checkpoints++;
+            if (!seen[phase]) { memcpy(first[phase], now, sizeof now); seen[phase] = true; }
+            for (unsigned k = 0; k < 4; k++) {
+                size_t d = now[k] > first[phase][k] ? now[k] - first[phase][k] : first[phase][k] - now[k];
+                if (d > deviation) deviation = d;
             }
+            CHECK(!memcmp(now, first[phase], sizeof now)); /* no per-Actor/origin/session growth */
         }
     }
     double elapsed = seconds() - started;
     printf("wide churn: %u rounds, %u remote Actors created/exited, %llu frames, %u session reconnects, "
            "%u domain restarts in %.1f ms\n", rounds, rounds, (unsigned long long)sent_messages, reconnects, restarts, elapsed * 1e3);
-    printf("wide churn memory: A VM %zu B (warm %zu), B VM %zu B (warm %zu), host %zu B (warm %zu), %zu checkpoints\n",
-           peak_a, warm_a, peak_b, warm_b, peak_host, warm_host, checkpoints);
+    printf("wide churn memory: %zu checkpoints, max deviation %zu B; VM bytes A %zu, B %zu, C %zu/%zu (fresh/working); "
+           "host bytes A+B+C %zu/%zu; each C instance ends at %zu VM / %zu host B and frees all\n",
+           checkpoints, deviation, first[1][0], first[1][1], first[0][2], first[1][2], first[0][3], first[1][3],
+           c_end[0], c_end[1]);
     finish_fixture(&a); finish_fixture(&b); finish_fixture(&c);
 }
 
@@ -339,10 +348,11 @@ static void memory_costs(ValueImage image) {
            "export+incarnation %zu B per local Actor slot, dispatcher base %zu B\n",
            route, sizeof(Route), call, sizeof(Pending), watch, sizeof(Watch),
            sizeof(uint64_t) * 2, base);
-    printf("wide cost: queued message with one remote PID %.1f B; after drain+GC %+ld B VM, %+ld B host; "
-           "0 B retained per remote Actor or origin\n",
-           queued, (long)after - (long)before, (long)c.value.allocated - (long)host_before);
-    CHECK(after <= before + 64 * 1024); /* only receiver heap growth may remain, no per-identity table */
+    long vm_delta = (long)after - (long)before, host_delta = (long)c.value.allocated - (long)host_before;
+    printf("wide cost: queued message with one remote PID %.1f B; after receiving all %u and GC: %+ld B VM, "
+           "%+ld B host (%.1f B retained per remote Actor)\n",
+           queued, (unsigned)N, vm_delta, host_delta, vm_delta > 0 ? (double)vm_delta / N : 0.0);
+    CHECK(vm_delta <= 0 && host_delta <= 0); /* nothing retained per remote identity */
     finish_fixture(&a); finish_fixture(&b); finish_fixture(&c);
 }
 

@@ -72,17 +72,21 @@ Groups:
 4. Sustained churn over three wide VMs: per round an Actor is created on B,
    its PID passes B→A→C, both send to it, C monitors it, it exits (DOWN), A's
    stale send gets GONE. A↔B reconnect every 64 rounds; C restarts as a new
-   domain instance every 256 rounds. VM allocator and host bytes of A and B
-   must not exceed the warmup peak (they stay identical).
+   domain instance every 256 rounds. Each checkpoint must equal the first
+   checkpoint of its phase (C fresh / C after 128 rounds) exactly, for the VM
+   bytes of A, B and C and host bytes of all three; each C instance ends with
+   the first instance's bytes and frees all. Measured deviation: 0 B.
 5. Memory per entry, measured as allocator deltas (see the README table):
    compact proxy 80 B, compact origin 48 B (never freed, 3,145,680 B at the
    limit), compact export 16 B; wide: 0 B retained per remote Actor or
-   origin, 72 B per queued message carrying one remote PID, route 152 B,
+   origin (asserted: VM and host bytes after receiving and collecting 1024
+   distinct remote PIDs are not above the start), 72 B per queued message carrying one remote PID, route 152 B,
    pending Call 56 B, watch 72 B, 16 B per local Actor slot, base 960 B.
 
-Long run (macOS arm64, `GOGO_PEER_CHURN_SCALE=1000`): 41.0 s, 8.6 MB max
+Long run (macOS arm64, `GOGO_PEER_CHURN_SCALE=1000`): 41.0 s, 7.5 MB max
 RSS; 2,048,000 remote Actor lifecycles, 14,336,000 frames, 32,000 reconnects,
-8,000 domain restarts, memory flat at all 16,000 checkpoints; 4,096,000 slot
+8,000 domain restarts, A/B/C memory identical per phase at all 16,000
+checkpoints; 4,096,000 slot
 reuses; 4,002 proxy-table generations; 65,535 real origin imports (2.2 s).
 
 These are in-process dispatcher/registry tests with an in-memory transport;

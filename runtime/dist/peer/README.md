@@ -697,8 +697,12 @@ round B creates and publishes an Actor, its PID travels B→A→C, A and C send
 to it, C monitors it, it exits (DOWN to C), and A's stale send gets GONE.
 Every 64 rounds A↔B reconnect with a new session; every 256 rounds C is
 destroyed and restarted as a new domain instance (new origin for A and B).
-After a two-checkpoint warmup, A's and B's VM allocator use and host bytes
-must never exceed the warmup peak; they stay exactly flat.
+Checkpoints every 128 rounds alternate between "C just restarted" and "C
+after 128 rounds". Each later checkpoint must equal the first checkpoint of
+the same phase byte for byte: VM allocator bytes of A, B and C, and host
+bytes of all three VMs. Every C instance must reach its teardown with the
+first instance's exact byte counts and free all host memory. The measured
+deviation is 0 B.
 
 Measured memory per entry (macOS arm64; `sizeof` is the same on 64-bit Linux):
 
@@ -707,7 +711,7 @@ Measured memory per entry (macOS arm64; `sizeof` is the same on 64-bit Linux):
 | compact proxy (per simultaneously imported remote Actor) | 80 | preallocated, 3072 max |
 | compact Ref origin (per historical remote domain instance) | 48 | **never freed**; 65535 max = 3,145,680 B |
 | compact export | 16 | preallocated |
-| wide remote Actor / origin, outside live values | 0 | no proxy, origin or tombstone table |
+| wide remote Actor / origin, outside live values | 0 (measured: receiving 1024 distinct remote PIDs and collecting them leaves VM and host bytes at or below the starting point) | no proxy, origin or tombstone table |
 | wide PID or Ref value (from the [identity audit](../../../docs/plans/2026-11-29-peer-wide-identity-audit.md)) | 56 + 4 (array slot) | while the value is live in a heap |
 | wide queued message carrying one remote PID | 72 | until received |
 | dispatcher route slot | 152 | preallocated (`max_routes`) |
@@ -716,10 +720,10 @@ Measured memory per entry (macOS arm64; `sizeof` is the same on 64-bit Linux):
 | per local Actor slot (export word + 48-bit incarnation) | 16 | VM lifetime |
 | dispatcher base | 960 | VM lifetime |
 
-A longer macOS arm64 run (`GOGO_PEER_CHURN_SCALE=1000`, 41 s, 8.6 MB max RSS)
+A longer macOS arm64 run (`GOGO_PEER_CHURN_SCALE=1000`, 41 s, 7.5 MB max RSS)
 completed 2,048,000 remote Actor lifecycles (14,336,000 frames, 32,000
-session reconnects, 8,000 domain restarts) with A/B memory identical to the
-warmup at all 16,000 checkpoints, 4,096,000 reuses of one Actor slot,
+session reconnects, 8,000 domain restarts) with A, B and C memory identical
+to the first same-phase checkpoint at all 16,000 checkpoints (0 B deviation), 4,096,000 reuses of one Actor slot,
 4,002 full compact proxy-table generations and 65,535 real origin imports.
 The default CI scale takes well under a second.
 
