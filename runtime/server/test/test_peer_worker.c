@@ -257,11 +257,77 @@ static void drain_test(const void *image, size_t bytes, bool timeout) {
     puts(timeout ? "peer worker: absolute transport drain deadline and buffer reclamation PASS" :
         "peer worker: accepted credit-waiting sends drain after worker stop, then owner LEAVE PASS");
 }
+static void status_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    strcpy(nodes[0].fixture.config.peer_name, "client"); strcpy(nodes[1].fixture.config.peer_name, "worker");
+    start(&nodes[1], image, bytes, "status-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "status-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "status pass");
+    ServerPeerDomainInfo d; CHECK(server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, true, &d) == GOGO_E_OK);
+    CHECK(!d.local && d.status_known && d.business_ready && d.identity.domain_boot == 1);
+    CHECK(!memcmp(d.identity.peer_id, nodes[1].id.bytes, 16));
+    uint32_t cursor = 0, count = 0;
+    while (server_runtime_peer_domain_next(nodes[0].runtime, &cursor, &d)) count++;
+    CHECK(count == 4);
+    CHECK(server_domain_stop(nodes[1].runtime, 0, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    while (!server_domain_terminal(stats(&nodes[1], 0).state)) { CHECK(now() < until); nap(); }
+    CHECK(server_runtime_restart(nodes[1].runtime, 0) == SERVER_OK);
+    do { CHECK(now() < until); nap(); }
+    while (server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) != GOGO_E_OK || d.identity.domain_boot != 2);
+    CHECK(d.status_known && !d.business_ready);
+    CHECK(server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, true, &d) == GOGO_E_BUSY);
+    finish(nodes); puts("peer worker: named domains, paged status, independent readiness and restart reset PASS");
+}
+static void name_conflict_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes);
+    strcpy(nodes[0].fixture.config.peer_name, "client");
+    strcpy(nodes[1].fixture.config.peer_name, "worker"); strcpy(nodes[2].fixture.config.peer_name, "worker");
+    start(&nodes[1], image, bytes, "status-server", &nodes[0].id);
+    start(&nodes[2], image, bytes, "status-server", &nodes[0].id);
+    start(&nodes[0], image, bytes, "conflict-client", &nodes[1].id);
+    wait_text(&nodes[0].capture, "conflict pass");
+    ServerPeerDomainInfo d; memset(&d, 0xa5, sizeof d); ServerPeerDomainInfo before = d;
+    CHECK(server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) == GOGO_E_EXISTS);
+    CHECK(!memcmp(&d, &before, sizeof d));
+    ServerPeerNetworkStats peers; CHECK(server_runtime_peer_stats(nodes[0].runtime, &peers));
+    CHECK(peers.active == 2 && !peers.disconnected);
+    for (unsigned i = 0; i < 2; ++i) CHECK(server_domain_stop(nodes[2].runtime, i, 1) == SERVER_OK);
+    uint64_t until = now()+5000;
+    for (;;) {
+        uint32_t cursor = 0, count = 0;
+        while (server_runtime_peer_domain_next(nodes[0].runtime, &cursor, &d)) count++;
+        if (count == 4) break;
+        CHECK(now() < until); nap();
+    }
+    CHECK(server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) == GOGO_E_EXISTS);
+    uint32_t cursor = 0, named = 0; ServerPeerNameInfo peer;
+    while (server_runtime_peer_name_next(nodes[0].runtime, &cursor, &peer)) if (!strcmp(peer.name, "worker")) named++;
+    CHECK(named == 2); /* an active peer keeps its name even with no domains */
+    stop(&nodes[2]); until = now()+5000;
+    do { CHECK(now() < until); nap(); }
+    while (server_runtime_peer_resolve(nodes[0].runtime, "worker", 1, false, &d) != GOGO_E_OK);
+    CHECK(!memcmp(d.identity.peer_id, nodes[1].id.bytes, 16));
+    probe(&nodes[1], 0); finish(nodes);
+    puts("peer worker: duplicate owner names remain connected, explicit IDs work, LEAVE clears conflict PASS");
+}
+static void status_high_test(const void *image, size_t bytes) {
+    Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
+    strcpy(n->fixture.config.peer_name, "worker");
+    ServerSetting mode = {"test.mode", "status-high"}; ServerDomainConfig d; server_domain_defaults(&d);
+    d.id = UINT32_MAX; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+    wait_text(&n->capture, "high status pass"); finish(nodes);
+    puts("peer worker: full uint32 domain identity in status and named resolution PASS");
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
     restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
-    drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true); free(image); return 0;
+    drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
+    status_test(image, (size_t)n); name_conflict_test(image, (size_t)n); status_high_test(image, (size_t)n);
+    free(image); return 0;
 }

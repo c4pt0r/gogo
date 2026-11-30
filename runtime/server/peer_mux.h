@@ -13,6 +13,8 @@ typedef struct ServerPeerRoute {
     ServerPeerRouteToken token;
     ServerPeerInfo connection;
     PeerDomain remote;
+    char name[32]; /* authenticated peer name, not an Actor service name */
+    bool status_known, business_ready;
 } ServerPeerRoute;
 typedef struct ServerPeerMuxCallbacks {
     void *ctx;
@@ -29,6 +31,7 @@ typedef struct ServerPeerMuxCallbacks {
     /* Optional CREDIT handler. Header domain instances are validated just
      * like Actor frames; the route identifies the remote source. */
     PeerResult (*credit)(void *ctx, ServerPeerMux *, const ServerPeerRoute *, const PeerFrame *);
+    void (*status)(void *ctx, ServerPeerMux *, const ServerPeerRoute *); /* optional metadata update */
 } ServerPeerMuxCallbacks;
 typedef struct ServerPeerMuxConfig {
     ServerPeerNetworkConfig network;
@@ -46,6 +49,7 @@ typedef struct ServerPeerMuxStats {
  * All control header domain fields are zero. PeerID/PeerBoot are bound to
  * the authenticated session, never accepted from an announcement payload. */
 #define SERVER_PEER_DOMAIN_BYTES 12u
+#define SERVER_PEER_STATUS_BYTES 48u
 void server_peer_mux_defaults(ServerPeerMuxConfig *config);
 /* Binds a real listener; borrows host and callback context until free.
  * DOMAIN_MUX must be present in both offered and required capabilities. */
@@ -60,7 +64,14 @@ ServerResult server_peer_mux_step(ServerPeerMux *mux, int timeout_ms);
  * Exact repeated up is idempotent; replacement requires an explicit down. */
 PeerResult server_peer_mux_local_up(ServerPeerMux *mux, uint32_t domain, uint64_t boot);
 PeerResult server_peer_mux_local_down(ServerPeerMux *mux, uint32_t domain, uint64_t boot);
+/* Exact-instance owner status, independent of transport availability. Peer
+ * name is immutable for the process; empty means unnamed. Ready is advisory. */
+PeerResult server_peer_mux_local_status(ServerPeerMux *, uint32_t domain, uint64_t boot,
+                                        const char name[32], bool business_ready);
 bool server_peer_mux_find(ServerPeerMux *mux, const Peer128 *peer, uint32_t domain, ServerPeerRoute *out);
+/* Retains the authenticated name while the peer session is active, even if
+ * all of its domains have gone down. Never returns relayed membership names. */
+bool server_peer_mux_peer_name(ServerPeerMux *, uint32_t peer, ServerPeerInfo *, char name[32]);
 bool server_peer_mux_route(ServerPeerMux *mux, const ServerPeerRouteToken *token, ServerPeerRoute *out);
 /* Actor frames only. Checks exact local source and remote target instances
  * before accepting bytes; worker codec/export checks are additionally required. */

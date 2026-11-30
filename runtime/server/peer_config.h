@@ -50,6 +50,7 @@ uint32_t server_peer_capacity(const ServerPeerConfig *);
 uint32_t server_peer_discovery_capacity(const ServerPeerConfig *);
 uint32_t server_peer_discovery_interval(const ServerPeerConfig *);
 uint32_t server_peer_member_ttl(const ServerPeerConfig *);
+bool server_peer_name_valid(const char name[32]); /* empty or ASCII name, at most 31 bytes */
 /* Strict bounded key=value text. Unknown/duplicate keys and peers fail.
  * Required: cluster, state-dir, listen, advertise, security.
  * experimental-hmac requires psk-file and forbids TLS paths; mutual-tls
@@ -60,12 +61,13 @@ uint32_t server_peer_member_ttl(const ServerPeerConfig *);
  * handshake-ms/connect-ms (1..60000), heartbeat-ms (default 1000),
  * heartbeat-timeout-ms (default 5000, greater than heartbeat-ms, <=60000).
  * drain-ms (default 1000, 1..60000) bounds transport shutdown flushing.
+ * peer-name (0..31 ASCII) labels this process in static or dynamic mode.
  * TLS discovery: discovery=join|bootstrap (default static), repeatable
  * seed=[ID@]IP:PORT and allow-peer-cidr=canonical-IPv4/prefix. Join requires
  * a seed; both dynamic modes require explicit allowed CIDRs. Optional
  * max-peers (1..256, default 64), max-discovery (1..min(32,max-pending),
  * default min(4,max-pending)), discovery-ms (default 5000, <=60000),
- * member-ttl-ms (default 60000, interval..600000), peer-name (0..31 ASCII).
+ * member-ttl-ms (default 60000, interval..600000).
  * Discovery fields are forbidden in static mode and HMAC stays static.
  * No inline comments or substitutions.
  * Outputs remain unchanged on failure, except the optional error. */

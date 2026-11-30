@@ -40,6 +40,8 @@ static void test_config(void) {
         CHECK(!memcmp(&c, &untouched, sizeof c));
     }
     char buf[2048]; snprintf(buf, sizeof buf, "%s", valid_config);
+    snprintf(buf, sizeof buf, "%speer-name=worker-a\n", valid_config);
+    CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_OK && !strcmp(c.peer_name, "worker-a"));
     snprintf(buf, sizeof buf, "%sdrain-ms=250\n", valid_config);
     CHECK(server_peer_config_parse(buf, strlen(buf), &c, &e) == SERVER_OK && c.drain_ms == 250);
     c.drain_ms = 0; CHECK(server_peer_config_validate(&c, &e) == SERVER_OK);

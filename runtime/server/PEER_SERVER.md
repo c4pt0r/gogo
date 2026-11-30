@@ -233,7 +233,41 @@ case also checks that a bootstrap node with no configured seeds completes
 learned-peer anti-entropy and exchanges DELTAs. Broader discovery fault and
 stability testing is deferred. Normal seed departure also checks exact-owner
 LEAVE/tombstones while retaining the other peers' direct connection.
-Name-based service lookup remains follow-up work.
+Actor service-name lookup remains follow-up work; domain name resolution
+and readiness are available as described below.
+
+## Domain names and application readiness
+
+Set `peer-name=worker-a` in either static or discovery mode. Names contain at
+most 31 ASCII letters/digits plus `-_.` after the first character. An empty
+name disables name lookup. Each process keeps its configured name until exit.
+
+`peer.Resolve("worker-a", 2, 1000)` resolves that explicit domain's door.
+Multiple connected instances with the same name return `errors.Exists`;
+connections remain active and explicit PeerID lookup still works. A peer
+that has announced its name keeps it even after all its domains go offline,
+until its session ends. Names never grant uniqueness or leadership.
+
+Applications call `peer.SetReady(true)` after initialization and
+`peer.SetReady(false)` when stopping business admission. Each domain starts
+false on every boot. `peer.ResolveReady(name, domain, timeoutMs)` and
+`peer.WaitReady(peerID, domain, timeoutMs)` wait for this explicit state.
+Clearing ready does not revoke existing PIDs or cancel work; the application's
+request handler enforces admission. A successful SetReady means the local
+state changed, with remote publication following asynchronously.
+
+`peer.Status(peerID, domain)` reports name, full instance identities and
+Known/Ready/Local. `peer.Peers(cursor, limit)` and `peer.Domains(cursor, limit)`
+page live observations: start at 0, use limit 1..64, stop at next=-1. Peer
+pages include authenticated name publishers even without live domains;
+domain pages contain routable domains only. Pages are not an atomic snapshot.
+They include this process and exclude unconnected gossip candidates.
+New lookup APIs use uint32 domains and preserve uint64 DomainBoot values.
+
+Worker peers now require DOMAIN_STATUS capability 512; old versions fail
+negotiation explicitly. See the [wire, ownership and validation record](../../docs/plans/2026-11-29-peer-domain-status.md).
+The legacy `gogo/node` registration API has not yet gained peer support;
+applications currently obtain service PIDs through their domain door protocol.
 
 ## Application entry
 

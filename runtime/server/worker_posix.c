@@ -534,6 +534,16 @@ bool server_runtime_peer_drain_stats(ServerRuntime *r, ServerPeerDrainStats *sta
     if (!r->peer || !stats) return false;
     server_peer_bridge_drain_stats(r->peer, stats); return true;
 }
+bool server_runtime_peer_domain_next(ServerRuntime *r, uint32_t *cursor, ServerPeerDomainInfo *out) {
+    return r->peer && cursor && out && server_peer_bridge_domain_next(r->peer, cursor, out);
+}
+bool server_runtime_peer_name_next(ServerRuntime *r, uint32_t *cursor, ServerPeerNameInfo *out) {
+    return r->peer && cursor && out && server_peer_bridge_name_next(r->peer, cursor, out);
+}
+int server_runtime_peer_resolve(ServerRuntime *r, const char *name, uint32_t domain,
+                                bool ready, ServerPeerDomainInfo *out) {
+    return r->peer ? server_peer_bridge_resolve(r->peer, name, domain, ready, out) : GOGO_E_UNSUPPORTED;
+}
 #endif
 void server_runtime_free(ServerRuntime *r) {
     if (!r) return;

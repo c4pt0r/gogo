@@ -24,6 +24,11 @@ struct ServerPeerQueueStats;
 void server_peer_bridge_queue_stats(ServerPeerBridge *, struct ServerPeerQueueStats *);
 struct ServerPeerDrainStats;
 void server_peer_bridge_drain_stats(ServerPeerBridge *, struct ServerPeerDrainStats *);
+struct ServerPeerDomainInfo;
+bool server_peer_bridge_domain_next(ServerPeerBridge *, uint32_t *, struct ServerPeerDomainInfo *);
+int server_peer_bridge_resolve(ServerPeerBridge *, const char *, uint32_t, bool, struct ServerPeerDomainInfo *);
+struct ServerPeerNameInfo;
+bool server_peer_bridge_name_next(ServerPeerBridge *, uint32_t *, struct ServerPeerNameInfo *);
 void server_peer_bridge_identity(ServerPeerBridge *, uint32_t index, uint64_t boot, gogo_wide_identity *);
 /* These operations run only on the corresponding VM owner. attach is
  * after load/before start; online is after binding main as the door. */

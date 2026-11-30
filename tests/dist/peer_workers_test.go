@@ -79,6 +79,14 @@ func TestPeerWorkersLocal(t *testing.T) {
 }
 
 func TestPeerWorkersCredits(t *testing.T) {
+	runPeerWorkersPair(t, "credit-basic", "credit-server", "credit pass")
+}
+
+func TestPeerWorkersStatus(t *testing.T) {
+	runPeerWorkersPair(t, "status-client", "status-server", "status pass")
+}
+
+func runPeerWorkersPair(t *testing.T, clientApp, serverApp, pass string) {
 	image := os.Getenv("GOGO_PEER_WORKER_IMAGE")
 	for _, mode := range []struct{ name, server string }{
 		{"hmac", os.Getenv("GOGO_PEER_SERVER")}, {"tls", os.Getenv("GOGO_PEER_TLS_SERVER")},
@@ -109,6 +117,11 @@ func TestPeerWorkersCredits(t *testing.T) {
 				}
 				cluster := strings.Repeat("a1", 16)
 				config := fmt.Sprintf("cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%d\nadvertise=127.0.0.1:%d\npeer=%s@127.0.0.1:%d\n", cluster, state, ports[i], ports[i], ids[1-i], ports[1-i])
+				name := "worker"
+				if i == 0 {
+					name = "client"
+				}
+				config += "peer-name=" + name + "\n"
 				if ca != nil {
 					config += ca.leaf(t, root, ids[i], cluster)
 				} else {
@@ -118,15 +131,15 @@ func TestPeerWorkersCredits(t *testing.T) {
 				if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 					t.Fatal(err)
 				}
-				app := "credit-server"
+				app := serverApp
 				if i == 0 {
-					app = "credit-basic"
+					app = clientApp
 				}
 				nodes[i] = launch(t, fmt.Sprintf("credit peer%d", i), exec.Command(mode.server, "--peer-config", path,
 					"--domain", "1:"+image, "--domain", "2:"+image, "--stats-ms", "25",
 					"--set", "1:test.mode="+app, "--set", "1:test.target="+ids[1]))
 			}
-			nodes[0].waitLine("[domain 1/1] credit pass")
+			nodes[0].waitLine("[domain 1/1] " + pass)
 			for _, n := range nodes {
 				waitPeerConnections(t, n, 1)
 			}

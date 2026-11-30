@@ -127,6 +127,14 @@ owner tombstone; it cannot retire another boot or a third party. The worker
 server requires this capability. See the [bounded shutdown contract](../../../docs/plans/2026-11-29-peer-shutdown.md).
 A valid header is not authority to deliver a payload.
 
+Type 24 is DOMAIN_STATUS (capability 512), handled by the mux. All four
+header domain fields are zero. The 48-byte payload contains DomainID:u32 LE,
+DomainBoot:u64 LE, ready:u8 (0/1), three zero bytes, and a NUL-terminated,
+zero-padded 32-byte peer name. It updates an already announced exact domain,
+never creates a route, and cannot rename a peer during its process boot.
+The worker server requires the capability. Readiness is an application claim
+independent of transport availability; see the [status contract](../../../docs/plans/2026-11-29-peer-domain-status.md).
+
 `PeerWire` has one owner, the reactor. Directions have independent sequences
 starting at 1; reception must be contiguous. It refuses `UINT64_MAX` rather
 than wrapping. Encoding consumes a sequence only after the whole frame fits

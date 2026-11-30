@@ -157,7 +157,7 @@ flowchart TD
 - [x] 基本自动发现直连：TLS join/bootstrap、多 seed、SELF/分页快照/提交 ACK、动态槽位、地址 CIDR 和状态输出；单 seed 周期同步、多 seed 的三进程双 domain Actor 基本测试通过。
 - [x] 成员增量传播与反熵：有界 DELTA 广播、已发现 peer 的轮询快照同步已接通；四进程不同 seed 入口形成完整直连网格，Actor 调用和同步计数通过基本验证。元数据准入拒绝不会关闭健康直连。
 - [x] owner LEAVE 广播与有界传输 shutdown drain：冻结源实例、关闭准入、排空已接受发送、按序 LEAVE、到期回收已接通；HMAC/mTLS 正常退出、动态 owner tombstone 和 credit 等待排空基本验证通过。业务停服和 native 回调强制终止不在此项承诺内。
-- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心已覆盖 revision/TTL/冲突/owner LEAVE；地址准入、保留 generation 的动态槽位和拨号预算已接入，面向运维的冲突查询及名称服务待实现。
+- [ ] owner revision、重复身份/名称冲突、候选地址与拨号额度。核心、地址准入、动态槽位和拨号预算已接入；新增 active peer/domain 分页状态与名称冲突查询。完整候选/重复身份诊断及 Actor 名称服务仍待实现。
 - [x] transport PING/PONG 心跳、有界退避+jitter 和静态连接清理 gate；心跳仅认可匹配的往返响应，有界本地 owner 停顿宽限，暴露超时/lag/RTT 指标。
 - [x] domain 调度探针、跨 worker 清理 ACK 汇总与 channel credit；probe、真实 worker adapter、旧 route/宿主缓冲及未消费 grant 退役后的 ACK gate 已接通，wire credit 基本测试通过。
 
@@ -177,7 +177,7 @@ flowchart TD
 ### 10 — 放置、配额与服务生命周期
 
 - [ ] 保留 actor.Spawn 当前 domain 行为；factory 接口支持按 key/负载/亲和性放置。
-- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。
+- [ ] node 名称明确到 domain；注册与业务 ready 分开，名称冲突不自动踢节点。已接通 peer.Resolve/ResolveReady、SetReady、Peers/Domains；Actor 服务名 Register/Whereis 及 node 适配继续实现。
 - [ ] 全进程/peer/domain/inbox/codec/blocking pool 预算与可观察拒绝原因。
 - [ ] 代表性阻塞操作异步适配，任务输入/输出独立，不能后台访问 VM。
 - [ ] drain/shutdown/受控重建与应用级幂等恢复说明。
@@ -211,7 +211,7 @@ flowchart TD
 | 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
 | 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
 | 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：mTLS、自动发现、owner LEAVE/传输 drain 及 09 基本功能已接通；按最新优先级先功能、后异常/稳定性测试 | 成员增量/反熵、同进程内存 transport、通道额度/公平调度、wire credit/控制流预留、正常离开均已通过基本验证；名称/放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 08–11 | 进行中：08/09 基本链路已接通，10 已接通 domain 名称、业务 Ready 和分页状态；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开与名称冲突/Ready 均通过基本验证；Actor 名称目录、factory 放置、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
@@ -983,3 +983,27 @@ CLI 和 C API 暴露 drain 结果、未排空存储及 LEAVE 收发/tombstone �
 细节见 [退出设计记录](2026-11-29-peer-shutdown.md)。完成不代表业务执行或持久化
 确认；本地/RX 消息可在 stop 时丢弃，native 回调仍须及时返回。10 的名称与 readiness、
 factory 放置、统一预算、阻塞池和业务生命周期继续开发；扩展异常与长稳验证后补。
+
+### 10 domain 名称与独立业务 Ready 里程碑（2026-11-29）
+
+新增 `DOMAIN_STATUS=512` 必需能力及精确 domain 实例的名称/Ready 控制帧。
+静态 HMAC/mTLS 与动态发现均可配置 peer-name；进程名不可在生命周期内更改。
+`peer.Resolve` 显式选择 name/domain；不同 PeerID/PeerBoot 同名返回 Exists，
+不踢节点、不自动选赢家。一个 peer 的 domain 全部离线后仍保留其名称，直到会话结束。
+
+`SetReady`、`ResolveReady`、`WaitReady` 区分 transport 与业务可用性；每 domain
+新 boot 都从 false 开始，重连重新发布当前状态。Ready 是应用声明，不撤销既有
+PID，也不代表健康、共识或执行 ACK。I/O owner 只处理宿主状态，语言值在 VM owner
+上构造。`Peers` / `Domains` 和对应 C API 提供有界分页、完整身份及冲突诊断，
+单页最多 64 项；它们是实时观察，不是原子成员快照。新查询保留 uint32 DomainID
+和 uint64 DomainBoot，UINT32_MAX 的本地查询/解析基本测试通过。
+
+本轮 `GOTOOLCHAIN=go1.27.1`：worker 10、mux 29、host 9+2、协议 9 组通过；
+普通/TLS 进程目标分别 5/8 个 Go 顶层测试，包含新名称/Ready HMAC/mTLS 子场景，
+原 discovery 和 Actor 用例通过。compact/v1 worker 7 组及 CLI/进程回归通过。
+基本测试包括冲突不中断连接、全 domain 下线仍冲突、LEAVE 清除冲突、重连发布
+Ready、domain 重启重置，以及分页查询。
+
+详细契约见 [domain 状态设计记录](2026-11-29-peer-domain-status.md)。此项不替代
+Actor 服务名目录：`gogo/node` 的 wide 适配、Register/Whereis、factory、统一预算
+和 blocking pool 仍继续实现；08 的完整候选/重复身份诊断及 11 扩展验收保留。

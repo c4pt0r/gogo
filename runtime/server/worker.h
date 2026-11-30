@@ -85,6 +85,23 @@ typedef struct ServerPeerDrainStats {
     uint64_t unflushed_wire_bytes; /* charged network TX storage at deadline */
 } ServerPeerDrainStats;
 bool server_runtime_peer_drain_stats(ServerRuntime *runtime, ServerPeerDrainStats *stats);
+typedef struct ServerPeerDomainInfo {
+    gogo_wide_identity identity;
+    char name[32];
+    bool local, status_known, business_ready;
+} ServerPeerDomainInfo;
+typedef struct ServerPeerNameInfo {
+    char peer_id[33], peer_boot[33], name[32];
+    bool local;
+} ServerPeerNameInfo;
+/* Thread-safe live observations, not an atomic membership snapshot. Cursor
+ * starts at 0; next skips empty/retiring slots, false ends enumeration.
+ * Resolve checks ALL connected instances of name before choosing domain;
+ * GOGO_E_EXISTS reports conflict, GOGO_E_BUSY means not business-ready. */
+bool server_runtime_peer_domain_next(ServerRuntime *, uint32_t *cursor, ServerPeerDomainInfo *);
+bool server_runtime_peer_name_next(ServerRuntime *, uint32_t *cursor, ServerPeerNameInfo *);
+int server_runtime_peer_resolve(ServerRuntime *, const char *name, uint32_t domain,
+                                bool require_ready, ServerPeerDomainInfo *);
 #endif
 bool server_domain_terminal(ServerDomainState state);
 const char *server_domain_state_name(ServerDomainState state);

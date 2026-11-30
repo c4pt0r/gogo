@@ -1,0 +1,276 @@
+package peer
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/port"
+	"gogo/strconv"
+	"gogo/strings"
+)
+
+// DomainStatus is a live, directly routable domain observation. Its fields
+// preserve the full unsigned identities. Known distinguishes an owner status
+// announcement from a route that has not received its first status yet.
+// Ready is the application's claim, not a health check or execution guarantee.
+type DomainStatus struct {
+	PeerID, PeerBoot, Name string
+	Domain                 uint32
+	DomainBoot             uint64
+	Ready, Local, Known    bool
+}
+
+// PeerStatus identifies an active peer's authenticated name announcement.
+// It remains visible when all of that peer's domains are offline. The local
+// process is included. Relayed candidates without direct sessions are absent.
+type PeerStatus struct {
+	PeerID, PeerBoot, Name string
+	Local                  bool
+}
+
+type hostAnswer struct {
+	Value any
+	Err   error
+}
+
+func hostQuery(command string, timeoutMs int) (any, error) {
+	helper := actor.Spawn(func() {
+		req := actor.Receive().(actor.Request)
+		p, err := port.Open("peer", port.Host{})
+		if err != nil {
+			actor.Reply(req, hostAnswer{Err: err})
+			return
+		}
+		actor.Send(p, command)
+		actor.Reply(req, hostAnswer{Value: actor.Receive()})
+	})
+	v, err := actor.Call(helper, nil, timeoutMs)
+	actor.Kill(helper, actor.Shutdown)
+	if err != nil {
+		return nil, err
+	}
+	a := v.(hostAnswer)
+	return a.Value, a.Err
+}
+
+func validName(name string) bool {
+	if len(name) == 0 || len(name) > 31 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			if i == 0 || !(c == '_' || c == '-' || c == '.') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	nonzero := false
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+		if c != '0' {
+			nonzero = true
+		}
+	}
+	return nonzero
+}
+
+func awaitDoor(command string, timeoutMs int) (actor.PID, error) {
+	if timeoutMs < 1 || timeoutMs > 60000 {
+		return actor.NoPID, errors.BadArg
+	}
+	until := actor.Now() + int64(timeoutMs)
+	last := errors.NoConnection
+	for {
+		left := int(until - actor.Now())
+		if left <= 0 {
+			return actor.NoPID, last
+		}
+		v, err := hostQuery(command, left)
+		if err != nil {
+			return actor.NoPID, err
+		}
+		if p, ok := v.(actor.PID); ok {
+			return p, nil
+		}
+		c, ok := v.(int)
+		if !ok {
+			return actor.NoPID, errors.BadFormat
+		}
+		if c != int(errors.NoConnection) && c != int(errors.Busy) || actor.Now() >= until {
+			return actor.NoPID, errors.Code(c)
+		}
+		last = errors.Code(c)
+		actor.Sleep(10)
+	}
+}
+
+// Resolve finds name/domain among directly connected owner announcements,
+// including this process. It returns Exists if more than one peer instance
+// claims name, even if only one has the requested domain. It never evicts or
+// chooses a winner. The returned door does not imply business readiness.
+func Resolve(name string, domain uint32, timeoutMs int) (actor.PID, error) {
+	if !validName(name) {
+		return actor.NoPID, errors.BadArg
+	}
+	return awaitDoor("resolve/"+name+"/"+strconv.FormatUint(uint64(domain), 10), timeoutMs)
+}
+
+// ResolveReady also waits for the domain's explicit SetReady(true). It
+// returns Busy at the deadline if reachable but not ready; NoConnection if
+// no route is available. An existing name conflict returns Exists at once.
+func ResolveReady(name string, domain uint32, timeoutMs int) (actor.PID, error) {
+	if !validName(name) {
+		return actor.NoPID, errors.BadArg
+	}
+	return awaitDoor("resolve-ready/"+name+"/"+strconv.FormatUint(uint64(domain), 10), timeoutMs)
+}
+
+// WaitReady uses an explicit PeerID, avoiding ambiguous human names.
+func WaitReady(peerID string, domain uint32, timeoutMs int) (actor.PID, error) {
+	if !validID(peerID) {
+		return actor.NoPID, errors.BadArg
+	}
+	return awaitDoor("ready-door/"+peerID+"/"+strconv.FormatUint(uint64(domain), 10), timeoutMs)
+}
+
+// SetReady sets this domain's advisory application state. Registration and
+// transport availability do not set it automatically. It starts false on
+// every domain boot. Any local Actor may set it; applications coordinate
+// their own initialization and stop admission before clearing readiness.
+// Clearing it does not revoke existing PIDs or cancel in-flight work.
+func SetReady(ready bool) error {
+	command := "ready/0"
+	if ready {
+		command = "ready/1"
+	}
+	v, err := hostQuery(command, 1000)
+	if err != nil {
+		return err
+	}
+	c, ok := v.(int)
+	if !ok {
+		return errors.BadFormat
+	}
+	if c != 0 {
+		return errors.Code(c)
+	}
+	return nil
+}
+
+func parseStatus(text string) (DomainStatus, error) {
+	var d DomainStatus
+	f := strings.Split(text, "/")
+	if len(f) != 8 {
+		return d, errors.BadFormat
+	}
+	domain, err := strconv.ParseUint(f[2], 10, 32)
+	if err != nil {
+		return d, err
+	}
+	boot, err := strconv.ParseUint(f[3], 16, 64)
+	if err != nil {
+		return d, err
+	}
+	return DomainStatus{PeerID: f[0], PeerBoot: f[1], Domain: uint32(domain), DomainBoot: boot,
+		Name: f[4], Ready: f[5] == "1", Local: f[6] == "1", Known: f[7] == "1"}, nil
+}
+
+// Status reads one current domain observation. A successful query means a
+// route exists now; the peer may exit immediately afterward.
+func Status(peerID string, domain uint32) (DomainStatus, error) {
+	var d DomainStatus
+	if !validID(peerID) {
+		return d, errors.BadArg
+	}
+	v, err := hostQuery("status/"+peerID+"/"+strconv.FormatUint(uint64(domain), 10), 1000)
+	if err != nil {
+		return d, err
+	}
+	if c, ok := v.(int); ok {
+		return d, errors.Code(c)
+	}
+	return parseStatus(v.(string))
+}
+
+// Domains reads up to limit (1..64) live observations, including local ones.
+// Start with cursor=0; next=-1 ends enumeration. Pages are not an atomic
+// snapshot: concurrent joins/exits may change later pages. Use Resolve for
+// an atomic name-conflict check. Pagination bounds each result's storage.
+func Domains(cursor, limit int) (entries []DomainStatus, next int, err error) {
+	if cursor < 0 || limit < 1 || limit > 64 {
+		return nil, -1, errors.BadArg
+	}
+	for i := 0; i < limit; i++ {
+		v, e := hostQuery("next/"+strconv.Itoa(cursor), 1000)
+		if e != nil {
+			return entries, cursor, e
+		}
+		if c, ok := v.(int); ok {
+			return entries, cursor, errors.Code(c)
+		}
+		text := v.(string)
+		if text == "" {
+			return entries, -1, nil
+		}
+		c, record, ok := strings.Cut(text, "|")
+		if !ok {
+			return entries, cursor, errors.BadFormat
+		}
+		cursor, e = strconv.Atoi(c)
+		if e != nil {
+			return entries, cursor, e
+		}
+		d, e := parseStatus(record)
+		if e != nil {
+			return entries, cursor, e
+		}
+		entries = append(entries, d)
+	}
+	return entries, cursor, nil
+}
+
+// Peers pages active peer names, with the same cursor/limit contract as
+// Domains. Compare Name together with PeerID and PeerBoot to diagnose
+// conflicts, including a connected peer with no live domains.
+func Peers(cursor, limit int) (entries []PeerStatus, next int, err error) {
+	if cursor < 0 || limit < 1 || limit > 64 {
+		return nil, -1, errors.BadArg
+	}
+	for i := 0; i < limit; i++ {
+		v, e := hostQuery("peers/"+strconv.Itoa(cursor), 1000)
+		if e != nil {
+			return entries, cursor, e
+		}
+		if c, ok := v.(int); ok {
+			return entries, cursor, errors.Code(c)
+		}
+		text := v.(string)
+		if text == "" {
+			return entries, -1, nil
+		}
+		c, record, ok := strings.Cut(text, "|")
+		if !ok {
+			return entries, cursor, errors.BadFormat
+		}
+		cursor, e = strconv.Atoi(c)
+		if e != nil {
+			return entries, cursor, e
+		}
+		f := strings.Split(record, "/")
+		if len(f) != 4 {
+			return entries, cursor, errors.BadFormat
+		}
+		entries = append(entries, PeerStatus{PeerID: f[0], PeerBoot: f[1], Name: f[2], Local: f[3] == "1"})
+	}
+	return entries, cursor, nil
+}

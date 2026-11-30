@@ -218,9 +218,101 @@ func local(restart bool) {
 	roundtrip(getWorker(fresh))
 	println("local restart pass")
 }
+func statusClient(id string) {
+	p, err := peer.Resolve("worker", 1, 5000)
+	require(err == nil && p == door(id, 1), "named domain door")
+	d, err := peer.Status(id, 1)
+	require(err == nil && d.Known && !d.Ready && !d.Local && d.Name == "worker" && d.Domain == 1, "initial application status")
+	_, err = peer.ResolveReady("worker", 1, 30)
+	require(err == errors.Busy, "route does not imply ready")
+	_, err = actor.Call(p, "ready", 1000)
+	require(err == nil, "set remote ready")
+	q, err := peer.WaitReady(id, 1, 1000)
+	require(err == nil && q == p, "explicit readiness")
+	q, err = peer.ResolveReady("worker", 1, 1000)
+	require(err == nil && q == p, "named readiness")
+	require(peer.SetReady(true) == nil, "local readiness")
+	self, _ := sys.Config("peer.id")
+	door(self, 2)
+	door(id, 2)
+	d, err = peer.Status(self, 1)
+	require(err == nil && d.Local && d.Ready, "local status")
+	d, err = peer.Status(self, 2)
+	require(err == nil && d.Local && !d.Ready, "independent domain readiness")
+	count, cursor := 0, 0
+	for cursor >= 0 {
+		page, next, e := peer.Domains(cursor, 1)
+		require(e == nil && len(page) <= 1, "bounded domain page")
+		count += len(page)
+		cursor = next
+	}
+	require(count == 4, "local and remote domain views")
+	_, err = actor.Call(p, "unready", 1000)
+	require(err == nil, "clear remote ready")
+	for {
+		d, err = peer.Status(id, 1)
+		require(err == nil, "status while unready")
+		if !d.Ready {
+			break
+		}
+		actor.Sleep(10)
+	}
+	roundtrip(getWorker(p)) // readiness never revokes an already issued PID
+	_, err = actor.Call(p, "ready", 1000)
+	require(err == nil, "final remote ready")
+	_, err = peer.WaitReady(id, 1, 1000)
+	require(err == nil, "final readiness barrier")
+	println("status pass")
+}
+func conflictClient(id string) {
+	for {
+		count, cursor := 0, 0
+		for cursor >= 0 {
+			page, next, err := peer.Domains(cursor, 8)
+			require(err == nil, "conflict view")
+			for _, d := range page {
+				if d.Known && d.Name == "worker" {
+					count++
+				}
+			}
+			cursor = next
+		}
+		if count == 4 {
+			break
+		}
+		actor.Sleep(10)
+	}
+	_, err := peer.Resolve("worker", 1, 1000)
+	require(err == errors.Exists, "duplicate peer names must conflict")
+	named, cursor := 0, 0
+	for cursor >= 0 {
+		page, next, e := peer.Peers(cursor, 1)
+		require(e == nil && len(page) <= 1, "bounded peer page")
+		for _, p := range page {
+			if p.Name == "worker" {
+				named++
+			}
+		}
+		cursor = next
+	}
+	require(named == 2, "peer name conflict diagnostics")
+	roundtrip(getWorker(door(id, 1)))
+	println("conflict pass")
+}
 func main() {
 	mode, _ := sys.Config("test.mode")
 	target, _ := sys.Config("test.target")
+	if mode == "status-high" {
+		self, _ := sys.Config("peer.id")
+		d, err := peer.Status(self, 4294967295)
+		require(err == nil && d.Domain == 4294967295 && d.DomainBoot == 1 && d.Local, "full-width domain status")
+		p, err := peer.Resolve("worker", 4294967295, 1000)
+		require(err == nil && p == actor.Self(), "full-width domain resolve")
+		require(peer.SetReady(true) == nil, "full-width ready")
+		p, err = peer.WaitReady(self, 4294967295, 1000)
+		require(err == nil && p == actor.Self(), "full-width ready lookup")
+		println("high status pass")
+	}
 	if mode == "client" {
 		actor.Spawn(func() { client(target) })
 	}
@@ -235,6 +327,12 @@ func main() {
 	}
 	if mode == "drain-client" {
 		actor.Spawn(func() { drainClient(target) })
+	}
+	if mode == "status-client" {
+		actor.Spawn(func() { statusClient(target) })
+	}
+	if mode == "conflict-client" {
+		actor.Spawn(func() { conflictClient(target) })
 	}
 	if mode == "local" || mode == "local-basic" {
 		actor.Spawn(func() { local(mode == "local") })
@@ -252,6 +350,10 @@ func main() {
 				count++
 			}
 		case actor.Request:
+			if req.Body.(string) == "ready" || req.Body.(string) == "unready" {
+				require(peer.SetReady(req.Body.(string) == "ready") == nil, "application ready update")
+				actor.Reply(req, true)
+			}
 			if req.Body.(string) == "worker" {
 				actor.Reply(req, actor.Spawn(worker))
 			}

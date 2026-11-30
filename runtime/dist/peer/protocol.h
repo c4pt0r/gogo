@@ -54,7 +54,8 @@ PeerResult peer_ref_read(const uint8_t *data, size_t size, PeerRef *out);
 #define PEER_CAP_MEMBERS UINT64_C(64)
 #define PEER_CAP_CREDIT UINT64_C(128)
 #define PEER_CAP_LEAVE UINT64_C(256)
-#define PEER_CAP_KNOWN UINT64_C(511)
+#define PEER_CAP_DOMAIN_STATUS UINT64_C(512)
+#define PEER_CAP_KNOWN UINT64_C(1023)
 enum { PEER_DIALER = 1, PEER_ACCEPTOR = 2 };
 enum { PEER_TLS = 1, PEER_HMAC = 2 };
 typedef struct PeerHello {
@@ -85,7 +86,7 @@ enum {
     PEER_GONE = 9, PEER_KILL = 10,
     PEER_READY = 16, PEER_PING = 17, PEER_PONG = 18, PEER_MEMBERS = 19,
     PEER_DOMAIN_UP = 20, PEER_DOMAIN_DOWN = 21, PEER_LEAVE = 22,
-    PEER_CREDIT = 23
+    PEER_CREDIT = 23, PEER_DOMAIN_STATUS = 24
 };
 /* CREDIT (capability bit 7): nonzero source/target boots, exact announced
  * domains. Payload: kind:u8 (1=request, 2=grant), zero[3], count:u32 LE

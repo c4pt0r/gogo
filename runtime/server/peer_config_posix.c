@@ -88,7 +88,7 @@ uint32_t server_peer_discovery_capacity(const ServerPeerConfig *c) {
 }
 uint32_t server_peer_discovery_interval(const ServerPeerConfig *c) { return c->discovery_ms ? c->discovery_ms : 5000; }
 uint32_t server_peer_member_ttl(const ServerPeerConfig *c) { return c->member_ttl_ms ? c->member_ttl_ms : 60000; }
-static bool name_valid(const char name[32]) {
+bool server_peer_name_valid(const char name[32]) {
     const char *end = memchr(name, 0, 32); if (!end) return false;
     for (const char *p = name; p < end; ++p) {
         bool alnum = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9');
@@ -131,10 +131,10 @@ ServerResult server_peer_config_validate(const ServerPeerConfig *c, ServerPeerEr
         (!c->heartbeat_ms || c->heartbeat_ms >= c->heartbeat_timeout_ms || c->heartbeat_timeout_ms > 60000)) bad = "heartbeat-timeout-ms";
     else if (c->peer_count > SERVER_PEER_LIMIT) bad = "peer";
     else if (c->discovery > SERVER_DISCOVERY_BOOTSTRAP || (c->discovery && c->security != PEER_TLS)) bad = "discovery";
-    else if (!name_valid(c->peer_name)) bad = "peer-name";
+    else if (!server_peer_name_valid(c->peer_name)) bad = "peer-name";
     else if (c->seed_count > SERVER_PEER_SEEDS || (!c->seed_count && c->discovery == SERVER_DISCOVERY_JOIN)) bad = "seed";
     else if (c->range_count > SERVER_PEER_RANGES || (c->discovery && !c->range_count)) bad = "allow-peer-cidr";
-    else if (!c->discovery && (c->seed_count || c->range_count || c->max_peers || c->max_discovery || c->discovery_ms || c->member_ttl_ms || c->peer_name[0])) bad = "discovery";
+    else if (!c->discovery && (c->seed_count || c->range_count || c->max_peers || c->max_discovery || c->discovery_ms || c->member_ttl_ms)) bad = "discovery";
     else if (server_peer_capacity(c) > SERVER_PEER_LIMIT || c->peer_count > server_peer_capacity(c)) bad = "max-peers";
     else if (server_peer_discovery_capacity(c) > 32 || server_peer_discovery_capacity(c) > c->max_pending) bad = "max-discovery";
     else if (server_peer_discovery_interval(c) > 60000) bad = "discovery-ms";

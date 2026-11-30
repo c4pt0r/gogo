@@ -11,7 +11,7 @@
 #define BOOT7 UINT64_C(0xffffffffffffffff)
 typedef struct Record {
     ServerPeerRoute route, down;
-    unsigned ups, downs, frames;
+    unsigned ups, downs, frames, statuses;
     bool active;
     uint32_t source, target;
     char last[64];
@@ -39,7 +39,7 @@ typedef struct Node {
     PeerResult reject_up;
     int fail_alloc;
 } Node;
-enum { CMD_SEND, CMD_UP, CMD_DOWN, CMD_ACK, CMD_FAIL, CMD_HOLD, CMD_REJECT_UP, CMD_REJECT_FRAME, CMD_OOM, CMD_BARRIER, CMD_STOP };
+enum { CMD_SEND, CMD_UP, CMD_DOWN, CMD_STATUS, CMD_ACK, CMD_FAIL, CMD_HOLD, CMD_REJECT_UP, CMD_REJECT_FRAME, CMD_OOM, CMD_BARRIER, CMD_STOP };
 typedef struct Command {
     unsigned kind, remote;
     ServerPeerRouteToken token;
@@ -98,6 +98,12 @@ static PeerResult raw_up(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo
     Node *n = ctx; (void)net;
     pthread_mutex_lock(&n->mu); n->view.raw[pid(&info->peer)] = *info; pthread_mutex_unlock(&n->mu); return PEER_OK;
 }
+static void status(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route) {
+    Node *n = ctx; ServerPeerRoute found;
+    CHECK(server_peer_mux_route(mux, &route->token, &found) && found.status_known);
+    pthread_mutex_lock(&n->mu); Record *r = &n->view.records[pid(&route->remote.peer)][did(route->remote.domain)];
+    CHECK(r->active); r->route = *route; r->statuses++; pthread_mutex_unlock(&n->mu);
+}
 static PeerResult raw_frame(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, const PeerFrame *f) {
     (void)ctx; (void)net; (void)info; (void)f; return PEER_OK;
 }
@@ -117,6 +123,7 @@ static PeerResult execute(Node *n, const Command *c) {
     if (c->kind == CMD_OOM) { __atomic_store_n(&n->fail_alloc, 1, __ATOMIC_RELAXED); return PEER_OK; }
     if (c->kind == CMD_UP) return server_peer_mux_local_up(n->mux, c->domain, c->boot);
     if (c->kind == CMD_DOWN) return server_peer_mux_local_down(n->mux, c->domain, c->boot);
+    if (c->kind == CMD_STATUS) return server_peer_mux_local_status(n->mux, c->domain, c->boot, c->payload, c->target != 0);
     if (c->kind == CMD_ACK) return server_peer_mux_cleaned(n->mux, &c->token);
     if (c->kind == CMD_FAIL) return server_peer_mux_fail(n->mux, &c->token, PEER_CLOSED);
     CHECK(c->kind == CMD_SEND);
@@ -167,7 +174,7 @@ static void start(Node *n) {
         ServerPeerCallbacks cb = {n, raw_up, raw_frame, raw_down};
         CHECK(server_peer_network_new(n->host, &c.network, &cb, &n->raw) == SERVER_OK);
     } else {
-        ServerPeerMuxCallbacks cb = {n, up, frame, down, NULL};
+        ServerPeerMuxCallbacks cb = {n, up, frame, down, NULL, status};
         CHECK(server_peer_mux_new(n->host, &c, &cb, &n->mux) == SERVER_OK);
         CHECK(server_peer_mux_local_up(n->mux, 0, BOOT0) == PEER_OK);
         CHECK(server_peer_mux_local_up(n->mux, 7, BOOT7) == PEER_OK);
@@ -387,10 +394,40 @@ static void retirement(ServerPollBackend backend) {
     CHECK(!view(a).records[1][1].ups && !view(a).stats.retiring_routes);
     destroy(n, 2);
 }
+static void domain_status_test(ServerPollBackend backend) {
+    Node nodes[2]; prepare(nodes, 2, backend); Node *a = &nodes[0], *b = &nodes[1];
+    for (unsigned i = 0; i < 2; ++i) {
+        nodes[i].config.network.capabilities |= PEER_CAP_DOMAIN_STATUS;
+        start(&nodes[i]);
+    }
+    Record initial = await_record(a, 1, 0, 1, 0, true);
+    CHECK(!initial.route.status_known && !initial.route.business_ready);
+    Command update = {.kind=CMD_STATUS, .domain=0, .boot=BOOT0, .target=1, .payload="worker"};
+    CHECK(command(b, update) == PEER_OK); uint64_t until = now_ms()+10000;
+    while (!view(a).records[1][0].statuses) { CHECK(now_ms() < until); pause_short(); }
+    Record ready = view(a).records[1][0];
+    CHECK(ready.route.business_ready && !strcmp(ready.route.name, "worker") && ready.route.token.generation == initial.route.token.generation);
+    /* Reconnecting a peer republishes the existing owner's status. */
+    stop(a); await_record(b, 0, 0, 1, 1, false); start(a);
+    await_record(a, 1, 0, 2, 1, true);
+    while (view(a).records[1][0].statuses < 2) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(view(a).records[1][0].route.business_ready);
+    CHECK(command(b, (Command){.kind=CMD_DOWN, .domain=0, .boot=BOOT0}) == PEER_OK);
+    await_record(a, 1, 0, 2, 2, false);
+    CHECK(command(b, (Command){.kind=CMD_UP, .domain=0, .boot=3}) == PEER_OK);
+    Record fresh = await_record(a, 1, 0, 3, 2, true);
+    CHECK(!fresh.route.status_known && !fresh.route.business_ready);
+    CHECK(command(b, update) == PEER_STALE);
+    update.boot = 3; update.target = 0; strcpy(update.payload, "renamed"); CHECK(command(b, update) == PEER_CONFLICT);
+    strcpy(update.payload, "worker"); CHECK(command(b, update) == PEER_OK);
+    while (view(a).records[1][0].statuses < 3) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(!view(a).records[1][0].route.business_ready);
+    destroy(nodes, 2);
+}
 static void construction(void) {
     Node n; prepare(&n, 1, SERVER_POLL_AUTO); n.host = open_host(&n.disk.config);
     ServerPeerMuxConfig c = n.config; c.max_local_domains = 1;
-    ServerPeerMuxCallbacks cb = {&n, up, frame, down, NULL}; ServerPeerMux *mux = NULL, *other = NULL;
+    ServerPeerMuxCallbacks cb = {&n, up, frame, down, NULL, NULL}; ServerPeerMux *mux = NULL, *other = NULL;
     c.network.required = 0;
     CHECK(server_peer_mux_new(n.host, &c, &cb, &mux) == SERVER_INVALID && !mux);
     c.network.required = PEER_CAP_IDENTITY | PEER_CAP_DOMAIN_MUX;
@@ -427,6 +464,7 @@ int main(void) {
         capability(backend); count++;
         local_and_oom(backend); count++;
         retirement(backend); count++;
+        domain_status_test(backend); count++;
     }
     printf("peer mux: %u passed\n", count); return 0;
 }
