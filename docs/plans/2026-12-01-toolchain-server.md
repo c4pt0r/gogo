@@ -175,6 +175,14 @@ consumed while a file call was outstanding, which changed the order of
 input and file I/O (book 16-record, 21-pipeline). — Cost if wrong: a
 slow disk stops the program's actors during a call, as gogovm did.
 
+Ruling: local mode's `--fs-root` directories are opened as gogovm opened
+them (`fs_dir_open`, mounted as backends), without the server's
+ownership and mode checks of `--fs`. — They are the program's own files,
+as under `gogo run` before; a umask of 002 made the server check refuse
+them on Linux. The sandbox (no symlinks, no escaping the root) is the
+same. — Cost if wrong: a shared machine user could plant links in a
+group-writable root, as with gogovm.
+
 Ruling: local mode enables `gogo/code` (`GOGO_CONFIG_CODE_LOAD`), as
 gogovm and the boards do; server domains keep it off as before.
 
