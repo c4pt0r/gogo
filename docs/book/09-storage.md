@@ -714,6 +714,10 @@ fewer syncs also means fewer stalls for every other actor.
 
 - A journal holds one of the VM's 4 file slots while it is open, and a
   framed `Open` briefly uses two more for its check and repair.
+- A framed journal's name is at most 28 bytes and its path at most 92,
+  so that `<name>.tmp` follows the path rules; `Open` refuses a longer
+  one with `BadPath`. A framed `Open` reads the whole file (about 3 MB a
+  second on the host VM).
 - Every waiting call uses a helper actor: on a board (1024 live actors)
   1000 actors blocked in `Append` need 2000. A full actor table crashes
   the caller, as any `Spawn` does.

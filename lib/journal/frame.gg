@@ -333,6 +333,17 @@ func repair(path string) errors.Code {
 	return fs.Rename(tmp, path)
 }
 
+// tmpFits reports whether path + ".tmp", repair's temporary, keeps to
+// the path rules of gogo/fs (a name of at most 32 bytes, a path of at
+// most 96), so that a framed journal can always be repaired.
+func tmpFits(path string) bool {
+	i := len(path) - 1
+	for i >= 0 && path[i] != '/' {
+		i--
+	}
+	return len(path)-i-1+4 <= 32 && len(path)+4 <= 96
+}
+
 // copyPrefix writes the first n bytes of from to to, synced.
 func copyPrefix(from, to string, n int) errors.Code {
 	src, e := fs.Open(from, fs.Read)

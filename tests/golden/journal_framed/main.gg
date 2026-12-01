@@ -96,4 +96,23 @@ func main() {
 	j, _ = journal.Open(path, journal.Options{})
 	journal.Close(j)
 	println("unframed keeps", size(path))
+
+	// A framed journal needs room for "<name>.tmp" in the name rules (32
+	// bytes): its name is at most 28 bytes, and a longer one is refused
+	// at Open, before anything is written, not when a repair needs it.
+	name := "/flash/abcdefghijklmnopqrstuvwxyz01"
+	_, err = journal.Open(name+"x", journal.Options{Framed: true})
+	println("name of 29 framed", err == errors.BadPath)
+	j, err = journal.Open(name+"x", journal.Options{})
+	println("name of 29 unframed", err == nil)
+	journal.Close(j)
+	j, err = journal.Open(name, journal.Options{Framed: true})
+	journal.Append(j, "ok")
+	journal.Close(j)
+	g, _ := fs.Open(name, fs.Append)
+	g.Write("torn")
+	g.Close()
+	j, err = journal.Open(name, journal.Options{Framed: true})
+	journal.Close(j)
+	println("name of 28 repaired", err == nil, size(name))
 }

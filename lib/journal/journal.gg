@@ -61,7 +61,8 @@
 // and ReadAll deliver whole, intact records only and stop at the first torn
 // or corrupt one; Open of a framed journal checks the whole file first and
 // cuts such a tail (by copying the good records to path + ".tmp" and
-// renaming it, which needs room for the copy: fs has no truncate). A
+// renaming it, which needs room for the copy: fs has no truncate; so a
+// framed journal's name is at most 28 bytes and its path 92). A
 // corrupt record in the middle (the medium's fault, not a cut write)
 // therefore ends the journal there. Without Framed, records are written
 // as they are (put the newline in yourself, as with ringlog) and nothing
@@ -162,7 +163,9 @@ const waitMs = 3600000
 func PID(j Journal) actor.PID { return j.pid }
 
 // Open opens (creating it if needed) the file at path for appending and
-// starts its journal. Errors: errors.BadArg for a negative option, the
+// starts its journal. Errors: errors.BadArg for a negative option,
+// errors.BadPath for a framed journal whose name is over 28 bytes or path
+// over 92 (its repair needs path + ".tmp" to follow the name rules), the
 // fs errors of opening path in fs.Append mode (NotFound if its directory
 // does not exist, Busy if it is open for writing, TooMany, ...), and for a
 // framed journal those of checking and repairing it (NoSpace when there is
@@ -170,6 +173,9 @@ func PID(j Journal) actor.PID { return j.pid }
 func Open(path string, opt Options) (Journal, error) {
 	if opt.MaxDelayMs < 0 || opt.MaxBytes < 0 || opt.MaxPending < 0 {
 		return Journal{}, errors.BadArg
+	}
+	if opt.Framed && !tmpFits(path) {
+		return Journal{}, errors.BadPath
 	}
 	limit := actor.Limit(actor.Self())
 	if opt.MaxBytes == 0 {

@@ -13,3 +13,6 @@ corrupt err true records 5 5 valid 154 size 172
 from tmp true -1
 final err true records 5 5 valid 154 size 154
 unframed keeps 155
+name of 29 framed true
+name of 29 unframed true
+name of 28 repaired true 10
