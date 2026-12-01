@@ -48,6 +48,7 @@ enum {
  * drops it. */
 struct VfsFile {
     int refs;                        /* atomic */
+    int dropped;                     /* atomic: its File was closed while a request waited */
     bool opened;                     /* written by the request that opens it */
     const VfsBackend *be;
     void *ctx;

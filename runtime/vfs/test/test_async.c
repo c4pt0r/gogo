@@ -582,6 +582,72 @@ TEST(async_detach_in_flight) {
     afx_attach(&vm, 8, 0);
 }
 
+/* A Write still queued in the pool when its owner dies never reaches the
+ * medium: the closed File drops it. */
+TEST(async_kill_while_queued) {
+    AfxPool c = { .threads = 1, .queue = 16, .client_tasks = 16, .client_threads = 1, .max_bytes = 4 * MIB };
+    afx_pool(&c);
+    setup(true, -1, false, 8, 0);
+    Actor *a = actor(), *b = actor();
+    CHECK_EQ(fs(a, FS_OPEN, "si", "/flash/q", VFS_WRITE), R_NORMAL);
+    term f = R(a)[0];
+    gate_hold(gate, true);
+    int e0 = gate_entered(gate);
+    CHECK_EQ(fs_start(b, FS_USAGE, "s", "/flash"), VM_BUILTIN_PARK);   /* holds the only thread */
+    CHECK(gate_wait_entered(gate, e0 + 1, 2000));
+    int w0 = gate_calls(gate, GATE_WRITE);
+    CHECK_EQ(fs_start(a, FS_WRITE, "ts", f, "never"), VM_BUILTIN_PARK); /* queued behind it */
+    actor_exit(&vm, a, R_KILLED, T_EMPTYSTR);
+    gate_hold(gate, false);
+    CHECK_EQ(fs_finish(b, "s"), R_NORMAL);
+    afx_settle(&vm);
+    CHECK_EQ(gate_calls(gate, GATE_WRITE), w0);
+    CHECK_EQ(gate_open_files(gate), 0);
+    uint32_t n;
+    uint8_t *h = host_read("q", &n);
+    CHECK(h && n == 0);
+    free(h);
+    actor_exit(&vm, b, R_NORMAL, T_EMPTYSTR);
+    afx_settle(&vm);
+    afx_pool(NULL);
+}
+
+/* A WriteFile whose actor dies between pieces: its temporary is removed,
+ * the old file stays. */
+TEST(async_kill_mid_writefile) {
+    setup(true, -1, false, 8, 0);
+    Actor *a = actor();
+    uint8_t *p = pattern(MIB, 5);
+    CHECK_EQ(fs(a, FS_WRITEFILE, "ss", "/flash/m", "old"), R_NORMAL);
+    gate_hold(gate, true);
+    CHECK_EQ(fs_start(a, FS_WRITEFILE, "sD", "/flash/m", p, MIB), VM_BUILTIN_PARK);
+    for (int k = 0; k < 3; k++) {          /* BEGIN and two pieces */
+        int e0 = gate_entered(gate);
+        gate_hold(gate, false);
+        CHECK(afx_pump(&vm, a, 5000));
+        gate_hold(gate, true);
+        CHECK_EQ(vm.fs_builtin(&vm, a, 0, 2, 3, NREGS), VM_BUILTIN_PARK);
+        CHECK(gate_wait_entered(gate, e0 + 1, 2000));
+    }
+    uint32_t n;
+    uint8_t *h = host_read("m.tmp", &n);
+    CHECK(h != NULL);
+    free(h);
+    actor_exit(&vm, a, R_KILLED, T_EMPTYSTR);
+    gate_hold(gate, false);
+    afx_settle(&vm);
+    VfsAsyncStats s;
+    vfs_async_stats_read(afx_stats(), &s);
+    CHECK_EQ(s.late, 1u);
+    CHECK(host_read("m.tmp", &n) == NULL);
+    h = host_read("m", &n);
+    CHECK(h && n == 3 && !memcmp(h, "old", 3));
+    free(h);
+    CHECK_EQ(gate_open_files(gate), 0);
+    CHECK_EQ(table_used(), 0);
+    free(p);
+}
+
 TEST(async_zz_cleanup) {
     afx_detach(&vm);
     gate_free(gate); gate = NULL;

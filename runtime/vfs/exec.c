@@ -78,6 +78,13 @@ uint32_t vfs_exec(const VfsReq *q, const uint8_t *data, uint32_t dn, uint8_t *ou
     int32_t sz;
     bool dir;
     int e = GOGO_E_OK;
+    /* A File closed (its owner gone) while this request waited in a queue:
+     * the medium is not touched for it. */
+    if (q->file && q->kind <= VFS_Q_SIZE && q->kind != VFS_Q_OPEN && __atomic_load_n(&q->file->dropped, __ATOMIC_ACQUIRE)) {
+        r->err = GOGO_E_CLOSED;
+        memcpy(out, r, sizeof *r);
+        return (uint32_t)sizeof *r;
+    }
     switch (q->kind) {
     case VFS_Q_OPEN:
         if (!(e = be->open(c, f, q->a, q->mode))) q->file->opened = true;

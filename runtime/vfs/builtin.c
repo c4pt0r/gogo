@@ -658,7 +658,11 @@ static void async_close(Vm *vm, int slot) {
     VfsSlot *s = slot_at(st, slot);
     if (!s->used || (s->used & VFS_S_CLOSING)) return;
     if (!(s->used & VFS_S_ASYNC)) { vfs_close(st, slot); return; }
-    if (s->used & VFS_S_BUSY) { s->used |= VFS_S_CLOSING; return; }   /* its request's completion retires it */
+    if (s->used & VFS_S_BUSY) {             /* its request's completion retires it */
+        s->used |= VFS_S_CLOSING;
+        if (s->f.p) __atomic_store_n(&((VfsFile *)s->f.p)->dropped, 1, __ATOMIC_RELEASE);   /* skipped if still queued */
+        return;
+    }
     retire(vm, st->as, s->f.p, slot, true);
 }
 
@@ -720,6 +724,21 @@ static void cleanup(Vm *vm, VfsAsync *as, Wait *w, bool timeout, bool idle) {
     VfsState *st = vm->vfs;
     switch (w->op) {
     case FS_OPEN: case FS_READFILE: case FS_WRITEFILE:
+        /* An unfinished WriteFile with nothing running: its temporary is
+         * removed (WFEND aborting), its slot kept until that is done. */
+        if (w->op == FS_WRITEFILE && idle && w->step >= 1 && w->slot >= 0 && w->q.file->opened) {
+            VfsReq q = w->q;
+            uint64_t ticket;
+            q.kind = VFS_Q_WFEND;
+            q.err = GOGO_E_CLOSED;
+            if (!as->n_closes &&
+                as->ex->submit(as->ex->ctx, &q, NULL, 0, RES_BYTES, CLOSE_COOKIE(w->slot), &ticket) == VFS_X_OK) {
+                as->inflight++;                  /* the call's reference went with it */
+                VfsSlot *s = slot_at(st, w->slot);
+                s->used = (uint8_t)((s->used | VFS_S_CLOSING) & ~VFS_S_BUSY);
+                w->slot = -1;
+            }
+        }
         if (w->slot >= 0) retire(vm, as, w->q.file, w->slot, idle);   /* the call's own file */
         w->slot = -1;
         if (w->slot2 >= 0) slot_free(st, w->slot2);
