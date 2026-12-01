@@ -22,6 +22,25 @@ openssl=${OPENSSL:-openssl}
 work=$(mktemp -d)
 pid=""
 cleanup() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$work"; }
+# finish PID SECONDS: wait for PID, killing it after SECONDS; its status,
+# or 124 when it had to be killed.
+finish() {
+    ( sleep "$2"; touch "$work/killed-$1"; kill "$1" 2>/dev/null ) &
+    dog=$!
+    wait "$1"; rc=$?
+    kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
+    if [ -e "$work/killed-$1" ]; then return 124; fi
+    return "$rc"
+}
+# free_port: a TCP port of 127.0.0.1 nothing listens on now (random, so two
+# runs at once rarely collide; the run is retried when one is taken anyway).
+free_port() {
+    while :; do
+        p=$((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 40000))
+        if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 "$p" 2>/dev/null; then continue; fi
+        echo "$p"; return
+    done
+}
 trap cleanup EXIT
 work=$(cd "$work" && pwd -P)
 
@@ -30,7 +49,6 @@ cluster=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 umask 077
 "$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
     -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -subj /CN=smoke-ca 2>/dev/null
-port_a=$((20000 + $$ % 20000)); port_b=$((port_a + 1))
 for n in a b; do
     mkdir "$work/state-$n"
     id=$("$@" "$server" init-id "$work/state-$n")
@@ -48,16 +66,30 @@ conf() { # NAME PORT PEER_ID PEER_PORT
     printf 'tls-cert-file=%s\ntls-key-file=%s\ntls-ca-file=%s\npeer=%s@127.0.0.1:%s\n' \
         "$work/$1.pem" "$work/$1.key" "$work/ca.pem" "$3" "$4"
 }
-# shellcheck disable=SC2154 # id_a and id_b are set by eval above
-{ conf a "$port_a" "$id_b" "$port_b" > "$work/a.conf"; conf b "$port_b" "$id_a" "$port_a" > "$work/b.conf"; }
-
-"$@" "$server" --peer-config "$work/a.conf" --domain "1:$work/counter.ggb" >"$work/a.out" 2>"$work/a.err" &
-pid=$!
-"$@" "$server" --peer-config "$work/b.conf" --domain "2:$work/counter.ggb" \
-    --set 2:role=client --set "2:target.peer=$id_a" >"$work/b.out" 2>"$work/b.err" || {
-    echo "server-smoke: client failed"; cat "$work/b.out" "$work/b.err" "$work/a.err"; exit 1; }
-wait "$pid" || { echo "server-smoke: store failed"; cat "$work/a.out" "$work/a.err"; exit 1; }
-pid=""
+# pair: one run of the store (a) and the client (b) on fresh ports; 0 when
+# both ended cleanly within 30 s.
+pair() {
+    port_a=$(free_port); port_b=$(free_port)
+    # shellcheck disable=SC2154 # id_a and id_b are set by eval above
+    { conf a "$port_a" "$id_b" "$port_b" > "$work/a.conf"; conf b "$port_b" "$id_a" "$port_a" > "$work/b.conf"; }
+    "$@" "$server" --peer-config "$work/a.conf" --domain "1:$work/counter.ggb" >"$work/a.out" 2>"$work/a.err" &
+    pid=$!
+    "$@" "$server" --peer-config "$work/b.conf" --domain "2:$work/counter.ggb" \
+        --set 2:role=client --set "2:target.peer=$id_a" >"$work/b.out" 2>"$work/b.err" &
+    client=$!
+    finish "$client" 30 || { echo "server-smoke: client failed ($?)"; cat "$work/b.out" "$work/b.err" "$work/a.err"; return 1; }
+    finish "$pid" 30 || { echo "server-smoke: store failed ($?)"; cat "$work/a.out" "$work/a.err"; return 1; }
+    pid=""
+}
+ok=""
+for attempt in 1 2 3; do
+    if pair "$@"; then ok=1; break; fi
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; pid=""
+    # Only a port taken meanwhile is worth another try.
+    grep -q "runtime setup failed" "$work/a.err" "$work/b.err" 2>/dev/null || exit 1
+    echo "server-smoke: a port was taken, retrying ($attempt)"
+done
+[ -n "$ok" ] || exit 1
 for want in "[domain 2/1] added 1 total 1" "[domain 2/1] added 3 total 6"; do
     grep -qF "$want" "$work/b.out" || { echo "server-smoke: client lacks: $want"; cat "$work/b.out" "$work/b.err"; exit 1; }
 done

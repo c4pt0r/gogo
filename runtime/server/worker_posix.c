@@ -709,18 +709,27 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         if (c->local) {
             /* /flash and /sd always, mounted or not; the local ports beside the domain's. */
             static const VmMount unmounted[2] = { { .prefix = "/flash" }, { .prefix = "/sd" } };
+            const uint32_t mount_cap = sizeof d->mount_list / sizeof *d->mount_list;
+            const uint32_t port_cap = sizeof d->local_ports / sizeof *d->local_ports;
             uint32_t k = d->fs_count;
             for (uint32_t m = 0; m < 2; m++) {
                 bool have = false;
                 for (uint32_t j = 0; j < d->fs_count; j++) have |= !strcmp(d->fs[j].prefix, unmounted[m].prefix);
-                if (!have) d->mount_list[k++] = &unmounted[m];
+                if (have) continue;
+                if (k + 1 >= mount_cap) { result = SERVER_INVALID; goto fail; }
+                d->mount_list[k++] = &unmounted[m];
             }
             d->mount_list[k] = NULL;
             d->board.mounts = d->mount_list;
-            uint32_t p = 0;
-            for (const PortDriver *const *q = d->board.ports; *q; q++) d->local_ports[p++] = *q;
-            for (const PortDriver *const *q = c->local->ports; *q && p + 1 < sizeof d->local_ports / sizeof *d->local_ports; q++)
+            uint32_t p = 0; /* the domain's drivers, then the local ones, then NULL: all must fit */
+            for (const PortDriver *const *q = d->board.ports; *q; q++) {
+                if (p + 1 >= port_cap) { result = SERVER_INVALID; goto fail; }
                 d->local_ports[p++] = *q;
+            }
+            for (const PortDriver *const *q = c->local->ports; *q; q++) {
+                if (p + 1 >= port_cap) { result = SERVER_INVALID; goto fail; }
+                d->local_ports[p++] = *q;
+            }
             d->local_ports[p] = NULL;
             d->board.ports = d->local_ports;
         }

@@ -385,7 +385,7 @@ static bool local_num(const char *s, bool size, uint64_t max, uint64_t *v) {
     return true;
 }
 /* The run's peer state: a temporary directory with the identity and key. */
-typedef struct LocalPeer { char dir[256], state[288], psk[288], lock[320], id[320]; bool made, state_made; } LocalPeer;
+typedef struct LocalPeer { char dir[256], state[288], psk[288], lock[320], id[320], cluster[33]; bool made, state_made; } LocalPeer;
 static void local_peer_remove(LocalPeer *p) {
     if (p->state_made) { unlink(p->id); unlink(p->lock); rmdir(p->state); }
     if (p->made) { unlink(p->psk); rmdir(p->dir); }
@@ -400,6 +400,20 @@ static uint16_t local_free_port(void) {
     if (!bind(fd, (struct sockaddr *)&a, sizeof a) && !getsockname(fd, (struct sockaddr *)&a, &n)) port = ntohs(a.sin_port);
     close(fd);
     return port;
+}
+/* The run's peer configuration, listening on a port free a moment ago:
+ * another process may take it before the runtime binds it, so the caller
+ * retries with a new one when the start fails. */
+static bool local_peer_config(const LocalPeer *p, ServerPeerConfig *out) {
+    uint16_t port = local_free_port();
+    if (!port) return false;
+    char text[2048];
+    int n = snprintf(text, sizeof text,
+        "cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%u\nadvertise=127.0.0.1:%u\nsecurity=experimental-hmac\n"
+        "psk-file=%s\ndrain-ms=100\napp-drain-ms=200\n",
+        p->cluster, p->state, (unsigned)port, (unsigned)port, p->psk);
+    ServerPeerError error;
+    return n > 0 && n < (int)sizeof text && server_peer_config_parse(text, (size_t)n, out, &error) == SERVER_OK;
 }
 static bool local_peer_make(LocalPeer *p, ServerPeerConfig *out) {
     const char *tmp = getenv("TMPDIR");
@@ -431,16 +445,8 @@ static bool local_peer_make(LocalPeer *p, ServerPeerConfig *out) {
     if (!ok) return false;
     Peer128 id; ServerPeerError error;
     if (server_peer_identity_init(p->state, &id, &error) != SERVER_OK) return false;
-    uint16_t port = local_free_port();
-    if (!port) return false;
-    char text[2048], cl[33];
-    for (unsigned i = 0; i < 16; i++) snprintf(cl + 2 * i, 3, "%02x", cluster[i] | (i == 0 ? 1 : 0));
-    int n = snprintf(text, sizeof text,
-        "cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%u\nadvertise=127.0.0.1:%u\nsecurity=experimental-hmac\n"
-        "psk-file=%s\ndrain-ms=100\napp-drain-ms=200\n",
-        cl, p->state, (unsigned)port, (unsigned)port, p->psk);
-    if (n < 0 || n >= (int)sizeof text) return false;
-    return server_peer_config_parse(text, (size_t)n, out, &error) == SERVER_OK;
+    for (unsigned i = 0; i < 16; i++) snprintf(p->cluster + 2 * i, 3, "%02x", cluster[i] | (i == 0 ? 1 : 0));
+    return local_peer_config(p, out);
 }
 
 static void *local_fs_alloc(void *ctx, size_t n) { (void)ctx; return malloc(n ? n : 1); }
@@ -558,25 +564,34 @@ static int local_main(int argc, char **argv, int image_at) {
             mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/sd", .quota = -1,
                 .backend = fs_dir_vfs(dirs[1]), .backend_ctx = dirs[1], .backend_at = fs_dir_at() };
     }
+    /* The handler first: a stop during the setup below still cleans up
+     * the temporary directory (the loop sees the flag). */
+    struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
     ServerPeerConfig peer;
     if (!local_peer_make(&lp, &peer)) { fail("cannot set up the program's peer identity in a temporary directory"); goto done; }
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN); /* a closed socket or pipe is an error, not death */
     sigset_t signals, old;
     sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
-    if (pthread_sigmask(SIG_BLOCK, &signals, &old)) goto done;
-    struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
-    action.sa_flags = SA_RESTART;
-    sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
-    ServerRuntimeConfig config; server_runtime_defaults(&config);
-    config.write = local_output; config.local = &server_local_ports; config.peer = &peer;
-    config.fs_mounts = mounts; config.fs_mount_count = mount_count;
-    config.fs_open = 4; /* a board's (and gogovm's) open files */
     ServerRuntime *runtime = NULL;
-    ServerResult rc = server_runtime_new(&config, &entry.config, 1, &runtime);
-    if (rc == SERVER_OK) rc = server_runtime_start(runtime);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    if (rc != SERVER_OK) { fail("runtime setup failed (%d)", rc); server_runtime_free(runtime); goto done; }
+    ServerResult rc = SERVER_IO;
+    for (int attempt = 0; attempt < 5 && rc != SERVER_OK; attempt++) {
+        if (attempt && !local_peer_config(&lp, &peer)) break; /* a new port: the last one was taken */
+        ServerRuntimeConfig config; server_runtime_defaults(&config);
+        config.write = local_output; config.local = &server_local_ports; config.peer = &peer;
+        config.fs_mounts = mounts; config.fs_mount_count = mount_count;
+        config.fs_open = 4; /* a board's (and gogovm's) open files */
+        if (pthread_sigmask(SIG_BLOCK, &signals, &old)) break;
+        rc = server_runtime_new(&config, &entry.config, 1, &runtime);
+        bool made = rc == SERVER_OK;
+        if (made) rc = server_runtime_start(runtime);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (rc != SERVER_OK) { server_runtime_free(runtime); runtime = NULL; }
+        if (!made) break; /* a configuration error: another port would not help */
+    }
+    if (rc != SERVER_OK) { fail("runtime setup failed (%d)", rc); goto done; }
     int stopped_by = 0;
     ServerDomainStats s;
     for (;;) {
@@ -612,12 +627,14 @@ static bool switch_name(const char *a) {
 }
 /* Where the program image is (local mode: the first argument that is not
  * a flag, a flag's value or a command), or 0. Arguments after it are the
- * program's. */
+ * program's. A command is a bare word in the first place; an image named
+ * like one is given as a path (./limits) or with its .ggb. */
 static int image_index(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] == '-' && a[1]) { if (!switch_name(a)) i++; continue; }
-        if (i == 1 && (!strcmp(a, "help") || !strcmp(a, "init-id") || !strcmp(a, "limits"))) return 0;
+        bool path = strchr(a, '/') || (strlen(a) > 4 && !strcmp(a + strlen(a) - 4, ".ggb"));
+        if (i == 1 && !path && (!strcmp(a, "help") || !strcmp(a, "init-id") || !strcmp(a, "limits"))) return 0;
         return i;
     }
     return 0;

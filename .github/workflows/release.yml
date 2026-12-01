@@ -268,12 +268,14 @@ jobs:
               ! diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
               echo "::error::gogo run with gogo-server-$NATIVE next to it failed"
               failed="$failed gogo-run"
-            fi
-            if ! tools/server-smoke.sh "$RUNNER_TEMP/gogo" "$RUNNER_TEMP/gogo-server"; then
+            elif ! tools/server-smoke.sh "$RUNNER_TEMP/gogo" "$RUNNER_TEMP/gogo-server"; then
               echo "::error::gogo-server-$NATIVE failed the mutual TLS smoke test"
               failed="$failed mtls"
-              mv "out/gogo-server-$NATIVE" "$RUNNER_TEMP/failed/"
             fi
+            # Either failure keeps the binary out of the upload.
+            case "$failed" in
+            *gogo-run* | *mtls*) mv "out/gogo-server-$NATIVE" "$RUNNER_TEMP/failed/" ;;
+            esac
           fi
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

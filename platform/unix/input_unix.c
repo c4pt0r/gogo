@@ -88,11 +88,18 @@ static void restore_tty(void) {
     tio_saved = 0;
 }
 
-/* Restores the terminal, then re-raises sig with the default action. Only
- * async-signal-safe calls (tcsetattr, signal, raise). */
+/* The SIGINT and SIGTERM handlers in place before raw mode (a host's own,
+ * such as gogo-server's, which stops and cleans up): chained to. */
+static void (*prev_int)(int), (*prev_term)(int);
+
+/* Restores the terminal, then hands sig to the handler that was there
+ * before (it decides what happens next), or re-raises it with the default
+ * action. Only async-signal-safe calls (tcsetattr, signal, raise). */
 static void on_fatal_signal(int sig) {
     if (tio_saved) tcsetattr(STDIN_FILENO, TCSANOW, &saved_tio);
     if (fatal_hook) fatal_hook();
+    void (*prev)(int) = sig == SIGINT ? prev_int : prev_term;
+    if (prev && prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR) { prev(sig); return; }
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -110,8 +117,8 @@ static void enter_raw(void) {
     if (!hooked) {
         hooked = 1;
         atexit(restore_tty);
-        signal(SIGINT, on_fatal_signal);
-        signal(SIGTERM, on_fatal_signal);
+        prev_int = signal(SIGINT, on_fatal_signal);
+        prev_term = signal(SIGTERM, on_fatal_signal);
     }
     t = saved_tio;
     t.c_lflag &= (tcflag_t)~(ICANON | ECHO);

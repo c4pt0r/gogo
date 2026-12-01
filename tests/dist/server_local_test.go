@@ -79,6 +79,26 @@ func main() {
 	if code, _, errs := runServer(t, server, junk); code != 2 || !strings.Contains(errs, "not a gogo image") {
 		t.Errorf("junk: exit %d\n%s", code, errs)
 	}
+	// An image named like a command is an image when given as a path or
+	// with its .ggb; the bare word is the command.
+	named := t.TempDir()
+	img, err := os.ReadFile(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"limits", "help", "init-id", "limits.ggb"} {
+		if err := os.WriteFile(filepath.Join(named, n), img, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, arg := range []string{filepath.Join(named, "limits"), filepath.Join(named, "help"), filepath.Join(named, "init-id"), filepath.Join(named, "limits.ggb")} {
+		if code, out, errs := runServer(t, server, arg); code != 0 || !strings.HasPrefix(out, "hello local 0\n") {
+			t.Errorf("%s: exit %d\n%s%s", arg, code, out, errs)
+		}
+	}
+	if code, out, _ := runServer(t, server, "limits"); code != 0 || !strings.Contains(out, "fs-open=") {
+		t.Errorf("limits (the command): exit %d\n%s", code, out)
+	}
 	// A server's flags are not for one program.
 	code, _, errs = runServer(t, server, "--domain", "1:x.ggb", hello)
 	if code != 1 || !strings.Contains(errs, "--domain is for a server") {
