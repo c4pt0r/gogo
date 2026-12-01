@@ -1,0 +1,368 @@
+// Framed records: the frame layout, CRC-32, the readers (Scan, ReadAll)
+// and the repair of a torn tail at Open.
+
+//gogo:ondemand
+package journal
+
+import (
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/fs"
+)
+
+// FrameHeader is the size of a frame's header: the payload's length and
+// the CRC-32 of length and payload, 4 bytes each, little-endian.
+const FrameHeader = 8
+
+// ScanResult says what a reader found in a framed journal. Records and
+// Valid count the whole, intact records it delivered (and that the
+// callback accepted) and their bytes, headers included; Size is the file's
+// size. Valid < Size after a complete Scan means the file ends in a torn
+// or corrupt record (a write cut short, by a power loss or a full medium),
+// which was not delivered.
+type ScanResult struct {
+	Records int
+	Valid   int
+	Size    int
+}
+
+// The IEEE CRC-32 table (the one zip and Ethernet use), as its low and
+// high 16 bits: every step stays below 2^30, where an int needs no heap
+// object (a uint32 crc would box most of its values).
+var crcLo = [256]int{
+	0x0000, 0x3096, 0x612c, 0x51ba, 0xc419, 0xf48f, 0xa535, 0x95a3,
+	0x8832, 0xb8a4, 0xe91e, 0xd988, 0x4c2b, 0x7cbd, 0x2d07, 0x1d91,
+	0x1064, 0x20f2, 0x7148, 0x41de, 0xd47d, 0xe4eb, 0xb551, 0x85c7,
+	0x9856, 0xa8c0, 0xf97a, 0xc9ec, 0x5c4f, 0x6cd9, 0x3d63, 0x0df5,
+	0x20c8, 0x105e, 0x41e4, 0x7172, 0xe4d1, 0xd447, 0x85fd, 0xb56b,
+	0xa8fa, 0x986c, 0xc9d6, 0xf940, 0x6ce3, 0x5c75, 0x0dcf, 0x3d59,
+	0x30ac, 0x003a, 0x5180, 0x6116, 0xf4b5, 0xc423, 0x9599, 0xa50f,
+	0xb89e, 0x8808, 0xd9b2, 0xe924, 0x7c87, 0x4c11, 0x1dab, 0x2d3d,
+	0x4190, 0x7106, 0x20bc, 0x102a, 0x8589, 0xb51f, 0xe4a5, 0xd433,
+	0xc9a2, 0xf934, 0xa88e, 0x9818, 0x0dbb, 0x3d2d, 0x6c97, 0x5c01,
+	0x51f4, 0x6162, 0x30d8, 0x004e, 0x95ed, 0xa57b, 0xf4c1, 0xc457,
+	0xd9c6, 0xe950, 0xb8ea, 0x887c, 0x1ddf, 0x2d49, 0x7cf3, 0x4c65,
+	0x6158, 0x51ce, 0x0074, 0x30e2, 0xa541, 0x95d7, 0xc46d, 0xf4fb,
+	0xe96a, 0xd9fc, 0x8846, 0xb8d0, 0x2d73, 0x1de5, 0x4c5f, 0x7cc9,
+	0x713c, 0x41aa, 0x1010, 0x2086, 0xb525, 0x85b3, 0xd409, 0xe49f,
+	0xf90e, 0xc998, 0x9822, 0xa8b4, 0x3d17, 0x0d81, 0x5c3b, 0x6cad,
+	0x8320, 0xb3b6, 0xe20c, 0xd29a, 0x4739, 0x77af, 0x2615, 0x1683,
+	0x0b12, 0x3b84, 0x6a3e, 0x5aa8, 0xcf0b, 0xff9d, 0xae27, 0x9eb1,
+	0x9344, 0xa3d2, 0xf268, 0xc2fe, 0x575d, 0x67cb, 0x3671, 0x06e7,
+	0x1b76, 0x2be0, 0x7a5a, 0x4acc, 0xdf6f, 0xeff9, 0xbe43, 0x8ed5,
+	0xa3e8, 0x937e, 0xc2c4, 0xf252, 0x67f1, 0x5767, 0x06dd, 0x364b,
+	0x2bda, 0x1b4c, 0x4af6, 0x7a60, 0xefc3, 0xdf55, 0x8eef, 0xbe79,
+	0xb38c, 0x831a, 0xd2a0, 0xe236, 0x7795, 0x4703, 0x16b9, 0x262f,
+	0x3bbe, 0x0b28, 0x5a92, 0x6a04, 0xffa7, 0xcf31, 0x9e8b, 0xae1d,
+	0xc2b0, 0xf226, 0xa39c, 0x930a, 0x06a9, 0x363f, 0x6785, 0x5713,
+	0x4a82, 0x7a14, 0x2bae, 0x1b38, 0x8e9b, 0xbe0d, 0xefb7, 0xdf21,
+	0xd2d4, 0xe242, 0xb3f8, 0x836e, 0x16cd, 0x265b, 0x77e1, 0x4777,
+	0x5ae6, 0x6a70, 0x3bca, 0x0b5c, 0x9eff, 0xae69, 0xffd3, 0xcf45,
+	0xe278, 0xd2ee, 0x8354, 0xb3c2, 0x2661, 0x16f7, 0x474d, 0x77db,
+	0x6a4a, 0x5adc, 0x0b66, 0x3bf0, 0xae53, 0x9ec5, 0xcf7f, 0xffe9,
+	0xf21c, 0xc28a, 0x9330, 0xa3a6, 0x3605, 0x0693, 0x5729, 0x67bf,
+	0x7a2e, 0x4ab8, 0x1b02, 0x2b94, 0xbe37, 0x8ea1, 0xdf1b, 0xef8d,
+}
+
+var crcHi = [256]int{
+	0x0000, 0x7707, 0xee0e, 0x9909, 0x076d, 0x706a, 0xe963, 0x9e64,
+	0x0edb, 0x79dc, 0xe0d5, 0x97d2, 0x09b6, 0x7eb1, 0xe7b8, 0x90bf,
+	0x1db7, 0x6ab0, 0xf3b9, 0x84be, 0x1ada, 0x6ddd, 0xf4d4, 0x83d3,
+	0x136c, 0x646b, 0xfd62, 0x8a65, 0x1401, 0x6306, 0xfa0f, 0x8d08,
+	0x3b6e, 0x4c69, 0xd560, 0xa267, 0x3c03, 0x4b04, 0xd20d, 0xa50a,
+	0x35b5, 0x42b2, 0xdbbb, 0xacbc, 0x32d8, 0x45df, 0xdcd6, 0xabd1,
+	0x26d9, 0x51de, 0xc8d7, 0xbfd0, 0x21b4, 0x56b3, 0xcfba, 0xb8bd,
+	0x2802, 0x5f05, 0xc60c, 0xb10b, 0x2f6f, 0x5868, 0xc161, 0xb666,
+	0x76dc, 0x01db, 0x98d2, 0xefd5, 0x71b1, 0x06b6, 0x9fbf, 0xe8b8,
+	0x7807, 0x0f00, 0x9609, 0xe10e, 0x7f6a, 0x086d, 0x9164, 0xe663,
+	0x6b6b, 0x1c6c, 0x8565, 0xf262, 0x6c06, 0x1b01, 0x8208, 0xf50f,
+	0x65b0, 0x12b7, 0x8bbe, 0xfcb9, 0x62dd, 0x15da, 0x8cd3, 0xfbd4,
+	0x4db2, 0x3ab5, 0xa3bc, 0xd4bb, 0x4adf, 0x3dd8, 0xa4d1, 0xd3d6,
+	0x4369, 0x346e, 0xad67, 0xda60, 0x4404, 0x3303, 0xaa0a, 0xdd0d,
+	0x5005, 0x2702, 0xbe0b, 0xc90c, 0x5768, 0x206f, 0xb966, 0xce61,
+	0x5ede, 0x29d9, 0xb0d0, 0xc7d7, 0x59b3, 0x2eb4, 0xb7bd, 0xc0ba,
+	0xedb8, 0x9abf, 0x03b6, 0x74b1, 0xead5, 0x9dd2, 0x04db, 0x73dc,
+	0xe363, 0x9464, 0x0d6d, 0x7a6a, 0xe40e, 0x9309, 0x0a00, 0x7d07,
+	0xf00f, 0x8708, 0x1e01, 0x6906, 0xf762, 0x8065, 0x196c, 0x6e6b,
+	0xfed4, 0x89d3, 0x10da, 0x67dd, 0xf9b9, 0x8ebe, 0x17b7, 0x60b0,
+	0xd6d6, 0xa1d1, 0x38d8, 0x4fdf, 0xd1bb, 0xa6bc, 0x3fb5, 0x48b2,
+	0xd80d, 0xaf0a, 0x3603, 0x4104, 0xdf60, 0xa867, 0x316e, 0x4669,
+	0xcb61, 0xbc66, 0x256f, 0x5268, 0xcc0c, 0xbb0b, 0x2202, 0x5505,
+	0xc5ba, 0xb2bd, 0x2bb4, 0x5cb3, 0xc2d7, 0xb5d0, 0x2cd9, 0x5bde,
+	0x9b64, 0xec63, 0x756a, 0x026d, 0x9c09, 0xeb0e, 0x7207, 0x0500,
+	0x95bf, 0xe2b8, 0x7bb1, 0x0cb6, 0x92d2, 0xe5d5, 0x7cdc, 0x0bdb,
+	0x86d3, 0xf1d4, 0x68dd, 0x1fda, 0x81be, 0xf6b9, 0x6fb0, 0x18b7,
+	0x8808, 0xff0f, 0x6606, 0x1101, 0x8f65, 0xf862, 0x616b, 0x166c,
+	0xa00a, 0xd70d, 0x4e04, 0x3903, 0xa767, 0xd060, 0x4969, 0x3e6e,
+	0xaed1, 0xd9d6, 0x40df, 0x37d8, 0xa9bc, 0xdebb, 0x47b2, 0x30b5,
+	0xbdbd, 0xcaba, 0x53b3, 0x24b4, 0xbad0, 0xcdd7, 0x54de, 0x23d9,
+	0xb366, 0xc461, 0x5d68, 0x2a6f, 0xb40b, 0xc30c, 0x5a05, 0x2d02,
+}
+
+// A running CRC-32 is two ints, its low and high 16 bits (lo, hi),
+// started at 0xffff, 0xffff and ended by xor with 0xffff each.
+
+// crcByte adds byte b (0..255).
+func crcByte(lo, hi, b int) (int, int) {
+	i := (lo ^ b) & 0xff
+	return (lo>>8 | (hi&0xff)<<8) ^ crcLo[i], hi>>8 ^ crcHi[i]
+}
+
+// crcLen starts a CRC-32 with the 4 little-endian bytes of the length n.
+func crcLen(n int) (int, int) {
+	lo, hi := 0xffff, 0xffff
+	for k := 0; k < 4; k++ {
+		lo, hi = crcByte(lo, hi, n>>(8*k)&0xff)
+	}
+	return lo, hi
+}
+
+// frame appends rec (a string or a bytes.Bytes) to buf as one frame.
+func frame(buf bytes.Buffer, rec any) {
+	switch r := rec.(type) {
+	case string:
+		n := len(r)
+		lo, hi := crcLen(n)
+		for i := 0; i < n; i++ {
+			lo, hi = crcByte(lo, hi, int(r[i]))
+		}
+		header(buf, n, lo, hi)
+		buf.WriteString(r)
+	case bytes.Bytes:
+		n := r.Len()
+		lo, hi := crcLen(n)
+		for i := 0; i < n; i++ {
+			lo, hi = crcByte(lo, hi, int(r.At(i)))
+		}
+		header(buf, n, lo, hi)
+		buf.WriteBytes(r)
+	}
+}
+
+// header writes a frame header: the length n and the running CRC lo, hi
+// (ended here), little-endian.
+func header(buf bytes.Buffer, n, lo, hi int) {
+	for k := 0; k < 4; k++ {
+		buf.WriteByte(byte(n >> (8 * k)))
+	}
+	lo ^= 0xffff
+	hi ^= 0xffff
+	buf.WriteByte(byte(lo))
+	buf.WriteByte(byte(lo >> 8))
+	buf.WriteByte(byte(hi))
+	buf.WriteByte(byte(hi >> 8))
+}
+
+// reader reads a file a byte at a time through a 4096-byte window (the
+// most one fs Read returns).
+type reader struct {
+	f    fs.File
+	p    []byte
+	n, i int
+}
+
+// next returns the next byte, or -1 at the end of the file.
+func next(r *reader) (int, errors.Code) {
+	if r.i == r.n {
+		b, e := r.f.Read(4096)
+		if e != fs.OK {
+			return -1, e
+		}
+		r.n = b.CopyTo(r.p)
+		r.i = 0
+		if r.n == 0 {
+			return -1, errors.OK
+		}
+	}
+	c := int(r.p[r.i])
+	r.i++
+	return c, errors.OK
+}
+
+// scan reads the framed file at path, calling fn (if deliver) with each
+// whole, intact record of at most max bytes, until fn returns false, a
+// torn or corrupt record, or the end; a record over max ends it with
+// errors.Overflow. Without deliver it only checks, and any length is fine.
+func scan(path string, max int, deliver bool, fn func(rec bytes.Bytes) bool) (ScanResult, errors.Code) {
+	var res ScanResult
+	f, e := fs.Open(path, fs.Read)
+	if e != fs.OK {
+		return res, e
+	}
+	size, e := f.Size()
+	if e != fs.OK {
+		f.Close()
+		return res, e
+	}
+	res.Size = size
+	r := &reader{f: f, p: make([]byte, 4096)}
+	var h [FrameHeader]int
+	for {
+		left := size - res.Valid - FrameHeader
+		if left < 0 {
+			break // the end, or a torn header
+		}
+		k := 0
+		for ; k < FrameHeader; k++ {
+			c, e := next(r)
+			if e != errors.OK {
+				f.Close()
+				return res, e
+			}
+			if c < 0 {
+				break
+			}
+			h[k] = c
+		}
+		if k < FrameHeader {
+			break // the file shrank under us
+		}
+		n := h[0] | h[1]<<8 | h[2]<<16 | h[3]<<24
+		if n < 0 || n > left {
+			break // a torn record or a corrupt length
+		}
+		if deliver && n > max {
+			f.Close()
+			return res, errors.Overflow
+		}
+		var rec []byte
+		if deliver {
+			rec = make([]byte, n)
+		}
+		lo, hi := crcLen(n)
+		for i := 0; i < n; i++ {
+			b, e := next(r)
+			if e != errors.OK {
+				f.Close()
+				return res, e
+			}
+			if b < 0 {
+				n = -1
+				break
+			}
+			lo, hi = crcByte(lo, hi, b)
+			if deliver {
+				rec[i] = byte(b)
+			}
+		}
+		if n < 0 {
+			break
+		}
+		if lo^0xffff != h[4]|h[5]<<8 || hi^0xffff != h[6]|h[7]<<8 {
+			break // corrupt
+		}
+		if deliver && !fn(bytes.FromSlice(rec)) {
+			break
+		}
+		res.Records++
+		res.Valid += FrameHeader + n
+	}
+	f.Close()
+	return res, errors.OK
+}
+
+// Scan calls fn with each record of the framed journal at path, oldest
+// first, until fn returns false, the end of the file, or the first torn
+// or corrupt record (see ScanResult), which ends the scan without an
+// error: a reader never sees part of a record. Each record is a new Bytes
+// on the caller's heap, at most max bytes; a longer one ends the scan
+// with errors.Overflow. Other errors are those of gogo/fs (NotFound, ...).
+// It uses one file slot while it runs and reads the file 4096 bytes at a
+// time. It reads what is in the file: a journal still open may have
+// records in a batch that is not written yet.
+func Scan(path string, max int, fn func(rec bytes.Bytes) bool) (ScanResult, error) {
+	res, e := scan(path, max, true, fn)
+	if e != errors.OK {
+		return res, e
+	}
+	return res, nil
+}
+
+// ReadAll returns the records of the framed journal at path, oldest
+// first, as Scan finds them; errors.Overflow (and the records before) if
+// they take more than max bytes in all (headers not counted).
+func ReadAll(path string, max int) ([]bytes.Bytes, ScanResult, error) {
+	var out []bytes.Bytes
+	total := 0
+	over := false
+	res, e := scan(path, max, true, func(rec bytes.Bytes) bool {
+		if total+rec.Len() > max {
+			over = true
+			return false
+		}
+		total += rec.Len()
+		out = append(out, rec)
+		return true
+	})
+	if e == errors.OK && over {
+		e = errors.Overflow
+	}
+	if e != errors.OK {
+		return out, res, e
+	}
+	return out, res, nil
+}
+
+// repair makes the framed journal at path end with its last intact
+// record. A torn or corrupt tail is cut by copying the good records to
+// path.tmp, removing path and renaming the copy (fs has no truncate);
+// path.tmp alone (a repair cut short after the remove) is renamed back.
+func repair(path string) errors.Code {
+	tmp := path + ".tmp"
+	if _, e := fs.Stat(path); e == fs.NotFound {
+		if _, e := fs.Stat(tmp); e != fs.OK {
+			return errors.OK // a new journal
+		}
+		if e := fs.Rename(tmp, path); e != fs.OK {
+			return e
+		}
+	}
+	res, e := scan(path, 0, false, func(rec bytes.Bytes) bool { return true })
+	if e != errors.OK || res.Valid == res.Size {
+		return e
+	}
+	e = copyPrefix(path, tmp, res.Valid)
+	if e != errors.OK {
+		fs.Remove(tmp)
+		return e
+	}
+	if e := fs.Remove(path); e != fs.OK {
+		fs.Remove(tmp)
+		return e
+	}
+	return fs.Rename(tmp, path)
+}
+
+// copyPrefix writes the first n bytes of from to to, synced.
+func copyPrefix(from, to string, n int) errors.Code {
+	src, e := fs.Open(from, fs.Read)
+	if e != fs.OK {
+		return e
+	}
+	dst, e := fs.Open(to, fs.Write)
+	if e != fs.OK {
+		src.Close()
+		return e
+	}
+	for n > 0 && e == fs.OK {
+		want := n
+		if want > 4096 {
+			want = 4096
+		}
+		b, re := src.Read(want)
+		if re != fs.OK {
+			e = re
+		} else if b.Len() == 0 {
+			e = errors.IO // the file shrank under us
+		} else {
+			e = dst.Write(b)
+			n -= b.Len()
+		}
+	}
+	if e == fs.OK {
+		e = dst.Sync()
+	}
+	src.Close()
+	dst.Close()
+	return e
+}

@@ -1,0 +1,99 @@
+// gogo/journal framed records: the frame layout (length and CRC-32,
+// little-endian), Scan and ReadAll, a torn tail and a corrupt record that
+// a reader drops, the repair at the next Open, the temporary left by a
+// repair cut short, and the size limits of the readers.
+package main
+
+import (
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+)
+
+const path = "/flash/f.log"
+
+func size(p string) int {
+	i, e := fs.Stat(p)
+	if e != fs.OK {
+		return -1
+	}
+	return i.Size
+}
+
+func appendRaw(data []byte) {
+	f, _ := fs.Open(path, fs.Append)
+	f.Write(data)
+	f.Close()
+}
+
+func scan(label string) {
+	n := 0
+	r, err := journal.Scan(path, 4096, func(rec bytes.Bytes) bool {
+		n++
+		return true
+	})
+	println(label, "err", err == nil, "records", r.Records, n, "valid", r.Valid, "size", r.Size)
+}
+
+func main() {
+	j, err := journal.Open(path, journal.Options{Framed: true})
+	println("open", err == nil)
+	long := ""
+	for i := 0; i < 100; i++ {
+		long += string([]byte{byte('a' + i%26)})
+	}
+	journal.Append(j, "hello")
+	journal.Append(j, "")
+	journal.Append(j, bytes.FromString(long))
+	journal.Append(j, bytes.FromSlice([]byte{0, 1, 2, 255}))
+	println("close", journal.Close(j) == nil)
+
+	// The first frame: length 5, then the CRC-32 (IEEE) of the length bytes
+	// and the payload, both little-endian.
+	b, _ := fs.ReadFile(path, 4096)
+	println("frame", b.At(0), b.At(1), b.At(2), b.At(3), b.At(4), b.At(5), b.At(6), b.At(7), b.Slice(8, 13).String())
+	scan("clean")
+
+	recs, r, err := journal.ReadAll(path, 4096)
+	println("readall", err == nil, len(recs), r.Records, recs[0].String(), recs[1].Len(), recs[2].Equal(bytes.FromString(long)), recs[3].At(3))
+	_, _, err = journal.ReadAll(path, 50)
+	println("readall over max", err == errors.Overflow)
+	_, err = journal.Scan(path, 50, func(rec bytes.Bytes) bool { return true })
+	println("scan record over max", err == errors.Overflow)
+	n := 0
+	r, _ = journal.Scan(path, 4096, func(rec bytes.Bytes) bool {
+		n++
+		return n < 2
+	})
+	println("scan stopped", n, r.Records, r.Valid)
+
+	// A torn tail: a header that promises 9 bytes, and only 1 of them.
+	appendRaw([]byte{9, 0, 0, 0, 1, 2, 3, 4, 'z'})
+	scan("torn")
+	// Open cuts it; the journal goes on after the last whole record.
+	j, err = journal.Open(path, journal.Options{Framed: true})
+	println("reopen", err == nil, size(path), size(path+".tmp"))
+	journal.Append(j, "after")
+	journal.Close(j)
+	scan("repaired")
+
+	// A whole frame whose CRC does not match is corrupt: the reader stops.
+	appendRaw([]byte{1, 0, 0, 0, 0, 0, 0, 0, 'x'})
+	appendRaw([]byte{1, 0, 0, 0, 0, 0, 0, 0, 'y'})
+	scan("corrupt")
+
+	// A repair cut short after removing the file leaves only the
+	// temporary: Open takes it back.
+	fs.Rename(path, path+".tmp")
+	j, err = journal.Open(path, journal.Options{Framed: true})
+	println("from tmp", err == nil, size(path+".tmp"))
+	journal.Close(j)
+	scan("final")
+
+	// An unframed journal is not checked or cut.
+	appendRaw([]byte{7})
+	j, _ = journal.Open(path, journal.Options{})
+	journal.Close(j)
+	println("unframed keeps", size(path))
+}

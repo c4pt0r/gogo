@@ -1,0 +1,76 @@
+// gogo/journal when its actor dies: callers waiting in Append get
+// errors.Closed at once (they never hang), whether the actor is killed
+// (actor.Killed, which cannot be trapped) or shut down (a trapped exit
+// signal); the file is closed with it, so the path can be opened again. A
+// journal is closed, as by Close, when the actor that opened it exits.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+)
+
+const path = "/flash/k.log"
+
+func size(p string) int {
+	i, e := fs.Stat(p)
+	if e != fs.OK {
+		return -1
+	}
+	return i.Size
+}
+
+// waiting starts 10 writers whose Appends wait in a batch that is due in
+// 10 s, then kills the journal's actor with code and reports.
+func waiting(code int) {
+	j, err := journal.Open(path, journal.Options{MaxDelayMs: 10000})
+	println("open", err == nil)
+	me := actor.Self()
+	for w := 0; w < 10; w++ {
+		actor.Spawn(func() {
+			actor.Send(me, journal.Append(j, "rec\n") == errors.Closed)
+		})
+	}
+	actor.Sleep(50)
+	ref := actor.Monitor(journal.PID(j))
+	t0 := actor.Now()
+	actor.Kill(journal.PID(j), code)
+	closed := 0
+	for got := 0; got < 11; got++ {
+		switch m := actor.Receive().(type) {
+		case bool:
+			if m {
+				closed++
+			}
+		case actor.DownMsg:
+			println("journal down", m.Ref == ref, "reason", m.Reason.Code)
+		}
+	}
+	println("closed", closed, "of 10, fast", actor.Now()-t0 < 1000)
+	println("later", journal.Append(j, "x") == errors.Closed, journal.Flush(j) == errors.Closed)
+}
+
+func main() {
+	waiting(actor.Killed)
+	waiting(actor.Shutdown)
+	println("nothing written", size(path))
+
+	// The opener exits: its journal writes what it has and closes.
+	me := actor.Self()
+	owner := actor.Spawn(func() {
+		j, _ := journal.Open(path, journal.Options{MaxDelayMs: 10000})
+		journal.Post(j, "posted\n")
+		actor.Send(me, j)
+		actor.Receive() // until main watches the journal
+	})
+	j := actor.Receive().(journal.Journal)
+	actor.Monitor(journal.PID(j))
+	actor.Send(owner, "go")
+	m := actor.Receive().(actor.DownMsg)
+	println("owner gone, journal down", m.Reason.Code, "size", size(path))
+	j, err := journal.Open(path, journal.Options{})
+	println("open again", err == nil)
+	journal.Close(j)
+}

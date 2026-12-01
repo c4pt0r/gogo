@@ -1,0 +1,589 @@
+// Package journal is group commit for appends to one file: the small,
+// independent records of many actors become one fs Write and one Sync per
+// batch, instead of one each. It is written in the gogo subset on top of
+// gogo/fs and gogo/actor and compiled into every image that imports it.
+//
+// A journal is an actor (its PID is PID(j)) that owns the file, opened in
+// fs.Append mode, and a second, linked actor that does the file calls, so
+// that records keep arriving while a batch is written (on a server whose
+// file calls do not stall the other actors). Records are appended in the
+// order the journal receives them: each caller's in its own order, the
+// callers' interleaved as their messages arrive. A batch is written when
+// the writer is idle and the first record of the batch has waited
+// MaxDelayMs, at once when it holds MaxBytes bytes or MaxPending records,
+// and at once for Flush and Close.
+//
+// Durability. Append returns nil once the batch holding its record is
+// written and synced (written only, with NoSync): then that record and
+// every record before it in the file are durable. A failed batch (the
+// medium full, an I/O error) fails every Append in it with that error,
+// and the journal stays failed: every later Append, Post and Flush, and
+// Close, returns the same error. The file may then end in part of that
+// batch; with Framed records a reader drops it (Scan), and the next Open
+// cuts it. Post only queues its record; a failure shows in a later Append,
+// Flush or Close. Flush makes everything queued before it durable, with a
+// Sync also under NoSync.
+//
+// Backpressure. At most MaxPending records wait (queued, or in the batch
+// being written) and a new batch takes records while it holds fewer than
+// MaxBytes bytes; beyond that Append and Post return errors.Busy and the
+// record is not queued. A record longer than MaxBytes is errors.Overflow.
+// The journal's mailbox holds at most one request per calling actor, as
+// every call waits for its answer: size the journal's memory (Open sets
+// its limit from the options, at least the opener's) for its writers.
+//
+// Lifetime. Close writes what is queued, syncs and closes; every call
+// after it is errors.Closed. The journal belongs to the actor that opened
+// it: when that actor exits, the journal closes as by Close. If the
+// journal's actor dies (actor.Kill, out of memory), every caller waiting
+// in a call returns errors.Closed at once (a helper actor per call
+// monitors it, so no call hangs), the file is closed, and what was
+// queued but not written is lost. actor.Kill(PID(j), actor.Shutdown) is
+// trapped and handled the same way (the journal exits with that reason);
+// use Close for a clean end.
+//
+// Limits. A journal holds one of the VM's 4 file slots while it is open
+// (a framed Open briefly uses two more for its check and repair). Each
+// call spawns a short-lived helper actor (cheap, but it counts against
+// the VM's live actors while it waits: 1024 on a board). A record is a
+// string or a bytes.Bytes (a []byte goes through bytes.FromSlice first,
+// as for gogo/kv: an interface value cannot be matched as a []byte in
+// the gogo subset, so Append rejects it); a bytes.Bytes of more than
+// 64 bytes off the heap is shared, not copied, and so counts against the
+// VM's table of off-heap Bytes until the journal has copied it into its
+// batch.
+//
+// Framing. With Options.Framed every record is written as a frame: its
+// length and the CRC-32 (IEEE) of length and record, both 4-byte
+// little-endian, then the record (FrameHeader bytes more per record). Scan
+// and ReadAll deliver whole, intact records only and stop at the first torn
+// or corrupt one; Open of a framed journal checks the whole file first and
+// cuts such a tail (by copying the good records to path + ".tmp" and
+// renaming it, which needs room for the copy: fs has no truncate). A
+// corrupt record in the middle (the medium's fault, not a cut write)
+// therefore ends the journal there. Without Framed, records are written
+// as they are (put the newline in yourself, as with ringlog) and nothing
+// is checked.
+//
+//gogo:ondemand
+package journal
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/fs"
+)
+
+// Options configure Open. The zero value of a field means its default.
+type Options struct {
+	// MaxDelayMs is the longest the first record of a batch waits for
+	// more records while the writer is idle. 0 (the default) writes at
+	// once; records that arrive while a batch is being written form the
+	// next batch anyway.
+	MaxDelayMs int
+	// MaxBytes: a batch is written as soon as it holds this many bytes,
+	// and it is the longest record. Default: a quarter of the opener's
+	// memory limit (4096 on a board, 65536 at most), at least 256.
+	MaxBytes int
+	// MaxPending is the most records queued and being written; beyond it
+	// Append and Post are errors.Busy. Default: MaxBytes / 16.
+	MaxPending int
+	// NoSync: write each batch without fs Sync; Flush and Close sync.
+	// Append then returns once its record is written, not synced.
+	NoSync bool
+	// Framed: write each record in a frame (length and CRC-32), so that
+	// a reader can drop a torn tail. See the package comment.
+	Framed bool
+}
+
+// Journal is an open journal, a value to copy and share between actors.
+// The zero Journal is closed.
+type Journal struct {
+	pid actor.PID
+	max int
+}
+
+// Info counts what a journal did since Open.
+type Info struct {
+	Records int // records queued (by Append and Post)
+	Batches int // batches written (fs Writes)
+	Syncs   int // fs Syncs
+	Bytes   int // bytes written, frame headers included
+	Busy    int // records refused with errors.Busy
+}
+
+// The requests to a journal's actor; To is the helper that waits.
+type openReq struct{ To actor.PID }
+
+type record struct {
+	Rec     any
+	To      actor.PID
+	Durable bool
+}
+
+type flushReq struct{ To actor.PID }
+
+type closeReq struct{ To actor.PID }
+
+type statReq struct{ To actor.PID }
+
+// answer is what a helper gets and passes on to its caller.
+type answer struct {
+	Code errors.Code
+	Info Info
+}
+
+// Between the journal's actor and its file actor.
+type opened struct{ Code errors.Code }
+
+// ioBatch carries the batch as a string, not the Bytes that Freeze made:
+// a Bytes over 64 bytes lives off the heap and stays charged to every
+// actor that held it until that actor's next garbage collection, which an
+// actor that mostly waits in Receive seldom has, so a stream of them could
+// push the file actor over its limit (MailboxOverflow). A string is copied
+// onto its heap and collected as usual.
+type ioBatch struct {
+	Data  string
+	Sync  bool
+	Close bool
+}
+
+type ioDone struct{ Code errors.Code }
+
+// waitMs is how long a caller's Call to its helper waits before it asks
+// again; the helper itself never gives up while the journal lives.
+const waitMs = 3600000
+
+// PID is the journal's actor, to monitor or link to (Close, or the
+// opener's exit, ends it with actor.Normal).
+func PID(j Journal) actor.PID { return j.pid }
+
+// Open opens (creating it if needed) the file at path for appending and
+// starts its journal. Errors: errors.BadArg for a negative option, the
+// fs errors of opening path in fs.Append mode (NotFound if its directory
+// does not exist, Busy if it is open for writing, TooMany, ...), and for a
+// framed journal those of checking and repairing it (NoSpace when there is
+// no room for the copy that cuts a torn tail).
+func Open(path string, opt Options) (Journal, error) {
+	if opt.MaxDelayMs < 0 || opt.MaxBytes < 0 || opt.MaxPending < 0 {
+		return Journal{}, errors.BadArg
+	}
+	limit := actor.Limit(actor.Self())
+	if opt.MaxBytes == 0 {
+		opt.MaxBytes = limit / 4
+		if opt.MaxBytes > 65536 {
+			opt.MaxBytes = 65536
+		}
+		if opt.MaxBytes < 256 {
+			opt.MaxBytes = 256
+		}
+	}
+	if opt.MaxPending == 0 {
+		opt.MaxPending = opt.MaxBytes / 16
+		if opt.MaxPending < 1 {
+			opt.MaxPending = 1
+		}
+	}
+	// The batch being built and the one being written (each up to twice
+	// MaxBytes with frames, held as a Bytes and a string, and copied by the
+	// garbage collector), up to 16 received off-heap Bytes records not yet
+	// collected, the waiting callers, and room for requests.
+	mem := 8*(opt.MaxBytes+FrameHeader) + 16*opt.MaxBytes + 16*opt.MaxPending + 16384
+	if mem < limit {
+		mem = limit
+	}
+	owner := actor.Self()
+	j := actor.SpawnOpt(func() { run(path, opt, owner) }, actor.Options{MaxMemory: mem})
+	a := ask(j, openReq{To: actor.NoPID})
+	if a.Code != errors.OK {
+		return Journal{}, a.Code
+	}
+	return Journal{pid: j, max: opt.MaxBytes}, nil
+}
+
+// Append queues rec (a string or a bytes.Bytes) and returns
+// once the batch holding it is durable (see the package comment), or
+// with the error that stopped it: errors.Busy (not queued: too many
+// records wait), errors.Overflow (longer than MaxBytes), errors.BadArg
+// (another type, a []byte too), errors.Closed (after Close, or the journal died), or the
+// batch's fs error (errors.NoSpace, errors.IO, ...).
+func Append(j Journal, rec any) error { return put(j, rec, true) }
+
+// Post queues rec like Append but returns as soon as it is queued (nil),
+// or refused, with Append's errors.
+func Post(j Journal, rec any) error { return put(j, rec, false) }
+
+func put(j Journal, rec any, durable bool) error {
+	if j.pid == actor.NoPID {
+		return errors.Closed
+	}
+	n := 0
+	switch r := rec.(type) {
+	case string:
+		n = len(r)
+	case bytes.Bytes:
+		n = r.Len()
+	default:
+		return errors.BadArg
+	}
+	if n > j.max {
+		return errors.Overflow
+	}
+	return result(ask(j.pid, record{Rec: rec, Durable: durable}))
+}
+
+// Flush writes the current batch now and returns once every record
+// queued before it is durable (synced also under NoSync), or with the
+// journal's error.
+func Flush(j Journal) error { return result(ask(j.pid, flushReq{})) }
+
+// Close writes what is queued, syncs, closes the file and ends the
+// journal; nil, or the journal's error (the file is closed either way).
+// Every later call is errors.Closed.
+func Close(j Journal) error { return result(ask(j.pid, closeReq{})) }
+
+// Stat returns the journal's counters, or errors.Closed.
+func Stat(j Journal) (Info, error) {
+	a := ask(j.pid, statReq{})
+	if a.Code == errors.Closed {
+		return Info{}, a.Code
+	}
+	return a.Info, nil
+}
+
+// result is a's error: nil for errors.OK.
+func result(a answer) error {
+	if a.Code == errors.OK {
+		return nil
+	}
+	return a.Code
+}
+
+// ask sends req, with a new helper as its To, to the journal j and
+// returns the answer, which the helper passes on: the journal's, or
+// errors.Closed if j dies (or is dead) first. The caller's mailbox is not
+// touched: it only Calls the helper.
+func ask(j actor.PID, req any) answer {
+	if j == actor.NoPID {
+		return answer{Code: errors.Closed}
+	}
+	h := actor.Spawn(func() { help(j) })
+	switch r := req.(type) {
+	case openReq:
+		actor.Send(j, openReq{To: h})
+	case record:
+		actor.Send(j, record{Rec: r.Rec, To: h, Durable: r.Durable})
+	case flushReq:
+		actor.Send(j, flushReq{To: h})
+	case closeReq:
+		actor.Send(j, closeReq{To: h})
+	case statReq:
+		actor.Send(j, statReq{To: h})
+	}
+	for {
+		reply, err := actor.Call(h, nil, waitMs)
+		if err == nil {
+			return reply.(answer)
+		}
+		if err != errors.Timeout {
+			return answer{Code: errors.Closed}
+		}
+	}
+}
+
+// help is a helper: it waits for the journal's answer (or its death) and
+// for its caller's Request, then replies.
+func help(j actor.PID) {
+	actor.Monitor(j)
+	var req actor.Request
+	var res answer
+	asked, done := false, false
+	for !asked || !done {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			req = m
+			asked = true
+		case answer:
+			if !done {
+				res = m
+				done = true
+			}
+		case actor.DownMsg:
+			if !done {
+				res = answer{Code: errors.Closed}
+				done = true
+			}
+		}
+	}
+	actor.Reply(req, res)
+}
+
+// writer is the state of a journal's actor.
+type writer struct {
+	io  actor.PID
+	opt Options
+	// The batch being built: its bytes, records, the helpers waiting for
+	// it to be durable, when its first record came, and whether a Flush or
+	// Close wants it written (and synced) at once.
+	buf     bytes.Buffer
+	n       int
+	waiters []actor.PID
+	first   int64
+	flush   bool
+	closing bool // Close asked (or the owner exited): no more records
+	// The batch being written.
+	busy    bool
+	inN     int
+	inLen   int
+	inWait  []actor.PID
+	inSync  bool
+	inClose bool
+	dirty   bool        // written without a Sync since
+	failed  errors.Code // the first failed batch's error: the journal is failed
+	info    Info
+}
+
+// run is the journal's actor.
+func run(path string, opt Options, owner actor.PID) {
+	actor.TrapExit(true)
+	me := actor.Self()
+	io := actor.SpawnOpt(func() { file(path, opt, me) }, actor.Options{MaxMemory: 6*(opt.MaxBytes+FrameHeader) + 16384})
+	actor.Link(io)
+	actor.Monitor(owner)
+	// Open: the opener's helper and the file actor's result, in any order.
+	to := actor.NoPID
+	code := errors.OK
+	opening := true
+	for to == actor.NoPID || opening {
+		switch m := actor.Receive().(type) {
+		case openReq:
+			to = m.To
+		case opened:
+			code = m.Code
+			opening = false
+		case actor.ExitMsg:
+			if m.From == io && opening {
+				code = errors.Closed
+				opening = false
+			}
+		}
+	}
+	actor.Send(to, answer{Code: code})
+	if code != errors.OK {
+		return
+	}
+	w := &writer{io: io, opt: opt, buf: bytes.NewBuffer(opt.MaxBytes + FrameHeader)}
+	for {
+		var m any
+		if w.busy || w.n == 0 && !w.flush {
+			m = actor.Receive()
+		} else {
+			left := 0
+			if !w.flush && w.opt.MaxDelayMs > 0 {
+				left = int(w.first + int64(w.opt.MaxDelayMs) - actor.Now())
+			}
+			if left <= 0 {
+				// Due: take what is queued already, up to a full batch.
+				for !w.flush && w.n < w.opt.MaxPending && w.buf.Len() < w.opt.MaxBytes {
+					m, ok := actor.ReceiveTimeout(0)
+					if !ok {
+						break
+					}
+					if !handle(w, m) {
+						return
+					}
+				}
+				dispatch(w)
+				continue
+			}
+			var ok bool
+			m, ok = actor.ReceiveTimeout(left)
+			if !ok {
+				continue
+			}
+		}
+		if !handle(w, m) {
+			return
+		}
+		if !w.busy && (w.flush || w.n >= w.opt.MaxPending || w.buf.Len() >= w.opt.MaxBytes) {
+			dispatch(w)
+		}
+	}
+}
+
+func reply(to actor.PID, code errors.Code) { actor.Send(to, answer{Code: code}) }
+
+// handle handles one message; false when the journal ends.
+func handle(w *writer, m any) bool {
+	switch m := m.(type) {
+	case record:
+		switch {
+		case w.closing:
+			reply(m.To, errors.Closed)
+		case w.failed != errors.OK:
+			reply(m.To, w.failed)
+		case w.n+w.inN >= w.opt.MaxPending || w.buf.Len() >= w.opt.MaxBytes:
+			w.info.Busy++
+			reply(m.To, errors.Busy)
+		default:
+			if w.opt.Framed {
+				frame(w.buf, m.Rec)
+			} else if s, ok := m.Rec.(string); ok {
+				w.buf.WriteString(s)
+			} else {
+				w.buf.WriteBytes(m.Rec.(bytes.Bytes))
+			}
+			w.n++
+			if w.n == 1 {
+				w.first = actor.Now()
+			}
+			w.info.Records++
+			if m.Durable {
+				w.waiters = append(w.waiters, m.To)
+			} else {
+				reply(m.To, errors.OK)
+			}
+		}
+	case flushReq:
+		switch {
+		case w.closing:
+			reply(m.To, errors.Closed)
+		case w.failed != errors.OK:
+			reply(m.To, w.failed)
+		case w.n == 0 && !w.flush && !w.busy && !w.dirty:
+			reply(m.To, errors.OK) // everything is durable
+		case w.n == 0 && !w.flush && w.busy && w.inSync:
+			w.inWait = append(w.inWait, m.To) // the batch being written syncs
+		default:
+			w.waiters = append(w.waiters, m.To)
+			w.flush = true
+		}
+	case closeReq:
+		if w.closing {
+			reply(m.To, errors.Closed)
+		} else {
+			w.closing = true
+			w.flush = true
+			w.waiters = append(w.waiters, m.To)
+		}
+	case statReq:
+		actor.Send(m.To, answer{Info: w.info})
+	case ioDone:
+		return done(w, m.Code)
+	case actor.DownMsg: // the owner exited
+		if !w.closing {
+			w.closing = true
+			w.flush = true
+		}
+	case actor.ExitMsg:
+		if m.From != w.io && m.Reason.Code == actor.Normal {
+			return true // a linked actor ended normally
+		}
+		abort(w)
+		if m.From != w.io {
+			actor.Exit(m.Reason.Code)
+		}
+		return false
+	}
+	return true
+}
+
+// dispatch sends the batch being built to the file actor.
+func dispatch(w *writer) {
+	sync := !w.opt.NoSync || w.flush
+	if w.failed != errors.OK {
+		sync = false // a failed journal writes nothing more; it only closes
+	}
+	data := w.buf.Freeze().String()
+	actor.Send(w.io, ioBatch{Data: data, Sync: sync, Close: w.closing})
+	w.busy = true
+	w.inN, w.inLen, w.inWait, w.inSync, w.inClose = w.n, len(data), w.waiters, sync, w.closing
+	w.n = 0
+	w.waiters = nil
+	w.flush = false
+}
+
+// done takes the file actor's result for the batch being written; false
+// when that batch closed the file.
+func done(w *writer, code errors.Code) bool {
+	w.busy = false
+	if code == errors.OK && w.failed == errors.OK {
+		if w.inLen > 0 {
+			w.info.Batches++
+			w.info.Bytes += w.inLen
+			w.dirty = true
+		}
+		if w.inSync {
+			w.info.Syncs++
+			w.dirty = false
+		}
+	}
+	if code != errors.OK && w.failed == errors.OK {
+		w.failed = code
+	}
+	for _, p := range w.inWait {
+		reply(p, w.failed)
+	}
+	w.inN = 0
+	w.inWait = nil
+	if w.inClose {
+		return false
+	}
+	if w.failed != errors.OK && (w.n > 0 || len(w.waiters) > 0) {
+		// The batch built meanwhile will not be written: its waiters get
+		// the error when it goes through as an empty batch.
+		w.buf.Freeze()
+		w.n = 0
+		w.flush = true
+	}
+	return true
+}
+
+// abort answers every waiting caller errors.Closed and stops the file
+// actor: the journal's actor is ending without a Close.
+func abort(w *writer) {
+	for _, p := range w.inWait {
+		reply(p, errors.Closed)
+	}
+	for _, p := range w.waiters {
+		reply(p, errors.Closed)
+	}
+	actor.Kill(w.io, actor.Shutdown)
+}
+
+// file is the file actor: it owns the file and does the fs calls.
+func file(path string, opt Options, j actor.PID) {
+	code := errors.OK
+	if opt.Framed {
+		code = repair(path)
+	}
+	var f fs.File
+	if code == errors.OK {
+		f, code = fs.Open(path, fs.Append)
+	}
+	actor.Send(j, opened{Code: code})
+	if code != errors.OK {
+		return
+	}
+	for {
+		b, ok := actor.Receive().(ioBatch)
+		if !ok {
+			continue
+		}
+		e := fs.OK
+		if len(b.Data) > 0 {
+			e = f.Write(b.Data)
+		}
+		if e == fs.OK && b.Sync {
+			e = f.Sync()
+		}
+		if b.Close {
+			f.Close()
+		}
+		actor.Send(j, ioDone{Code: e})
+		if b.Close {
+			return
+		}
+	}
+}

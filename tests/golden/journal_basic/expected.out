@@ -1,0 +1,18 @@
+open true
+append string true 3
+append bytes true 6
+append []byte true 9
+append int true true
+open twice busy true
+open no dir true
+open bad option true
+overflow true true
+writers done, failed 0
+flush true
+stat true records 113 group commit true synced every batch true
+close true
+after close true true true true
+stat after close true
+zero journal true
+lines 113 in order true 25 25 25 25
+starts true

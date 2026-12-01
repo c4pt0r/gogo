@@ -1,0 +1,8 @@
+flush true
+all answered true some busy true counted true true
+written are the queued true
+with retries 200 400
+size trigger true true 11
+nosync written 6 batches 3 syncs 0
+after flush syncs 1
+close true
