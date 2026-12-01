@@ -401,8 +401,9 @@ relinquishes the owner's reference. Producers and already detached/reserved
 buffers can outlive that call safely; they keep only the host shell alive,
 and subsequent publication is rejected. The last reference destroys it.
 The Unix carrier adapter closes its node ports, stops/joins its reactor,
-then frees its receiving inbox. Multi-worker lifecycle orchestration remains
-the next work package.
+then frees its receiving inbox. Multi-worker lifecycle orchestration is the
+[fixed domain workers](#fixed-domain-workers-experimental-implemented)
+controller below.
 
 Verification:
 
@@ -469,8 +470,8 @@ its cross-thread submit/control contracts are preserved.
 inbox, per-connection byte limits, and complete length-prefixed incoming
 frames. It has no VM pointers or dependencies. `poller.h` selects native
 level-triggered epoll on Linux or kqueue on macOS; a portable poll backend
-is available for tests. Linux epoll/poll have been exercised locally; the
-macOS branch must also pass the repository's macOS CI job.
+is available for tests. Linux (epoll, poll) and macOS (kqueue, poll) run
+the same tests locally and in CI.
 
 ```sh
 make vm

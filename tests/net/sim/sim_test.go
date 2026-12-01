@@ -240,12 +240,12 @@ func (c *bufConn) Read(p []byte) (int, error) {
 	}
 	return c.in.Read(p)
 }
-func (c *bufConn) Write(p []byte) (int, error)     { return c.out.Write(p) }
-func (c *bufConn) Close() error                    { return nil }
-func (c *bufConn) LocalAddr() net.Addr             { return nil }
-func (c *bufConn) RemoteAddr() net.Addr            { return nil }
-func (c *bufConn) SetDeadline(time.Time) error     { return nil }
-func (c *bufConn) SetReadDeadline(time.Time) error { return nil }
+func (c *bufConn) Write(p []byte) (int, error)      { return c.out.Write(p) }
+func (c *bufConn) Close() error                     { return nil }
+func (c *bufConn) LocalAddr() net.Addr              { return nil }
+func (c *bufConn) RemoteAddr() net.Addr             { return nil }
+func (c *bufConn) SetDeadline(time.Time) error      { return nil }
+func (c *bufConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *bufConn) SetWriteDeadline(time.Time) error { return nil }
 
 // exitedVM is a link whose VM end wrote frames and then exited (closed)

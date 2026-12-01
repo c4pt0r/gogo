@@ -323,28 +323,55 @@ Run it without arguments to see what it can do:
 
 ```text
 $ build/gogo
-usage: gogo build [-path dirs] [-actor-identity compact|wide] [-o out.ggb] <dir|file.gg>
-       gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
-       gogo env [-path dirs]
-       gogo dis <file.ggb>
-       gogo info [-path dirs] <file.ggb|dir|file.gg>
-       gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
-       gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
-       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
-       gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
-       gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
-       gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset
-       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]
-       gogo version
+gogo builds and runs gogo programs (Go syntax, .gg files) and puts them on a board.
+
+usage: gogo <command> [flags] [arguments]
+
+Develop:
+  run       Build and run the program on its target (see 'gogo help target')
+  build     Build a .ggb for the target
+  info      Show what a .ggb contains and requires
+  env       Show the target, package search path, runtime and version
+
+Boards:
+  setup     Get a new board running: firmware, Wi-Fi, your program
+  flash     Install a program on the board (part of what 'gogo run' does)
+  push      Replace a program file on the board without reflashing (hot load)
+  monitor   Show the board's serial output
+  config    Read and change the board's settings
+  device    Board status and maintenance (info, scan, stats, format-flash)
+  firmware  Build a custom firmware (advanced)
+
+Other:
+  version   Print the version
+  help      Show help for a command or topic (gogo help target)
+  dis       Disassemble a .ggb (to debug the compiler's output)
+
+A program is a single .gg file or a directory of .gg files:
+  gogo run hello.gg        run one file
+  gogo run ./app           run all the .gg files in app/ as one program
+
+A program runs on its target: this computer (host, the default) or a
+board, set in a gogo.toml file or with --target ('gogo help target').
+
+Flags are written -name or --name.
+Run 'gogo help <command>' for details.
 ```
+
+`gogo help <command>` (or `gogo <command> -h`) prints one command's
+help: what it does, its flags with their defaults, examples, and an
+Advanced section with the flags few programs need.
+Chapter 12 has the full reference.
 
 The rest of this book writes `gogo` for `build/gogo`. Put it on your `PATH`
 if you like.
 
 ## 2.3 Your first program
 
-A gogo program is a directory holding one `package main` (in one or more
-`.gg` files: gogo source, Go syntax) with a `func main()`:
+A gogo program is `package main` (gogo source, Go syntax, in `.gg`
+files) with a `func main()`. It is either a single `.gg` file or a
+directory holding one or more `.gg` files that together make the
+program:
 
 ```go
 // The smallest gogo program: package main, func main, println.
@@ -355,7 +382,7 @@ func main() {
 }
 ```
 
-Run it with `gogo run` and the directory:
+Run it with `gogo run` and the directory (or the file):
 
 ```text
 $ gogo run docs/book/examples/02-hello
@@ -366,9 +393,12 @@ hello, gogo 42 true
 ```
 
 `gogo run` compiles the directory to a temporary image and runs it on the
-host VM. `println` is the only printing function: it prints its arguments
-separated by spaces, followed by a newline, on standard output. (There is no
-`fmt` package.)
+host VM. `println` prints its arguments separated by spaces, followed by a
+newline, on standard output. For Go's `Printf` and friends, import
+`gogo/fmt` (section 3.7): gogo's libraries are all imported as
+`gogo/<name>`, and Go's standard library, `fmt` included, is not
+available, so `import "fmt"` is an error that says to write
+`"gogo/fmt"`.
 
 When the program has nothing left to do (no actor can run, no timer is
 pending, no input can arrive) the VM exits. The exit status says how
@@ -408,11 +438,24 @@ The name need not end in `.gg`: `gogo run` reads any file starting with
 `#!` as source. Arguments after the script are the program's: it reads
 them with `sys.Args()` (chapter 12).
 
-A single file and a directory differ: `gogo run dir` compiles every `.gg`
-file in `dir` as one `package main`, so a directory of scripts, each with
-its own `func main`, only runs file by file. A script can still import
-packages from its directory (`import "scripts/calc"` for `scripts/calc/`
-next to a script in `scripts/`) and from the search path, as below.
+A single file and a directory differ:
+
+| You give | What is compiled | Packages of your own are imported as |
+|---|---|---|
+| `gogo run hello.gg` | that file alone, as `package main`; other `.gg` files next to it are not part of it | `"<its directory's name>/pkg"` |
+| `gogo run app` (or `app/`, or `.` inside it) | every `.gg` file in `app/`, together, as one `package main` | `"app/pkg"` |
+
+So a directory of scripts, each with its own `func main`, runs file by
+file (`gogo run scripts` fails with `main redeclared`, and a note that
+says to give one file), and a file that calls a function from a file
+next to it builds only as the directory (the `undefined:` error then
+says so). A script can still import packages from its directory
+(`import "scripts/calc"` for `scripts/calc/` next to a script in
+`scripts/`) and from the search path, as below. The import starts with
+the directory's name even when you run the file from inside that
+directory: `cd scripts && gogo run tool.gg` still imports
+`"scripts/calc"` (writing `"calc"` is an error that says to write
+`"scripts/calc"`).
 
 ### Packages and GOGOPATH
 
@@ -529,26 +572,53 @@ drivers, Wi-Fi, file systems and the screen console) is flashed once, by
 image** goes into its own flash partition and can be replaced in a
 second, without touching the firmware.
 
-### Build, flash and watch a program
+### Targets: who a program is for
 
-```sh
-gogo build docs/book/examples/02-hello -o hello.ggb
-gogo flash hello.ggb
-gogo monitor -reset -timeout 5 -until "gogo: vm exited"
+So far every program ran on your computer. A program is built for a
+**target**, who runs it: `host`, this computer (and a server, section
+2.7), is the default; `sticks3` and `cardputer` are the boards. The
+target decides how the program is compiled and what `gogo run` does with
+it: on `host` it runs the program here; on a board it builds the program
+for that board, installs it on the board connected, and shows the
+board's output.
+
+Give the target on the command line with `--target`, or write it once
+in a file `gogo.toml` next to the program (or in any directory above it,
+up to the repository root or your home directory):
+
+```toml
+target = "sticks3"
 ```
 
-- `gogo build` compiles the directory to an image file (`.ggb`; without
-  `-o` it writes `<directory name>.ggb` in the current directory).
-- `gogo flash` writes the image to the board's program partition. It needs
-  `esptool` on your `PATH` (the one you installed for `gogo setup`, or
-  ESP-IDF's, which its `export.sh` puts there) and uses
-  the only board port it finds (`/dev/cu.usbmodem*` on macOS,
-  `/dev/ttyACM*` on Linux); pass `-port` if there are several. It also takes a directory, and builds it first:
-  `gogo flash docs/book/examples/02-hello` does both steps.
-- `gogo monitor` copies the board's console to your terminal. `-reset`
-  restarts the board first, so you see the program from the beginning;
-  `-timeout 5` stops after 5 seconds; `-until` stops at the first line containing
-  that text.
+Without either, the target is `host`; nothing is guessed from the
+program. `gogo env` prints the target in the current directory and where
+it came from, and `gogo help target` explains it all. The examples in
+`examples/` that are made for a board carry such a `gogo.toml`.
+
+The target is checked when the program is compiled: a program that uses
+what its target does not have, such as the keyboard on the StickS3, or
+`gogo/peer` (a server's) on a board, does not build:
+
+```text
+main.gg:9:9: the "kbd" driver is not available on target sticks3 (available on host, cardputer)
+```
+
+### Run a program on the board
+
+```sh
+gogo run --target sticks3 docs/book/examples/02-hello
+```
+
+builds the program for the StickS3, installs it in the board's program
+partition and shows the board's console until the program ends (Ctrl-C
+stops watching earlier). It needs `esptool` on your `PATH` (the one you
+installed for `gogo setup`, or ESP-IDF's, which its `export.sh` puts
+there) and uses the only board port it finds (`/dev/cu.usbmodem*` on
+macOS, `/dev/ttyACM*` on Linux); pass `-port`, or write `port =
+"..."` in `gogo.toml`, if there are several. The steps are commands of
+their own too: `gogo build --target sticks3` writes the image (`.ggb`),
+`gogo flash` installs it, and `gogo monitor` copies the board's console
+to your terminal (`-timeout 5` stops after 5 seconds).
 
 The board prints a boot line, runs the program, and prints a line when the
 VM exits:
@@ -563,8 +633,18 @@ Everything the program prints also appears on the board's screen; crash
 reports (standard error) are shown in red.
 
 > **Note.** Only one program can use the serial port at a time. Close
-> `gogo monitor` (or any other serial terminal) before `gogo flash` or
-> `gogo config`.
+> `gogo monitor` (or any other serial terminal) before `gogo run` on a
+> board, `gogo flash` or `gogo config`.
+
+To try a board program without the board, run it here with `gogo run
+--target host`: this computer simulates the screen, the keys, the GPIO
+pins and the storage. `gogo-sim`, the board simulator, runs it by the
+board's own rules (its memory and only its hardware):
+
+```sh
+gogo build --target sticks3 -o hello.ggb docs/book/examples/02-hello
+gogo-sim --board sticks3 hello.ggb
+```
 
 > **Note.** The image format has a version. When you update gogo and the
 > version changes, reflash the firmware too (run `gogo setup` again, or
@@ -579,8 +659,7 @@ reports (standard error) are shown in red.
   Linux: when the board's USB device fails a descriptor request too (a
   board that runs other firmware does not), it bus-resets the device
   (the chip is not restarted), retries once and prints `gogo: the board's USB link was
-  silent; reset it (USB bus reset)`. `gogo device usb-reset` does the
-  same by hand. On Linux the reset needs a udev rule (`gogo` prints it
+  silent; reset it (USB bus reset)`. On Linux the reset needs a udev rule (`gogo` prints it
   when it is missing; `docs/known-issues.md` has it); on Windows, or if
   the board still does not answer, unplug it and plug it in again.
 - **The port is busy.** Another program has it open: close `gogo
@@ -590,9 +669,9 @@ reports (standard error) are shown in red.
 - **`gogo: bad image (unsupported version)`.** The firmware is older
   than the image format: update it (note above).
 
-You now have the whole loop: edit, `gogo run` on the computer, then `gogo
-build` and `gogo flash` for the board. The next chapter looks at the
-language itself.
+You now have the whole loop: edit, `gogo run` on the computer, then
+`gogo run` for the board (`--target sticks3`, or a `gogo.toml`). The next
+chapter looks at the language itself.
 
 ## 2.6 Flashing the firmware by hand
 
@@ -632,3 +711,13 @@ ADV). Chapter 11 says more about the two boards.
 leaves the NVS partition (and so the Wi-Fi settings) alone.
 `gogo firmware` (chapter 12) builds a firmware with only the parts your
 programs need.
+
+## 2.7 Running on a server
+
+The same programs can also run on a server, many at once: `gogopeer` is
+a server process that runs several VMs, its *domains*, each on a core of
+its own, and connects directly to other `gogopeer` processes, so that a
+PID can name an actor in another domain or on another host. It is built
+from source (`make peer-server`) and runs programs compiled for target
+`host` with `gogo build`. Chapter 24 starts from one domain and ends with
+a cluster of hosts.

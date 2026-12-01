@@ -25,11 +25,13 @@ check() { # name want-file got-file
     if cmp -s "$2" "$3"; then echo "ok   $1"
     else echo "FAIL $1"; diff "$2" "$3" | head -20; fail=1; fi
 }
+# libgogo runs compact images: built for a board target (gogo build
+# builds target host wide; docs/plans/2026-12-01-toolchain.md).
 for p in many_idle httpparse hotload hostecho netdemo embed-c/greeter; do
-    "$B/gogo" build "examples/$p" -o "$T/img/$(basename "$p").ggb" || { echo "FAIL build $p"; exit 1; }
+    "$B/gogo" build --target sticks3 "examples/$p" -o "$T/img/$(basename "$p").ggb" || { echo "FAIL build $p"; exit 1; }
 done
 for m in worker_v1 worker_v2; do
-    "$B/gogo" build "examples/hotload/mods/$m" -o "$T/flash/$m.ggb" || { echo "FAIL build $m"; exit 1; }
+    "$B/gogo" build --target sticks3 "examples/hotload/mods/$m" -o "$T/flash/$m.ggb" || { echo "FAIL build $m"; exit 1; }
 done
 
 "$E/main" "$T/img/many_idle.ggb" > "$T/out" 2> "$T/err" || { echo "FAIL main many_idle: exit status"; fail=1; }

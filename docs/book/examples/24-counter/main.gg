@@ -1,0 +1,100 @@
+// One program, two roles, chosen per domain with --set ID:role=...
+//
+// A "store" domain keeps a running total. Its main Actor is the domain's
+// door: it answers Add and Stop Calls, says when it is ready, and takes
+// part in a graceful stop (the drain).
+//
+// A "client" domain finds a store's door (by PeerID, or by peer name),
+// adds 1, 2 and 3, prints what the store says, and stops the store.
+//
+// Build with gogo build (target host, the default) and run in gogopeer
+// (chapter 24).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/peer"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// Add asks the store to add N to its total; the reply is the new total.
+type Add struct{ N int }
+
+// Stop ends the store: its main returns, and with it the domain.
+type Stop struct{}
+
+func setting(key, fallback string) string {
+	if v, ok := sys.Config(key); ok {
+		return v
+	}
+	return fallback
+}
+
+func store() {
+	// Be told when the domain stops (stage 0: the first to hear).
+	if _, err := peer.WatchDrain(0); err != nil {
+		println("cannot watch the drain:", err.Error())
+		return
+	}
+	total := 0
+	peer.SetReady(true)
+	println("store ready")
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			switch body := m.Body.(type) {
+			case Add:
+				total += body.N
+				actor.Reply(m, total)
+			case Stop:
+				actor.Reply(m, total)
+				println("store stopped, total", total)
+				return
+			}
+		case peer.Drain:
+			// The process is stopping or this domain is being rebuilt.
+			// Nothing to finish here: acknowledge and end.
+			println("store draining, total", total)
+			peer.DrainDone(m.Watch)
+			return
+		}
+	}
+}
+
+func client() {
+	self, _ := sys.Config("peer.id")
+	target := setting("target.peer", self) // default: this process
+	domain, _ := strconv.Atoi(setting("target.domain", "1"))
+	var door actor.PID
+	var err error
+	if name, ok := sys.Config("target.name"); ok {
+		door, err = peer.ResolveReady(name, uint32(domain), 10000)
+	} else {
+		door, err = peer.WaitReady(target, uint32(domain), 10000)
+	}
+	if err != nil {
+		println("no store:", err.Error())
+		return
+	}
+	for i := 1; i <= 3; i++ {
+		total, err := actor.Call(door, Add{N: i}, 5000)
+		if err != nil {
+			println("call failed:", err.Error())
+			return
+		}
+		println("added", i, "total", total.(int))
+	}
+	if st, err := peer.Status(target, uint32(domain)); err == nil {
+		println("store domain", st.Domain, "boot", st.DomainBoot, "ready", st.Ready, "local", st.Local)
+	}
+	actor.Call(door, Stop{}, 5000)
+}
+
+func main() {
+	if setting("role", "store") == "client" {
+		client()
+	} else {
+		store()
+	}
+}

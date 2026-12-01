@@ -1,4 +1,5 @@
-// Build with -actor-identity wide. Run as domains 1 and 2 in gogopeer;
+// Build with gogo build (target host, the wide identity). Run as domains 1
+// and 2 in gogopeer;
 // set 1:example.run=true on exactly one domain to run the coordinator.
 package main
 

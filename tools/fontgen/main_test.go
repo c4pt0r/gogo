@@ -127,3 +127,18 @@ func TestConvertASCIIOnly(t *testing.T) {
 		t.Fatalf("blob is %d bytes, want %d", len(blob), want)
 	}
 }
+
+// -h, -help, --help and help ask for the usage (exit 0); a mistake is an
+// error with a pointer to it.
+func TestHelpAndUsage(t *testing.T) {
+	for _, a := range []string{"-h", "-help", "--help", "help"} {
+		if err := run([]string{a}); err != errHelp {
+			t.Errorf("fontgen %s: %v", a, err)
+		}
+	}
+	for _, args := range [][]string{{}, {"-bogus"}, {"-o", "x"}} {
+		if err := run(args); err == nil || err == errHelp || !strings.Contains(err.Error(), "for usage.") {
+			t.Errorf("fontgen %v: %v", args, err)
+		}
+	}
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """ble_central.py: a computer as the phone of a board's "ble" port.
 
-Checks a board that runs examples/ble-echo (gogo build examples/ble-echo
--o echo.ggb && gogo flash echo.ggb) over the real radio, with the computer
+Checks a board that runs examples/ble-echo (gogo run examples/ble-echo:
+its gogo.toml names the StickS3) over the real radio, with the computer
 as the central: scan, connect, read, write, subscribe, notify, a throughput
 figure and disconnect. Needs Python 3.9+ and bleak (pip install bleak); on
 macOS the terminal needs the Bluetooth permission (System Settings, Privacy

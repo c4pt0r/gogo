@@ -21,7 +21,7 @@ import (
 	"gogotools/compiler"
 )
 
-const firmwareUsage = "usage: gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files..."
+const firmwareUsage = "usage: gogo firmware (-board sticks3|cardputer | -port P) [flags] files..."
 
 // fwFeature is one firmware feature, the same for every board.
 type fwFeature struct {

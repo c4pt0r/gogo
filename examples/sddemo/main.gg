@@ -1,6 +1,7 @@
 // sddemo: /sd device checks (Cardputer ADV).
 //
-//	gogo build examples/sddemo -o sddemo.ggb && gogo flash sddemo.ggb
+//	gogo run examples/sddemo   # on the board (gogo.toml: target = "cardputer")
+//	gogo build --target cardputer -o sddemo.ggb examples/sddemo && gogo-sim --board cardputer sddemo.ggb   # simulated
 //
 // At boot, on each G0 press, and whenever the card comes back, a full
 // check: Stat, Usage, WriteFile /sd/gogo/hello.txt and read it back,

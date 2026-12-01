@@ -32,7 +32,7 @@ const (
 	partOffset  = "0x210000" // `gogo` partition offset (partitions.csv)
 	partSize    = 0x100000   // `gogo` partition size
 	partHdrSize = 16
-	flashUsage  = "usage: gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app" + imageExt + "|dir|file" + sourceExt + ">"
+	flashUsage  = "usage: gogo flash [flags] <file" + sourceExt + "|dir|app" + imageExt + ">"
 )
 
 // checkImage reports why img cannot go into the image partition, or nil.
@@ -178,6 +178,7 @@ func (f flasher) flash(args []string) error {
 	fs := newFlags("flash")
 	port := fs.String("port", "", "")
 	esptool := fs.String("esptool", "", "")
+	targetFlag := fs.String("target", "", "")
 	getPath := addPathFlag(fs)
 	noReset := addNoUSBResetFlag(fs)
 	pos, err := parseFlags(fs, args, flashUsage)
@@ -188,33 +189,65 @@ func (f flasher) flash(args []string) error {
 		return usageError("flash", "want one image, directory or "+sourceExt+" file", flashUsage)
 	}
 	file := pos[0]
-	// A directory or a source file is built first, as gogo run does.
-	if fi, err := os.Stat(file); err == nil && (fi.IsDir() || isSourceFile(file)) {
-		tmp, err := os.MkdirTemp("", "gogo-flash-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmp)
-		if file, err = buildImage(file, filepath.Join(tmp, "app"+imageExt), getPath().path()); err != nil {
-			return err
-		}
-	} else if getPath().set {
-		return usageError("flash", "-path is for building a directory or "+sourceExt+" file, not for an image", flashUsage)
-	}
-	img, err := os.ReadFile(file)
+	fi, err := statProgram("flash", file)
 	if err != nil {
 		return err
 	}
-	if err := checkImage(img); err != nil {
-		return fmt.Errorf("gogo flash: %s: %v", file, err)
+	tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), file)
+	if err != nil {
+		return err
+	}
+	source := fi.IsDir() || isSourceFile(file)
+	if !source && getPath().set {
+		return usageError("flash", "-path is for building a directory or "+sourceExt+" file, not for an image", flashUsage)
 	}
 	if *port == "" {
-		if *port, err = detectPort(f.glob); err != nil {
+		*port = tc.port
+	}
+	img, err := boardImage("flash", tc, file, source, getPath().path())
+	if err != nil {
+		return err
+	}
+	return f.flashImage(img, *port, *esptool, *noReset)
+}
+
+// boardImage is the image of program file for board target tc: built
+// from source (a directory or a source file) or read from an image file,
+// which must not be built for host.
+func boardImage(cmd string, tc targetConf, file string, source bool, path []string) ([]byte, error) {
+	if source {
+		if !tc.board() {
+			return nil, fmt.Errorf("gogo %s: the target is host (from %s): say which board the program is for, with --target sticks3 (or cardputer), or target = \"sticks3\" in a gogo.toml next to it (see 'gogo help target')", cmd, tc.from)
+		}
+		return compileFor(file, path, tc, false, false)
+	}
+	img, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkImage(img); err != nil {
+		return nil, fmt.Errorf("gogo %s: %s: %v", cmd, file, err)
+	}
+	if imageIsWide(img) {
+		return nil, fmt.Errorf("gogo %s: %s is built for target host (a server), not for a board: build it with --target sticks3 (or cardputer)", cmd, file)
+	}
+	return img, nil
+}
+
+// flashImage writes img to the board on port (default: the only board
+// connected) with esptool (default: on PATH).
+func (f flasher) flashImage(img []byte, port, esptool string, noReset bool) error {
+	if err := checkImage(img); err != nil {
+		return fmt.Errorf("gogo flash: %v", err)
+	}
+	var err error
+	if port == "" {
+		if port, err = detectPort(f.glob); err != nil {
 			return err
 		}
 	}
-	if *esptool == "" {
-		if *esptool, err = findEsptool(); err != nil {
+	if esptool == "" {
+		if esptool, err = findEsptool(); err != nil {
 			return err
 		}
 	}
@@ -226,8 +259,8 @@ func (f flasher) flash(args []string) error {
 	if errOut == nil {
 		errOut = io.Discard
 	}
-	usb := newUSBRecovery(f.usb, *noReset, errOut)
-	if err := usb.retry(*port, func() error { return writeImage(f.run, *esptool, *port, img, nil) }); err != nil {
+	usb := newUSBRecovery(f.usb, noReset, errOut)
+	if err := usb.retry(port, func() error { return writeImage(f.run, esptool, port, img, nil) }); err != nil {
 		return fmt.Errorf("gogo flash: %w", err)
 	}
 	return nil

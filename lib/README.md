@@ -53,7 +53,7 @@ A file of a library can carry the directive line `//gogo:ondemand`
 (no methods) are compiled into an image only when the program uses them,
 directly or through another such function. Everything else in a library
 is compiled in whole. The libraries keep every function that calls
-`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`, `gogo/resolve`,
+`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`, `gogo/resolve`, `gogo/journal`,
 `gogo/dns`, `gogo/dhcp` and `gogo/sntp`; `http/client.gg`,
 `supervisor/module.gg`, `sound/record.gg`, `tui/open.gg`): those need
 image format 15.7, so a program that does not reach them keeps an older
@@ -66,8 +66,8 @@ so a library's unused
 on-demand code, such as `gogo/node`'s adapter to `gogo/peer` in a compact
 image, adds nothing to the image.
 
-`sys.WideIdentity()` is the image's compile-time profile: true for
-`-actor-identity wide`, false otherwise. A direct `if sys.WideIdentity()`
+`sys.WideIdentity()` is the image's compile-time profile: true for an
+image built for target host (the wide identity), false for a board's. A direct `if sys.WideIdentity()`
 (or `if !sys.WideIdentity()`) emits only its selected branch, including
 transitive on-demand functions, their types and driver requirements; when
 that branch ends in a return, so does the code (no unreachable tail). Both branches are
@@ -90,6 +90,21 @@ count theirs (`package main` may use the directive too, for its own
 calls). Any driver name is accepted (a board's or a host port's); an
 empty list or a misspelt `//gogo:` directive is a compile error
 (`directives` in `compiler/load.go`).
+
+A library that only some targets can run (book chapter 12, Targets) names
+them the same way:
+
+```go
+//gogo:targets host
+```
+
+`gogo/peer` and `gogo/resolve` say `host`: their ports exist only in the
+server runtime. `gogo build` for another target refuses a program whose
+image uses such a package (`gogo/peer is not available on target sticks3
+(host only)`); an import alone, or a branch the identity prunes (gogo/node's
+peer facade in a compact image), does not count. Without the directive a
+library supports every target, and what it requires is checked against
+the target's drivers instead.
 `gogo/http` declares `tls`, `gogo/sound` declares `mic speaker`, `gogo/tui`
 declares `kbd`, `gogo/node` declares `tcp tcp_listen node`, and `gogo/peer`
 declares `peer` (absence is returned by the API as Unsupported). Book chapter
@@ -124,6 +139,7 @@ declares `peer` (absence is returned by the API as Unsupported). Book chapter
 | `gogo/sntp` | library | actor, bytes, dns, net, port, sys | `udp` |
 | `gogo/kv` | library | bytes, fs | none |
 | `gogo/ringlog` | library | bytes, fs | none |
+| `gogo/journal` | library | actor, bytes, errors, fs | none (group commit for appends to one file: a journal actor and a file actor, a helper actor per call; functions compiled on demand) |
 | `gogo/imulog` | library | actor, bytes, fs, imu, port | `imu` |
 | `gogo/wav` | library | bytes, fs | none |
 | `gogo/sound` | library | actor, audio, errors, fs, port, wav | none (opens `mic` for Record and `speaker` for Play without requiring them: `//gogo:optional mic speaker`) |

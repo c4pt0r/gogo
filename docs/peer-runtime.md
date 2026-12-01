@@ -47,8 +47,9 @@ Contents: [model](#model) · [program API](#program-api) ·
 
 ## Program API
 
-Programs must be built with `gogo build -actor-identity wide`. `gogopeer`
-refuses other images.
+Programs must be built for target host, the default of `gogo build`
+(the wide identity; book chapter 12, Targets). `gogopeer` refuses other
+images.
 
 ### Actors across domains
 
@@ -405,8 +406,8 @@ credit, plus pending handshakes).
   `PEER_CAPABILITY` on the old). Stop and upgrade every host of a cluster
   together. The same applies to earlier required capabilities (DOMAIN_STATUS
   512, DIRECTORY 1024, LEAVE 256, CREDIT): there is no mixed-version mode.
-- **Images.** `gogopeer` runs only `wide_identity` images (`gogo build
-  -actor-identity wide`, image format 15.9) and refuses a compact one at
+- **Images.** `gogopeer` runs only `wide_identity` images (`gogo build`
+  for target host, image format 15.9) and refuses a compact one at
   startup with `domain N image does not require wide_identity`. Rebuild
   programs; a program that used `node.Listen`/`Connect` must let the host
   own the transport and address domains as `name/domain`.

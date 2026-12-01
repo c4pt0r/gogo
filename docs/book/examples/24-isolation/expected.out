@@ -1,0 +1,7 @@
+[domain 2/1] worker 1 runs in domain 2
+[domain 2/1] worker 2 runs in domain 2
+[domain 2/1] worker 3 runs in domain 2
+[domain 2/1] domain 2 finished
+exit status 1
+server domain=1 boot=1 state=failed
+server domain=2 boot=1 state=done

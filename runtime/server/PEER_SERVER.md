@@ -15,7 +15,7 @@ socket buffer measurements, upgrade notes and the tested environment.
 
 ```sh
 make gogo-cmd peer-server
-build/gogo build -actor-identity wide examples/peer_echo -o build/peer-echo.ggb
+build/gogo build examples/peer_echo -o build/peer-echo.ggb   # target host: wide
 build/gogopeer --peer-config /absolute/path/peer.conf \
   --domain 1:build/peer-echo.ggb --domain 2:build/peer-echo.ggb \
   --workers 2 --stats-ms 1000
@@ -412,9 +412,9 @@ names. It is a convenience live view; `peer.Peers/Domains` provide paged
 observations with errors and full instance identities. `node.Unregister`
 retains its void signature; use `peer.Unregister` when the error matters.
 
-Build with `-actor-identity wide`: the compiler selects the peer facade and
-omits the legacy agent/handshake code. Default compact images keep v1 and do
-not include peer functions. `node.Listen/Connect` and their Opt variants
+Build for target host (plain `gogo build`, the wide identity): the compiler
+selects the peer facade and omits the legacy agent/handshake code. Compact
+images (a board target) keep v1 and do not include peer functions. `node.Listen/Connect` and their Opt variants
 return Unsupported in wide images because the host owns the transport.
 `node.Subscribe` projects future domain transitions to Up/Down with stable
 `PeerID/domain` labels and reports `node.EventsLost` if the subscription fails
@@ -517,7 +517,7 @@ the dialer's HELLO before sending its own, also counts it in
 profile capability and one built after it never form a session (the old one
 reports `PEER_CAPABILITY`, the new one `PEER_PROFILE`). Stop and upgrade all
 hosts of a cluster together; there is no mixed-version mode. Compact images
-must be rebuilt with `-actor-identity wide`. See
+must be rebuilt with `gogo build` for target host. See
 [known issues](../../docs/known-issues.md#distributed-actors-gogonode). See the
 [profile negotiation table](../dist/peer/README.md#identity-profile-negotiation).
 

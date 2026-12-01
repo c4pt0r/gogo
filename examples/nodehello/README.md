@@ -15,10 +15,10 @@ printf 'node.token=<a long random string>\n' >> ~/.gogo/config
 go build -o build/gogo ./cmd/gogo
 
 # terminal 1 (port 4370 unless given: server <port>)
-GOGO_NET=host build/gogo run examples/nodehello server
+GOGO_NET=host build/gogo run --target host examples/nodehello server
 
 # terminal 2 (127.0.0.1 by default; give the server's ip[:port] from another machine)
-GOGO_NET=host build/gogo run examples/nodehello client
+GOGO_NET=host build/gogo run --target host examples/nodehello client
 ```
 
 `GOGO_NET=host` gives the host VM the computer's real sockets (without it,

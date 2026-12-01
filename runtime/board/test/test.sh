@@ -20,7 +20,7 @@ printf 'test.beta\ntest.burst\ntest.pair\ntest.refuser\ntest.ticker\ntest.zeta\n
 if cmp -s "$T/provides.want" "$T/provides"; then echo "ok   provides: board ports in name order, refused ones left out"
 else echo "FAIL provides"; diff "$T/provides.want" "$T/provides"; fail=1; fi
 
-"$B/gogo" build "$D/prog" -o "$T/prog.ggb" || { echo "FAIL build $D/prog"; exit 1; }
+"$B/gogo" build --target sticks3 "$D/prog" -o "$T/prog.ggb" || { echo "FAIL build $D/prog"; exit 1; }
 GOGO_CONFIG=$T/no-config "$VM" "$T/prog.ggb" > "$T/out" 2> "$T/err"
 rc=$?
 if [ $rc = 0 ] && cmp -s "$D/prog/want.out" "$T/out"; then echo "ok   program (board ports, refusal codes, posts from a thread, nested closes)"
@@ -28,7 +28,7 @@ else echo "FAIL program: exit $rc"; diff "$D/prog/want.out" "$T/out"; cat "$T/er
 
 # A port closed while its thread waits for room (GOGO_EFULL): the
 # driver's close stops the thread before it joins it, so the VM ends.
-"$B/gogo" build "$D/abandon" -o "$T/abandon.ggb" || { echo "FAIL build $D/abandon"; exit 1; }
+"$B/gogo" build --target sticks3 "$D/abandon" -o "$T/abandon.ggb" || { echo "FAIL build $D/abandon"; exit 1; }
 GOGO_CONFIG=$T/no-config "$VM" "$T/abandon.ggb" > "$T/abandon.out" 2> /dev/null &
 pid=$!
 n=0
@@ -41,7 +41,7 @@ else echo "FAIL abandon: exit status or output"; cat "$T/abandon.out"; fail=1; f
 # The board's post byte budget (ports.postbytes, here 2K): a post with
 # no room left is GOGO_EFULL (-4), one larger than the whole budget
 # GOGO_E2BIG (-24), and a thread that waits for room loses nothing.
-"$B/gogo" build "$D/burst" -o "$T/burst.ggb" || { echo "FAIL build $D/burst"; exit 1; }
+"$B/gogo" build --target sticks3 "$D/burst" -o "$T/burst.ggb" || { echo "FAIL build $D/burst"; exit 1; }
 printf 'ports.postbytes=2K\n' > "$T/budget-config"
 printf '1000 bytes: 0 -4\n4000 bytes: -24 -24\nticker events: 2000\n' > "$T/burst.want"
 GOGO_CONFIG=$T/budget-config "$VM" "$T/burst.ggb" > "$T/burst.out" 2> "$T/burst.err"

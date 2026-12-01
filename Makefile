@@ -121,7 +121,12 @@ all: test
 
 test: lint test-c test-c-mcu test-dist-c test-sockopts test-net-c test-tls-c test-tls-threads test-vfs test-input test-stream test-ble test-screen test-fs-host test-configsvc test-prov test-gpio test-fat test-lfs test-console test-embed test-libgogo test-gogoc test-gobind example-embed example-driver test-board-ports check32 globals globals-selftest test-go test-examples test-book site-check test-net-mcu vmsize netsize vfssize screensize floatlibsize distsize
 
-vm: $(BUILD)/gogovm
+vm: $(BUILD)/gogovm $(BUILD)/gogo-sim
+
+# gogo-sim is gogovm under the board simulator's name: run as gogo-sim it
+# requires --board and its help speaks of boards (platform/unix/main.c).
+$(BUILD)/gogo-sim: $(BUILD)/gogovm
+	cp $(BUILD)/gogovm $@
 
 # gofmt on .go and .gg files, go vet, shellcheck on tools/*.sh when installed (tools/lint.sh).
 lint:
@@ -133,9 +138,10 @@ test-examples: vm $(BUILD)/gogovm_mcu gogo-cmd
 	tools/examples.sh $(BUILD)
 
 # Every example in the book runs and prints what the book shows
-# (docs/book/examples/run.sh, with this build's gogo and gogovm).
-test-book: vm gogo-cmd
-	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm docs/book/examples/run.sh
+# (docs/book/examples/run.sh, with this build's gogo and gogovm, and
+# gogopeer for chapter 24's server programs).
+test-book: vm gogo-cmd peer-server
+	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_PEER=$(CURDIR)/$(BUILD)/gogopeer docs/book/examples/run.sh
 
 # The website, plain files with relative links: the landing page
 # (site/index.html) as $(BUILD)/site/index.html and the book built by
@@ -171,6 +177,13 @@ site-check:
 	else \
 	    echo "site-check: skipped: mdbook not installed ($(MDBOOK_HINT))"; \
 	fi
+
+# COMPACT builds a host program with the compact identity, for the host
+# runtimes that run it today (gogovm, libgogo, the v1 star server
+# gogoserver): gogo build builds target host wide by default. It uses the
+# old -actor-identity, kept hidden for that one release
+# (docs/plans/2026-12-01-toolchain.md); the server merge decides its successor.
+COMPACT = -actor-identity compact
 
 # The gogo command, one rule for every target that needs it, so that
 # targets run in parallel (make -j) do not write it at the same time
@@ -477,10 +490,10 @@ $(BUILD)/test_embed: $(EMBED_SRCS) $(EMBED_TEST_SRCS) $(VM_CORE_SRCS) $(FLOATLIB
 
 embed-images: gogo-cmd
 	@mkdir -p $(BUILD)/embed
-	for p in $(EMBED_PROGS); do $(BUILD)/gogo build runtime/embed/test/testdata/$$p -o $(BUILD)/embed/$$p.ggb || exit 1; done
-	for p in $(EMBED_EXAMPLES); do $(BUILD)/gogo build examples/$$p -o $(BUILD)/embed/$$p.ggb || exit 1; done
+	for p in $(EMBED_PROGS); do $(BUILD)/gogo build $(COMPACT) runtime/embed/test/testdata/$$p -o $(BUILD)/embed/$$p.ggb || exit 1; done
+	for p in $(EMBED_EXAMPLES); do $(BUILD)/gogo build $(COMPACT) examples/$$p -o $(BUILD)/embed/$$p.ggb || exit 1; done
 	@mkdir -p $(BUILD)/embed/hotload-flash
-	for m in worker_v1 worker_v2; do $(BUILD)/gogo build examples/hotload/mods/$$m -o $(BUILD)/embed/hotload-flash/$$m.ggb || exit 1; done
+	for m in worker_v1 worker_v2; do $(BUILD)/gogo build $(COMPACT) examples/hotload/mods/$$m -o $(BUILD)/embed/hotload-flash/$$m.ggb || exit 1; done
 
 test-embed: $(BUILD)/test_embed embed-images
 	GOGO_EMBED_IMAGES=$(BUILD)/embed $(BUILD)/test_embed
@@ -561,7 +574,7 @@ $(BUILD)/libgogo_clash: runtime/embed/test/clash/main.c $(wildcard runtime/inclu
 
 test-libgogo: $(BUILD)/libgogo_clash $(BUILD)/libgogo-debug.a gogo-cmd
 	for s in $(CLASH_SYMS); do nm -g $(BUILD)/libgogo-debug.a | grep -Eq " T _?$$s$$" || { echo "test-libgogo: $$s is not in the library"; exit 1; }; done
-	$(BUILD)/gogo build examples/many_idle -o $(BUILD)/libgogo_clash.ggb
+	$(BUILD)/gogo build $(COMPACT) examples/many_idle -o $(BUILD)/libgogo_clash.ggb
 	$(BUILD)/libgogo_clash $(BUILD)/libgogo_clash.ggb > $(BUILD)/libgogo_clash.out
 	cmp $(BUILD)/libgogo_clash.out examples/many_idle/expected.out
 
@@ -798,7 +811,7 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 # PEERBENCH_ARGS, e.g. -matrix full -reps 2 -out build/peerbench.jsonl.
 .PHONY: peer-bench bench-peer
 peer-bench: peer-server peer-server-tls gogo-cmd
-	$(BUILD)/gogo build -actor-identity wide runtime/server/bench/peer -o $(BUILD)/peer-bench.ggb
+	$(BUILD)/gogo build runtime/server/bench/peer -o $(BUILD)/peer-bench.ggb
 bench-peer: peer-bench
 	go run ./tools/peerbench $(PEERBENCH_ARGS)
 
@@ -1011,7 +1024,7 @@ test-peer-san:
 test: test-peer-value
 peer-value-image: gogo-cmd
 	@mkdir -p $(BUILD)/peer
-	$(BUILD)/gogo build runtime/dist/peer/test/progs/value -o $(BUILD)/peer/value.ggb
+	$(BUILD)/gogo build $(COMPACT) runtime/dist/peer/test/progs/value -o $(BUILD)/peer/value.ggb
 
 $(BUILD)/test_peer_value: runtime/dist/peer/test/test_value.c runtime/dist/peer/test/value_fixture.h $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(PEER_HDRS) $(LIB_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -1051,7 +1064,7 @@ $(BUILD)/test_peer_dispatch_net: runtime/dist/peer/test/test_dispatch_net.c runt
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_dispatch_net.c $(PEER_DISPATCH_SRCS) runtime/dist/peer/session.c $(PEER_SRCS) $(PEER_VALUE_SRCS) $(LIB_SRCS) $(SERVER_REACTOR_SRCS)
 peer-dispatch-image: gogo-cmd
 	@mkdir -p $(BUILD)/peer
-	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/dispatch -o $(BUILD)/peer/dispatch.ggb
+	$(BUILD)/gogo build runtime/dist/peer/test/progs/dispatch -o $(BUILD)/peer/dispatch.ggb
 test-peer-dispatch: $(BUILD)/test_peer_dispatch $(BUILD)/test_peer_signals $(BUILD)/test_peer_dispatch_net peer-value-image peer-dispatch-image
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_dispatch
 	GOGO_PEER_VALUE_IMAGE=$(CURDIR)/$(BUILD)/peer/value.ggb $(BUILD)/test_peer_signals
@@ -1100,7 +1113,7 @@ $(BUILD)/test_compact_profile: runtime/dist/peer/test/test_wide_profile.c runtim
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_profile.c $(PEER_SRCS) $(LIB_SRCS)
 wide-profile-image: gogo-cmd
 	@mkdir -p $(BUILD)/peer
-	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/wide_profile -o $(BUILD)/peer/wide-profile.ggb
+	$(BUILD)/gogo build runtime/dist/peer/test/progs/wide_profile -o $(BUILD)/peer/wide-profile.ggb
 test-wide-profile: $(BUILD)/test_wide_profile $(BUILD)/test_compact_profile wide-profile-image
 	GOGO_WIDE_PROFILE_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-profile.ggb $(BUILD)/test_wide_profile
 	$(BUILD)/test_compact_profile
@@ -1118,7 +1131,7 @@ $(BUILD)/test_wide_host: runtime/dist/peer/test/test_wide_host.c runtime/dist/pe
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -Iruntime/dist/peer -o $@ runtime/dist/peer/test/test_wide_host.c $(PEER_SRCS) $(LIB_SRCS)
 wide-host-image: gogo-cmd
 	@mkdir -p $(BUILD)/peer
-	$(BUILD)/gogo build -actor-identity wide runtime/dist/peer/test/progs/wide_host -o $(BUILD)/peer/wide-host.ggb
+	$(BUILD)/gogo build runtime/dist/peer/test/progs/wide_host -o $(BUILD)/peer/wide-host.ggb
 test-wide-host-api: $(BUILD)/test_wide_host wide-host-image
 	GOGO_WIDE_HOST_IMAGE=$(CURDIR)/$(BUILD)/peer/wide-host.ggb $(BUILD)/test_wide_host
 test-wide-host-api-san:
@@ -1178,7 +1191,7 @@ server: $(BUILD)/gogoserver
 .PHONY: test-workers worker-images
 worker-images: gogo-cmd
 	@mkdir -p $(BUILD)/worker
-	$(BUILD)/gogo build runtime/server/test/progs/domain -o $(BUILD)/worker/domain.ggb
+	$(BUILD)/gogo build $(COMPACT) runtime/server/test/progs/domain -o $(BUILD)/worker/domain.ggb
 
 $(BUILD)/test_server_worker: runtime/server/test/test_worker.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -1347,8 +1360,8 @@ $(BUILD)/gogopeer: platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERV
 
 .PHONY: test-peer-worker test-peer-worker-san test-peer-worker-tsan peer-worker-images
 peer-worker-images: gogo-cmd
-	$(BUILD)/gogo build -actor-identity wide runtime/server/test/progs/peer -o $(BUILD)/peer-worker.ggb
-	$(BUILD)/gogo build runtime/server/test/progs/domain -o $(BUILD)/peer-compact.ggb
+	$(BUILD)/gogo build runtime/server/test/progs/peer -o $(BUILD)/peer-worker.ggb
+	$(BUILD)/gogo build $(COMPACT) runtime/server/test/progs/domain -o $(BUILD)/peer-compact.ggb
 $(BUILD)/test_peer_worker: runtime/server/test/test_peer_worker.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_worker.c $(SERVER_PEER_WORKER_SRCS)
@@ -1371,7 +1384,7 @@ test-peer-server-tls: peer-server-tls peer-worker-images test-peer-discovery
 # driver flags). tools/peersoak/run.sh starts detached long runs.
 .PHONY: peer-soak peer-soak-san test-peer-soak test-peer-soak-san
 peer-soak: peer-server-tls gogo-cmd
-	$(BUILD)/gogo build -actor-identity wide tools/peersoak/app -o $(BUILD)/peersoak.ggb
+	$(BUILD)/gogo build tools/peersoak/app -o $(BUILD)/peersoak.ggb
 	go build -o $(BUILD)/peersoak ./tools/peersoak
 peer-soak-san:
 	$(MAKE) BUILD=build/peer-soak-san EXTRA_CFLAGS="$(SAN_FLAGS)" peer-soak

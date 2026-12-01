@@ -1,0 +1,216 @@
+// journalbench compares ways for N actors to append small records to
+// /flash durably: gogo/journal (group commit) against one fs Sync per
+// record. Each run writes about 4000 records of 32 bytes, split evenly
+// over the actors, and prints one line per run:
+//
+//	mode N records ms rec/s syncs p50 p99 errors
+//
+// with the syncs the run made (fs Sync calls) and the 50th and 99th
+// percentile of one append's latency in milliseconds (actor.Now has
+// millisecond resolution, so 0 means under a millisecond).
+//
+// Modes:
+//
+//	journal  journal.Append (MaxDelayMs 0, Sync after every batch)
+//	framed   the same with Framed records
+//	ringlog  ringlog.Append: open, append, Sync, close per record; Busy
+//	         (another actor holds 0.log) is retried after 1 ms
+//	single   one writer actor holding the file: a Call per record, which
+//	         it answers after Write and Sync (no batching)
+//	own      every actor holds a file of its own: Write and Sync per
+//	         record (at most 4 files are open in a VM, so N <= 4)
+//
+// Run on the host (not with gogo run, which has no program arguments):
+//
+//	gogo build examples/journalbench -o jb.ggb
+//	mkdir -p /some/dir && gogovm --fs-root /some/dir jb.ggb [mode|all] [N...]
+//
+// Without arguments it runs every mode for N = 1, 10, 100 and 1000.
+// Results: docs/plans/2026-12-01-journal.md.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+	"gogo/ringlog"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+const total = 4000
+
+// result is what one appending actor reports: its latencies and errors.
+type result struct {
+	Lat  []int
+	Errs int
+}
+
+// record is a 32-byte line.
+func record(a, i int) string {
+	s := "a" + strconv.Itoa(a) + " r" + strconv.Itoa(i) + " "
+	for len(s) < 31 {
+		s += "x"
+	}
+	return s + "\n"
+}
+
+type writeReq struct{ Rec string }
+
+// single is the per-record writer of mode single.
+func single(path string) {
+	f, e := fs.Open(path, fs.Append)
+	for {
+		req := actor.Receive().(actor.Request)
+		if e == fs.OK {
+			e = f.Write(req.Body.(writeReq).Rec)
+		}
+		if e == fs.OK {
+			e = f.Sync()
+		}
+		actor.Reply(req, e)
+	}
+}
+
+func run(mode string, n int) {
+	dir := "/flash/" + mode + strconv.Itoa(n)
+	fs.Mkdir(dir)
+	per := total / n
+	if per < 1 {
+		per = 1
+	}
+	var j journal.Journal
+	var writer actor.PID
+	switch mode {
+	case "journal", "framed":
+		var err error
+		j, err = journal.Open(dir+"/j.log", journal.Options{Framed: mode == "framed"})
+		if err != nil {
+			println(mode, n, "open failed:", err.Error())
+			return
+		}
+	case "single":
+		writer = actor.Spawn(func() { single(dir + "/s.log") })
+	case "own":
+		if n > 4 {
+			println(mode, n, "skipped: at most 4 files are open in a VM")
+			return
+		}
+	}
+	me := actor.Self()
+	start := actor.Now()
+	for a := 0; a < n; a++ {
+		actor.Spawn(func() {
+			var f fs.File
+			if mode == "own" {
+				f, _ = fs.Open(dir+"/"+strconv.Itoa(a)+".log", fs.Append)
+			}
+			res := result{Lat: make([]int, 0, per)}
+			for i := 0; i < per; i++ {
+				rec := record(a, i)
+				t0 := actor.Now()
+				var err error
+				switch mode {
+				case "journal", "framed":
+					err = journal.Append(j, rec)
+				case "ringlog":
+					for {
+						e := ringlog.Append(dir, 1<<30, rec)
+						if e != fs.Busy && e != fs.TooMany {
+							if e != fs.OK {
+								err = e
+							}
+							break
+						}
+						actor.Sleep(1)
+					}
+				case "single":
+					r, cerr := actor.Call(writer, writeReq{rec}, 60000)
+					if cerr != nil {
+						err = cerr
+					} else if r.(errors.Code) != errors.OK {
+						err = r.(errors.Code)
+					}
+				case "own":
+					e := f.Write(rec)
+					if e == fs.OK {
+						e = f.Sync()
+					}
+					if e != fs.OK {
+						err = e
+					}
+				}
+				if err != nil {
+					res.Errs++
+				}
+				res.Lat = append(res.Lat, int(actor.Now()-t0))
+			}
+			actor.Send(me, res)
+		})
+	}
+	// A histogram of latencies in ms (the last bucket: 1 s or more).
+	hist := make([]int, 1001)
+	count, errs := 0, 0
+	for a := 0; a < n; a++ {
+		r := actor.Receive().(result)
+		errs += r.Errs
+		for _, l := range r.Lat {
+			if l > 1000 {
+				l = 1000
+			}
+			hist[l]++
+			count++
+		}
+	}
+	ms := int(actor.Now() - start)
+	syncs := count
+	if mode == "journal" || mode == "framed" {
+		info, _ := journal.Stat(j)
+		syncs = info.Syncs
+		journal.Close(j)
+	}
+	if mode == "single" {
+		actor.Kill(writer, actor.Shutdown)
+	}
+	rate := 0
+	if ms > 0 {
+		rate = int(int64(count) * 1000 / int64(ms))
+	}
+	println(mode, n, count, ms, rate, syncs, pct(hist, count, 50), pct(hist, count, 99), errs)
+}
+
+// pct is the p-th percentile of the histogram's count values.
+func pct(hist []int, count, p int) int {
+	want := (count*p + 99) / 100
+	seen := 0
+	for i, h := range hist {
+		seen += h
+		if seen >= want {
+			return i
+		}
+	}
+	return len(hist) - 1
+}
+
+func main() {
+	args := sys.Args()
+	modes := []string{"journal", "framed", "ringlog", "single", "own"}
+	if len(args) > 0 && args[0] != "all" {
+		modes = []string{args[0]}
+	}
+	ns := []int{1, 10, 100, 1000}
+	if len(args) > 1 {
+		ns = nil
+		for _, a := range args[1:] {
+			v, _ := strconv.Atoi(a)
+			ns = append(ns, v)
+		}
+	}
+	println("mode N records ms rec/s syncs p50 p99 errors")
+	for _, m := range modes {
+		for _, n := range ns {
+			run(m, n)
+		}
+	}
+}

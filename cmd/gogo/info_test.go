@@ -78,7 +78,7 @@ func main() {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := infoCmd([]string{"-path", "", dir}, &out); err != nil {
+	if err := infoCmd([]string{"--target", "sticks3", "-path", "", dir}, &out); err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range []string{"requires   udp\n", "optional   kbd (main)\n", "entries    Greet, main (boot)\n"} {

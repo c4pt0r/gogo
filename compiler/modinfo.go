@@ -3,6 +3,7 @@ package compiler
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"sort"
 	"strings"
@@ -69,13 +70,41 @@ func Requires(p *Program) (names []string, warnings []string) {
 // It preserves the package-local optional-driver rules of Requires.
 func RequiresWithOptions(p *Program, options CompileOptions) (names []string, warnings []string) {
 	seen := map[string]bool{}
-	add := func(n string) {
-		if !seen[n] {
-			seen[n] = true
-			names = append(names, n)
+	sources, warnings := RequirementSources(p, options)
+	for _, s := range sources {
+		if !seen[s.Name] {
+			seen[s.Name] = true
+			names = append(names, s.Name)
 		}
 	}
+	sort.Strings(names)
+	return names, warnings
+}
+
+// RequirementSource is where a requirement of the image comes from: the
+// package (its import path; "main" for package main) and the call.
+type RequirementSource struct {
+	Name string
+	Pkg  string
+	Pos  token.Position
+}
+
+// RequirementSources lists every requirement as Requires infers it, once
+// per package that needs it, in package order (the libraries, then
+// main), for a check against what a target provides.
+func RequirementSources(p *Program, options CompileOptions) (sources []RequirementSource, warnings []string) {
 	for _, pkg := range p.packages() {
+		seen := map[string]bool{}
+		add := func(n string, pos token.Pos) {
+			if !seen[n] {
+				seen[n] = true
+				path := "main"
+				if pkg.Pkg != p.Pkg {
+					path = pkg.Pkg.Path()
+				}
+				sources = append(sources, RequirementSource{Name: n, Pkg: path, Pos: p.Fset.Position(pos)})
+			}
+		}
 		for _, f := range pkg.Files {
 			inspectProfile(p, f, options.WideIdentity, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
@@ -100,7 +129,7 @@ func RequiresWithOptions(p *Program, options CompileOptions) (names []string, wa
 					}
 					if s, ok := constString(p, call.Args[0]); ok {
 						if !pkg.Optional[s] {
-							add(s)
+							add(s, call.Pos())
 						}
 					} else {
 						warnings = append(warnings, p.Fset.Position(call.Pos()).String()+": "+anyPortWarning)
@@ -108,7 +137,7 @@ func RequiresWithOptions(p *Program, options CompileOptions) (names []string, wa
 				case FsPath:
 					for _, a := range call.Args {
 						if s, ok := constString(p, a); ok && (s == "/sd" || strings.HasPrefix(s, "/sd/")) {
-							add("/sd")
+							add("/sd", call.Pos())
 						}
 					}
 				}
@@ -116,8 +145,7 @@ func RequiresWithOptions(p *Program, options CompileOptions) (names []string, wa
 			})
 		}
 	}
-	sort.Strings(names)
-	return names, warnings
+	return sources, warnings
 }
 
 func constString(p *Program, e ast.Expr) (string, bool) {
@@ -126,4 +154,24 @@ func constString(p *Program, e ast.Expr) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(tv.Value), true
+}
+
+// UsedPackages lists the compiled packages whose code goes into the image
+// in this profile: a package with a file that is not //gogo:ondemand is
+// compiled whole; an on-demand one only when the program calls one of its
+// functions (onDemandUsed). A package imported only for a branch the
+// profile prunes (gogo/node's peer facade in a compact image) is not used.
+func UsedPackages(p *Program, options CompileOptions) map[string]bool {
+	used := map[string]bool{}
+	for fn := range onDemandUsed(p, options.WideIdentity) {
+		used[fn.Pkg().Path()] = true
+	}
+	for _, pkg := range p.Libs {
+		for _, f := range pkg.Files {
+			if !isOnDemand(f) {
+				used[pkg.Pkg.Path()] = true
+			}
+		}
+	}
+	return used
 }

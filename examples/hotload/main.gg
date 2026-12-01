@@ -6,10 +6,13 @@
 // restarts it from the module. The host then loads /flash/worker_v2.ggb and
 // sends supervisor.Upgrade: the child is restarted from v2 and v1 unloads.
 //
-//	gogo build examples/hotload/mods/worker_v1 -o worker_v1.ggb
-//	gogo build examples/hotload/mods/worker_v2 -o worker_v2.ggb
+//	gogo build --target sticks3 examples/hotload/mods/worker_v1 -o /tmp/fs/flash/worker_v1.ggb
+//	gogo build --target sticks3 examples/hotload/mods/worker_v2 -o /tmp/fs/flash/worker_v2.ggb
+//	gogo run -fs-root /tmp/fs examples/hotload
 //
-// (copy both into /flash, then build and run this program)
+// The modules are built with the compact identity of a board, which is
+// also what gogo run runs on this computer for now. On a board, copy them
+// with gogo push, then gogo run --target sticks3 examples/hotload.
 package main
 
 import (

@@ -1,0 +1,77 @@
+// gogo/journal on a full medium (vmargs: --fs-quota 3000, so 3000 bytes of
+// files in all). A batch that does not fit fails every Append in it with
+// errors.NoSpace, and the journal stays failed (later calls return the
+// same error). The file holds part of that batch; framing lets Scan drop
+// the torn tail, and the repair at the next Open needs room for a copy of
+// the good records.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+)
+
+const path = "/flash/j.log"
+
+func size(p string) int {
+	i, e := fs.Stat(p)
+	if e != fs.OK {
+		return -1
+	}
+	return i.Size
+}
+
+func scan(label string) {
+	r, err := journal.Scan(path, 4096, func(rec bytes.Bytes) bool { return true })
+	println(label, "err", err == nil, "records", r.Records, "valid", r.Valid, "size", r.Size)
+}
+
+func main() {
+	ballast := bytes.NewBuffer(2000)
+	for i := 0; i < 2000; i++ {
+		ballast.WriteByte('b')
+	}
+	println("ballast", fs.WriteFile("/flash/ballast", ballast.Freeze()) == fs.OK)
+
+	// 200-byte records, 208 bytes framed. A batch waits up to 500 ms.
+	rec := ""
+	for i := 0; i < 200; i++ {
+		rec += "r"
+	}
+	j, err := journal.Open(path, journal.Options{Framed: true, MaxDelayMs: 500, MaxBytes: 8192})
+	println("open", err == nil)
+	println("first", journal.Append(j, rec) == nil)
+
+	// 20 writers at once: one batch of 4160 bytes, 792 of which fit.
+	me := actor.Self()
+	for w := 0; w < 20; w++ {
+		actor.Spawn(func() {
+			actor.Send(me, journal.Append(j, rec) == errors.NoSpace)
+		})
+	}
+	n := 0
+	for w := 0; w < 20; w++ {
+		if actor.Receive().(bool) {
+			n++
+		}
+	}
+	println("writers nospace", n, "of 20")
+	println("sticky", journal.Append(j, "x") == errors.NoSpace, journal.Post(j, "x") == errors.NoSpace, journal.Flush(j) == errors.NoSpace)
+	println("close nospace", journal.Close(j) == errors.NoSpace)
+	println("after close", journal.Append(j, "x") == errors.Closed)
+
+	// 1 + 3 whole records, then 168 bytes of the 4th.
+	scan("scan")
+	// The repair copies the 832 good bytes: no room for that yet.
+	_, err = journal.Open(path, journal.Options{Framed: true})
+	println("reopen full nospace", err == errors.NoSpace, size(path+".tmp"))
+	fs.Remove("/flash/ballast")
+	j, err = journal.Open(path, journal.Options{Framed: true})
+	println("reopen", err == nil, size(path))
+	println("append", journal.Append(j, rec) == nil)
+	journal.Close(j)
+	scan("scan")
+}

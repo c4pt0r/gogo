@@ -1,0 +1,12 @@
+ballast true
+open true
+first true
+writers nospace 20 of 20
+sticky true true true
+close nospace true
+after close true
+scan err true records 4 valid 832 size 1000
+reopen full nospace true -1
+reopen true 832
+append true
+scan err true records 5 valid 1040 size 1040

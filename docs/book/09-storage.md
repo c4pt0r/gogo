@@ -9,8 +9,9 @@ gogo gives programs a small file system API, `gogo/fs`, over two media:
   FAT16, FAT32 and exFAT cards work. The card is mounted on first use; a
   card inserted later works from the next call on.
 
-On top of `gogo/fs` there are two small libraries: `gogo/kv`, a key-value
-store, and `gogo/ringlog`, a size-bounded log.
+On top of `gogo/fs` there are three small libraries: `gogo/kv`, a
+key-value store, `gogo/ringlog`, a size-bounded log, and `gogo/journal`,
+group commit for records that many actors append to one file.
 
 On your computer, storage is a directory: `gogo run --fs-root DIR` maps
 `/flash` to `DIR/flash` (created if needed) and `/sd` to `DIR/sd` (only if
@@ -63,6 +64,7 @@ way: put a program's data in a directory of its own (`/flash/myapp/...`).
 | `<name>.tmp` | `fs.WriteFile` | the new content is written to `<name>.tmp` beside the file, then renamed over it (section 9.3). Do not keep data in names ending in `.tmp`: a `WriteFile` of the same base name replaces it, and on `/sd` a power cut can leave one behind |
 | `/flash/kv/` | `gogo/kv` (section 9.5) | one file per key. Keys may not end in `.tmp`; any other file put there shows up in `kv.Keys()` |
 | `0.log`, `1.log` | `gogo/ringlog` (section 9.6) | the two halves of a log, in the directory you pass to `ringlog.Append` and `ringlog.Read` |
+| `<path>.tmp` | `gogo/journal` (section 9.7) | a framed journal's `Open` copies the good records there and renames the copy over the file to cut a torn tail; an interrupted repair can leave it, and the next `Open` takes it back |
 | `.gogo-push` | `gogo push` (chapter 12) | the upload is written to this name in the target directory, checked, then renamed; an interrupted push can leave it |
 | `/flash/<name>.ggb` | `gogo push` | where an image goes by default; `code.Load` loads images from any path (chapter 14) |
 
@@ -521,8 +523,221 @@ last 9 bytes: [event 30
 
 One actor should write each log directory: while a file holds `0.log`
 open for writing, `Append` returns `Busy` and the line is not written.
+Every line costs a `Sync` of its own; for many writers, or many lines a
+second, use `gogo/journal` (section 9.7).
 
-## 9.7 /flash size and formatting
+## 9.7 gogo/journal: group commit
+
+A durable append costs a `Sync`, and a `Sync` is slow: on a board it
+waits for a flash program or an SD card, on a computer for the disk
+(5 to 8 ms on a Linux computer's NVMe disk, see *Which one to use*
+below). Each `ringlog.Append` opens, writes, syncs and closes, so ten actors that log
+at once take ten syncs, one after the other. `gogo/journal` is **group
+commit** for one file: the records that many actors append while one
+`Sync` is in progress are written together, with one `Write` and one
+`Sync` for the whole batch. Every caller still waits until its own record
+is durable.
+
+```go
+func Open(path string, opt Options) (Journal, error)
+func Append(j Journal, rec any) error // queued, written and synced: then returns
+func Post(j Journal, rec any) error   // queued: returns at once
+func Flush(j Journal) error           // everything queued before it is durable
+func Close(j Journal) error           // flush, sync, close; later calls: errors.Closed
+func Stat(j Journal) (Info, error)    // Records, Batches, Syncs, Bytes, Busy
+func PID(j Journal) actor.PID         // the journal's actor, to monitor
+
+type Options struct {
+	MaxDelayMs int  // the longest the first record of a batch waits (default 0)
+	MaxBytes   int  // write a batch at this size; the longest record (default: limit/4, 64K at most)
+	MaxPending int  // the most records waiting; beyond: errors.Busy (default MaxBytes/16)
+	NoSync     bool // Write without Sync per batch; Flush and Close sync
+	Framed     bool // length + CRC-32 per record, so a reader can drop a torn tail
+}
+
+func Scan(path string, max int, fn func(rec bytes.Bytes) bool) (ScanResult, error)
+func ReadAll(path string, max int) ([]bytes.Bytes, ScanResult, error)
+```
+
+A record is a `string` or a `bytes.Bytes` (a `[]byte` goes through
+`bytes.FromSlice` first, as for `kv`). Without `Framed` the records are
+written exactly as given, so put in the newline yourself, as with
+`ringlog`.
+
+```go
+// gogo/journal: eight sensor actors append to one file. The journal
+// writes their records in batches, one Write and one Sync per batch, and
+// each Append returns once its record is on the medium.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/journal"
+	"gogo/strconv"
+)
+
+const path = "/flash/events.log"
+
+func sensor(j journal.Journal, id int, done actor.PID) {
+	for i := 0; i < 25; i++ {
+		rec := "sensor " + strconv.Itoa(id) + " reading " + strconv.Itoa(i)
+		if err := journal.Append(j, rec); err != nil {
+			println("append failed:", err.Error()) // Busy, NoSpace, Closed, ...
+		}
+	}
+	actor.Send(done, id)
+}
+
+func main() {
+	// Framed: every record carries its length and a CRC, so a reader
+	// can drop a record that a power cut left half-written.
+	j, err := journal.Open(path, journal.Options{Framed: true})
+	if err != nil {
+		println("open failed:", err.Error())
+		return
+	}
+	me := actor.Self()
+	for id := 0; id < 8; id++ {
+		actor.Spawn(func() { sensor(j, id, me) })
+	}
+	for id := 0; id < 8; id++ {
+		actor.Receive()
+	}
+	// Post only queues its record; Close writes it and syncs.
+	journal.Post(j, "all sensors done")
+	info, _ := journal.Stat(j)
+	println("records:", info.Records, "fewer syncs than records:", info.Syncs < info.Records)
+	if err := journal.Close(j); err != nil {
+		println("close failed:", err.Error())
+	}
+
+	// Read it back: whole, intact records only, oldest first.
+	var last bytes.Bytes
+	r, err := journal.Scan(path, 256, func(rec bytes.Bytes) bool {
+		last = rec
+		return true
+	})
+	println("read:", r.Records, "records,", r.Valid, "of", r.Size, "bytes intact, error:", err == nil)
+	println("last:", last.String())
+}
+```
+
+```text
+records: 201 fewer syncs than records: true
+read: 201 records, 5344 of 5344 bytes intact, error: true
+last: all sensors done
+```
+
+### The writer-actor pattern
+
+A journal is the pattern of section 21.4 applied to a file: **one actor
+owns the file, and every other actor sends it requests**. Only that actor
+calls `fs`, so there is never a second writer on the path (`Busy`), never
+more than one of the VM's 4 file slots in use, and the order in the file is
+the order of its mailbox. `journal.Open` starts it, and a second, linked
+actor that does the file calls, so that the journal keeps taking records
+while a batch is being written:
+
+```text
+callers ──Append──▶ journal actor ──batch──▶ file actor ──Write, Sync──▶ /flash
+   ▲                (builds the next batch)        │
+   └──────────── answer when the batch is durable ◀┘
+```
+
+A batch goes out when the file actor is idle and its first record has
+waited `MaxDelayMs` (0 by default: at once), at once when it holds
+`MaxBytes` bytes or `MaxPending` records, and at once for `Flush` and
+`Close`. With the default delay of 0 a lone record is written at once,
+and the records that arrive during a `Sync` form the next batch, so the
+batches grow with the load by themselves; a delay only helps when writers
+are few and you would rather wait a little than sync often.
+
+Write the same pattern yourself when a journal does not fit (a format of
+your own, a file that is rewritten, several files kept consistent): one
+owner actor per file, requests as messages, an answer after the `Sync`.
+
+### What the answers mean
+
+- **Order.** Each caller's records are in the file in the order it
+  appended them; the records of different callers are interleaved in the
+  order the journal received them.
+- **Append returns nil** once the batch holding its record is written and
+  synced (with `NoSync`: written). Then that record and every record before
+  it in the file are durable.
+- **A failed batch** (`NoSpace`, `IO`) fails every `Append` in it with the
+  same error, and the journal stays failed: every later `Append`, `Post`,
+  `Flush` and `Close` returns that error (a `Sync` that failed once cannot
+  be trusted to succeed later). The file may hold part of that batch.
+  `Close` the journal, make room, and open it again.
+- **`Post`** returns as soon as the record is queued; its failure shows in
+  a later `Append`, `Flush` or `Close`.
+- **Backpressure.** At most `MaxPending` records wait (queued or being
+  written), and a batch takes records only while it holds less than
+  `MaxBytes`. Beyond that `Append` and `Post` return `errors.Busy` and the
+  record is not queued: wait and retry, or drop it. A record longer than
+  `MaxBytes` is `errors.Overflow`.
+- **Death.** Every call waits for its answer through a small helper actor
+  that monitors the journal, so if the journal's actor dies (killed, out
+  of memory) every waiting caller returns `errors.Closed` at once; what was
+  queued but not written is lost. The journal belongs to the actor that
+  opened it: when that actor exits, the journal is closed as by `Close`.
+
+### Torn tails and framing
+
+A power cut during a `Write` can leave half a batch at the end of the
+file. With `Framed: true` every record is written as a frame: its length
+and the CRC-32 of length and record (4 bytes each, little-endian), then
+the record. `Scan` and `ReadAll` deliver whole, intact records only and
+stop at the first frame that is cut short or does not match its CRC
+(`ScanResult.Valid < ScanResult.Size` then says that a tail was dropped).
+`Open` of a framed journal reads the whole file first and cuts such a
+tail, so that new records follow the last good one: `fs` has no truncate,
+so it copies the good records to `<name>.tmp` and renames the copy over
+the file, which needs room for the copy. A frame that is corrupt in the
+middle of the file ends the journal there as well.
+
+### Which one to use
+
+| | `kv` | `ringlog` | `journal` | `fs` directly |
+|---|---|---|---|---|
+| for | small named values: settings, counters | a log of a few lines a second, bounded in size | records from many actors, at a high rate, each acknowledged when durable | your own formats: WAV, images, bulk data |
+| writers | any actor (one `Put` replaces a value atomically) | one actor per directory (`Busy` otherwise) | any number, through the journal's actor | one actor per file |
+| cost per record | a whole-file rewrite | open, write, `Sync`, close | a share of one `Write` and one `Sync` | what you write |
+| size bound | 4096 bytes per value | yes, `maxBytes` | no: rotate it yourself (`Close`, `Rename`, `Open`) | no |
+| torn writes | atomic on `/flash` | at most the last line | the last batch; dropped by framed readers | yours to handle |
+
+On a Linux host whose disk sync took about 5 ms, 4000 records of 32
+bytes from 100 actors took 20 s with `ringlog` (one `Sync` per record,
+200 records a second) and 0.2 s with a journal (40 syncs, about 18 000
+records a second); with 1000 actors the journal wrote 93 000 a second
+(docs/plans/2026-12-01-journal.md in the repository has all the numbers). A single writer gains
+nothing: with one caller every batch is one record. On a board the same
+holds, and since every storage call stops the whole VM (section 9.4),
+fewer syncs also means fewer stalls for every other actor.
+
+### Limits
+
+- A journal holds one of the VM's 4 file slots while it is open, and a
+  framed `Open` briefly uses two more for its check and repair.
+- A framed journal's name is at most 28 bytes and its path at most 92,
+  so that `<name>.tmp` follows the path rules; `Open` refuses a longer
+  one with `BadPath`. A framed `Open` reads the whole file (about 3 MB a
+  second on the host VM).
+- Every waiting call uses a helper actor: on a board (1024 live actors)
+  1000 actors blocked in `Append` need 2000. A full actor table crashes
+  the caller, as any `Spawn` does.
+- The journal's mailbox holds at most one request per calling actor, as
+  every call waits for its answer. `Open` gives the journal's actor a
+  memory limit for two batches and `MaxPending` waiting callers (at least
+  the opener's own limit); with very many writers, lower `MaxBytes` or
+  watch `actor.Info(journal.PID(j)).Memory`.
+- A `bytes.Bytes` record of more than 64 bytes off the heap is shared, not
+  copied, and holds one of the VM's off-heap `Bytes` slots (64 on a board)
+  until the journal has copied it into its batch.
+- There is no size bound: rotate the file yourself.
+
+## 9.8 /flash size and formatting
 
 By default `/flash` uses the whole storage partition (5056 KB). The first
 boot formats it. Two settings in the configuration store (chapter 11)

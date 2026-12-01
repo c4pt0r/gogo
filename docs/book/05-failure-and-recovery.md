@@ -660,7 +660,8 @@ The current supervisor handles **one child**. To supervise several
 independent workers, give each its own supervisor; for workers that must
 restart together, start them from one child function and link them.
 
-`examples/sticks3_demo` in the gogo tree runs this on a real M5StickS3:
+`examples/sticks3_demo` in the gogo tree runs this on a real M5StickS3
+(`gogo run examples/sticks3_demo`: its `gogo.toml` names the board):
 pressing KEY1 makes a worker divide by zero, the supervisor restarts it, and
 the demo stops when crashes come too fast.
 
@@ -680,3 +681,13 @@ you could forget to release when an actor ends. gogo's `defer` (section
 3.4) runs on normal returns only, for actors that live on and must
 release something before they continue; a crash skips it, and this
 cleanup takes over.
+
+**On a server**, the same holds one level up (chapter 24). A server
+process runs several VMs, its domains. A domain whose main actor
+crashes fails alone, and the other domains keep running. A domain can be
+rebuilt (stopped after a drain and started again), and **a domain
+restart is a new boot**: links and monitors that pointed into the old
+instance fire with `NoConnection`, Calls fail with
+`errors.NoConnection`, and the old PIDs never reach the new instance.
+Nothing is carried over or replayed, so supervisors and clients look the
+domain up again, as after a lost board (20.5).

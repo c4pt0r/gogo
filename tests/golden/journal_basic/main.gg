@@ -1,0 +1,108 @@
+// gogo/journal: Append from several actors keeps each caller's order and
+// returns only once the record is in the file; Post, Flush, Stat, Close;
+// every call after Close is errors.Closed; bad records and options are
+// refused at once; Open errors; group commit (fewer batches than records).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+	"gogo/strconv"
+)
+
+const path = "/flash/ev.log"
+
+func size(p string) int {
+	i, e := fs.Stat(p)
+	if e != fs.OK {
+		return -1
+	}
+	return i.Size
+}
+
+func main() {
+	j, err := journal.Open(path, journal.Options{})
+	println("open", err == nil)
+
+	// Append returns once its record is written (and synced).
+	println("append string", journal.Append(j, "a0\n") == nil, size(path))
+	println("append bytes", journal.Append(j, bytes.FromString("a1\n")) == nil, size(path))
+	println("append []byte", journal.Append(j, bytes.FromSlice([]byte("a2\n"))) == nil, size(path))
+	println("append int", journal.Append(j, 7) == errors.BadArg, journal.Append(j, []byte("x")) == errors.BadArg)
+
+	// A second journal on the same path: the file is open for writing.
+	_, err = journal.Open(path, journal.Options{})
+	println("open twice busy", err == errors.Busy)
+	_, err = journal.Open("/flash/nodir/x.log", journal.Options{})
+	println("open no dir", err == errors.NotFound)
+	_, err = journal.Open("/flash/x.log", journal.Options{MaxBytes: -1})
+	println("open bad option", err == errors.BadArg)
+
+	// A record longer than MaxBytes is refused.
+	small, _ := journal.Open("/flash/small.log", journal.Options{MaxBytes: 8})
+	println("overflow", journal.Append(small, "123456789") == errors.Overflow, journal.Append(small, "12345678") == nil)
+	journal.Close(small)
+
+	// 4 writers, 25 records each, at the same time.
+	me := actor.Self()
+	for w := 0; w < 4; w++ {
+		actor.Spawn(func() {
+			bad := 0
+			for i := 0; i < 25; i++ {
+				if journal.Append(j, "w"+strconv.Itoa(w)+" "+strconv.Itoa(i)+"\n") != nil {
+					bad++
+				}
+			}
+			actor.Send(me, bad)
+		})
+	}
+	bad := 0
+	for w := 0; w < 4; w++ {
+		bad += actor.Receive().(int)
+	}
+	println("writers done, failed", bad)
+
+	// Post does not wait for the write; Flush does.
+	for i := 0; i < 10; i++ {
+		journal.Post(j, "p"+strconv.Itoa(i)+"\n")
+	}
+	println("flush", journal.Flush(j) == nil)
+	st, err := journal.Stat(j)
+	println("stat", err == nil, "records", st.Records, "group commit", st.Batches < st.Records, "synced every batch", st.Syncs == st.Batches)
+
+	println("close", journal.Close(j) == nil)
+	println("after close", journal.Append(j, "x") == errors.Closed, journal.Post(j, "x") == errors.Closed,
+		journal.Flush(j) == errors.Closed, journal.Close(j) == errors.Closed)
+	_, err = journal.Stat(j)
+	println("stat after close", err == errors.Closed)
+	var zero journal.Journal
+	println("zero journal", journal.Append(zero, "x") == errors.Closed)
+
+	// Each writer's records are in its own order; all 113 lines are there.
+	b, _ := fs.ReadFile(path, 4096)
+	s := b.String()
+	next := []int{0, 0, 0, 0}
+	lines, order := 0, true
+	for i := 0; i < len(s); {
+		k := i
+		for s[k] != '\n' {
+			k++
+		}
+		l := s[i:k]
+		if l[0] == 'w' {
+			w := int(l[1] - '0')
+			n, _ := strconv.Atoi(l[3:])
+			if n != next[w] {
+				order = false
+			}
+			next[w]++
+		}
+		lines++
+		i = k + 1
+	}
+	println("lines", lines, "in order", order, next[0], next[1], next[2], next[3])
+	println("starts", s[:9] == "a0\na1\na2\n")
+}

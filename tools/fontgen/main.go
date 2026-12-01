@@ -1,7 +1,8 @@
-// Command gogo-font converts a 12 px BDF bitmap font into the compact blob
-// runtime/console/font.c reads.
+// Command fontgen converts a 12 px BDF bitmap font into the compact blob
+// runtime/console/font.c reads. It is a maintainer tool, run when the
+// console font in runtime/console/font changes (see its README):
 //
-//	gogo-font [-ascii] -o gogo12.font in.bdf
+//	go run ./tools/fontgen [-ascii] -o gogo12.font in.bdf
 //
 // It keeps printable ASCII (U+0020..U+007E) plus the GB 2312 characters the
 // BDF has glyphs for; with -ascii, printable ASCII only (the GOGO_FONT_CJK=n
@@ -43,22 +44,46 @@ type glyph struct {
 	bm []byte
 }
 
+const usage = `usage: fontgen [-ascii] -o file.font <in.bdf>
+
+Converts a 12 px BDF bitmap font into the console font blob
+(runtime/console/font/README.md).
+
+Flags:
+  -o file.font   where to write the blob (required)
+  -ascii         keep printable ASCII only (no GB 2312)
+  -h, -help      this help`
+
+// errHelp asks main to print the usage and exit 0.
+var errHelp = errors.New("help")
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "gogo-font:", err)
+	err := run(os.Args[1:])
+	switch {
+	case err == errHelp:
+		fmt.Println(usage)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "fontgen:", err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
-	fs := flag.NewFlagSet("gogo-font", flag.ContinueOnError)
-	out := fs.String("o", "", "output font blob (required)")
-	ascii := fs.Bool("ascii", false, "keep printable ASCII only (no GB 2312)")
+	if len(args) == 1 && args[0] == "help" {
+		return errHelp
+	}
+	fs := flag.NewFlagSet("fontgen", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	out := fs.String("o", "", "")
+	ascii := fs.Bool("ascii", false, "")
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return errHelp
+		}
+		return fmt.Errorf("%v\nRun 'go run ./tools/fontgen -h' for usage.", err)
 	}
 	if *out == "" || fs.NArg() != 1 {
-		return errors.New("usage: gogo-font [-ascii] -o gogo12.font in.bdf")
+		return errors.New("want -o file.font and one .bdf file\nRun 'go run ./tools/fontgen -h' for usage.")
 	}
 	in, err := os.Open(fs.Arg(0))
 	if err != nil {
@@ -72,7 +97,7 @@ func run(args []string) error {
 	if err := os.WriteFile(*out, blob, 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "gogo-font: %d half + %d wide glyphs, %d bytes; GB2312 coverage %d/%d (%.2f%%)\n",
+	fmt.Fprintf(os.Stderr, "fontgen: %d half + %d wide glyphs, %d bytes; GB2312 coverage %d/%d (%.2f%%)\n",
 		st.Half, st.Wide, len(blob), st.GBCovered, st.GBTotal,
 		100*float64(st.GBCovered)/float64(st.GBTotal))
 	return nil

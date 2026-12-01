@@ -1,0 +1,32 @@
+// Domains are isolated: a domain whose main Actor crashes fails alone,
+// and the other domains of the process keep running. Spawn always
+// creates in the caller's own domain (chapter 24).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/sys"
+)
+
+func main() {
+	domain, _ := sys.Config("domain.id")
+	if role, _ := sys.Config("role"); role == "crash" {
+		var m map[string]int
+		m["boom"] = 1 // a nil map: this domain's main Actor crashes
+		return
+	}
+	done := make([]actor.PID, 0)
+	for i := 1; i <= 3; i++ {
+		n := i
+		w := actor.Spawn(func() {
+			d, _ := sys.Config("domain.id")
+			println("worker", n, "runs in domain", d)
+		})
+		actor.Monitor(w)
+		done = append(done, w)
+	}
+	for range done {
+		actor.Receive() // one DownMsg per worker
+	}
+	println("domain", domain, "finished")
+}

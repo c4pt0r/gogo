@@ -219,6 +219,11 @@ platform, not by VM threads:
   link, stdin script, wake pipe) with one `poll`; an embedded VM is driven
   from whatever thread its host program uses.
 
+A server is different: `gogopeer` runs several VMs in one process, each
+still single-threaded on a thread of its own, plus one I/O thread for
+all sockets and a small pool for host calls that block (name lookups);
+see the next question.
+
 Some operations still run synchronously on the scheduler thread and pause
 all actors while they last: file reads and writes (a flash write can take
 milliseconds), I2C reads of the keyboard and IMU, and the unsliced step of
@@ -338,9 +343,10 @@ Paths start with `/flash` (the board's flash) or `/sd` (an SD card, where
 there is one); names are 1 to 32 bytes of `A-Z a-z 0-9 . _ -`, a path at
 most 96 bytes, and no name may end in `.`. On a computer, `gogo run
 --fs-root DIR` maps them to `DIR/flash` and `DIR/sd`. A few names are used
-by libraries and tools: `<name>.tmp` (`fs.WriteFile`), `/flash/kv/`
-(`gogo/kv`), `0.log`/`1.log` (`gogo/ringlog`) and `.gogo-push` (`gogo
-push`). Book section 9.1 has the full tables.
+by libraries and tools: `<name>.tmp` (`fs.WriteFile`, and the repair of a
+framed `gogo/journal`), `/flash/kv/` (`gogo/kv`), `0.log`/`1.log`
+(`gogo/ringlog`) and `.gogo-push` (`gogo push`). Book section 9.1 has the
+full tables.
 
 ### Can I read the book as a website?
 Yes, at <https://gogovm.dev/book/>; it is rebuilt from main
@@ -680,6 +686,22 @@ structs (matched by qualified name, field count and field kinds), up to
 snake example runs its autopilot on the server.
 Direct links between boards on the same network, with the server as
 directory and fallback relay, are the next step.
+
+### Can gogo use many cores, or several servers?
+Yes, on a server, with the experimental `gogopeer` (book chapter 24).
+One process runs up to 32 VMs, its *domains*, each on its own thread;
+an actor lives in one domain and never moves, and domains talk only by
+messages, encoded as if they crossed the network. Server processes
+connect to each other directly, one authenticated connection (shared key
+or mutual TLS) per pair, with static peers or discovery from seeds.
+Programs are built for target `host` (plain `gogo build`), which makes a
+PID name the exact process, domain and actor instance, so an address
+from before a restart never reaches the new instance. Work that stays in
+its domain scales with the cores; traffic between domains is serialized
+by one lock and network traffic by one I/O thread. One VM never runs its
+actors on several threads: that would cost locks in every build,
+boards included. See also the
+[peer runtime reference](peer-runtime.md).
 
 ### How many boards can one server serve?
 A server on a host VM serves 512 boards with the defaults, and the tests

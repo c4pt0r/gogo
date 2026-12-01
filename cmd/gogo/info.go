@@ -14,11 +14,12 @@ import (
 	"gogotools/compiler"
 )
 
-const infoUsage = "usage: gogo info [-path dirs] <file" + imageExt + "|dir|file" + sourceExt + ">"
+const infoUsage = "usage: gogo info [flags] <file" + imageExt + "|file" + sourceExt + "|dir>"
 
 func infoCmd(args []string, out io.Writer) error {
 	fs := newFlags("info")
 	getPath := addPathFlag(fs)
+	targetFlag := fs.String("target", "", "")
 	pos, err := parseFlags(fs, args, infoUsage)
 	if err != nil {
 		return err
@@ -27,18 +28,25 @@ func infoCmd(args []string, out io.Writer) error {
 		return usageError("info", "want one image, directory or "+sourceExt+" file", infoUsage)
 	}
 	target := pos[0]
-	fi, err := os.Stat(target)
+	fi, err := statProgram("info", target)
 	if err != nil {
 		return err
 	}
 	var img []byte
 	var optional []string
 	if fi.IsDir() || isSourceFile(target) {
+		tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), target)
+		if err != nil {
+			return err
+		}
 		prog, err := loadSource(target, getPath().path())
 		if err != nil {
 			return err
 		}
-		if img, err = compiler.Compile(prog); err != nil {
+		if err := checkTarget(prog, tc, tc.wide(), false); err != nil {
+			return err
+		}
+		if img, err = compiler.CompileWithOptions(prog, compiler.CompileOptions{WideIdentity: tc.wide()}); err != nil {
 			return err
 		}
 		optional = compiler.OptionalDrivers(prog)

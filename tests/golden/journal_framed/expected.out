@@ -1,0 +1,18 @@
+open true
+close true
+frame 5 0 0 0 122 0 172 92 hello
+clean err true records 4 4 valid 141 size 141
+readall true 4 4 hello 0 true 255
+readall over max true
+scan record over max true
+scan stopped 2 1 13
+torn err true records 4 4 valid 141 size 150
+reopen true 141 -1
+repaired err true records 5 5 valid 154 size 154
+corrupt err true records 5 5 valid 154 size 172
+from tmp true -1
+final err true records 5 5 valid 154 size 154
+unframed keeps 155
+name of 29 framed true
+name of 29 unframed true
+name of 28 repaired true 10

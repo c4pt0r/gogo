@@ -1,8 +1,12 @@
 // nodehello: distributed actors on one computer. One program plays both
 // parts, so the server and the client share the Add message type:
 //
-//	GOGO_NET=host gogo run examples/nodehello server [port]
-//	GOGO_NET=host gogo run examples/nodehello client [server-ip[:port]]
+//	GOGO_NET=host gogo run --target host examples/nodehello server [port]
+//	GOGO_NET=host gogo run --target host examples/nodehello client [server-ip[:port]]
+//
+// On boards (gogo.toml: target = "sticks3"), gogo run examples/nodehello
+// installs it on the board connected; give each board its role with the
+// config (book, chapter 20).
 //
 // Both need the same node.token in the config (book, chapter 20).
 package main

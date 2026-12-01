@@ -1,0 +1,94 @@
+// gogo/journal limits and syncing: at most MaxPending records wait (queued
+// or being written); beyond that Post and Append are errors.Busy and the
+// record is not written, and a caller that retries gets every record in.
+// A batch goes out at MaxBytes without waiting for MaxDelayMs. With NoSync,
+// Append returns after the Write and only Flush and Close sync.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/journal"
+)
+
+func size(p string) int {
+	i, e := fs.Stat(p)
+	if e != fs.OK {
+		return -1
+	}
+	return i.Size
+}
+
+type counts struct{ ok, busy int }
+
+// posters runs 20 actors that each post 10 two-byte records, retrying
+// Busy ones if retry, and returns how many were queued and refused.
+func posters(j journal.Journal, retry bool) (int, int) {
+	me := actor.Self()
+	for w := 0; w < 20; w++ {
+		actor.Spawn(func() {
+			ok, busy := 0, 0
+			for i := 0; i < 10; i++ {
+				for {
+					e := journal.Post(j, "p\n")
+					if e == nil {
+						ok++
+						break
+					}
+					if e == errors.Busy {
+						busy++
+						if retry {
+							actor.Sleep(1)
+							continue
+						}
+					}
+					break
+				}
+			}
+			actor.Send(me, counts{ok, busy})
+		})
+	}
+	ok, busy := 0, 0
+	for w := 0; w < 20; w++ {
+		r := actor.Receive().(counts)
+		ok += r.ok
+		busy += r.busy
+	}
+	return ok, busy
+}
+
+func main() {
+	j, _ := journal.Open("/flash/b.log", journal.Options{MaxPending: 4})
+	ok, busy := posters(j, false)
+	println("flush", journal.Flush(j) == nil)
+	st, _ := journal.Stat(j)
+	println("all answered", ok+busy == 200, "some busy", busy > 0, "counted", st.Busy == busy, st.Records == ok)
+	println("written are the queued", size("/flash/b.log") == 2*ok)
+	journal.Close(j)
+
+	j, _ = journal.Open("/flash/r.log", journal.Options{MaxPending: 4})
+	ok, busy = posters(j, true)
+	journal.Close(j)
+	println("with retries", ok, size("/flash/r.log"))
+
+	// MaxBytes 10: the 11th byte sends the batch without the 10 s wait.
+	j, _ = journal.Open("/flash/m.log", journal.Options{MaxBytes: 10, MaxDelayMs: 10000})
+	t0 := actor.Now()
+	journal.Post(j, "12345")
+	println("size trigger", journal.Append(j, "123456") == nil, actor.Now()-t0 < 1000, size("/flash/m.log"))
+	journal.Close(j)
+
+	// NoSync: Append is written, not synced; Flush syncs once.
+	j, _ = journal.Open("/flash/n.log", journal.Options{NoSync: true})
+	for i := 0; i < 3; i++ {
+		journal.Append(j, "n\n")
+	}
+	st, _ = journal.Stat(j)
+	println("nosync written", size("/flash/n.log"), "batches", st.Batches, "syncs", st.Syncs)
+	journal.Flush(j)
+	journal.Flush(j)
+	st, _ = journal.Stat(j)
+	println("after flush syncs", st.Syncs)
+	println("close", journal.Close(j) == nil)
+}

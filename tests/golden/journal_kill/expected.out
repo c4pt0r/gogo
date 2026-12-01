@@ -1,0 +1,11 @@
+open true
+journal down true reason 1
+closed 10 of 10, fast true
+later true true
+open true
+journal down true reason 7
+closed 10 of 10, fast true
+later true true
+nothing written 0
+owner gone, journal down 0 size 7
+open again true

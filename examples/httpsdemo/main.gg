@@ -2,7 +2,8 @@
 //
 //	gogo config set wifi.ssid <name>          # once; stored on the device
 //	gogo config set wifi.password -          # reads the password from stdin
-//	gogo build examples/httpsdemo -o httpsdemo.ggb && gogo flash httpsdemo.ggb
+//	gogo run examples/httpsdemo   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o httpsdemo.ggb examples/httpsdemo && gogo-sim --board sticks3 httpsdemo.ggb   # simulated
 //	gogo monitor -reset -timeout 90 -until "httpsdemo: done"
 //
 // On boot: DHCP, SNTP from pool.ntp.org (certificate checks need the

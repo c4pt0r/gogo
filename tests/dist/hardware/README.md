@@ -9,7 +9,7 @@ From the repository root:
 
 ```sh
 make gogo-cmd vm
-build/gogo build -o build/p1-hardware.ggb tests/dist/hardware
+build/gogo build --target sticks3 -o build/p1-hardware.ggb tests/dist/hardware   # compact: gogovm and the board
 # On a host reachable from the board (copy the image there if needed):
 build/gogovm --host-net build/p1-hardware.ggb server
 ```
@@ -41,7 +41,7 @@ for file in lib/node/*.gg; do
   sed 's/^package node$/package main/' "$file" > "build/p1-pump/$(basename "$file")"
 done
 cp tests/dist/hardware/pump/main.gg build/p1-pump/testmain.gg
-build/gogo build -o build/p1-pump.ggb build/p1-pump
+build/gogo build --target sticks3 -o build/p1-pump.ggb build/p1-pump
 build/gogo flash -port "$PORT" build/p1-pump.ggb
 build/gogo monitor -port "$PORT" -reset -timeout 20 -until 'gogo: vm exited'
 ```
