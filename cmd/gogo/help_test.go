@@ -148,7 +148,7 @@ func TestHelpCommand(t *testing.T) {
 	if err := run([]string{"help", "run"}); !errors.As(err, &help) {
 		t.Fatalf("gogo help run: %v", err)
 	}
-	for _, want := range []string{"usage: gogo run [flags] <file.gg|dir|file.ggb> [args...]", "single source file, compiled alone", "Flags:\n  -fs-root DIR", "Advanced:\n  -path dirs", "Examples:\n  gogo run hello.gg", `write "gogo/fmt", not`} {
+	for _, want := range []string{"usage: gogo run [flags] <file.gg|dir|file.ggb> [args...]", "single source file, compiled alone", "Flags:\n  -target T", "Advanced:\n  -path dirs", "Examples:\n  gogo run hello.gg", `write "gogo/fmt", not`} {
 		if !strings.Contains(help.usage, want) {
 			t.Errorf("gogo help run lacks %q:\n%s", want, help.usage)
 		}

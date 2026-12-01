@@ -39,13 +39,14 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"gogotools/compiler"
 )
 
 const (
 	buildUsage = "usage: gogo build [flags] <file" + sourceExt + "|dir>"
-	envUsage   = "usage: gogo env [-path dirs]"
+	envUsage   = "usage: gogo env [flags]"
 	disUsage   = "usage: gogo dis <file" + imageExt + ">"
 )
 
@@ -79,11 +80,16 @@ const runUsage = "usage: gogo run [flags] <file" + sourceExt + "|dir|file" + ima
 var runVMFlags = []string{"actor-memory", "memory", "max-actors", "max-ports", "max-links", "bytes-handles"}
 
 // runCmd implements `gogo run` and returns the process exit status: the
-// VM's (exitcodes.go), or exitUsage for a usage, build or toolchain error.
+// VM's (exitcodes.go), the board's run (boardRun), or exitUsage for a
+// usage, build or toolchain error. What it does depends on the target
+// (target.go): on host it runs the program on this computer, on a board
+// it builds, flashes and shows the board's output.
 func runCmd(args []string) (int, error) {
 	// -key c=pin (unix tty mode), -fs-root DIR (host directory behind
-	// /flash and /sd) and the VM's parameters (runVMFlags) are forwarded
-	// to gogovm; -path dirs is the package search path of the build.
+	// /flash and /sd) and the VM's parameters (runVMFlags, or gogo.toml's
+	// [vm]) are forwarded to gogovm; -path dirs is the package search
+	// path of the build; -port, -esptool, -timeout and -no-usb-reset are
+	// for a board.
 	fs := newFlags("run")
 	var keys listFlag
 	fs.Var(&keys, "key", "")
@@ -93,25 +99,19 @@ func runCmd(args []string) (int, error) {
 		vmFlags[f] = fs.String(f, "", "")
 	}
 	getPath := addPathFlag(fs)
+	targetFlag := fs.String("target", "", "")
+	port := fs.String("port", "", "")
+	esptool := fs.String("esptool", "", "")
+	timeout := 0 * time.Second
+	fs.Var(secondsFlag{&timeout}, "timeout", "")
+	noReset := addNoUSBResetFlag(fs)
 	// Everything after the program is the program's (sys.Args), as for
 	// `go run`: flags come before it.
 	args, err := parseFlagsRaw(fs, args, runUsage, func(pos []string) bool { return len(pos) > 0 })
 	if err != nil {
 		return exitUsage, err
 	}
-	var vmArgs []string
 	path := getPath()
-	for _, k := range keys {
-		vmArgs = append(vmArgs, "--key", k)
-	}
-	if *fsRoot != "" {
-		vmArgs = append(vmArgs, "--fs-root", *fsRoot)
-	}
-	for _, f := range runVMFlags {
-		if v := *vmFlags[f]; v != "" {
-			vmArgs = append(vmArgs, "--"+f, v)
-		}
-	}
 	if len(args) == 0 {
 		return exitUsage, usageError("run", "missing program (a directory, a "+sourceExt+" file or a "+imageExt+" image)", runUsage)
 	}
@@ -119,6 +119,53 @@ func runCmd(args []string) (int, error) {
 	fi, err := statProgram("run", target)
 	if err != nil {
 		return exitUsage, err
+	}
+	tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), target)
+	if err != nil {
+		return exitUsage, err
+	}
+	if tc.board() {
+		for _, f := range append([]string{"key", "fs-root"}, runVMFlags...) {
+			if flagSet(fs, f) {
+				return exitUsage, usageError("run", fmt.Sprintf("-%s is for target host; the target is %s (from %s)", f, tc.name, tc.from), runUsage)
+			}
+		}
+		if len(tc.vm) > 0 {
+			return exitUsage, fmt.Errorf("gogo run: the [vm] section of %s is for target host; on a board, set the limits with 'gogo config set vm.<key> <value>'", tc.toml)
+		}
+		if len(progArgs) > 0 {
+			return exitUsage, usageError("run", "a board program takes no arguments (target "+tc.name+")", runUsage)
+		}
+		if *port == "" {
+			*port = tc.port
+		}
+		err := boardRun(defaultFlasher(), tc, target, fi.IsDir() || isSourceFile(target), path, *port, *esptool, timeout, *noReset, defaultMonitorEnv())
+		if err != nil {
+			return exitUsage, err
+		}
+		return 0, nil
+	}
+	for _, f := range []string{"port", "esptool", "timeout"} {
+		if flagSet(fs, f) {
+			return exitUsage, usageError("run", fmt.Sprintf("-%s is for a board target; the target is host (from %s)", f, tc.from), runUsage)
+		}
+	}
+	var vmArgs []string
+	for _, k := range keys {
+		vmArgs = append(vmArgs, "--key", k)
+	}
+	if *fsRoot != "" {
+		vmArgs = append(vmArgs, "--fs-root", *fsRoot)
+	}
+	for _, key := range sortedKeys(tc.vm) {
+		if f := tomlVMKeys[key]; *vmFlags[f] == "" {
+			*vmFlags[f] = tc.vm[key]
+		}
+	}
+	for _, f := range runVMFlags {
+		if v := *vmFlags[f]; v != "" {
+			vmArgs = append(vmArgs, "--"+f, v)
+		}
 	}
 	image := target
 	if fi.IsDir() || isSourceFile(target) {
@@ -128,13 +175,17 @@ func runCmd(args []string) (int, error) {
 		}
 		defer os.RemoveAll(tmp)
 		image = filepath.Join(tmp, "main"+imageExt)
-		if _, err := buildImage(target, image, path.path()); err != nil {
+		// The transition: gogovm runs host programs, with the compact
+		// identity and without the server ports (target.go).
+		if err := buildFor(target, image, path.path(), tc, false, true); err != nil {
 			return exitUsage, err
 		}
 	} else if path.set {
 		return exitUsage, usageError("run", "-path is for building a directory or "+sourceExt+" file, not for an image", runUsage)
-	} else if !isImageFile(target) {
+	} else if !strings.HasSuffix(target, imageExt) && !isImageFile(target) {
 		return exitUsage, fmt.Errorf("gogo run: %s: not a gogo program: want a %s file, a directory of %s files or a %s image (a file of source without %s must start with #!)", target, sourceExt, sourceExt, imageExt, sourceExt)
+	} else if img, err := os.ReadFile(target); err == nil && imageIsWide(img) {
+		return exitUsage, fmt.Errorf("gogo run: %s is built for target host's server runtime (the wide identity), which 'gogo run' does not use yet: run the program's source instead (gogo run <dir|file.gg>), or run the image with gogopeer (book chapter 24)", target)
 	}
 	vm, _, err := findVM()
 	if err != nil {
@@ -319,6 +370,8 @@ func run(args []string) error {
 		return helpError{usage: overview()}
 	case "help":
 		return helpCmd(args[1:])
+	case "target":
+		return fmt.Errorf("gogo: target is not a command: it is set with --target or in gogo.toml\nRun 'gogo help target' for details.")
 	}
 	return unknownCommand(args[0])
 }
@@ -351,7 +404,8 @@ func addPathFlag(fs *flag.FlagSet) (get func() pathFlag) {
 func build(args []string) error {
 	fs := newFlags("build")
 	out := fs.String("o", "", "")
-	identity := fs.String("actor-identity", "compact", "")
+	identity := fs.String("actor-identity", "", "")
+	targetFlag := fs.String("target", "", "")
 	path := addPathFlag(fs)
 	pos, err := parseFlags(fs, args, buildUsage)
 	if err != nil {
@@ -360,44 +414,77 @@ func build(args []string) error {
 	if len(pos) != 1 {
 		return usageError("build", "want one directory or "+sourceExt+" file", buildUsage)
 	}
-	if *identity != "compact" && *identity != "wide" {
-		return usageError("build", "actor-identity must be compact or wide", buildUsage)
-	}
 	if _, err := statProgram("build", pos[0]); err != nil {
 		return err
 	}
-	_, err = buildImageWithOptions(pos[0], *out, path().path(), compiler.CompileOptions{WideIdentity: *identity == "wide"})
-	return err
-}
-
-// buildImage compiles target (a directory or a source file) with search
-// path path to the image file out (default: named after target, in the
-// current directory) and returns out. Warnings go to standard error.
-func buildImage(target, out string, path []string) (string, error) {
-	return buildImageWithOptions(target, out, path, compiler.CompileOptions{})
-}
-
-func buildImageWithOptions(target, out string, path []string, options compiler.CompileOptions) (string, error) {
-	if out == "" {
-		abs, err := filepath.Abs(target)
-		if err != nil {
-			return "", err
-		}
-		out = strings.TrimSuffix(filepath.Base(abs), sourceExt) + imageExt
-	}
-	prog, err := loadSource(target, path)
+	tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), pos[0])
 	if err != nil {
-		return "", err
+		return err
 	}
+	wide := tc.wide()
+	if flagSet(fs, "actor-identity") {
+		if err := checkIdentityFlag(*identity, tc); err != nil {
+			return err
+		}
+		wide = *identity == "wide"
+	}
+	if *out == "" {
+		abs, err := filepath.Abs(pos[0])
+		if err != nil {
+			return err
+		}
+		*out = strings.TrimSuffix(filepath.Base(abs), sourceExt) + imageExt
+	}
+	return buildFor(pos[0], *out, path().path(), tc, wide, false)
+}
+
+// checkIdentityFlag checks the old -actor-identity, kept hidden for one
+// release: the target decides the identity. wide on a board contradicts
+// it and is an error. compact on host builds for a host runtime with the
+// compact identity (gogovm, libgogo, the v1 star server gogoserver), as
+// the transition does (docs/plans/2026-12-01-toolchain.md).
+func checkIdentityFlag(identity string, tc targetConf) error {
+	if identity != "compact" && identity != "wide" {
+		return usageError("build", "actor-identity must be compact or wide", buildUsage)
+	}
+	if identity == "wide" && !tc.wide() {
+		return fmt.Errorf("gogo build: -actor-identity wide contradicts target %s (from %s): a board runs the compact identity; drop -actor-identity, and build for target host (--target host) for a server", tc.name, tc.from)
+	}
+	fmt.Fprintf(os.Stderr, "gogo build: -actor-identity is going away: the target (%s) decides the identity\n", tc.name)
+	return nil
+}
+
+// buildFor compiles src (a directory or a source file) with search path
+// path for target tc, with the wide identity or not, to the image file
+// out. onGogovm checks the program for 'gogo run' on host, which runs
+// gogovm (target.go). Warnings go to standard error.
+func buildFor(src, out string, path []string, tc targetConf, wide, onGogovm bool) error {
+	img, err := compileFor(src, path, tc, wide, onGogovm)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(out, img, 0o644)
+}
+
+// compileFor is buildFor without the file.
+func compileFor(src string, path []string, tc targetConf, wide, onGogovm bool) ([]byte, error) {
+	prog, err := loadSource(src, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTarget(prog, tc, wide, onGogovm); err != nil {
+		return nil, err
+	}
+	options := compiler.CompileOptions{WideIdentity: wide}
 	img, err := compiler.CompileWithOptions(prog, options)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	_, warnings := compiler.RequiresWithOptions(prog, options)
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, "gogo: warning:", w)
 	}
-	return out, os.WriteFile(out, img, 0o644)
+	return img, nil
 }
 
 // disCmd implements `gogo dis`.
@@ -537,6 +624,7 @@ func sameFile(a, b string) bool {
 func envCmd(args []string, out io.Writer) error {
 	fs := newFlags("env")
 	getPath := addPathFlag(fs)
+	targetFlag := fs.String("target", "", "")
 	pos, err := parseFlags(fs, args, envUsage)
 	if err != nil {
 		return err
@@ -552,7 +640,20 @@ func envCmd(args []string, out io.Writer) error {
 	if path.set {
 		from = "-path"
 	}
+	tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), "")
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(out, "version   %s (image format %d.%d)\n", version, compiler.ImageMajor, compiler.ImageMinor)
+	fmt.Fprintf(out, "target    %s (%s)\n", tc.name, tc.from)
+	if tc.port != "" {
+		fmt.Fprintf(out, "port      %s (gogo.toml at %s)\n", tc.port, tc.toml)
+	}
+	if tc.board() {
+		fmt.Fprintf(out, "run       build, flash and show the output of the %s connected\n", tc.name)
+	} else {
+		fmt.Fprintf(out, "run       on this computer, in gogovm\n")
+	}
 	dirs := path.path()
 	fmt.Fprintf(out, "GOGOPATH  %s (%s)\n", strings.Join(dirs, string(os.PathListSeparator)), from)
 	fmt.Fprintf(out, "search    1. the build root (imports starting with its directory's name)\n")

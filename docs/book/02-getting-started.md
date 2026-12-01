@@ -328,14 +328,14 @@ gogo builds and runs gogo programs (Go syntax, .gg files) and puts them on a boa
 usage: gogo <command> [flags] [arguments]
 
 Develop:
-  run       Build and run a program
-  build     Build a program into an image file (.ggb)
+  run       Build and run the program on its target (see 'gogo help target')
+  build     Build a .ggb for the target
   info      Show what a .ggb contains and requires
-  env       Show the package search path, runtime and version
+  env       Show the target, package search path, runtime and version
 
 Boards:
   setup     Get a new board running: firmware, Wi-Fi, your program
-  flash     Install a program on the board
+  flash     Install a program on the board (part of what 'gogo run' does)
   push      Replace a program file on the board without reflashing (hot load)
   monitor   Show the board's serial output
   config    Read and change the board's settings
@@ -344,12 +344,15 @@ Boards:
 
 Other:
   version   Print the version
-  help      Show help for a command
+  help      Show help for a command or topic (gogo help target)
   dis       Disassemble a .ggb (to debug the compiler's output)
 
 A program is a single .gg file or a directory of .gg files:
   gogo run hello.gg        run one file
   gogo run ./app           run all the .gg files in app/ as one program
+
+A program runs on its target: this computer (host, the default) or a
+board, set in a gogo.toml file or with --target ('gogo help target').
 
 Flags are written -name or --name.
 Run 'gogo help <command>' for details.

@@ -69,10 +69,11 @@ var helpGroups = []struct {
 }
 
 var (
-	pathFlagHelp = flagHelp{[]string{"path"}, "dirs", "where to look for packages of your own, separated by " + listSepName + "\n(default $GOGOPATH, else $HOME/gogo)", advanced}
-	portFlagHelp = flagHelp{[]string{"port"}, "P", "the board's serial port (default: the only board\nconnected; on Windows always needed: -port COM5)", everyday}
-	esptoolHelp  = flagHelp{[]string{"esptool"}, "path", "the esptool to run (default: esptool or esptool.py\non PATH)", advanced}
-	noResetHelp  = flagHelp{[]string{"no-usb-reset"}, "", "do not reset the board's USB link when it stops\nanswering (also GOGO_NO_USB_RESET=1)", hidden}
+	targetFlagHelp = flagHelp{[]string{"target"}, "T", "host, sticks3 or cardputer (default: gogo.toml's target,\nelse host; see 'gogo help target')", everyday}
+	pathFlagHelp   = flagHelp{[]string{"path"}, "dirs", "where to look for packages of your own, separated by " + listSepName + "\n(default $GOGOPATH, else $HOME/gogo)", advanced}
+	portFlagHelp   = flagHelp{[]string{"port"}, "P", "the board's serial port (default: the only board\nconnected; on Windows always needed: -port COM5)", everyday}
+	esptoolHelp    = flagHelp{[]string{"esptool"}, "path", "the esptool to run (default: esptool or esptool.py\non PATH)", advanced}
+	noResetHelp    = flagHelp{[]string{"no-usb-reset"}, "", "do not reset the board's USB link when it stops\nanswering (also GOGO_NO_USB_RESET=1)", hidden}
 )
 
 // programHelp says what a program argument may be, for run, build, info
@@ -95,24 +96,32 @@ directory on the search path ($GOGOPATH, see 'gogo help env').`
 var commands = []cmdHelp{
 	{
 		name:    "run",
-		summary: "Build and run a program",
+		summary: "Build and run the program on its target (see 'gogo help target')",
 		usage:   runUsage,
-		text: `Builds a program and runs it on this computer, in the host VM (gogovm).
-Given a .ggb image (from 'gogo build'), runs it as it is.
+		text: `Builds a program for its target and runs it there (see 'gogo help target'):
+on host (the default), runs it on this computer; on a board (sticks3,
+cardputer), installs it on the board connected and shows the board's
+output until the program ends or you press Ctrl-C. Given a .ggb image
+(from 'gogo build'), runs it as it is.
 
 ` + programHelp + `
 
-Everything after the program is passed to it (sys.Args): gogo's own flags
-must come before the program.
+Everything after the program is passed to it (sys.Args; on host only):
+gogo's own flags must come before the program.
 
 Exit status: the program's. 0 when main returned, 4 when it crashed, the
 code main gave actor.Exit (100..255), 1 for a usage or build error, 2 for
 a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 		flags: []flagHelp{
-			{[]string{"fs-root"}, "DIR", "back /flash with DIR/flash and /sd with DIR/sd\n(default: no storage)", everyday},
+			targetFlagHelp,
+			{[]string{"fs-root"}, "DIR", "host: back /flash with DIR/flash and /sd with DIR/sd\n(default: no storage)", everyday},
+			{[]string{"port"}, "P", "board: its serial port (default: gogo.toml's port,\nelse the only board connected)", everyday},
 			pathFlagHelp,
+			esptoolHelp,
+			{[]string{"timeout"}, "seconds", "board: stop showing its output after this long\n(default: when the program ends)", advanced},
+			noResetHelp,
 			{[]string{"key"}, "c=pin", "in a terminal, key c presses GPIO input pin (repeatable)", advanced},
-			{[]string{"actor-memory"}, "SIZE", "memory of each actor, e.g. 64K (default 1M)", advanced},
+			{[]string{"actor-memory"}, "SIZE", "host: memory of each actor, e.g. 64K (default 1M;\nthe VM limits can also go in gogo.toml's [vm])", advanced},
 			{[]string{"memory"}, "SIZE", "memory of all actors together (default: no limit)", advanced},
 			{[]string{"max-actors"}, "N", "actors alive at once (default 16384)", advanced},
 			{[]string{"max-ports"}, "N", "ports open at once (default 1024)", advanced},
@@ -124,27 +133,31 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 			"gogo run examples/snake\trun the program in a directory",
 			"gogo run tool.gg -v in.txt\tpass -v and in.txt to the program",
 			"gogo run -fs-root /tmp/fs app\tgive the program a /flash directory",
+			"gogo run --target sticks3 app\tinstall on the StickS3 and show its output",
 		},
 	},
 	{
 		name:    "build",
-		summary: "Build a program into an image file (.ggb)",
+		summary: "Build a .ggb for the target",
 		usage:   buildUsage,
 		text: `Compiles a program, the gogo libraries and your packages it imports into
-one image file (.ggb), which runs unchanged on this computer
-('gogo run app.ggb') and on a board ('gogo flash app.ggb'). Without -o
-the image is named after the directory or file (app/ -> app.ggb,
-hello.gg -> hello.ggb), in the current directory.
+one image file (.ggb) for the target (see 'gogo help target'): for host,
+an image for the server runtime (gogopeer); for a board, one that
+'gogo flash' installs and gogo-sim runs. Without -o the image is named
+after the directory or file (app/ -> app.ggb, hello.gg -> hello.ggb), in
+the current directory.
 
 ` + programHelp,
 		flags: []flagHelp{
 			{[]string{"o"}, "file.ggb", "where to write the image (default: <name>.ggb in the\ncurrent directory)", everyday},
+			targetFlagHelp,
 			pathFlagHelp,
-			{[]string{"actor-identity"}, "compact|wide", "old: the actor identity format (default compact)", hidden},
+			{[]string{"actor-identity"}, "compact|wide", "old: the actor identity, which the target decides\n(host: wide, a board: compact); only accepted when\nit says the same", hidden},
 		},
 		examples: []string{
 			"gogo build hello.gg\twrite hello.ggb",
 			"gogo build -o app.ggb ./app\tcompile the directory app",
+			"gogo build --target sticks3 app\tcompile app for the StickS3",
 		},
 	},
 	{
@@ -153,8 +166,8 @@ hello.gg -> hello.ggb), in the current directory.
 		usage:   infoUsage,
 		text: `Prints an image's format version, size, the drivers and mounts it
 requires from a firmware, and its entry points. Given a directory or a
-.gg file, builds it in memory first (nothing is written).`,
-		flags: []flagHelp{pathFlagHelp},
+.gg file, builds it in memory for the target first (nothing is written).`,
+		flags: []flagHelp{targetFlagHelp, pathFlagHelp},
 		examples: []string{
 			"gogo info app.ggb\tdescribe an image",
 			"gogo info examples/netdemo\tbuild and describe a program",
@@ -169,16 +182,18 @@ requires from a firmware, and its entry points. Given a directory or a
 	},
 	{
 		name:    "env",
-		summary: "Show the package search path, runtime and version",
+		summary: "Show the target, package search path, runtime and version",
 		usage:   envUsage,
-		text: `Prints gogo's version, the search path for packages of your own (from
--path, $GOGOPATH, or $HOME/gogo when GOGOPATH is unset) and the VM
-(gogovm) that 'gogo run' uses, with where it was found.
+		text: `Prints gogo's version, the target in this directory and where it came
+from (--target, a gogo.toml, or the default), what 'gogo run' does for
+it, the search path for packages of your own (from -path, $GOGOPATH, or
+$HOME/gogo when GOGOPATH is unset) and the VM (gogovm) that 'gogo run'
+uses, with where it was found.
 
 Environment: GOGOPATH (package search path), GOGO_CONFIG (the local
 configuration file, default ~/.gogo/config).`,
-		flags:      []flagHelp{pathFlagHelp},
-		examples:   []string{"gogo env", "GOGOPATH=$HOME/gogo:$HOME/libs gogo env"},
+		flags:      []flagHelp{targetFlagHelp, pathFlagHelp},
+		examples:   []string{"gogo env", "gogo env --target sticks3", "GOGOPATH=$HOME/gogo:$HOME/libs gogo env"},
 		hiddenText: "Environment: GOGO_VM (the VM 'gogo run' starts).",
 	},
 	{
@@ -211,16 +226,18 @@ is safe to run again.`,
 	},
 	{
 		name:    "flash",
-		summary: "Install a program on the board",
+		summary: "Install a program on the board (part of what 'gogo run' does)",
 		usage:   flashUsage,
 		text: `Writes an image to the board's program partition; the board runs it at
-boot. Given a directory or a .gg file, builds it first (as 'gogo run'
-does). The board must already have gogo's firmware ('gogo setup').
+boot. Given a directory or a .gg file, builds it first for the target,
+which must be a board (see 'gogo help target'). 'gogo run' on a board
+target does this, then shows the board's output. The board must
+already have gogo's firmware ('gogo setup').
 
 ` + programHelp,
-		flags: []flagHelp{portFlagHelp, esptoolHelp, pathFlagHelp, noResetHelp},
+		flags: []flagHelp{portFlagHelp, targetFlagHelp, esptoolHelp, pathFlagHelp, noResetHelp},
 		examples: []string{
-			"gogo flash hello.gg\tbuild and flash one file",
+			"gogo flash --target sticks3 hello.gg\tbuild for the StickS3 and flash",
 			"gogo flash -port /dev/cu.usbmodem101 app.ggb",
 		},
 	},
@@ -333,12 +350,13 @@ flashes. Needs ESP-IDF to build.`,
 	},
 	{
 		name:    "help",
-		summary: "Show help for a command",
-		usage:   "usage: gogo help [-all] [command]",
-		text: `Prints the list of commands, or the help of one command (as
-'gogo <command> -h' does). With -all (or 'gogo <command> --help-all'),
-also the maintainer and test flags, which the usual help leaves out.`,
-		examples: []string{"gogo help run"},
+		summary: "Show help for a command or topic (gogo help target)",
+		usage:   "usage: gogo help [-all] [command | target]",
+		text: `Prints the list of commands, the help of one command (as
+'gogo <command> -h' does), or of a topic: target. With -all (or
+'gogo <command> --help-all'), also the maintainer and test flags, which
+the usual help leaves out.`,
+		examples: []string{"gogo help run", "gogo help target"},
 	},
 }
 
@@ -384,6 +402,9 @@ func overview() string {
 A program is a single .gg file or a directory of .gg files:
   gogo run hello.gg        run one file
   gogo run ./app           run all the .gg files in app/ as one program
+
+A program runs on its target: this computer (host, the default) or a
+board, set in a gogo.toml file or with --target ('gogo help target').
 
 Flags are written -name or --name.
 Run 'gogo help <command>' for details.
@@ -476,6 +497,9 @@ func helpCmd(args []string) error {
 	case 0:
 		return helpError{usage: overview()}
 	case 1:
+		if args[0] == "target" || args[0] == "targets" {
+			return helpError{usage: targetHelp}
+		}
 		if c, ok := lookupHelp(args[0]); ok {
 			return helpError{usage: helpTextTiers(c, all)}
 		}
