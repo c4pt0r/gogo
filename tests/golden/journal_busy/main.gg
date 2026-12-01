@@ -73,7 +73,11 @@ func main() {
 	println("with retries", ok, size("/flash/r.log"))
 
 	// MaxBytes 10: the 11th byte sends the batch without the 10 s wait.
-	j, _ = journal.Open("/flash/m.log", journal.Options{MaxBytes: 10, MaxDelayMs: 10000})
+	// MaxPending 2 (the default would be 10/16, so 1): the first record
+	// stays queued instead of going out alone, whose batch, still being
+	// written when the second record arrives (on a server, where the file
+	// actor's Write does not stall the VM), would make it Busy.
+	j, _ = journal.Open("/flash/m.log", journal.Options{MaxBytes: 10, MaxDelayMs: 10000, MaxPending: 2})
 	t0 := actor.Now()
 	journal.Post(j, "12345")
 	println("size trigger", journal.Append(j, "123456") == nil, actor.Now()-t0 < 1000, size("/flash/m.log"))

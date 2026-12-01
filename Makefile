@@ -1209,7 +1209,7 @@ test-workers: $(BUILD)/test_server_worker worker-images
 test: test-server-fs
 server-fs-images: gogo-cmd
 	@mkdir -p $(BUILD)/worker
-	$(BUILD)/gogo build runtime/server/test/progs/fs -o $(BUILD)/worker/fs.ggb
+	$(BUILD)/gogo build $(COMPACT) runtime/server/test/progs/fs -o $(BUILD)/worker/fs.ggb
 $(BUILD)/test_server_fs: runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c runtime/vfs/test/async_fixture.h $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/vm/test -Iruntime/vfs/test -o $@ runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c $(SERVER_WORKER_SRCS)

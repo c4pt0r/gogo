@@ -26,6 +26,7 @@ import (
 type fsGolden struct {
 	name, dir string
 	mark      string
+	quota     string // gogovm --fs-quota from vmargs: each mount's quota=
 }
 
 func fsGoldens(t *testing.T) []fsGolden {
@@ -48,7 +49,25 @@ func fsGoldens(t *testing.T) []fsGolden {
 		if _, err := os.Stat(filepath.Join(dir, "input")); err == nil {
 			continue
 		}
-		out = append(out, fsGolden{filepath.Base(dir), dir, string(mark)})
+		// vmargs: --fs-quota maps to each mount's quota= (gogovm: each
+		// medium holds at most that much); --without names board drivers
+		// a server has none of; any other flag cannot be reproduced on a
+		// server, and the test says so.
+		quota := ""
+		if b, err := os.ReadFile(filepath.Join(dir, "vmargs")); err == nil {
+			f := strings.Fields(string(b))
+			for i := 0; i < len(f); i++ {
+				if f[i] == "--fs-quota" && i+1 < len(f) {
+					quota = f[i+1]
+					i++
+				} else if f[i] == "--without" && i+1 < len(f) {
+					i++ // board drivers a server domain never has (mic, speaker)
+				} else {
+					t.Fatalf("%s: vmargs %q has no server equivalent", dir, f[i])
+				}
+			}
+		}
+		out = append(out, fsGolden{filepath.Base(dir), dir, string(mark), quota})
 	}
 	if len(out) < 5 {
 		t.Fatalf("only %d fs goldens found", len(out))
@@ -75,7 +94,7 @@ func compileGolden(t *testing.T, dir string, wide bool) string {
 
 // fsRoots makes flash/ (and sd/) and the seed files of an fsroot file;
 // returns the --fs arguments for domain 1.
-func fsRoots(t *testing.T, mark string) []string {
+func fsRoots(t *testing.T, mark, quota string) []string {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o755); err != nil {
@@ -101,7 +120,11 @@ func fsRoots(t *testing.T, mark string) []string {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		args = append(args, "--fs", "1:/"+m+"="+dir)
+		opt := ""
+		if quota != "" {
+			opt = ",quota=" + quota
+		}
+		args = append(args, "--fs", "1:/"+m+"="+dir+opt)
 	}
 	return args
 }
@@ -141,7 +164,7 @@ func TestServerFsGolden(t *testing.T) {
 			image := compileGolden(t, g.dir, false)
 			// fs-open 4: the board's (and gogovm's) open-file limit, so that
 			// TooMany comes where it comes there.
-			args := append([]string{"--domain", "1:" + image, "--stats-ms", "50", "--limit", "fs-open=4"}, fsRoots(t, g.mark)...)
+			args := append([]string{"--domain", "1:" + image, "--stats-ms", "50", "--limit", "fs-open=4"}, fsRoots(t, g.mark, g.quota)...)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, server, args...)
@@ -196,7 +219,7 @@ func TestServerFsGoldenPeer(t *testing.T) {
 			if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			args := append([]string{"--peer-config", path, "--domain", "1:" + image, "--limit", "fs-open=4"}, fsRoots(t, g.mark)...)
+			args := append([]string{"--peer-config", path, "--domain", "1:" + image, "--limit", "fs-open=4"}, fsRoots(t, g.mark, g.quota)...)
 			n := launch(t, "gogopeer "+g.name, exec.Command(server, args...))
 			// A peer domain waits for peer calls after main: wait for the
 			// whole expected output, then stop the process.
@@ -261,6 +284,7 @@ func TestServerFsCLI(t *testing.T) {
 		{[]string{"--fs", "1:/flash=" + root + ",quota=x"}, "bad quota"},
 		{[]string{"--fs", "1:/flash=" + filepath.Join(root, "none")}, "cannot open"},
 		{[]string{"--limit", "fs-open=0"}, "invalid --limit fs-open=0"},
+		{[]string{"--fs", "1:/flash=" + root, "--blocking-bytes", "60000"}, "--blocking-bytes must be at least"},
 		{[]string{"--limit", "fs-open=4097"}, "invalid --limit"},
 	}
 	for _, c := range cases {

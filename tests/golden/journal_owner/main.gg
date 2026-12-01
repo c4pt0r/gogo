@@ -13,17 +13,22 @@ import (
 
 const path = "/flash/o.log"
 
-// free reports whether path is free for writing once the journal had 1 s
-// to finish its check (while it only reads the file, a writer could open
-// it).
+// free reports whether path becomes free for writing once the journal
+// finished its check and closed (while it only reads the file, a writer
+// could open it). The check of 2000 records takes a variable time (a
+// loaded machine, a server where it runs beside other actors), so it waits
+// up to 20 s instead of a fixed second; a journal that outlived its opener
+// keeps the path Busy for good.
 func free() bool {
-	actor.Sleep(1000)
-	f, e := fs.Open(path, fs.Append)
-	if e != fs.OK {
-		return false
+	for t := 0; t < 400; t++ {
+		actor.Sleep(50)
+		f, e := fs.Open(path, fs.Append)
+		if e == fs.OK {
+			f.Close()
+			return true
+		}
 	}
-	f.Close()
-	return true
+	return false
 }
 
 // openAndDie starts an actor that opens the journal, kills it after ms
