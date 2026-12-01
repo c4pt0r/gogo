@@ -804,7 +804,8 @@ node of one budget tree before allocation and released after it is freed:
 | `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
 | `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
 | `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
-| `blocking` | blocking-pool tasks (resolve lookups): header, copied name, reserved answer | `--blocking-bytes` (1 MiB); items = domains × 64 + threads |
+| `blocking` | blocking-pool tasks (resolve lookups, gogo/fs requests): header, copied input, reserved answer | `--blocking-bytes` (1 MiB); items = domains × 64 (× 2 with `--fs`) + threads |
+| `fs` | gogo/fs results gathered between 64 KiB pieces (ReadFile, ReadDir) | unlimited (the process cap applies); only with `--fs` |
 
 A charge covers header plus reserved capacity, and stays while a buffer is
 reserved, queued, detached for decoding/writing or waiting for credit.
@@ -915,6 +916,23 @@ for running lookups and detaches (never cancels) threads still inside the
 resolver. The full contract is in
 [README.md](README.md#bounded-blocking-pool-implemented) and the
 [plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
+
+### Files (gogo/fs)
+
+`--fs ID:/flash=DIR[,quota=BYTES][,ro]` (and `/sd`) gives a domain host
+directories; its gogo/fs calls run on the same pool (op `SERVER_FS_OP`,
+the same per-domain share), so only the calling Actor waits while the
+domain's other Actors, timers and peer traffic go on. Unlike a lookup, a
+file call is never `Busy` for lack of room: it waits on the owner until
+the pool has room; only the process budget gives `errors.NoMemory`.
+`--limit fs-open=N` (64) and `--limit fs-timeout-ms=N` (0: none) are
+accepted beside the budget keys and listed by `--print-limits`;
+`--stats-ms` adds `server fs domain=...` lines. A drained or rebuilt
+domain detaches its calls: requests still on the medium finish on their
+thread and close their files, and no completion reaches the new boot.
+Wide images use the same API and rules (Files are wide PIDs).
+Details: [README.md](README.md#gogofs-on-server-domains-implemented),
+book 9.8.
 
 ## Performance (measured, not guaranteed)
 
@@ -1078,6 +1096,7 @@ of the cluster:
 | watcher: remote worker, `Monitor` + trapped `Link`, then `Kill` or normal exit | exactly one Down and one Exit per watch, within 27.5 s |
 | creator: `ChooseFactory` with keyed placement over up to 6 domains, `Create`, call and stop the child | one outcome per create ID; a child reports its birth, so two births (`duplicate-create`) or a birth after a certain refusal (`refused-created`) are violations; `Uncertain` creations are counted |
 | resolver: `resolve.Lookup("localhost")` and a missing `.invalid` name on the blocking pool | exactly one answer within the timeout |
+| filer (`-fs` only; each domain gets `/flash` on a directory under `-out`): write a file of up to 128 KiB (WriteFile, or Open + Write + Sync + Close: several 64 KiB pieces), read it back, record it in a manifest | the read-back equals what was written (`fs-readback`), no write fails (`fs-write`), and a new boot finds the file its predecessor's manifest names whole (`fs-durability`: synced data survives SIGHUP rebuilds, kill -9 and restarts); one call within 10 s + 2.5 s |
 
 The last domain of each process is the *slow consumer*: `--cpu-limit` (20%
 by default) and a sink that sleeps 3 ms per message, so its mailbox, RX

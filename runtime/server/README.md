@@ -582,8 +582,9 @@ v1 node links' remote PIDs, as `gogovm` does (book 6.2). The runtime refuses
 a larger `vm.max_actors` (`server_domain_max_actors`). A Spawn past the
 table ends the spawning Actor (`OutOfMemory` in a compact domain,
 `SystemLimit` in a wide one). The table costs 8 bytes per slot of VM memory,
-plus 16 in a wide domain, charged to `--memory-mb`. The embedding filesystem
-grant/root options are not yet supported by this host.
+plus 16 in a wide domain, charged to `--memory-mb`. A domain's storage is
+given with `--fs` ([gogo/fs on server domains](#gogofs-on-server-domains-implemented));
+the embedding API's `grant` / `fs_root` options are refused by this host.
 
 The owner alone creates, loads, steps, stops and frees its VM. The default
 step budget is 32 scheduler passes (configurable 1–4096). Idle workers wait
@@ -689,8 +690,9 @@ resolution: the `resolve` port ([`resolve.h`](resolve.h)) and its library
 `gogo/resolve` (book 10.3). `getaddrinfo` has no cancel and no nonblocking
 form, it is genuinely useful on a server (hostnet has no UDP for
 `gogo/dns`), and its input/output copy trivially: a name in, at most eight
-IPv4 addresses out. File access is not used because the server host does
-not yet grant file system roots.
+IPv4 addresses out. The second user is gogo/fs
+([below](#gogofs-on-server-domains-implemented)): op `SERVER_FS_OP`, the same
+threads and per-domain share.
 
 Ownership. A submit copies the input into a host task that also reserves
 the output buffer; the pool thread sees only that task, never a VM. The
@@ -712,7 +714,7 @@ Bounds and refusals (checked and charged before allocation):
 | `max_bytes` (queued + running + completed, header included) | 1 MiB | `BYTES` (`SERVER_FULL`) | `errors.Busy` |
 | `client_tasks` per domain incarnation | 64 | `CLIENT` (`SERVER_BUSY`) | `errors.Busy` |
 | `client_threads`: running tasks per domain (all incarnations, abandoned included) | threads − 1, at least 1 | waits in the queue | — (slower) |
-| `max_input` / `max_output` per task (pool caps both at 64 KiB; the runtime requires at least 253 / 32) | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
+| `max_input` / `max_output` per task (pool caps both at 64 KiB + 512 bytes, an fs piece and its request header; the runtime requires at least 253 / 32, and raises both to the cap when a domain has an `--fs` mount) | 1 KiB / 1 KiB | `ARGUMENT` (`SERVER_INVALID`) | `errors.BadArg` |
 | budget hook `charge` (peer runtime: the `blocking` node and the process cap) | none | `BUDGET` (`SERVER_FULL`) | `errors.NoMemory` |
 
 A resolve task holds at most about 420 bytes (header + name + 32 output
@@ -721,7 +723,8 @@ bytes).
 which the unified budget charges each task. In the peer runtime
 (`gogopeer`) the runtime installs it on a `blocking` child of the process
 node (bytes = `max_bytes`, `--blocking-bytes`; items = domains ×
-`client_tasks` + threads, the most tasks that can be outstanding), so the
+`client_tasks` + threads, the most tasks that can be outstanding; twice
+the domains' share when gogo/fs is mounted, one client each), so the
 pool appears in `--stats-ms` budget lines, `server_runtime_budget_next`
 and `budget_refusal`; caller-supplied hooks are replaced there. The pool
 checks its own limits first and reports those refusals to the node with
@@ -775,7 +778,15 @@ Semantics:
 
 Each port carries one request at a time; a dropped answer (the owner's
 mailbox over its quota) surfaces as `errors.Timeout` from the library.
-The worker build raises `GOGO_MAX_SOURCES` to 5 for the extra event source.
+The worker build raises `GOGO_MAX_SOURCES` to 6 for the extra event
+sources (resolve, gogo/fs).
+
+An op may have a `release` hook (`ServerBlockingOp.release`): it runs
+exactly once per accepted task when the task's memory is freed (taken and
+released, cancelled, dropped by a client close or stop, or late), outside
+the pool lock, with `ran` telling whether the operation ran. gogo/fs drops
+its file reference there, so a descriptor used by a stuck request closes
+on that request's thread when it finally returns.
 
 ```sh
 make test-server-blocking test-server-blocking-san
@@ -797,6 +808,134 @@ runtime with a lookup stuck in the resolver; and use the real `getaddrinfo`
 for `localhost` (also from a wide `gogopeer` domain and through the
 `gogoserver` CLI).
 See the [plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
+
+## gogo/fs on server domains (implemented)
+
+[`fs.h`](fs.h) / `fs_posix.c` and the non-blocking B_FS of
+[`runtime/vfs/vfs.h`](../vfs/vfs.h) ("Non-blocking execution",
+`GOGO_FS_ASYNC`, defined only for server builds) give a domain `/flash`
+and `/sd` on host directories, with one rule boards do not have: **only
+the calling Actor waits**. Its domain's timers, ports, peer traffic and
+other Actors keep running while the medium works (book 9.8; design
+`docs/plans/2026-12-01-host-async-fs-design.md`).
+
+```sh
+gogoserver --domain 1:app.ggb \
+  --fs 1:/flash=/srv/app1/flash,quota=256m --fs 1:/sd=/srv/app1/archive,ro \
+  --limit fs-open=128 --limit fs-timeout-ms=5000 --stats-ms 1000
+```
+
+- `--fs ID:/flash=DIR[,quota=BYTES][,ro]` (and `/sd`): the `fs_dir` sandbox
+  of `runtime/embed/fs_dir.h` (walked from the root's fd, no symlinks,
+  devices, FIFOs or `..`; a file with other hard links is not written).
+  At startup every root must be a directory owned by the effective uid and
+  not writable by group or others, and no two roots of the process may be
+  the same directory or nest (`server_fs_root_check`); a refusal names
+  the mount and the reason and the process exits 2. `quota` (k/m/g) bounds
+  the bytes of the regular files under DIR, counted at startup. `ro`: Open
+  Write/Append, WriteFile, Mkdir, Remove and Rename are `errors.Refused`.
+  A directory name may not contain a comma.
+- A domain's VM board names exactly its mounts: an image that requires a
+  mount the domain lacks is refused at load ("image requires /sd"); a
+  program without the requirement gets `NotMounted` for it, as today.
+- `--limit fs-open=N`: files open at once per domain (1..4096, default
+  64; boards have 4). The slot table grows on demand from 8. ReadFile
+  holds one slot while it runs, WriteFile two (its temporary and a claim
+  on the target). `--limit fs-timeout-ms=N` (default 0: none): a call not
+  done after N ms returns `errors.Timeout`; a File it used is `Closed`
+  from then on (its descriptor closes when the stuck request returns).
+  Both binaries accept these keys; `--print-limits` prints them.
+- Path rules, `Read`'s 4096-byte limit, Busy, owner-only, Handoff and
+  every error code are the board's (`lib/fs/fs.gg`), so a program behaves
+  the same on a board, `gogovm` and a server domain: the golden fs
+  programs print the same on all three (`make test-server-fs`).
+
+How a call runs. B_FS decides on the owner thread everything that reads
+the slot table (path rules, Busy, TooMany, Closed, owner-only) exactly as
+the synchronous code does, reserves its slots, and submits a copy of the
+backend call (a `VfsReq`: header + data) as a pool task. It then returns
+`VM_BUILTIN_PARK`: the interpreter leaves `pc` on the BUILTIN and the
+Actor waits (`RUN_WAIT`, as `Receive` does without a message). The pool
+thread runs `vfs_exec` on host buffers only; the owner takes the
+completion through a scheduler event source, wakes the Actor, and the same
+instruction runs again and builds the result (Bytes, `[]string`, Info) on
+the Actor's own heap, so quotas and `NoMemory` are the board's. Messages
+still reach the waiting Actor's mailbox, but it handles none until the
+call returns: book 9.8's writer-Actor pattern keeps a request-serving
+Actor free of file waits.
+
+Pieces. A request carries at most 64 KiB of data (`VFS_CHUNK`): a larger
+Write, WriteAt, ReadFile or WriteFile is a sequence of requests, one at a
+time, the Actor waiting throughout. WriteFile keeps its atomic
+replacement (temporary, pieces, Sync, close, rename) and its rules: a
+NoSpace part way leaves the old file and removes the temporary. ReadFile
+gathers its pieces in a host buffer charged to the `fs` budget node
+(peer runtime) and builds the Bytes once; a file the caller cannot hold
+is `NoMemory` before it is read. `Read` reads at the owner's offset
+(`pread`), so a result that does not fit leaves the position alone.
+
+Bounds. Every request is a pool task: `--blocking-threads` and the
+per-domain share (threads − 1) bound how many run at once for all of
+resolve and fs; one stuck disk holds at most its domain's share. When the
+pool has no room (queue, bytes, the client's 64 tasks) the call is
+**queued on the owner** (FIFO, one entry per waiting Actor, VM memory)
+and sent when completions free room, never `Busy`; only a refusal by the
+unified budget (host memory) is `errors.NoMemory`, with nothing
+allocated. There is no IOPS or throughput limit per domain.
+
+Close, death, restart. A file handle is reference counted: the slot holds
+one reference, each request one more, and whoever drops the last closes
+the descriptor (normally a pool thread running the CLOSE request). An
+idle File's Close frees its slot at once, as on a board. Closing a File
+whose request is still pending (its owner killed while it waits) marks
+the slot CLOSING: invisible to the program and to Busy, still counted
+against `fs-open`, freed when that request returns; a request still
+queued is then skipped without touching the medium. A call whose Actor
+died is noticed when its completion arrives (`late_dropped`), and what it
+held is released; an unfinished WriteFile's temporary is removed then.
+Stopping a domain detaches its calls and closes its pool client: queued
+requests are dropped, running ones finish on their thread and close their
+own descriptors; the stop never waits for the medium. A restarted domain
+has a new client, so no completion of the old boot reaches it. The
+`FsDir` of each mount lives as long as the runtime (and longer if a pool
+thread is detached at shutdown, as op contexts do).
+
+`--stats-ms` adds one line per mounted domain (summed over its boots):
+
+```text
+server fs domain=1 ops=1204 queued=0 running=1 queued_total=3 p50_us=32 p99_us=1024 bytes_r=4096 bytes_w=1048576 timeouts=0 late_dropped=0 cancelled=0 nomem=0
+```
+
+`ops`: calls that went to the pool; `queued` / `running`: waiting on the
+owner for room / tasks in the pool now; `p50_us` / `p99_us`: whole-call
+latency, as the upper bound of a power-of-two bucket; `late_dropped`:
+completions whose Actor had died; `cancelled`: calls released early
+(death, detach); `nomem`: budget refusals. `server_domain_fs_stats` gives
+the same counters. Embedding hosts and tests may serve a mount with their
+own `VfsBackend` (`ServerFsMount.backend`; called from any pool thread,
+one call per open file at a time).
+
+```sh
+make test-vfs-async test-vfs-async-san && make CC=clang test-vfs-async-tsan
+make test-server-fs test-server-fs-san && make CC=clang test-server-fs-tsan
+```
+
+`test-vfs-async` runs the whole B_FS test suite again through the pool
+(same results as the synchronous run) plus the park/resume tests against a
+gate backend that holds, delays and fails calls: parallel calls of two
+Actors, order within one Actor, kill while waiting and while queued (slot
+CLOSING, late result counted, no descriptor left), fs-timeout-ms, a full
+pool queuing instead of Busy, a budget refusal that allocates nothing,
+1 MiB pieces (WriteFile atomic until its rename, NoSpace part way), a
+read-only mount, ReadDir in pieces, the slot table's cap and a detach with
+a request stuck on the medium. `test-server-fs` runs domains on gated
+directories: a medium held for 2 s while the same domain's 10 ms timer
+fires (at least 150 times) and its Call latency stays put; a domain
+stopped and restarted under a stuck request; fs-timeout-ms isolating a
+stuck domain from another domain's file calls and lookups; configuration
+refusals; and the golden fs programs on `gogoserver` and `gogopeer`
+compared with `gogovm`'s output. Performance:
+[plan record](../../docs/plans/2026-12-01-host-async-fs.md).
 
 ## Runtime baselines
 

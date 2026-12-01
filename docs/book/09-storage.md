@@ -18,7 +18,9 @@ that directory exists). Without `--fs-root` there is no storage at all and
 every call fails with `NotMounted`. Programs stay inside those
 directories: a symlink in them is not followed (it is listed as a file,
 and opening it is `BadPath`). The examples in this chapter are run that
-way.
+way. On a server (`gogoserver`, `gogopeer`) each domain gets its own
+directories with `--fs`, and a file call makes only its own actor wait
+(section 9.8).
 
 ## 9.1 Paths
 
@@ -41,6 +43,9 @@ PC that breaks the rules is still listed by `ReadDir`, but cannot be opened.
 | `/flash` | the board's flash (LittleFS) | `DIR/flash` with `--fs-root DIR` (created if missing); without it, every call is `NotMounted` | the host's `fs_root` directory; without it, `NotMounted` |
 | `/sd` | the SD card (FAT), when one is inserted (Cardputer ADV) | `DIR/sd`, only if that directory exists | never mounted |
 | anything else (`/`, `/tmp`, `/data`, ...) | `BadPath` | `BadPath` | `BadPath` |
+
+On a server each domain has only what `--fs ID:/flash=DIR` and
+`--fs ID:/sd=DIR` give it (section 9.8).
 
 On a computer a program stays inside those directories: symlinks, FIFOs
 and devices in them are not followed (`BadPath`), a file with other hard
@@ -312,7 +317,7 @@ free space, so it works on a full card; on `/flash` it needs a free block.
 
 - **At most 4 files are open at once in the whole VM** (`TooMany`).
   `ReadFile`, `WriteFile` and the `kv` calls use one of those 4 slots while
-  they run.
+  they run. (A server domain has 64 by default, section 9.8.)
 - **One writer per path.** A second `Write` or `Append` open of the same
   path is `Busy`. While any file is open on a path, `Remove`, `Rename` and
   the final step of `WriteFile` on it are `Busy` too. Readers can open a
@@ -327,7 +332,8 @@ free space, so it works on a full card; on `/flash` it needs a free block.
 - **Every storage call is synchronous and stops all actors** while it
   runs. Erasing flash takes tens of milliseconds, and an SD card
   occasionally hundreds. Write in large pieces, and keep storage out of
-  actors that must react quickly.
+  actors that must react quickly. (On a server only the calling actor
+  waits, section 9.8.)
 
 Copying between media takes a read and a write, since `Rename` cannot
 cross them:
@@ -546,3 +552,131 @@ copies an image there (chapter 14); other files go through a program
 `examples/fsdemo` (a boot counter, button presses logged to a ringlog,
 `Usage` on the screen) and `examples/sddemo` in the gogo tree exercise
 storage on real boards.
+
+## 9.8 Storage on a server
+
+The server runtimes (`gogoserver`, `gogopeer`; the server's own guide is
+`runtime/server/README.md`) give each domain host directories as its
+media:
+
+```sh
+gogoserver --domain 1:app.ggb \
+  --fs 1:/flash=/srv/app1/flash,quota=256m \
+  --fs 1:/sd=/srv/app1/archive,ro \
+  --limit fs-open=128 --limit fs-timeout-ms=5000
+```
+
+The program is the same one that runs on a board: the same calls, paths,
+rules and error codes. What differs:
+
+- **Only the calling actor waits.** A board runs a storage call on the VM
+  and every actor stops until it is done. A server domain hands the
+  medium's work to host threads: the calling actor waits for its result,
+  as before, while the domain's other actors, timers and network traffic
+  go on. A slow or stuck disk (a network file system, a failing drive)
+  holds up the actors that use it, not the whole domain, and not other
+  domains.
+- **Each domain sees only its own directories**, in the same sandbox as
+  `--fs-root` (no symlinks, devices or `..`; a file with other hard links
+  is not written). A directory must belong to the user the server runs
+  as and must not be writable by others, and no two mounts of a process
+  may be the same directory or one inside another: the server refuses to
+  start otherwise. `quota=BYTES` (with `k`, `m` or `g`) bounds what the
+  files under the directory may hold (`NoSpace` past it; `Usage` reports
+  it); `ro` makes every write `errors.Refused` (Open for Write or
+  Append, WriteFile, Mkdir, Remove, Rename). An image that requires a
+  mount the domain lacks is refused at start.
+- **64 files may be open at once per domain** by default (`--limit
+  fs-open=N`, up to 4096), instead of 4. `ReadFile` uses one while it runs
+  and `WriteFile` two.
+- **A timeout, if you ask for one.** With `--limit fs-timeout-ms=N` a call
+  that the medium has not finished after N ms returns `errors.Timeout`.
+  The File it used is then `Closed` for every call: whether the write
+  went through is unknown, so the program must not go on writing on it.
+  Without the limit (the default) calls never time out.
+- **Large calls go in pieces of 64 KiB**, one after the other, still one
+  call for the program: `WriteFile` is still atomic (old or new content),
+  and a `NoSpace` part way leaves what a board leaves. `Read` still
+  returns at most 4096 bytes; read whole files with `ReadFile`, and use
+  several actors to read or write in parallel.
+- When the server's threads are all busy, calls wait their turn; they do
+  not fail with `Busy`. Only a server out of memory gives `NoMemory`.
+- What a killed actor was writing is as uncertain as a write cut by a
+  power loss: it may or may not be on the medium.
+
+**Keep file calls out of actors that serve requests.** While an actor
+waits for the medium, messages still arrive in its mailbox, but it
+handles none of them until the call returns. If that actor answers
+`Call`s, its callers wait for the disk too. Give the file to a writer
+actor of its own, and let the request-serving actor answer at once:
+
+```go
+// On a server a file call makes only its own actor wait, but that actor
+// handles no messages meanwhile: keep files out of actors that serve
+// requests. The server actor answers at once and hands each record to a
+// writer actor, which owns the log file (book 9.8).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/fs"
+)
+
+type Record struct{ Line string }
+type Flush struct{ Done actor.PID }
+
+func writer() {
+	f, e := fs.Open("/flash/requests.log", fs.Append)
+	if e != fs.OK {
+		println("open:", e.Error())
+		return
+	}
+	for {
+		switch m := actor.Receive().(type) {
+		case Record:
+			f.Write(m.Line + "\n")
+		case Flush:
+			f.Sync()
+			actor.Send(m.Done, "synced")
+		}
+	}
+}
+
+func server(log actor.PID) {
+	for {
+		if r, ok := actor.Receive().(actor.Request); ok {
+			name, _ := r.Body.(string)
+			actor.Send(log, Record{"request " + name})
+			actor.Reply(r, "ok") // answered without waiting for the medium
+		}
+	}
+}
+
+func main() {
+	log := actor.Spawn(writer)
+	srv := actor.Spawn(func() { server(log) })
+	for _, name := range []string{"a", "b", "c"} {
+		reply, _ := actor.Call(srv, name, 1000)
+		println("reply", name, reply.(string))
+	}
+	actor.Send(log, Flush{actor.Self()})
+	actor.Receive()
+	b, _ := fs.ReadFile("/flash/requests.log", 1000)
+	println(b.String())
+}
+```
+
+```text
+reply a ok
+reply b ok
+reply c ok
+request a
+request b
+request c
+
+```
+
+The same program works on a board, where the pattern costs nothing.
+`--stats-ms` prints a `server fs` line per domain (calls, queued and
+running requests, latency percentiles, bytes, timeouts); see
+`runtime/server/README.md`.

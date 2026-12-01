@@ -1,0 +1,53 @@
+// On a server a file call makes only its own actor wait, but that actor
+// handles no messages meanwhile: keep files out of actors that serve
+// requests. The server actor answers at once and hands each record to a
+// writer actor, which owns the log file (book 9.8).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/fs"
+)
+
+type Record struct{ Line string }
+type Flush struct{ Done actor.PID }
+
+func writer() {
+	f, e := fs.Open("/flash/requests.log", fs.Append)
+	if e != fs.OK {
+		println("open:", e.Error())
+		return
+	}
+	for {
+		switch m := actor.Receive().(type) {
+		case Record:
+			f.Write(m.Line + "\n")
+		case Flush:
+			f.Sync()
+			actor.Send(m.Done, "synced")
+		}
+	}
+}
+
+func server(log actor.PID) {
+	for {
+		if r, ok := actor.Receive().(actor.Request); ok {
+			name, _ := r.Body.(string)
+			actor.Send(log, Record{"request " + name})
+			actor.Reply(r, "ok") // answered without waiting for the medium
+		}
+	}
+}
+
+func main() {
+	log := actor.Spawn(writer)
+	srv := actor.Spawn(func() { server(log) })
+	for _, name := range []string{"a", "b", "c"} {
+		reply, _ := actor.Call(srv, name, 1000)
+		println("reply", name, reply.(string))
+	}
+	actor.Send(log, Flush{actor.Self()})
+	actor.Receive()
+	b, _ := fs.ReadFile("/flash/requests.log", 1000)
+	println(b.String())
+}

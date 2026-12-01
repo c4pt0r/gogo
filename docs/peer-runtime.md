@@ -104,6 +104,14 @@ most 8) from the host resolver, run on the blocking pool. Errors:
 (process budget), `BadArg`, `IO`. Also available on `gogoserver`; boards
 answer `Unsupported`.
 
+### `gogo/fs`
+
+`--fs ID:/flash=DIR[,quota=BYTES][,ro]` (and `/sd`) gives a domain host
+directories; calls run on the blocking pool, so only the calling Actor
+waits. `--limit fs-open` / `fs-timeout-ms`, the `server fs` metrics line
+and the rules: [book 9.8](book/09-storage.md#98-storage-on-a-server) and
+[runtime/server/README.md](../runtime/server/README.md#gogofs-on-server-domains-implemented).
+
 ## What programs see: errors and outcomes
 
 | Situation | Send | Call | Monitor / Link |

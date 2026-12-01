@@ -75,6 +75,15 @@
 // results in large pieces (or use WriteFile) and keep such calls out of
 // time-critical actors.
 //
+// On a server domain (gogoserver, gogopeer, --fs) only the calling actor
+// waits: the medium's work runs on host threads while the domain's other
+// actors go on, and the caller handles no messages until the call
+// returns. There a domain may open 64 files by default (--limit fs-open),
+// a call may end in errors.Timeout when --limit fs-timeout-ms is set (its
+// File is then Closed), and a read-only mount answers writes with
+// errors.Refused. Everything else above holds as on a board.
+// Programming gogo, section 9.8.
+//
 // The path rules, where /flash and /sd live on each platform, and the names
 // that libraries reserve are listed in one place: Programming gogo, section 9.1.
 package fs

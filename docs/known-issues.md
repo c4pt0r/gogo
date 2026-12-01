@@ -1053,6 +1053,35 @@ rebuilt:
 
 - **Storage calls are synchronous.** Every `gogo/fs` call stops all
   actors until it finishes (see "Some operations cannot be preempted").
+  On a server domain (`gogoserver`, `gogopeer` with `--fs`) only the
+  calling actor waits (book 9.8); the entries below marked *server* are
+  about that runtime.
+- **Server: a waiting actor handles no messages.** While its file call
+  runs, an actor's mailbox fills but is not read, so a request-serving
+  actor that writes files makes its callers wait for the disk.
+  *Workaround:* a writer actor (book 9.8).
+- **Server: several stuck domains can take every pool thread.** One
+  domain holds at most its share of the blocking pool (threads − 1),
+  shared by its file calls and host lookups, so one stuck disk never
+  starves the others; but two domains on stuck disks can together hold
+  every thread, and the other domains' file calls and lookups then queue
+  until a thread returns (`--limit fs-timeout-ms` gives their programs
+  `Timeout`, it does not free the threads). *Workaround:* more
+  `--blocking-threads` than the domains that may stall together times
+  their share, or a smaller share. A pool reserved for file calls
+  (`--blocking-fs-threads`) is not there yet.
+- **Server: an unfinished write is uncertain.** A write whose actor was
+  killed, or that timed out (`fs-timeout-ms`), may or may not be on the
+  medium, as after a power cut; a timed-out `WriteFile` may leave
+  `<name>.tmp` (the next `WriteFile` of that file replaces it).
+- **Server: per-call cost.** Every file call, `Stat` and `Size` included,
+  is a round trip through a pool thread: tens of microseconds more than
+  a direct system call (measured in
+  [the plan record](plans/2026-12-01-host-async-fs.md)). There is no
+  per-domain IOPS or throughput limit.
+- **Server: `WriteFile` holds two slots** of `fs-open` while it runs (its
+  temporary and a claim on the target), `ReadFile` one. A directory given
+  to `--fs` may not contain a comma.
 - **At most 4 files open** in the whole VM (`TooMany`).
 - **`Close` does not report commit errors.** `File.Close` has no result.
   *Workaround:* call `Sync` before `Close` when you need to know.
