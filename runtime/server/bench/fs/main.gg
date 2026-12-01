@@ -1,0 +1,109 @@
+// Command fs measures gogo/fs per-call cost (docs/plans/2026-12-01-host-
+// async-fs.md): the same loops on gogovm --fs-root (every call on the VM
+// thread) and on a gogoserver domain with --fs (each call a blocking-pool
+// round trip, only the caller waiting). It prints the mean nanoseconds
+// per call of each operation, then the throughput of N actors calling Stat
+// at once. Settings: bench.n (calls per loop, default 20000),
+// bench.actors (parallel Stat actors, default 8).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/fs"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+func setting(key string, def int) int {
+	v, ok := sys.Config(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func report(name string, n int, start int64) {
+	ms := actor.Now() - start
+	println(name, "ns_per_call", int(ms*1000000/int64(n)), "calls", n, "ms", int(ms))
+}
+
+func main() {
+	n := setting("bench.n", 20000)
+	par := setting("bench.actors", 8)
+	if e := fs.WriteFile("/flash/small", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"); e != fs.OK {
+		println("setup", int(e))
+		return
+	}
+	big := make([]byte, 65536)
+	for i := range big {
+		big[i] = byte(i)
+	}
+
+	start := actor.Now()
+	for i := 0; i < n; i++ {
+		fs.Stat("/flash/small")
+	}
+	report("stat", n, start)
+
+	f, _ := fs.Open("/flash/small", fs.Read)
+	start = actor.Now()
+	for i := 0; i < n; i++ {
+		f.Size()
+	}
+	report("size", n, start)
+
+	start = actor.Now()
+	for i := 0; i < n; i++ {
+		f.Read(64)
+	}
+	report("read64_eof", n, start)
+	f.Close()
+
+	w, _ := fs.Open("/flash/w", fs.Write)
+	start = actor.Now()
+	for i := 0; i < n; i++ {
+		w.Write("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	}
+	report("write64", n, start)
+	m := n / 20
+	start = actor.Now()
+	for i := 0; i < m; i++ {
+		w.Write(big)
+	}
+	report("write64k", m, start)
+	w.Close()
+
+	start = actor.Now()
+	for i := 0; i < m; i++ {
+		fs.ReadFile("/flash/small", 100)
+	}
+	report("readfile64", m, start)
+	start = actor.Now()
+	for i := 0; i < m; i++ {
+		fs.WriteFile("/flash/wf", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	}
+	report("writefile64_sync", m, start)
+
+	// Parallel: par actors each Stat n/par times.
+	root := actor.Self()
+	start = actor.Now()
+	for k := 0; k < par; k++ {
+		actor.Spawn(func() {
+			for i := 0; i < n/par; i++ {
+				fs.Stat("/flash/small")
+			}
+			actor.Send(root, 1)
+		})
+	}
+	for k := 0; k < par; k++ {
+		actor.Receive()
+	}
+	ms := actor.Now() - start
+	println("stat_parallel actors", par, "calls", n/par*par, "ms", int(ms), "calls_per_s", int(int64(n/par*par)*1000/(ms+1)))
+	fs.Remove("/flash/w")
+	fs.Remove("/flash/wf")
+}
