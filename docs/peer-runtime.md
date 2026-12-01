@@ -9,8 +9,8 @@ examples is [PEER_SERVER.md](../runtime/server/PEER_SERVER.md); design
 records are under [plans/](plans/).
 
 **Status: experimental.** The evidence below is functional, fault-injection,
-sanitizer and short-run stability testing on two development machines,
-plus short microbenchmarks. It is not a production-readiness or capacity
+sanitizer and short-run stability testing on two development machines and
+a dedicated two-socket Linux server, plus short microbenchmarks. It is not a production-readiness or capacity
 guarantee. The v1 star (`gogo/node` on boards, `gogovm --host-net`,
 `gogoserver`, book chapter 20) is a separate profile and is unchanged.
 
@@ -284,7 +284,7 @@ Per domain (VM memory, under `--memory-mb`):
 
 | Item | Limit | Cost |
 |---|---|---|
-| live Actors | `--max-actors`, 16384 (≤ 64512) | 8 B actor-table slot + 16 B wide incarnation/export slot each |
+| live Actors | `--max-actors`, 16384 (≤ 64512) | 8 B actor-table slot + 16 B wide incarnation/export slot per configured slot (preallocated), plus 144 B per live idle Actor (measured; more with a larger stack, heap or mailbox) |
 | ports | 1024 | |
 | pending remote Calls | `max-calls`, 1024 | 56 B + reply header |
 | remote Monitors/Links | `max-watches`, 4096 | 72 B + notice |
@@ -314,6 +314,22 @@ process TX); a 32-domain process holds about 528 KiB of channel slots and
 Host buffers: the [budget tree](#host-buffer-limits---limit). Peak RSS in
 the benchmarks stayed at 4-41 MiB per process; the soak pilot's long-lived
 process stayed at 14-17 MiB.
+
+**Measured Actor capacity** (box-1, 2026-11-30;
+[record](plans/2026-11-30-peer-box1.md#4-actor-capacity),
+`tools/peer-capacity.sh`): an idle Actor (blocked in `Receive`) costs
+**168 B of VM memory** (144 B for the Actor plus the 24 B table slot that
+`--max-actors` preallocates) and **172 B of RSS**, 184 B all-in with the
+process and domain baselines. A domain's VM with an empty table is
+0.36 MiB; a 32-domain process with no Actors is 23 MiB RSS (0.73 MiB per
+domain), 73 MiB with `--max-actors 64512`. One host held **784 million idle
+Actors** in 380 processes x 32 domains x 64,510 Actors at 134.5 GiB RSS
+(stopped there by choice, no swap), started in 45 s (about 17M Actors/s
+across the host; one domain spawns about 1.1M/s) and stopped in 2.7 s.
+Actors use no threads, file descriptors or mappings: threads, fds and maps
+grow only with domains and processes (38 threads, 141 fds and about 180
+maps per 32-domain process). Per process the bound is 32 domains x 64,512
+slots = 2.06M Actors; per host it is memory.
 
 ## Kernel socket buffers
 
@@ -402,24 +418,54 @@ credit, plus pending handshakes).
 |---|---|---|---|
 | Mac Studio | Apple M3 Ultra, 32 cores | macOS 15.7.9, kqueue | Apple clang 17, OpenSSL 3.6, Go 1.27.1 |
 | Workstation | AMD Ryzen 9 9950X, 32 threads | Ubuntu 24.04.3, Linux 6.17, epoll | gcc 13.3, clang 18, OpenSSL 3.0.13, Go 1.27.1 |
+| box-1 | HP DL380 Gen9, 2 x Xeon E5-2650 v4 (Broadwell, 24 cores / 48 threads, 2 NUMA nodes), 188 GiB | Debian 13.8, Linux 6.12, glibc 2.41, epoll | gcc 14.2, clang 19.1, OpenSSL 3.5.9, Go 1.27.1 |
 
-Both machines were shared with other work during every run.
+The Mac and the workstation were shared with other work during every run
+and are on Wi-Fi; box-1 is dedicated (quiet) and wired.
 
 | Evidence | Where | Result |
 |---|---|---|
-| `make test` and the CI list of peer/server targets, normal, ASan/UBSan (LSan on Linux) and Clang TSan | both hosts | pass |
+| `make test` and the CI list of peer/server targets, normal, ASan/UBSan (LSan on Linux) and Clang TSan | Mac, workstation | pass |
+| `make test`, `test-peer-worker`, `test-peer-server[-tls]`, their ASan/UBSan/LSan and Clang TSan variants | box-1 | pass (after a test-only GCC 14 fix) |
 | two physical hosts on one Wi-Fi LAN (RTT 4.5-10.6 ms): 25 scenarios (mesh with kill/restart, identical local/remote semantics, traffic, domain rebuild, discovery), HMAC and mTLS, 3 runs | Mac + workstation | 75/75 |
+| three physical hosts, one process per host, every rotation: 28 scenarios (A–C direct traffic while B is killed/stopped on each host, discovery with the seed on each host, isolated domain rebuild, identical semantics, traffic with budgets back to zero), HMAC and mTLS, 3 runs ([record](plans/2026-11-30-peer-box1.md#2-three-physical-hosts)) | Mac + workstation + box-1 | 84/84 |
 | network namespace fault injection: 18 scenarios (partitions, delay/loss, late replies, reconnect storms, wrong credentials, half-open handshakes, slow consumer, kill -9, remote OOM, shutdown races), 3 runs; ASan/UBSan/LSan subset | workstation | 54/54; 24/24 |
 | identity churn (`GOGO_PEER_CHURN_SCALE=1000`) | macOS | 0 B memory deviation |
 | soak pilots with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s): 90 min; 30 min ASan; 25 min ASan stress; 20 min with 8 processes x 4 domains | workstation | 0 violations; no RSS trend |
 | **24-hour soak** | workstation | **PLACEHOLDER: result to be added by the coordinator when the run (`/tmp/gogo-soak-24h`) finishes. Until then no run longer than 90 minutes has been completed.** |
 | v1 compatibility, MCU builds and image sizes | both hosts, ESP-IDF 6.1 builds (not flashed) | pass; VM core +360 B |
-| performance matrix (1-16 domains, 3 s windows) | both hosts, LAN | [measured, not guaranteed](plans/2026-11-30-peer-performance.md) |
+| performance matrix (1-16 domains, 3 s windows) | Mac, workstation, LAN | [measured, not guaranteed](plans/2026-11-30-peer-performance.md) |
+| quiet performance matrix, 24/48 domains, NUMA placement | box-1 | [measured](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1); see [performance](#performance-on-the-test-hosts) |
+| idle-Actor capacity up to 784M Actors (380 processes x 32 domains) | box-1 | [measured](#capacity-and-memory-costs): 168 B VM / 172 B RSS per Actor |
 
-Not tested: three or more physical hosts, wired or WAN links (beyond netem
-40 ms), IPv6/NAT, more than 8 processes or 16 domains per process at once,
-256 peers, 32 domains under load, CPU throttling under faults, TSan under
-namespace faults, discovery seed loss under partition, hardware failure.
+Not tested: four or more physical hosts, a link without Wi-Fi between two
+hosts (every pair crossed at least one Wi-Fi hop), WAN links (beyond netem
+40 ms), IPv6/NAT, more than 8 communicating processes or 16 domains per
+process under message load, 256 peers, CPU throttling under faults, TSan
+under namespace faults, discovery seed loss under partition, hardware
+failure.
+
+### Performance on the test hosts
+
+Short closed-loop runs, 64-byte Calls (W = domains per process); details
+and every case in the [performance record](plans/2026-11-30-peer-performance.md)
+and the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1).
+
+| | Ryzen 9 9950X (shared) | Xeon E5-2650 v4 x2 (quiet) |
+|---|--:|--:|
+| independent CPU loops, W=1 / 16 | 33.2M / 416M (12.5x) | 10.0M / 137M (13.7x); 24: 20.3x; 48 threads: 23.4x |
+| same-VM Calls, 4 per domain, W=1 / 16 | 470k / 6.08M | 88.7k / 1.21M |
+| cross-domain Calls, W=2, 16 per client domain | 154k | 31k |
+| loopback mTLS, W=1, 16 per client domain | 76k | 10.7k |
+| loopback HMAC, one Call in flight | 14.1k (p50 71 us) | 1.26k (p50 799 us) |
+
+Messaging on the Broadwell server is 5-11x slower than on the desktop CPU,
+more than its 3-5x slower compute, because the paths are syscall- and
+wakeup-bound and a syscall costs 489 ns there against 41 ns (Meltdown/MDS
+mitigations). On a two-socket host, independent domains need no pinning
+(OS placement within 2% of one domain per core), but domains that exchange
+messages lose 13-40% when they sit on different sockets: give them one
+node with `--numa`.
 
 ## Known limits
 

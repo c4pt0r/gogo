@@ -11,6 +11,13 @@ package disttest
 //	GOGO_PEER_LOCAL_ADDR=192.168.1.16       local numeric IPv4 address
 //	GOGO_PEER_REMOTE_BUILD=/tmp/gogo-x/build  remote dir with gogopeer,
 //	                                         gogopeer-tls and peer-worker.ggb
+//	GOGO_PEER_REMOTE_EXEC="taskset -c 0-15"  optional command prefix for the
+//	                                         remote processes (must exec)
+//
+// TestPeerThreeHost runs one process per physical host: this machine,
+// GOGO_PEER_REMOTE and a second ssh host named by GOGO_PEER_REMOTE2 (with
+// _ADDR, _BUILD and optional _EXEC like the first); see
+// docs/plans/2026-11-30-peer-box1.md.
 
 import (
 	"bytes"
@@ -34,6 +41,7 @@ type mhHost struct {
 	dir    string // working directory on that host
 	local  string // local staging directory (certificates)
 	netns  string // Linux network namespace for local processes (peer_netns_test.go)
+	exec   string // command prefix for remote processes, e.g. "taskset -c 0-15"
 }
 
 type mhProc struct {
@@ -47,15 +55,19 @@ func localHost(t *testing.T, addr string) *mhHost {
 	return &mhHost{label: "local", addr: addr, dir: dir, local: dir}
 }
 
-func remoteHost(t *testing.T) *mhHost {
+func remoteHost(t *testing.T) *mhHost { return remoteHostEnv(t, "GOGO_PEER_REMOTE") }
+
+// remoteHostEnv is the ssh host named by the environment variables PREFIX,
+// PREFIX_ADDR, PREFIX_BUILD and (optional) PREFIX_EXEC.
+func remoteHostEnv(t *testing.T, prefix string) *mhHost {
 	t.Helper()
-	remote, addr, build := os.Getenv("GOGO_PEER_REMOTE"), os.Getenv("GOGO_PEER_REMOTE_ADDR"), os.Getenv("GOGO_PEER_REMOTE_BUILD")
+	remote, addr, build := os.Getenv(prefix), os.Getenv(prefix+"_ADDR"), os.Getenv(prefix+"_BUILD")
 	if remote == "" || addr == "" || build == "" {
-		t.Skip("set GOGO_PEER_REMOTE, GOGO_PEER_REMOTE_ADDR, GOGO_PEER_REMOTE_BUILD and GOGO_PEER_LOCAL_ADDR")
+		t.Skipf("set %s, %s_ADDR, %s_BUILD and GOGO_PEER_LOCAL_ADDR", prefix, prefix, prefix)
 	}
 	var tag [6]byte
 	rand.Read(tag[:])
-	h := &mhHost{label: "remote", remote: remote, addr: addr, build: build,
+	h := &mhHost{label: remote, remote: remote, addr: addr, build: build, exec: os.Getenv(prefix + "_EXEC"),
 		dir: "/tmp/gogo-mh-" + hex.EncodeToString(tag[:]), local: t.TempDir()}
 	h.run(t, nil, "umask 077 && mkdir -p "+h.dir)
 	t.Cleanup(func() {
@@ -188,7 +200,11 @@ func (h *mhHost) start(t *testing.T, name string, tls bool, args ...string) *mhP
 	for i, a := range argv {
 		quoted[i] = shellQuote(a)
 	}
-	script := "echo $$ > " + pidfile + " && exec " + strings.Join(quoted, " ")
+	prefix := ""
+	if h.exec != "" {
+		prefix = h.exec + " " // test configuration from the environment, not quoted
+	}
+	script := "echo $$ > " + pidfile + " && exec " + prefix + strings.Join(quoted, " ")
 	p := &mhProc{node: launch(t, name+"@"+h.remote, exec.Command("ssh", "-T", "-o", "BatchMode=yes", h.remote, script)), host: h, pidfile: pidfile}
 	return p
 }
@@ -644,6 +660,64 @@ func TestPeerMultiHost(t *testing.T) {
 	}
 	for _, p := range placements {
 		t.Run("discovery/"+p.name, func(t *testing.T) { runDiscovery(t, p.hosts) })
+	}
+}
+
+// pingSummary is the ICMP round-trip summary from host from (a remote
+// Linux host) to addr: the link that host pair's peer session uses.
+func pingSummary(t *testing.T, from *mhHost, addr string) string {
+	t.Helper()
+	out := from.run(t, nil, "ping -q -c 20 -i 0.2 "+shellQuote(addr)+" | tail -2")
+	return strings.Join(strings.Fields(string(out)), " ")
+}
+
+// TestPeerThreeHost runs one process per physical host (this machine,
+// GOGO_PEER_REMOTE and GOGO_PEER_REMOTE2) in every rotation: A–C keep their
+// direct session while B is killed and stopped on each host in turn,
+// discovery with the seed on each host, a domain rebuild isolated to one
+// process, identical transcripts, traffic with budgets back to zero, HMAC
+// and mTLS. It logs the ICMP RTT of every host pair first.
+func TestPeerThreeHost(t *testing.T) {
+	r1, r2 := remoteHostEnv(t, "GOGO_PEER_REMOTE"), remoteHostEnv(t, "GOGO_PEER_REMOTE2")
+	addr := os.Getenv("GOGO_PEER_LOCAL_ADDR")
+	if addr == "" || os.Getenv("GOGO_PEER_SERVER") == "" || os.Getenv("GOGO_PEER_TLS_SERVER") == "" || os.Getenv("GOGO_PEER_WORKER_IMAGE") == "" {
+		t.Skip("GOGO_PEER_LOCAL_ADDR and local GOGO_PEER_SERVER/GOGO_PEER_TLS_SERVER/GOGO_PEER_WORKER_IMAGE required")
+	}
+	l := localHost(t, addr)
+	l.label = "local"
+	t.Run("rtt", func(t *testing.T) {
+		for _, p := range []struct{ from, to *mhHost }{{r1, l}, {r2, l}, {r2, r1}} {
+			t.Logf("rtt %s -> %s (%s): %s", p.from.label, p.to.label, p.to.addr, pingSummary(t, p.from, p.to.addr))
+		}
+	})
+	// Rotations of (A, B, C): B, the process that is killed, and the
+	// discovery seed sit on each host in turn.
+	rotations := [][]*mhHost{{l, r1, r2}, {r1, r2, l}, {r2, l, r1}}
+	name := func(hs []*mhHost) string {
+		var parts []string
+		for _, h := range hs {
+			parts = append(parts, h.label)
+		}
+		return strings.Join(parts, "_")
+	}
+	for _, sec := range []bool{false, true} {
+		mode := "hmac"
+		if sec {
+			mode = "tls"
+		}
+		for _, hs := range rotations {
+			t.Run("mesh/"+mode+"/"+name(hs), func(t *testing.T) { runMesh(t, hs, sec) })
+		}
+		// Ordered pairs (client, server) over the three links.
+		for _, hs := range rotations {
+			pair := hs[:2]
+			t.Run("traffic/"+mode+"/"+name(pair), func(t *testing.T) { runTraffic(t, pair, sec) })
+			t.Run("domain-restart/"+mode+"/"+name(pair), func(t *testing.T) { runDomainRestart(t, pair, sec) })
+			t.Run("semantics/"+mode+"/"+name(pair), func(t *testing.T) { runSemantics(t, pair, sec) })
+		}
+	}
+	for _, hs := range rotations {
+		t.Run("discovery/seed-"+hs[1].label+"/"+name(hs), func(t *testing.T) { runDiscovery(t, hs) })
 	}
 }
 

@@ -965,6 +965,25 @@ credit keeps its 4.2 KB reservation); more concurrent remote sends would be
 refused and fence the session, so raise `bridge-tx-items` accordingly.
 Same-process traffic does not use the I/O thread.
 
+On a quiet two-socket server (2 x Xeon E5-2650 v4, Broadwell, 24 cores,
+Debian 13; [box-1 record](../../docs/plans/2026-11-30-peer-box1.md)) the
+same shapes hold with lower absolute numbers: CPU loops 10.0M (W=1) to
+137M (W=16, 13.7x), 203M at 24 domains (20.3x) and 235M with all 48
+hyperthreads (two processes); cross-domain Calls 31k; loopback 10-16k.
+Compute is 3-5x slower than on the Ryzen, messaging 5-11x, because a
+syscall costs 489 ns there (Meltdown/MDS mitigations) against 41 ns.
+`-matrix numa` compares pinned (`--cpu`, `--numa`) with OS placement:
+independent domains need no pinning (within 2%), but domains that talk
+to each other lose 13-27% across sockets (40% for a loopback Call between
+processes whose domains sit on different sockets); keep them on one node
+with `--numa ID:NODE`.
+
+Actor capacity (`tools/peer-capacity.sh PROCS DOMAINS ACTORS`, Linux): an
+idle Actor costs 168 B of VM memory and 172 B of RSS; the same server held
+784 million idle Actors (380 processes x 32 domains x 64,510) in 134.5 GiB,
+spawned at about 17M Actors/s and stopped in 2.7 s. Actors use no threads,
+fds or mappings; see [capacity](../../docs/peer-runtime.md#capacity-and-memory-costs).
+
 ## Validation and limits
 
 ```sh
@@ -989,9 +1008,8 @@ serials and route tokens retire at their limits instead of wrapping. See
 (`make test-peer-churn`, `GOGO_PEER_CHURN_SCALE=N` for longer runs).
 
 These tests use one host. The two-host and fault-injection runs below add
-cross-platform and partition evidence; none of them establish throughput,
-tail latency, NUMA scalability or behavior on three or more physical
-machines. Credit protects transport storage, not Actor mailbox capacity or successful
+cross-platform and partition evidence, and a three-host run adds a third
+machine; none of them establish throughput or tail latency guarantees. Credit protects transport storage, not Actor mailbox capacity or successful
 execution. There is still no durable delivery or production
 supervision/release management. Ordinary-value self-Ref import remains
 rejected by the existing codec and terminates that peer session: a Ref
@@ -1018,6 +1036,19 @@ domain rebuild (`--rebuild-on-usr1`) on either host while the peer session and
 the other domain stay up, padded traffic with budgets returning to zero, and
 discovery join/bootstrap with the seed leaving. The single-host variants run in
 `make test-peer-server[-tls]`.
+
+`make test-peer-threehost` (also `GOGO_PEER_REMOTE2`, `_ADDR`, `_BUILD`;
+`GOGO_PEER_REMOTE[2]_EXEC` prefixes remote commands, e.g. `taskset`) runs
+one process on each of three physical hosts: the Mac, the workstation and
+a wired Debian 13 server (2 x Xeon E5-2650 v4, gcc 14, OpenSSL 3.5). In
+every rotation B is killed and stopped on each host in turn while A and C
+keep their direct session, the discovery seed sits on each host in turn,
+and each host pair runs the domain-rebuild, semantics and traffic
+scenarios with HMAC and mTLS: 84/84 over three runs. Every pair crossed at
+least one Wi-Fi hop; the pair with the lowest minimum RTT (server to
+workstation, about 1 ms) carried 3-6x the traffic iterations of the
+Mac–workstation pair despite worse jitter. See the
+[box-1 record](../../docs/plans/2026-11-30-peer-box1.md#2-three-physical-hosts).
 
 `tools/peer-netns-faults.sh` (Linux, sudo) runs processes in private network
 namespaces and injects faults only inside them: wrong PSK/cluster/CA,

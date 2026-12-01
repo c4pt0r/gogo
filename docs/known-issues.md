@@ -1023,11 +1023,22 @@ rebuilt:
   socket buffers system-wide (`net.ipv4.tcp_rmem`/`tcp_wmem`/`tcp_mem`,
   `net.inet.tcp.autorcvbufmax`/`autosndbufmax`) and keep `max-pending`
   small. See the [peer runtime reference](peer-runtime.md#kernel-socket-buffers).
-- **The `gogopeer` peer runtime has been tested on two machines only**
-  (macOS 15/kqueue and Linux 6.17/epoll, one Wi-Fi LAN, Linux network
-  namespaces), with at most 8 processes and 16 domains per process at once
-  and soak runs of at most 90 minutes (a 24-hour run is pending); see the
+- **The `gogopeer` peer runtime has been tested on three machines only**
+  (macOS 15/kqueue, Linux 6.17 and 6.12/epoll, one LAN on which every host
+  pair crossed at least one Wi-Fi hop, Linux network namespaces), with at
+  most 8 communicating processes and 16 domains per process under message
+  load (380 idle processes of 32 domains in the capacity run) and soak runs
+  of at most 90 minutes (a 24-hour run is pending); see the
   [tested environment](peer-runtime.md#tested-environment).
+- **`gogopeer` messaging is much slower on older server CPUs.** On a
+  Broadwell Xeon (E5-2650 v4) with current Linux mitigations a syscall
+  costs about 12x more than on a current desktop CPU, and the syscall- and
+  wakeup-bound message paths ran 5-11x slower (loopback 10-16k Calls/s).
+  Domains that exchange messages also lose 13-40% when placed on different
+  sockets. *Workaround:* size per-host throughput on the target hardware;
+  on multi-socket hosts keep communicating domains on one node
+  (`--numa ID:NODE`). See the
+  [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1).
 
 ## Storage
 
