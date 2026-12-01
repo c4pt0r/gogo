@@ -7,7 +7,8 @@
 // A "client" domain finds a store's door (by PeerID, or by peer name),
 // adds 1, 2 and 3, prints what the store says, and stops the store.
 //
-// Build with -actor-identity wide and run in gogopeer (chapter 24).
+// Build with gogo build (target host, the default) and run in gogopeer
+// (chapter 24).
 package main
 
 import (

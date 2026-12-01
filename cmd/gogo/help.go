@@ -130,7 +130,7 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 		},
 		examples: []string{
 			"gogo run hello.gg\trun one file",
-			"gogo run examples/snake\trun the program in a directory",
+			"gogo run ./app\trun the program in a directory",
 			"gogo run tool.gg -v in.txt\tpass -v and in.txt to the program",
 			"gogo run -fs-root /tmp/fs app\tgive the program a /flash directory",
 			"gogo run --target sticks3 app\tinstall on the StickS3 and show its output",

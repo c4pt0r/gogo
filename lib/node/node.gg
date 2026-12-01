@@ -35,7 +35,7 @@
 // Whereis for names exported with Register, and the PIDs the node gave
 // out in messages; never the agent that keeps the names.
 //
-// With -actor-identity wide, Register/Unregister and Whereis use gogo/peer's
+// In a wide image (target host), Register/Unregister and Whereis use gogo/peer's
 // per-domain public directory. Whereis requires "peer-name/domain" or
 // "32-hex-PeerID/domain". Self returns that domain's name; Nodes lists other
 // routable domains, including the same process. Registration does not set

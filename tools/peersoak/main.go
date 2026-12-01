@@ -85,7 +85,7 @@ func main() {
 	var faults string
 	var sets, extra listFlag
 	flag.StringVar(&c.bin, "bin", "build/gogopeer-tls", "gogopeer-tls binary")
-	flag.StringVar(&c.image, "image", "build/peersoak.ggb", "soak application image (tools/peersoak/app, -actor-identity wide)")
+	flag.StringVar(&c.image, "image", "build/peersoak.ggb", "soak application image (tools/peersoak/app, built with gogo build: target host)")
 	flag.StringVar(&c.out, "out", "", "output directory (default /tmp/gogo-soak-<time>)")
 	flag.DurationVar(&c.duration, "duration", 10*time.Minute, "load duration")
 	flag.IntVar(&c.nodes, "nodes", 4, "permanent processes (node 0 is the long-lived bootstrap seed)")

@@ -1,4 +1,5 @@
-// Build with -actor-identity wide and run in gogopeer.
+// Build with gogo build (target host, the default: the wide identity) and
+// run in gogopeer.
 package main
 
 import (
