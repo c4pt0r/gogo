@@ -112,10 +112,32 @@ Design: [2026-12-01-host-async-fs-design.md](2026-12-01-host-async-fs-design.md)
   wide domains had never run gogo/fs (no mounts), and a File's native port
   PID is not a wide language value (Handoff failed). The calls are inline
   no-ops in compact and board builds.
-- **Ruling: the timeout leaves a WriteFile's temporary**; death or a
-  NoMemory part way removes it (an aborting WFEND, when nothing runs). — why:
-  a request may still be writing the temporary after a timeout; removing
-  the name then could remove a later WriteFile's temporary.
+- **Ruling (revised after review): a timed-out request is not
+  cancelled.** The caller gets Timeout at the deadline (a new, result-only
+  Wait); the call itself is orphaned and keeps its slots, a WriteFile's
+  claim on its target and its File's BUSY mark until the request returns,
+  so the path rules keep the path Busy meanwhile; a still-queued request
+  on a File returns at once (the handle is marked dropped). Then its
+  completion releases everything (a File it used becomes DEAD = Closed, a
+  WriteFile's temporary is removed by the aborting WFEND). The first
+  version cancelled at once and released the claims, so a second
+  WriteFile of the path was admitted while the stuck write still ran and
+  the late write landed on the file afterwards (review finding 2,
+  `async_timeout_keeps_claims`). Likewise a CLOSING slot whose request
+  still runs stays Busy for its path (`VFS_LIVE`), only invisible to the
+  program (`VFS_OPEN`). — why: a late write must never land on a file
+  another writer was admitted to.
+- **Ruling (review finding 1): calls carry the caller's incarnation.** A
+  Wait is found by PID and checked against a 16-bit tag stored in the
+  caller (`Actor.pad16`, unused padding; server builds only, so no layout
+  or size change); a new Actor that reuses a dead one's PID (lowest free
+  slot, 12-bit generation) has tag 0 and never finds the dead one's call,
+  which is orphaned (`async_pid_reuse`). — why: without it the new Actor
+  crashed or received the dead Actor's result (a data leak).
+- **Ruling (review finding 3): with mounts, `blocking.max_bytes` must hold
+  one 64 KiB request** (`server_fs_request_cost`, about 66 KiB); a smaller
+  `--blocking-bytes` is refused at startup, since such a request could
+  never be admitted and its call would wait forever.
 - **Ruling: `peersoak -fs` is opt-in.** — why: the 24 h soak in progress
   and earlier runs stay comparable; turn it on for the next long run.
 - **Ruling: several stuck domains can hold every pool thread.** The share
@@ -131,7 +153,7 @@ were cleared before sending; the wide-PID gap above.
 
 | Target | What |
 |---|---|
-| `make test-vfs-async` (-san, -tsan) | the B_FS suite (`test_builtin.c`) again through the pool with identical results; `test_async.c`: park/complete, two Actors in parallel while the VM steps, order, kill while waiting (CLOSING, late, no descriptor left), kill while queued (medium untouched), kill between WriteFile pieces (temporary removed), fs-timeout-ms (Timeout, then Closed), a full pool queuing (never Busy), a budget refusal (NoMemory, nothing allocated, medium untouched), 1 MiB Write/WriteAt/ReadFile/WriteFile (16 pieces; the old file whole until the rename), NoSpace part way (quota), a read-only mount, ReadDir in pieces, the slot table cap, a detach with a stuck request |
+| `make test-vfs-async` (-san, -tsan) | PID reuse (`async_pid_reuse`), a timed-out stuck WriteFile keeping its claims (`async_timeout_keeps_claims`); the B_FS suite (`test_builtin.c`) again through the pool with identical results; `test_async.c`: park/complete, two Actors in parallel while the VM steps, order, kill while waiting (CLOSING, late, no descriptor left), kill while queued (medium untouched), kill between WriteFile pieces (temporary removed), fs-timeout-ms (Timeout, then Closed), a full pool queuing (never Busy), a budget refusal (NoMemory, nothing allocated, medium untouched), 1 MiB Write/WriteAt/ReadFile/WriteFile (16 pieces; the old file whole until the rename), NoSpace part way (quota), a read-only mount, ReadDir in pieces, the slot table cap, a detach with a stuck request |
 | `make test-server-fs` (-san, -tsan) | domains on gated directories: a 2 s stuck medium while the same domain's 10 ms ticker fires >= 150 times and its Call latency stays put; stop and restart under a stuck request; fs-timeout-ms isolation of a stuck domain from another domain's files and lookups (pool share); configuration refusals; Go: the golden fs programs on gogoserver and gogopeer equal gogovm's output (with `--limit fs-open=4`), and the command line |
 | `make test-server-blocking` | the release hook (once per task, outside the lock, `ran`) |
 | `tools/peersoak -fs` | the filer role (write, Sync, read back, manifest; durability across rebuild, kill -9, restart) |

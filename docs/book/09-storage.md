@@ -808,6 +808,9 @@ rules and error codes. What differs:
   that the medium has not finished after N ms returns `errors.Timeout`.
   The File it used is then `Closed` for every call: whether the write
   went through is unknown, so the program must not go on writing on it.
+  Until the stuck medium call really returns, the file stays Busy for
+  other writers (a second `WriteFile` of it is `Busy`), so its late
+  write can never overwrite theirs.
   Without the limit (the default) calls never time out.
 - **Large calls go in pieces of 64 KiB**, one after the other, still one
   call for the program: `WriteFile` is still atomic (old or new content),

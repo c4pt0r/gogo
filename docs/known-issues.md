@@ -1105,8 +1105,10 @@ rebuilt:
   (`--blocking-fs-threads`) is not there yet.
 - **Server: an unfinished write is uncertain.** A write whose actor was
   killed, or that timed out (`fs-timeout-ms`), may or may not be on the
-  medium, as after a power cut; a timed-out `WriteFile` may leave
-  `<name>.tmp` (the next `WriteFile` of that file replaces it).
+  medium, as after a power cut. Until the stuck call returns, the file
+  stays Busy for other writers; a domain stopped meanwhile may leave a
+  `WriteFile`'s `<name>.tmp` (the next `WriteFile` of that file replaces
+  it).
 - **Server: per-call cost.** Every file call, `Stat` and `Size` included,
   is a round trip through a pool thread: about 5 µs more than a direct
   system call on Linux, 22 µs on macOS, and one domain's small calls top

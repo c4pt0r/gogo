@@ -844,7 +844,10 @@ gogoserver --domain 1:app.ggb \
   holds one slot while it runs, WriteFile two (its temporary and a claim
   on the target). `--limit fs-timeout-ms=N` (default 0: none): a call not
   done after N ms returns `errors.Timeout`; a File it used is `Closed`
-  from then on (its descriptor closes when the stuck request returns).
+  from then on. The stuck request is not cancelled: until it returns, its
+  slots, a WriteFile's claim on its target and its File keep the path
+  Busy (another writer would race its late write), and then they are
+  released (its descriptor closed, a WriteFile's temporary removed).
   Both binaries accept these keys; `--print-limits` prints them.
 - Path rules, `Read`'s 4096-byte limit, Busy, owner-only, Handoff and
   every error code are the board's (`lib/fs/fs.gg`), so a program behaves
@@ -889,11 +892,16 @@ one reference, each request one more, and whoever drops the last closes
 the descriptor (normally a pool thread running the CLOSE request). An
 idle File's Close frees its slot at once, as on a board. Closing a File
 whose request is still pending (its owner killed while it waits) marks
-the slot CLOSING: invisible to the program and to Busy, still counted
-against `fs-open`, freed when that request returns; a request still
-queued is then skipped without touching the medium. A call whose Actor
-died is noticed when its completion arrives (`late_dropped`), and what it
-held is released; an unfinished WriteFile's temporary is removed then.
+the slot CLOSING: gone for the program, but still counted against
+`fs-open` and still Busy for its path until that request returns (its
+write may still land); a request still queued is then skipped without
+touching the medium. A call whose Actor died is noticed when its
+completion arrives (`late_dropped`), and what it held is released; an
+unfinished WriteFile's temporary is removed then. Calls are found by the
+caller's PID and an incarnation tag (`Actor.pad16` in server builds): a
+new Actor that reuses a dead one's PID never finds the dead one's call.
+With mounts, the runtime refuses a `--blocking-bytes` below one 64 KiB
+request (`server_fs_request_cost`), which could never be admitted.
 Stopping a domain detaches its calls and closes its pool client: queued
 requests are dropped, running ones finish on their thread and close their
 own descriptors; the stop never waits for the medium. A restarted domain
