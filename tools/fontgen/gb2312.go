@@ -2,8 +2,8 @@
 //
 // gb2312Chars lists every character of GB 2312-80 (7445 code points: 6763
 // hanzi plus 682 symbols and letters) as UTF-8, in code point order. It is
-// committed so gogo-font needs only the Go standard library; regenerate with
-// `python3 cmd/gogo-font/gen_gb2312.py > cmd/gogo-font/gb2312.go`.
+// committed so fontgen needs only the Go standard library; regenerate with
+// `python3 tools/fontgen/gen_gb2312.py > tools/fontgen/gb2312.go`.
 
 package main
 

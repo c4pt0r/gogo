@@ -1,4 +1,4 @@
-/* In-memory 12 px bitmap font (blob built by cmd/gogo-font; format in
+/* In-memory 12 px bitmap font (blob built by tools/fontgen; format in
  * runtime/console/font/README.md). Pure C99, no allocation. */
 #ifndef GOGO_FONT_H
 #define GOGO_FONT_H

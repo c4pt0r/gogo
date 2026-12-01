@@ -16,12 +16,12 @@ copied from the same release archive, are in `LICENSES/`. The generated
 - The BDF is not committed. Unzip it somewhere outside the repo and run, from
   the repo root:
 
-      go run ./cmd/gogo-font -o runtime/console/font/gogo12.font fusion-pixel-12px-monospaced-zh_hans.bdf
+      go run ./tools/fontgen -o runtime/console/font/gogo12.font fusion-pixel-12px-monospaced-zh_hans.bdf
 
 The ASCII-only font for `GOGO_FONT_CJK=n` (`gogo12-ascii.font`, 95 half-width
 glyphs, 1536 bytes, same blob format) comes from the same BDF:
 
-      go run ./cmd/gogo-font -ascii -o runtime/console/font/gogo12-ascii.font fusion-pixel-12px-monospaced-zh_hans.bdf
+      go run ./tools/fontgen -ascii -o runtime/console/font/gogo12-ascii.font fusion-pixel-12px-monospaced-zh_hans.bdf
 
 `font_init` / `font_glyph` do not care which font they get; a code point it
 lacks (every CJK one) is drawn as the console's box. The host test
@@ -32,8 +32,8 @@ Why Fusion Pixel: its GB 2312 coverage is 7378 of 7445 code points (99.10%;
 Missing: 36 rare hanzi and 31 math symbols (for example U+2264 and U+2260);
 they render as the console's box glyph.
 
-The GB 2312 code point list lives in `cmd/gogo-font/gb2312.go`, generated once
-by `cmd/gogo-font/gen_gb2312.py` from Python's `gb2312` codec (the tool itself
+The GB 2312 code point list lives in `tools/fontgen/gb2312.go`, generated once
+by `tools/fontgen/gen_gb2312.py` from Python's `gb2312` codec (the tool itself
 uses only the Go standard library).
 
 Result: 244 half-width + 7229 full-width glyphs, 162958 bytes.
