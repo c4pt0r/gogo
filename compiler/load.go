@@ -123,6 +123,9 @@ type Package struct {
 	// Optional holds the drivers named by the package's //gogo:optional
 	// directives (see directives).
 	Optional map[string]bool
+	// Targets lists the targets the package supports, from its
+	// //gogo:targets directive; nil: every target.
+	Targets []string
 }
 
 // packages lists every compiled package: the libraries, then main.
@@ -325,7 +328,7 @@ func (l *loader) loadPkg(path string, stack []string, at token.Pos) error {
 			}
 		}
 	}
-	optional, err := l.directives(files)
+	optional, targets, err := l.directives(files)
 	if err != nil {
 		return err
 	}
@@ -337,7 +340,7 @@ func (l *loader) loadPkg(path string, stack []string, at token.Pos) error {
 		return err
 	}
 	l.pkgs[path] = pkg
-	l.order = append(l.order, &Package{Pkg: pkg, Files: files, Optional: optional})
+	l.order = append(l.order, &Package{Pkg: pkg, Files: files, Optional: optional, Targets: targets})
 	return nil
 }
 
@@ -584,7 +587,7 @@ func (l *loader) parseUserDir(dir string) ([]*ast.File, error) {
 	return files, nil
 }
 
-// directivePrefix starts every gogo source directive. There are four:
+// directivePrefix starts every gogo source directive. There are five:
 //
 //	//gogo:optional name...
 //
@@ -596,6 +599,15 @@ func (l *loader) parseUserDir(dir string) ([]*ast.File, error) {
 // Requires then adds no requirement for that package's own constant
 // port.Open of those drivers; importers and the other packages are
 // unaffected. Any driver name is accepted (a board's or a host port's).
+//
+//	//gogo:targets name...
+//
+// a comment line of a compiled package naming the only targets (host,
+// sticks3, cardputer: see cmd/gogo's target.go) it supports, for a
+// package whose ports only some runtimes have (gogo/peer and gogo/resolve
+// are host only). The compiler only records it (Package.Targets); gogo
+// build refuses a program that imports the package for another target.
+// Without it a package supports every target.
 //
 //	//gogo:ondemand
 //
@@ -619,11 +631,12 @@ const directivePrefix = "//gogo:"
 const onDemandDirective = directivePrefix + "ondemand"
 
 // directives parses the //gogo: directives of one package's files and
-// returns the drivers named by //gogo:optional. An unknown directive or an
-// empty list is an error; where //gogo:builtin and //gogo:reserved stand
-// is checked by marks.add.
-func (l *loader) directives(files []*ast.File) (map[string]bool, error) {
+// returns the drivers named by //gogo:optional and the targets named by
+// //gogo:targets. An unknown directive or an empty list is an error;
+// where //gogo:builtin and //gogo:reserved stand is checked by marks.add.
+func (l *loader) directives(files []*ast.File) (map[string]bool, []string, error) {
 	var optional map[string]bool
+	var targets []string
 	for _, f := range files {
 		for _, g := range f.Comments {
 			for _, c := range g.List {
@@ -634,8 +647,16 @@ func (l *loader) directives(files []*ast.File) (map[string]bool, error) {
 				pos := l.fset.Position(c.Pos())
 				if c.Text == onDemandDirective {
 					if err := onDemandMethods(f); err != nil {
-						return nil, fmt.Errorf("%s: gogo: %v", l.fset.Position(err.(onDemandErr).pos), err)
+						return nil, nil, fmt.Errorf("%s: gogo: %v", l.fset.Position(err.(onDemandErr).pos), err)
 					}
+					continue
+				}
+				if names, ok := strings.CutPrefix(rest, "targets"); ok && (names == "" || names[0] == ' ' || names[0] == '\t') {
+					fields := strings.Fields(names)
+					if len(fields) == 0 {
+						return nil, nil, fmt.Errorf("%s: gogo: //gogo:targets names no target", pos)
+					}
+					targets = append(targets, fields...)
 					continue
 				}
 				if name, _ := declDirective(c.Text); name != "" {
@@ -643,11 +664,11 @@ func (l *loader) directives(files []*ast.File) (map[string]bool, error) {
 				}
 				names, ok := strings.CutPrefix(rest, "optional")
 				if !ok || names != "" && names[0] != ' ' && names[0] != '\t' {
-					return nil, fmt.Errorf("%s: gogo: unknown directive %s (want //gogo:optional, //gogo:ondemand, //gogo:builtin or //gogo:reserved)", pos, strings.Fields(c.Text)[0])
+					return nil, nil, fmt.Errorf("%s: gogo: unknown directive %s (want //gogo:optional, //gogo:targets, //gogo:ondemand, //gogo:builtin or //gogo:reserved)", pos, strings.Fields(c.Text)[0])
 				}
 				fields := strings.Fields(names)
 				if len(fields) == 0 {
-					return nil, fmt.Errorf("%s: gogo: //gogo:optional names no driver", pos)
+					return nil, nil, fmt.Errorf("%s: gogo: //gogo:optional names no driver", pos)
 				}
 				for _, d := range fields {
 					if optional == nil {
@@ -658,7 +679,7 @@ func (l *loader) directives(files []*ast.File) (map[string]bool, error) {
 			}
 		}
 	}
-	return optional, nil
+	return optional, targets, nil
 }
 
 // declDirective returns the name of the per-declaration directive comment
@@ -900,7 +921,7 @@ func (c Config) load(dir string, names []string, goFiles int) (*Program, error) 
 		rootName: realName(absRoot),
 		path:     c.Path,
 	}
-	optional, err := l.directives(files)
+	optional, _, err := l.directives(files)
 	if err != nil {
 		return nil, err
 	}

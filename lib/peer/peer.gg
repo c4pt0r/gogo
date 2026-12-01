@@ -3,6 +3,7 @@
 // its domain's door; Register and Whereis use a separate query directory.
 //
 //gogo:optional peer
+//gogo:targets host
 //gogo:ondemand
 package peer
 

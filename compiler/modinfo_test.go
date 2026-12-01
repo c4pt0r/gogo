@@ -205,7 +205,7 @@ func TestOptionalDirectiveErrors(t *testing.T) {
 	}
 	tests := []struct{ name, src, directive, want string }{
 		{"no driver", useLib, "//gogo:optional", `a/a.gg:3:1: gogo: //gogo:optional names no driver`},
-		{"unknown directive", useLib, "//gogo:optinal tls", `a/a.gg:3:1: gogo: unknown directive //gogo:optinal (want //gogo:optional, //gogo:ondemand, //gogo:builtin or //gogo:reserved)`},
+		{"unknown directive", useLib, "//gogo:optinal tls", `a/a.gg:3:1: gogo: unknown directive //gogo:optinal (want //gogo:optional, //gogo:targets, //gogo:ondemand, //gogo:builtin or //gogo:reserved)`},
 		{"glued name", useLib, "//gogo:optionaltls", `unknown directive //gogo:optionaltls`},
 		{"empty in main", "package main\n\n//gogo:optional\n\nfunc main() {}\n", "", `main.gg:3:1: gogo: //gogo:optional names no driver`},
 		{"builtin apart", useLib, "//gogo:builtin", `a/a.gg:3:1: gogo: //gogo:builtin must be the last line of a declaration's doc comment`},
@@ -299,5 +299,22 @@ func TestRequirementSources(t *testing.T) {
 	}
 	if strings.Count(strings.Join(got, " "), "main:kbd") != 1 {
 		t.Errorf("sources %v: want main:kbd once", got)
+	}
+}
+
+// //gogo:targets is recorded on the package: gogo/peer and gogo/resolve
+// are host only; a package without it supports every target.
+func TestTargetsDirective(t *testing.T) {
+	src := "package main\nimport (\n\t\"gogo/peer\"\n\t\"gogo/resolve\"\n\t\"gogo/fmt\"\n)\nfunc main() { _, _ = peer.Door(\"p\", 1, 1); _, _ = resolve.LookupAll(\"x\", 1); fmt.Println() }\n"
+	prog, err := Load(writeProg(t, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, l := range prog.Libs {
+		got[l.Pkg.Path()] = strings.Join(l.Targets, " ")
+	}
+	if got["gogo/peer"] != "host" || got["gogo/resolve"] != "host" || got["gogo/fmt"] != "" {
+		t.Errorf("targets %v", got)
 	}
 }

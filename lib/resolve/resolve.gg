@@ -11,6 +11,7 @@
 // gogo/dns there.
 //
 //gogo:optional resolve
+//gogo:targets host
 //gogo:ondemand
 package resolve
 
