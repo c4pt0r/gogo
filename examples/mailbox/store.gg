@@ -1,0 +1,320 @@
+package main
+
+// The history: a framed gogo/journal on /flash, one text record per event.
+//
+//	S <tab> next            the next id of this device's own mails
+//	M <tab> from <tab> id <tab> to <tab> time <tab> state <tab> text
+//	D <tab> from <tab> id   the mail from#id was delivered
+//
+// state is "i" (received), "p" (sent, waiting for its ack) or "d" (sent and
+// acked). A mail is named by its sender and the sender's id, from#id, on
+// every device. Loading replays the records; compacting writes the history
+// as it is now (an S record and one M record a mail) to mailbox.new and
+// renames it over mailbox.log, at start and whenever the file holds three
+// times the records the history needs.
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/fs"
+	"gogo/journal"
+	"gogo/strconv"
+	"gogo/strings"
+	"gogo/sys"
+)
+
+const (
+	logPath = "/flash/mailbox.log"
+	newPath = "/flash/mailbox.new"
+	idPath  = "/flash/mailbox.id"
+	maxRec  = 512 // the longest record read back
+	maxText = 100 // the longest mail text
+)
+
+// The states of a mail.
+const (
+	stIn      = 0 // received
+	stPending = 1 // sent, not acked yet
+	stSent    = 2 // sent and acked
+)
+
+// Mail is what a device's courier sends to another's "mailbox" actor; the
+// reply is the mail's ID. Both ends are this program, so both have
+// main.Mail (book, 20.4).
+type Mail struct {
+	From string
+	ID   int
+	To   string
+	Time int64 // Unix ms at the sender; 0: its clock was not set
+	Text string
+}
+
+// Entry is a mail of the history and, for a pending one, its retry state
+// (not stored).
+type Entry struct {
+	M     Mail
+	State int
+	Next  int64 // actor.Now() of the next try
+	Wait  int   // the backoff, ms
+	Busy  bool  // a courier is out with it
+}
+
+// Box is the history and its file.
+type Box struct {
+	Self    string
+	Keep    int
+	Hist    []Entry // oldest first
+	NextID  int
+	J       journal.Journal
+	Stored  bool // J is open
+	Records int  // records in the file
+	Err     string
+}
+
+// key names a mail on every device.
+func key(m Mail) string { return m.From + "#" + strconv.Itoa(m.ID) }
+
+// find is the index of from#id in the history, -1 if not there.
+func find(b *Box, from string, id int) int {
+	for i := len(b.Hist) - 1; i >= 0; i-- {
+		if b.Hist[i].M.ID == id && b.Hist[i].M.From == from {
+			return i
+		}
+	}
+	return -1
+}
+
+// clean makes text one line of at most maxText bytes, without tabs.
+func clean(text string) string {
+	if len(text) > maxText {
+		text = text[:maxText]
+	}
+	bs := []byte(text)
+	for i := 0; i < len(bs); i++ {
+		if bs[i] < 32 {
+			bs[i] = ' '
+		}
+	}
+	return string(bs)
+}
+
+func mailRecord(e Entry) string {
+	st := "i"
+	if e.State == stPending {
+		st = "p"
+	} else if e.State == stSent {
+		st = "d"
+	}
+	m := e.M
+	return "M\t" + m.From + "\t" + strconv.Itoa(m.ID) + "\t" + m.To + "\t" +
+		strconv.FormatInt64(m.Time, 10) + "\t" + st + "\t" + m.Text
+}
+
+// apply replays one record.
+func apply(b *Box, rec string) {
+	kind, rest, _ := strings.Cut(rec, "\t")
+	switch kind {
+	case "S":
+		if n, err := strconv.Atoi(rest); err == nil && n > b.NextID {
+			b.NextID = n
+		}
+	case "D":
+		from, ids, _ := strings.Cut(rest, "\t")
+		id, err := strconv.Atoi(ids)
+		if i := find(b, from, id); err == nil && i >= 0 {
+			b.Hist[i].State = stSent
+		}
+	case "M":
+		from, r1, _ := strings.Cut(rest, "\t")
+		ids, r2, _ := strings.Cut(r1, "\t")
+		to, r3, _ := strings.Cut(r2, "\t")
+		ts, r4, _ := strings.Cut(r3, "\t")
+		st, text, ok := strings.Cut(r4, "\t")
+		id, err := strconv.Atoi(ids)
+		t, tok := strconv.ParseInt64(ts, 10)
+		if !ok || err != nil || !tok {
+			return // not a record of ours: skip it
+		}
+		state := stIn
+		if st == "p" {
+			state = stPending
+		} else if st == "d" {
+			state = stSent
+		}
+		m := Mail{From: from, ID: id, To: to, Time: t, Text: text}
+		if i := find(b, from, id); i >= 0 {
+			if state > b.Hist[i].State {
+				b.Hist[i].State = state
+			}
+			return
+		}
+		add(b, Entry{M: m, State: state})
+		if from == b.Self && id >= b.NextID {
+			b.NextID = id + 1
+		}
+	}
+}
+
+// add appends e to the history.
+func add(b *Box, e Entry) {
+	b.Hist = append(b.Hist, e)
+	trim(b)
+}
+
+// trim drops the oldest mails beyond Keep. Pending mails are never
+// dropped: they still have to go out.
+func trim(b *Box) {
+	over := len(b.Hist) - b.Keep
+	if over <= 0 {
+		return
+	}
+	var kept []Entry
+	for _, h := range b.Hist {
+		if over > 0 && h.State != stPending {
+			over--
+			continue
+		}
+		kept = append(kept, h)
+	}
+	b.Hist = kept
+}
+
+// load reads the history and opens the file for appending. Without
+// /flash (a host VM without -fs-root) the history lives in memory only.
+func load(b *Box) {
+	b.NextID = 1
+	// A compaction cut short: mailbox.new is complete once mailbox.log is
+	// gone (the rename is the last step), a leftover otherwise.
+	if _, e := fs.Stat(newPath); e == fs.OK {
+		if _, e := fs.Stat(logPath); e == fs.NotFound {
+			fs.Rename(newPath, logPath)
+		} else {
+			fs.Remove(newPath)
+		}
+	}
+	res, err := journal.Scan(logPath, maxRec, func(rec bytes.Bytes) bool {
+		apply(b, rec.String())
+		return true
+	})
+	if err != nil && err != fs.NotFound {
+		b.Err = "read: " + err.Error()
+	}
+	b.Records = res.Records
+	trim(b) // mails that were pending when filed may be delivered now
+	compact(b)
+}
+
+// compact writes the history as it is to mailbox.new, replaces
+// mailbox.log with it and opens it for appending.
+func compact(b *Box) {
+	if b.Stored {
+		journal.Close(b.J)
+		b.Stored = false
+	}
+	if b.Records > len(b.Hist)+1 {
+		j, err := journal.Open(newPath, journal.Options{Framed: true, NoSync: true})
+		if err != nil {
+			b.Err = "compact: " + err.Error()
+		} else {
+			journal.Post(j, "S\t"+strconv.Itoa(b.NextID))
+			for _, e := range b.Hist {
+				journal.Post(j, mailRecord(e))
+			}
+			if err := journal.Close(j); err != nil {
+				b.Err = "compact: " + err.Error()
+				fs.Remove(newPath)
+			} else if e := fs.Remove(logPath); e != fs.OK && e != fs.NotFound {
+				b.Err = "compact: " + e.Error()
+				fs.Remove(newPath)
+			} else if e := fs.Rename(newPath, logPath); e != fs.OK {
+				b.Err = "compact: " + e.Error()
+			} else {
+				b.Records = len(b.Hist) + 1
+			}
+		}
+	}
+	j, err := journal.Open(logPath, journal.Options{Framed: true})
+	if err != nil {
+		if b.Err == "" {
+			b.Err = "no storage: " + err.Error()
+		}
+		return
+	}
+	b.J, b.Stored = j, true
+}
+
+// store appends rec, durably, and compacts when the file has grown.
+func store(b *Box, rec string) {
+	if !b.Stored {
+		return
+	}
+	if err := journal.Append(b.J, rec); err != nil {
+		b.Err = "write: " + err.Error()
+		return
+	}
+	b.Records++
+	if b.Records > 3*(b.Keep+1) {
+		compact(b)
+	}
+}
+
+// receive files an incoming mail; false if it was here already (its ack
+// was lost and the sender tried again).
+func receive(b *Box, m Mail) bool {
+	if find(b, m.From, m.ID) >= 0 {
+		return false
+	}
+	m.Text = clean(m.Text)
+	e := Entry{M: m, State: stIn}
+	add(b, e)
+	store(b, mailRecord(e))
+	return true
+}
+
+// queue puts a new mail of ours in the outbox.
+func queue(b *Box, to, text string, now int64) Mail {
+	m := Mail{From: b.Self, ID: b.NextID, To: to, Time: now, Text: clean(text)}
+	b.NextID++
+	e := Entry{M: m, State: stPending, Next: actor.Now(), Wait: firstWait}
+	add(b, e)
+	store(b, mailRecord(e))
+	return m
+}
+
+// delivered marks from#id acked.
+func delivered(b *Box, from string, id int) {
+	i := find(b, from, id)
+	if i < 0 || b.Hist[i].State != stPending {
+		return
+	}
+	b.Hist[i].State = stSent
+	store(b, "D\t"+from+"\t"+strconv.Itoa(id))
+	trim(b)
+}
+
+// counts is the number of mails and of pending ones.
+func counts(b *Box) (int, int) {
+	p := 0
+	for _, e := range b.Hist {
+		if e.State == stPending {
+			p++
+		}
+	}
+	return len(b.Hist), p
+}
+
+// selfName is node.name, or the name kept in /flash/mailbox.id, or a new
+// random one (kept there for the next boot).
+func selfName(name string) string {
+	if name != "" {
+		return name
+	}
+	if d, e := fs.ReadFile(idPath, 64); e == fs.OK {
+		if n := strings.TrimSpace(d.String()); n != "" {
+			return n
+		}
+	}
+	n := "box-" + strconv.Itoa(1000+sys.Random()%9000)
+	fs.WriteFile(idPath, n)
+	return n
+}

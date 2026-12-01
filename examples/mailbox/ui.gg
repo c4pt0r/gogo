@@ -1,0 +1,336 @@
+package main
+
+// The screen: a header, the history newest first, the selected mail in
+// full, and a status line. With a keyboard (Cardputer, a terminal) any
+// character starts a new mail; with two buttons (StickS3) A picks a canned
+// text and then the recipient.
+
+import (
+	"gogo/screen"
+	"gogo/strconv"
+	"gogo/tui"
+)
+
+// The modes.
+const (
+	modeList = 0 // the history
+	modeType = 1 // typing a mail (keyboard)
+	modeText = 2 // choosing a canned text (buttons)
+	modeTo   = 3 // choosing its recipient (buttons)
+)
+
+// canned are the texts a board without a keyboard can send.
+func canned() []string {
+	return []string{"Hi!", "On my way", "OK", "Call me", "Thanks!", "Lunch?", "Running late", "Good night"}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// previewRows is the rows the selected mail's text takes, under the list.
+const previewRows = 3
+
+func onKey(a *App, k tui.Key) {
+	a.Note = ""
+	switch a.Mode {
+	case modeList:
+		listKey(a, k)
+	case modeType:
+		typeKey(a, k)
+	case modeText:
+		l, chosen := tui.ListKey(a.Menu, k)
+		a.Menu = l
+		if k.Code == tui.KeyEsc {
+			a.Mode = modeList
+		} else if chosen >= 0 {
+			a.Canned = canned()[chosen]
+			r := recipients(a)
+			if len(r) == 0 {
+				a.Note = "nobody to send to yet"
+				a.Mode = modeList
+				return
+			}
+			a.Menu = tui.NewList(r, listRows(a))
+			a.Mode = modeTo
+		}
+	case modeTo:
+		l, chosen := tui.ListKey(a.Menu, k)
+		a.Menu = l
+		if k.Code == tui.KeyEsc {
+			a.Menu = tui.NewList(canned(), listRows(a))
+			a.Mode = modeText
+		} else if chosen >= 0 {
+			a.Mode = modeList
+			sendMail(a, a.Menu.Items[chosen], a.Canned)
+		}
+	}
+}
+
+func listKey(a *App, k tui.Key) {
+	n := len(a.B.Hist)
+	switch k.Code {
+	case tui.KeyUp:
+		if a.Sel > 0 {
+			a.Sel--
+		} else if n > 0 {
+			a.Sel = n - 1
+		}
+	case tui.KeyDown:
+		if a.Sel < n-1 {
+			a.Sel++
+		} else {
+			a.Sel = 0
+		}
+	case tui.KeyEnter, tui.KeyChar, tui.KeyTab:
+		if a.K.HasKbd {
+			text := ""
+			if k.Code == tui.KeyChar {
+				text = string([]byte{byte(k.Char)})
+			}
+			a.Edit = tui.NewEdit(text, maxText)
+			a.To = 0
+			// Writing back to the selected mail's sender, or to whom it went.
+			r := recipients(a)
+			if a.Sel < n {
+				m := a.B.Hist[n-1-a.Sel].M
+				peer := m.From
+				if peer == a.B.Self {
+					peer = m.To
+				}
+				for i, x := range r {
+					if x == peer {
+						a.To = i
+					}
+				}
+			}
+			a.Mode = modeType
+		} else if k.Code == tui.KeyEnter {
+			a.Menu = tui.NewList(canned(), listRows(a))
+			a.Mode = modeText
+		}
+	}
+}
+
+func typeKey(a *App, k tui.Key) {
+	r := recipients(a)
+	switch k.Code {
+	case tui.KeyTab, tui.KeyDown:
+		if len(r) > 0 {
+			a.To = (a.To + 1) % len(r)
+		}
+		return
+	case tui.KeyUp:
+		if len(r) > 0 {
+			a.To = (a.To + len(r) - 1) % len(r)
+		}
+		return
+	}
+	e, what := tui.EditKey(a.Edit, k)
+	a.Edit = e
+	switch what {
+	case tui.EditCancel:
+		a.Mode = modeList
+	case tui.EditDone:
+		if a.To >= len(r) {
+			a.Note = "nobody to send to yet: set mailbox.peers"
+			return
+		}
+		a.Mode = modeList
+		sendMail(a, r[a.To], a.Edit.Text)
+	}
+}
+
+// listRows is how many rows the history (or a menu) gets.
+func listRows(a *App) int {
+	r := a.S.Rows - 2 - previewRows
+	if r < 1 {
+		r = 1
+	}
+	return r
+}
+
+func draw(a *App) {
+	if !a.UI {
+		return
+	}
+	f := tui.NewFrame(a.S)
+	cols := a.S.Cols
+	tui.Style(f, screen.White, screen.Black, 0)
+	tui.Clear(f)
+	title := "mailbox " + a.B.Self
+	help := ""
+	switch a.Mode {
+	case modeList:
+		drawList(a, f)
+		if a.K.HasKbd {
+			help = "type: new mail  up/down: scroll"
+		} else if a.Keys {
+			help = "A: new mail  B: scroll"
+		}
+	case modeType:
+		title = "new mail"
+		drawType(a, f)
+		help = "Enter: send  Tab: to  Esc: cancel"
+	case modeText:
+		title = "pick a text"
+		tui.DrawList(f, a.Menu, 0, 1, cols)
+		help = "A: pick  B: next  hold B: back"
+	case modeTo:
+		title = "to whom? " + a.Canned
+		tui.DrawList(f, a.Menu, 0, 1, cols)
+		help = "A: send  B: next  hold B: back"
+	}
+	// The header: who this is and how the network is.
+	tui.Style(f, screen.Black, screen.Cyan, 0)
+	room := cols - tui.Width(title) - 3
+	if room < 0 {
+		room = 0
+	}
+	right := tui.Cut(netText(a), room) + " "
+	tui.Label(f, 0, 0, cols-tui.Width(right), " "+title, tui.Left)
+	tui.PrintAt(f, cols-tui.Width(right), 0, right)
+	tui.Style(f, screen.White, screen.Black, 0)
+	if a.Note != "" {
+		help = a.Note
+	}
+	tui.DrawStatus(f, help, "")
+	tui.Flush(a.S)
+}
+
+// netText is the header's right side: how many others are online.
+func netText(a *App) string {
+	if !a.NetUp {
+		return "offline"
+	}
+	return itoa(len(a.Online)) + " online"
+}
+
+// drawList draws the history, newest first, then the selected mail's
+// whole text.
+func drawList(a *App, f tui.Frame) {
+	cols := a.S.Cols
+	n := len(a.B.Hist)
+	rows := listRows(a)
+	if a.Sel >= n {
+		a.Sel = n - 1
+	}
+	if a.Sel < 0 {
+		a.Sel = 0
+	}
+	if a.Sel < a.Top {
+		a.Top = a.Sel
+	}
+	if a.Sel >= a.Top+rows {
+		a.Top = a.Sel - rows + 1
+	}
+	if n == 0 {
+		tui.Style(f, screen.Gray, screen.Black, 0)
+		tui.PrintAt(f, 1, 2, "no mail yet")
+	}
+	for r := 0; r < rows; r++ {
+		i := a.Top + r
+		if i >= n {
+			break
+		}
+		e := a.B.Hist[n-1-i]
+		fg := screen.BrightWhite
+		if e.State == stPending {
+			fg = screen.Yellow
+		} else if e.State == stSent {
+			fg = screen.BrightGreen
+		}
+		attr := 0
+		if i == a.Sel {
+			attr = screen.Reverse
+		}
+		tui.Style(f, fg, screen.Black, attr)
+		tui.Label(f, 0, 1+r, cols, line(a, e), tui.Left)
+	}
+	tui.Style(f, screen.Gray, screen.Black, 0)
+	if a.Top > 0 {
+		tui.PrintAt(f, cols-1, 1, "^")
+	}
+	if a.Top+rows < n {
+		tui.PrintAt(f, cols-1, rows, "v")
+	}
+	if n == 0 {
+		return
+	}
+	// The selected mail in full, wrapped.
+	e := a.B.Hist[n-1-a.Sel]
+	what := "from " + e.M.From
+	if e.State == stPending {
+		what = "to " + e.M.To + ", pending"
+	} else if e.State == stSent {
+		what = "to " + e.M.To + ", delivered"
+	}
+	tui.Style(f, screen.Cyan, screen.Black, 0)
+	tui.Fill(f, 0, 1+rows, cols, 1, 0x2500) // ─
+	tui.PrintAt(f, 1, 1+rows, tui.Cut(" "+what+" ", cols-2))
+	text := e.M.Text
+	tui.Style(f, screen.White, screen.Black, 0)
+	for r := 0; r < previewRows-1 && text != ""; r++ {
+		cut := tui.Cut(text, cols)
+		tui.PrintAt(f, 0, 2+rows+r, cut)
+		text = text[len(cut):]
+	}
+}
+
+// line is one mail of the list: its mark (< received, ~ pending,
+// > delivered), time, the other side and the text.
+func line(a *App, e Entry) string {
+	mark, peer := "<", e.M.From
+	if e.State == stPending {
+		mark, peer = "~", e.M.To
+	} else if e.State == stSent {
+		mark, peer = ">", e.M.To
+	}
+	return mark + " " + clock(e.M.Time, a.C.TzMin) + " " + pad(peer, 8) + " " + e.M.Text
+}
+
+func drawType(a *App, f tui.Frame) {
+	cols := a.S.Cols
+	r := recipients(a)
+	to := "nobody yet (mailbox.peers)"
+	if a.To < len(r) {
+		to = r[a.To]
+		if online(a, to) {
+			to += " (online)"
+		}
+	}
+	tui.PrintAt(f, 1, 2, "To:")
+	tui.Style(f, screen.BrightYellow, screen.Black, 0)
+	tui.PrintAt(f, 6, 2, to)
+	tui.Style(f, screen.White, screen.Black, 0)
+	tui.PrintAt(f, 1, 4, "Text:")
+	a.Edit = tui.DrawEdit(f, a.Edit, 1, 5, cols-2, true)
+	tui.Style(f, screen.Gray, screen.Black, 0)
+	tui.PrintAt(f, 1, 7, itoa(len(a.Edit.Text))+"/"+itoa(maxText))
+}
+
+// clock is "HH:MM" of Unix ms t, tz minutes east of UTC; "--:--" if t is 0.
+func clock(t int64, tz int) string {
+	if t <= 0 {
+		return "--:--"
+	}
+	m := int((t/60000 + int64(tz)) % 1440)
+	if m < 0 {
+		m += 1440
+	}
+	return two(m/60) + ":" + two(m%60)
+}
+
+func two(n int) string {
+	if n < 10 {
+		return "0" + itoa(n)
+	}
+	return itoa(n)
+}
+
+// pad cuts or pads s to w columns.
+func pad(s string, w int) string {
+	s = tui.Cut(s, w)
+	for tui.Width(s) < w {
+		s += " "
+	}
+	return s
+}

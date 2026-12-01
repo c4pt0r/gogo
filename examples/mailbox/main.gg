@@ -1,0 +1,153 @@
+// mailbox: messages ("mail") between boards over gogo/node, with the
+// history on the screen and in a file on /flash that survives a reboot.
+//
+// Every device runs the same program and exports an actor as "mailbox".
+// One of them is the hub (node.Listen); the others join it (node.Connect)
+// and the hub relays between them (book, chapter 20). Sending a mail is an
+// actor.Call to the recipient's "mailbox"; the reply is the ack that marks
+// the mail delivered. A mail whose recipient is not reachable stays in the
+// outbox and is tried again with backoff, and at once when the recipient
+// joins.
+//
+// On a Cardputer, type a mail and pick its recipient; on a StickS3, pick a
+// canned message and a recipient with the two buttons. With mailbox.log
+// set (or if the screen cannot be opened) it logs what happens to the
+// console.
+//
+// The config keys (gogo config set KEY VALUE; on the host also as
+// arguments KEY=VALUE after the program, without "mailbox." and with
+// name for node.name):
+//
+//	node.token     the shared secret of all the devices (required)
+//	node.name      this device's name (default: a random box-NNNN, kept in /flash)
+//	mailbox.hub    the hub's a.b.c.d[:port]; unset: this device is the hub
+//	mailbox.port   the port the hub listens on (default 4370)
+//	mailbox.keep   how many mails the history keeps (default 30)
+//	mailbox.peers  names to offer as recipients before they have been seen, a,b,c
+//	mailbox.tz     the offset from UTC for the times shown: +8, -5, +5:30
+//	mailbox.ntp    the NTP server that sets the clock (default pool.ntp.org)
+//	mailbox.log    1: log to the console also while the screen is open
+//
+// Host only: send=NAME:TEXT (repeatable) queues a mail at start.
+//
+// See README.md.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/strconv"
+	"gogo/strings"
+	"gogo/sys"
+)
+
+// appMemory is the app actor's memory limit: its history, the screen's
+// grid and the journal's batches (a board's default is 16 KB).
+const appMemory = 64 * 1024
+
+// Settings is what the config keys and arguments say.
+type Settings struct {
+	Name  string
+	Hub   string
+	Port  int
+	Keep  int
+	Peers []string
+	TzMin int
+	NTP   string
+	Log   bool
+	Sends []string // NAME:TEXT
+}
+
+func main() {
+	app := actor.SpawnOpt(func() { run(settings()) }, actor.Options{MaxMemory: appMemory})
+	actor.Monitor(app)
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.DownMsg:
+			if m.Reason.Code != 0 {
+				println("mailbox: app ended, reason", m.Reason.Code)
+			}
+			return
+		}
+	}
+}
+
+// settings reads the config keys, then the arguments KEY=VALUE.
+func settings() Settings {
+	c := Settings{Port: 4370, Keep: 30, NTP: "pool.ntp.org"}
+	set := func(k, v string) {
+		switch k {
+		case "name":
+			c.Name = v
+		case "hub":
+			c.Hub = v
+		case "port":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				c.Port = n
+			}
+		case "keep":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				c.Keep = n
+			}
+		case "peers":
+			for _, p := range strings.Split(v, ",") {
+				p = strings.TrimSpace(p)
+				if p != "" {
+					c.Peers = append(c.Peers, p)
+				}
+			}
+		case "tz":
+			if m, ok := parseTz(v); ok {
+				c.TzMin = m
+			}
+		case "ntp":
+			c.NTP = v
+		case "log":
+			c.Log = v == "1"
+		case "send":
+			c.Sends = append(c.Sends, v)
+		default:
+			println("mailbox: unknown setting", k)
+		}
+	}
+	if v, ok := sys.Config("node.name"); ok && v != "" {
+		c.Name = v
+	}
+	for _, k := range []string{"hub", "port", "keep", "peers", "tz", "ntp", "log"} {
+		if v, ok := sys.Config("mailbox." + k); ok && v != "" {
+			set(k, v)
+		}
+	}
+	for _, a := range sys.Args() {
+		k, v, ok := strings.Cut(a, "=")
+		if !ok {
+			println("mailbox: argument", a, "is not KEY=VALUE")
+			continue
+		}
+		set(k, v)
+	}
+	return c
+}
+
+// parseTz reads "+8", "-5" or "+5:30" as minutes east of UTC.
+func parseTz(v string) (int, bool) {
+	if len(v) < 2 || (v[0] != '+' && v[0] != '-') {
+		return 0, false
+	}
+	hs, ms, _ := strings.Cut(v[1:], ":")
+	h, err := strconv.Atoi(hs)
+	if err != nil || h > 14 {
+		return 0, false
+	}
+	m := 0
+	if ms != "" {
+		m, err = strconv.Atoi(ms)
+		if err != nil || m >= 60 {
+			return 0, false
+		}
+	}
+	t := h*60 + m
+	if v[0] == '-' {
+		t = -t
+	}
+	return t, true
+}

@@ -1,0 +1,268 @@
+package main
+
+// The app actor: it owns the history, is the "mailbox" other devices send
+// to, sends couriers out with the pending mails and runs the UI.
+
+import (
+	"gogo/actor"
+	"gogo/node"
+	"gogo/screen"
+	"gogo/strings"
+	"gogo/sys"
+	"gogo/tui"
+)
+
+// maxCouriers is the most mails on their way at once.
+const maxCouriers = 4
+
+// tick wakes the app every second to retry pending mails.
+type tick struct{}
+
+// App is the app actor's state.
+type App struct {
+	C      Settings
+	B      *Box
+	Online []string // the nodes reachable now
+	Net    string   // the network's state
+	NetUp  bool
+	Out    int // couriers out
+	Log    bool
+	UI     bool // a screen is open
+	S      tui.Screen
+	Keys   bool // and a key source
+	K      tui.Keys
+	Mode   int
+	Sel    int // the selected mail, 0 = the newest
+	Top    int // the first mail shown
+	Edit   tui.Edit
+	To     int // the recipient chosen, an index of recipients()
+	Menu   tui.List
+	Canned string // the canned text chosen (buttons)
+	Note   string // a message for the status line, until the next key
+}
+
+func (a *App) say(s string) {
+	if a.Log {
+		println(s)
+	}
+}
+
+func run(c Settings) {
+	a := &App{C: c, Net: "starting"}
+	a.S, a.UI = tui.Open(screen.Config{})
+	if a.UI {
+		a.K, a.Keys = tui.OpenKeys(tui.Buttons{A: tui.ButtonA, B: tui.ButtonB})
+	}
+	a.Log = c.Log || !a.UI
+	a.C.Log = a.Log
+	a.C.Name = selfName(c.Name)
+	b := &Box{Self: a.C.Name, Keep: c.Keep}
+	a.B = b
+	load(b)
+	n, p := counts(b)
+	a.say("mailbox: " + b.Self + " loaded " + itoa(n) + " mails (" + itoa(p) + " pending)")
+	if b.Err != "" {
+		a.say("mailbox: " + b.Err)
+		a.Note = b.Err
+	}
+	self := actor.Self()
+	// Register before joining, so that the others find the mailbox as
+	// soon as they hear of this node (book, 20.5).
+	node.Register("mailbox", self)
+	node.Subscribe()
+	for _, s := range c.Sends {
+		to, text, ok := strings.Cut(s, ":")
+		if ok {
+			sendMail(a, to, text)
+		}
+	}
+	cfg := a.C
+	actor.SpawnLink(func() { network(self, cfg) })
+	actor.Send(self, tick{})
+	draw(a)
+	for {
+		msg := actor.Receive()
+		if a.UI {
+			k2, k, ui := tui.Event(a.S, a.K, msg)
+			a.K = k2
+			if ui {
+				if k.Code != tui.KeyNone {
+					onKey(a, k)
+					draw(a)
+				}
+				continue
+			}
+		}
+		switch m := msg.(type) {
+		case actor.Request:
+			if mail, ok := m.Body.(Mail); ok {
+				onMail(a, m, mail)
+			}
+		case outcome:
+			onOutcome(a, m)
+		case node.Up:
+			a.Online = addName(a.Online, m.Node)
+			due(a, m.Node)
+			retry(a)
+		case node.Down:
+			a.Online = dropName(a.Online, m.Node)
+		case netState:
+			a.Net, a.NetUp = m.Text, m.Up
+			a.Note = m.Text
+			a.Online = nil
+			if m.Up {
+				a.Online = node.Nodes()
+				retry(a)
+			}
+		case tick:
+			retry(a)
+			actor.SendAfter(self, tick{}, 1000)
+			continue // nothing to draw unless retry changed something
+		default:
+			continue
+		}
+		draw(a)
+	}
+}
+
+// onMail files a mail from another device and acks it with its ID. A
+// second copy (the first ack was lost) is acked again.
+func onMail(a *App, req actor.Request, m Mail) {
+	if m.Time == 0 {
+		m.Time = sys.Time() // the sender's clock was not set: ours, maybe
+	}
+	if receive(a.B, m) {
+		a.say("got " + key(m) + " -> " + m.To + ": " + clean(m.Text))
+		a.Note = "new mail from " + m.From
+		a.Sel, a.Top = 0, 0
+	} else {
+		a.say("again " + key(m))
+	}
+	actor.Reply(req, m.ID)
+}
+
+// sendMail queues a mail to to and tries it at once.
+func sendMail(a *App, to, text string) {
+	to = strings.TrimSpace(to)
+	if to == "" || to == a.B.Self {
+		a.Note = "no recipient"
+		return
+	}
+	if strings.TrimSpace(text) == "" {
+		a.Note = "nothing to send"
+		return
+	}
+	m := queue(a.B, to, text, sys.Time())
+	a.say("queued " + key(m) + " -> " + to + ": " + m.Text)
+	a.Note = "to " + to + ": queued"
+	a.Sel, a.Top = 0, 0
+	retry(a)
+}
+
+// retry sends a courier out with each pending mail whose time has come.
+func retry(a *App) {
+	if !a.NetUp {
+		return
+	}
+	now := actor.Now()
+	self := actor.Self()
+	for i := 0; i < len(a.B.Hist) && a.Out < maxCouriers; i++ {
+		e := a.B.Hist[i]
+		if e.State != stPending || e.Busy || e.Next > now {
+			continue
+		}
+		a.B.Hist[i].Busy = true
+		a.Out++
+		m := e.M
+		actor.Spawn(func() { courier(self, m) })
+	}
+}
+
+// due makes the pending mails to name due now, with the backoff reset:
+// name has just joined.
+func due(a *App, name string) {
+	now := actor.Now()
+	for i := 0; i < len(a.B.Hist); i++ {
+		if a.B.Hist[i].State == stPending && a.B.Hist[i].M.To == name {
+			a.B.Hist[i].Next = now
+			a.B.Hist[i].Wait = firstWait
+		}
+	}
+}
+
+func onOutcome(a *App, o outcome) {
+	a.Out--
+	i := find(a.B, o.From, o.ID)
+	if i < 0 {
+		return
+	}
+	a.B.Hist[i].Busy = false
+	to := a.B.Hist[i].M.To
+	if o.OK {
+		delivered(a.B, o.From, o.ID)
+		a.say("delivered " + o.From + "#" + itoa(o.ID) + " -> " + to)
+		a.Note = "to " + to + ": delivered"
+		retry(a) // the next ones, without waiting for the tick
+		return
+	}
+	w := a.B.Hist[i].Wait
+	if w <= 0 {
+		w = firstWait
+	}
+	a.B.Hist[i].Next = actor.Now() + int64(w)
+	w *= 2
+	if w > maxWait {
+		w = maxWait
+	}
+	a.B.Hist[i].Wait = w
+	a.say("pending " + o.From + "#" + itoa(o.ID) + " -> " + to + ": " + o.Err)
+}
+
+// recipients are the names a mail can go to: the nodes online, then
+// mailbox.peers, then the names in the history; never this device.
+func recipients(a *App) []string {
+	var r []string
+	for _, n := range a.Online {
+		r = addName(r, n)
+	}
+	for _, n := range a.C.Peers {
+		r = addName(r, n)
+	}
+	for i := len(a.B.Hist) - 1; i >= 0; i-- {
+		m := a.B.Hist[i].M
+		r = addName(r, m.From)
+		r = addName(r, m.To)
+	}
+	return dropName(r, a.B.Self)
+}
+
+func online(a *App, name string) bool {
+	for _, n := range a.Online {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+func addName(l []string, n string) []string {
+	if n == "" {
+		return l
+	}
+	for _, x := range l {
+		if x == n {
+			return l
+		}
+	}
+	return append(l, n)
+}
+
+func dropName(l []string, n string) []string {
+	var r []string
+	for _, x := range l {
+		if x != n {
+			r = append(r, x)
+		}
+	}
+	return r
+}

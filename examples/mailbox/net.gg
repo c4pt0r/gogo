@@ -1,0 +1,165 @@
+package main
+
+// The network: the hub listens, the others join it and rejoin when it goes
+// away; a courier actor takes each mail to its recipient.
+
+import (
+	"gogo/actor"
+	"gogo/dhcp"
+	"gogo/net"
+	"gogo/node"
+	"gogo/sntp"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// The backoff of a pending mail: from firstWait, doubling up to maxWait.
+// A recipient that joins (node.Up) gets its pending mails at once.
+const (
+	firstWait = 2000
+	maxWait   = 60000
+	joinWait  = 5000 // the longest wait between tries to join the hub
+)
+
+// netState tells the app how the network is: Text for the status line,
+// Up once this device is a node.
+type netState struct {
+	Text string
+	Up   bool
+}
+
+// outcome is a courier's answer: the mail was acked (OK), or why not.
+type outcome struct {
+	From string
+	ID   int
+	OK   bool
+	Err  string
+}
+
+// network makes this device a node and keeps it one, telling app.
+func network(app actor.PID, c Settings) {
+	tell := func(text string, up bool) { actor.Send(app, netState{Text: text, Up: up}) }
+	if dhcp.Start(dhcp.Config{TimeoutMs: 15000}) == nil { // a host VM has its address already
+		setClock(c)
+	}
+	if c.Hub == "" {
+		hub(c, tell)
+		return
+	}
+	node.Subscribe()
+	wait := 500
+	last := ""
+	for {
+		err := node.ConnectOpt(c.Hub, node.Options{Name: c.Name, TimeoutMs: 3000})
+		if err == nil {
+			logIf(c.Log, "mailbox: joined "+c.Hub)
+			tell("joined "+c.Hub, true)
+			waitLost()
+			logIf(c.Log, "mailbox: hub lost")
+			tell("hub lost", false)
+			wait, last = 500, ""
+		} else if err.Error() != last { // say why, once per new reason
+			last = err.Error()
+			logIf(c.Log, "mailbox: connect: "+last)
+			tell("hub: "+last, false)
+		}
+		actor.Sleep(wait + sys.Random()%wait)
+		wait *= 2
+		if wait > joinWait {
+			wait = joinWait
+		}
+	}
+}
+
+// hub listens for the other devices, trying again while it cannot (no
+// network yet, the port taken).
+func hub(c Settings, tell func(string, bool)) {
+	wait := 1000
+	last := ""
+	for {
+		err := node.ListenOpt(c.Port, node.Options{Name: c.Name})
+		if err == nil {
+			logIf(c.Log, "mailbox: hub on port "+strconv.Itoa(c.Port))
+			tell("hub at "+myIP()+":"+strconv.Itoa(c.Port), true)
+			return
+		}
+		if err.Error() != last {
+			last = err.Error()
+			logIf(c.Log, "mailbox: listen: "+last)
+			tell("no hub: "+last, false)
+		}
+		actor.Sleep(wait)
+		if wait < 10000 {
+			wait *= 2
+		}
+	}
+}
+
+// waitLost returns when this device is no node any more: a board that
+// loses the hub loses every node at once.
+func waitLost() {
+	for {
+		switch actor.Receive().(type) {
+		case node.Down:
+			if node.Self() == "" {
+				return
+			}
+		}
+	}
+}
+
+// myIP is this device's address, dotted, or "" if the network does not
+// say (a host VM).
+func myIP() string {
+	if !net.Subscribe() {
+		return ""
+	}
+	for {
+		m, ok := actor.ReceiveTimeout(500)
+		if !ok {
+			return ""
+		}
+		switch u := m.(type) {
+		case net.Up:
+			ip := u.IP
+			return strconv.Itoa((ip>>24)&255) + "." + strconv.Itoa((ip>>16)&255) + "." +
+				strconv.Itoa((ip>>8)&255) + "." + strconv.Itoa(ip&255)
+		}
+	}
+}
+
+// setClock sets the wall clock from NTP if nothing has set it yet.
+func setClock(c Settings) {
+	if sys.Time() != 0 || c.NTP == "" {
+		return
+	}
+	if err := sntp.Sync(c.NTP, 5000); err != nil {
+		logIf(c.Log, "mailbox: ntp: "+err.Error())
+	}
+}
+
+func logIf(on bool, s string) {
+	if on {
+		println(s)
+	}
+}
+
+// courier takes m to its recipient's "mailbox" and tells app whether it
+// was acked.
+func courier(app actor.PID, m Mail) {
+	o := outcome{From: m.From, ID: m.ID}
+	p, err := node.Whereis(m.To, "mailbox", 3000)
+	if err == nil {
+		r, cerr := actor.Call(p, m, 5000)
+		if cerr == nil {
+			id, ok := r.(int)
+			o.OK = ok && id == m.ID
+		} else {
+			err = cerr
+		}
+	}
+	if err != nil {
+		o.Err = err.Error()
+	}
+	actor.Send(app, o)
+}
