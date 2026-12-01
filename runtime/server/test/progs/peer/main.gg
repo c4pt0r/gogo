@@ -654,7 +654,7 @@ func eventsGap() {
 	println("events gap pass")
 }
 
-// spawnUntilFull fills this domain's actor table (gogopeer --max-actors):
+// spawnUntilFull fills this domain's actor table (gogo-server --max-actors):
 // a spawner starts waiting Actors until a Spawn fails and ends it.
 func spawnUntilFull() {
 	root := actor.Self()

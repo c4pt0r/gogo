@@ -128,14 +128,14 @@ func writeConfig(t *testing.T, cfg []string) string {
 	return conf
 }
 
-// startServerDomain runs image as the one domain of a one-worker gogoserver
+// startServerDomain runs image as the one domain of gogo-server --star
 // (GOGO_DIST_SERVER, make test-dist-server1): the host single-worker
 // fallback, which must behave as gogovm for v1 programs and protocols.
 // The server prefixes each line of the domain with "[domain 1/1] "; the
 // node sees the lines without it, as gogovm prints them.
 func startServerDomain(t *testing.T, server, prog, image, conf string) *node {
 	t.Helper()
-	cmd := exec.Command(server, "--workers", "1", "--domain", "1:"+image, "--config", "1:"+conf)
+	cmd := exec.Command(server, "--star", "--domain", "1:"+image, "--config", "1:"+conf)
 	return launchPrefixed(t, filepath.Base(prog), cmd, "[domain 1/1] ")
 }
 

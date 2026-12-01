@@ -11,9 +11,9 @@ The [host startup library](../../server/README.md#peer-host-startup)
 now parses static peer configuration and owns persistent identity/OS entropy.
 The [static network controller](../../server/README.md#static-peer-network-controller-implemented-library)
 performs real listening/dialing and authentication on one process I/O owner.
-The domain/worker adapter is available through `gogopeer` and its optional
-`gogopeer-tls` build; see [server usage](../../server/PEER_SERVER.md).
-`gogoserver` still uses v1. Static mTLS is implemented; the independent
+The domain/worker adapter is available through `gogo-server` (peer mode);
+see [server usage](../../server/PEER_SERVER.md).
+`gogo-server --star` still uses v1. Static mTLS is implemented; the independent
 [membership core](../../../docs/plans/2026-11-29-peer-discovery.md) provides
 candidate records, owner revisions and transactional paged snapshots.
 Multi-seed discovery, bounded gossip and learned-peer anti-entropy are wired
@@ -102,7 +102,7 @@ unknown and fails with `PEER_CAPABILITY`; the wide side reports
 Ref64. The dispatcher's `peer_dispatch_route_up` refuses any route that did
 not negotiate bit 11 with Ref64 (`PEER_PROFILE`), so a compact or Ref48
 session never reaches a wide VM; a compact `PeerCodec` refuses bit 11 in
-both directions. The worker server (`gogopeer`) offers and requires bit 11
+both directions. The worker server (`gogo-server`) offers and requires bit 11
 and Ref64, and refuses compact images at setup. There is no fallback mode.
 
 Deterministic vectors (`test/vectors.py`, checked in `test_peer.c`): the
@@ -405,8 +405,8 @@ check the installed profile; a driver or mount with the capability name
 cannot satisfy it. Wide VMs refuse the legacy node requirement.
 
 The capability describes identity semantics only; authentication, session
-admission and dispatch are the peer runtime's (`gogopeer`, which loads only
-images with this requirement). `gogoserver` keeps the compact profile, and
+admission and dispatch are the peer runtime's (`gogo-server`, which loads only
+images with this requirement). `gogo-server --star` keeps the compact profile, and
 the Go VM binding still exposes its compact configuration. See the
 [representation and interface audit](../../../docs/plans/2026-11-29-peer-wide-identity-audit.md).
 
@@ -534,7 +534,7 @@ the dispatcher, with caller, serial, remote instance and session checks.
 Self-origin Ref values remain forbidden even inside a reply payload. The
 compact codec requires the lifetime binding above and defensively refuses a
 corrupt local Ref counter. The wide codec requires `wide_vm_init` and the
-transaction policy. These hooks are exercised in real VMs by tests; `gogopeer`
+transaction policy. These hooks are exercised in real VMs by tests; `gogo-server`
 installs the wide codec and dispatcher in every domain.
 
 ## Native-wide Actor dispatcher
@@ -590,7 +590,7 @@ Disconnect only fails calls on the affected route; a late Reply or terminal
 callback cannot revive or fail calls in a new route incarnation. A Reply whose
 Call already completed (it timed out, or the Reply is a duplicate) is dropped
 as stale before decoding, counted (`peer_dispatch_late_replies`, `late_replies`
-in `gogopeer --stats-ms`), and the session stays up. A Reply is treated as
+in `gogo-server --stats-ms`), and the session stays up. A Reply is treated as
 forged and fails the session when its serial was never issued by this VM, or
 when the addressed caller is still waiting on that serial but the Reply does
 not match the pending Call's target Actor, route or route incarnation.

@@ -1,5 +1,5 @@
 // Command peersoak runs a long mixed-load stability test ("soak") of the
-// gogo fixed-shard peer runtime: a cluster of gogopeer-tls processes with
+// gogo fixed-shard peer runtime: a cluster of gogo-server processes (peer mode, mTLS) with
 // discovery, every domain running tools/peersoak/app, under periodic
 // faults (SIGHUP rolling rebuilds, kill -9 and restart, graceful SIGTERM
 // restarts, discovery joins/leaves). It checks invariants continuously,
@@ -85,15 +85,15 @@ func main() {
 	var c config
 	var faults string
 	var sets, extra listFlag
-	flag.StringVar(&c.bin, "bin", "build/gogopeer-tls", "gogopeer-tls binary")
+	flag.StringVar(&c.bin, "bin", "build/gogo-server", "gogo-server binary")
 	flag.StringVar(&c.image, "image", "build/peersoak.ggb", "soak application image (tools/peersoak/app, built with gogo build: target host)")
 	flag.StringVar(&c.out, "out", "", "output directory (default /tmp/gogo-soak-<time>)")
 	flag.DurationVar(&c.duration, "duration", 10*time.Minute, "load duration")
 	flag.IntVar(&c.nodes, "nodes", 4, "permanent processes (node 0 is the long-lived bootstrap seed)")
 	flag.IntVar(&c.transient, "transient", 1, "processes that repeatedly join and leave")
 	flag.IntVar(&c.domains, "domains", 3, "VM domains per process; the last one is the slow consumer")
-	flag.IntVar(&c.statsMs, "stats-ms", 1000, "gogopeer --stats-ms")
-	flag.IntVar(&c.memoryMB, "memory-mb", 32, "gogopeer --memory-mb per domain")
+	flag.IntVar(&c.statsMs, "stats-ms", 1000, "gogo-server --stats-ms")
+	flag.IntVar(&c.memoryMB, "memory-mb", 32, "gogo-server --memory-mb per domain")
 	flag.IntVar(&c.slowCPU, "slow-cpu", 20, "--cpu-limit percent of the slow domain (0: none)")
 	flag.DurationVar(&c.quietPeriod, "quiet-period", 5*time.Minute, "wall-clock period of quiet windows")
 	flag.DurationVar(&c.quiet, "quiet", 20*time.Second, "quiet window length (load paused; idle invariants checked)")
@@ -111,7 +111,7 @@ func main() {
 	flag.IntVar(&c.drainMs, "drain-ms", 2000, "peer file drain-ms")
 	flag.BoolVar(&c.fs, "fs", false, "give every domain /flash on a directory under -out (--fs) and run the gogo/fs load role")
 	flag.Var(&sets, "set", "extra soak.KEY=VALUE application setting for every domain (repeatable)")
-	flag.Var(&extra, "arg", "extra gogopeer argument (repeatable)")
+	flag.Var(&extra, "arg", "extra gogo-server argument (repeatable)")
 	flag.Parse()
 	c.appSettings, c.extraArgs = sets, extra
 	c.faults = map[string]bool{}

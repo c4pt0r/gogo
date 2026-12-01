@@ -4,7 +4,7 @@
 #   tools/peersoak/run.sh [peersoak flags...]        e.g. -duration 24h
 #
 # Environment:
-#   SOAK_SAN=1        build gogopeer-tls with -fsanitize=address,undefined
+#   SOAK_SAN=1        build gogo-server with -fsanitize=address,undefined
 #   SOAK_CPUS=0-7     CPU list for taskset (Linux); all processes inherit it
 #   SOAK_OUT=dir      output directory (default /tmp/gogo-soak-<time>)
 #   SOAK_FOREGROUND=1 run in the foreground instead of setsid/nohup
@@ -26,7 +26,7 @@ fi
 out=${SOAK_OUT:-/tmp/gogo-soak-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$out"
 # Copy the binaries so a rebuild of the tree cannot change a running soak.
-cp "$build/gogopeer-tls" "$build/peersoak.ggb" "$build/peersoak" "$out/"
+cp "$build/gogo-server" "$build/peersoak.ggb" "$build/peersoak" "$out/"
 git rev-parse HEAD >"$out/revision" 2>/dev/null || true
 pin=
 if command -v taskset >/dev/null 2>&1; then
@@ -34,7 +34,7 @@ if command -v taskset >/dev/null 2>&1; then
 fi
 # $pin and $san are intentionally split into words (or nothing).
 # shellcheck disable=SC2086
-set -- $pin nice -n 5 "$out/peersoak" -bin "$out/gogopeer-tls" -image "$out/peersoak.ggb" -out "$out" $san "$@"
+set -- $pin nice -n 5 "$out/peersoak" -bin "$out/gogo-server" -image "$out/peersoak.ggb" -out "$out" $san "$@"
 if [ "${SOAK_FOREGROUND:-0}" = 1 ]; then
 	status=0
 	"$@" >"$out/driver.log" 2>&1 </dev/null || status=$?

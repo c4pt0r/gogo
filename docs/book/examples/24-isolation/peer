@@ -2,7 +2,7 @@
 . "$PEER_LIB"
 peer_init peer-a >/dev/null
 peer_conf peer-a "$(free_port 0)"
-"$GOGO_PEER" --peer-config "$PWD/peer-a.conf" \
+"$GOGO_SERVER" --peer-config "$PWD/peer-a.conf" \
     --domain 1:"$IMAGE" --domain 2:"$IMAGE" --set 1:role=crash 2>a.err
 echo "exit status $?"
 grep -o 'server domain=1 boot=1 state=failed' a.err

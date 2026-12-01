@@ -1,5 +1,5 @@
 // Command app is the domain program of the peer soak harness
-// (tools/peersoak). Every domain of every gogopeer process runs it. It
+// (tools/peersoak). Every domain of every gogo-server process runs it. It
 // serves requests (Call/Reply, Send streams to a sink, remote workers,
 // a factory) and runs load Actors against all ready domains of the
 // cluster. It reports invariant violations immediately as

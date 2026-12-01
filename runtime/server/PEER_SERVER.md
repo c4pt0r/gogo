@@ -1,10 +1,10 @@
 # Peer server
 
-`gogopeer` connects the peer controller and domain mux to fixed VM
+`gogo-server` in peer mode (`--peer-config`) connects the peer controller and domain mux to fixed VM
 workers. Each domain owns one VM on one OS thread. A process has one peer
 I/O owner and one authenticated TCP connection per remote peer, regardless
 of domain count. This is an experimental server profile, with separate
-images and wire format from the default `gogoserver`/ESP32 v1 profile.
+images and wire format from the v1 profile of the boards and `gogo-server --star`.
 
 This page is the guide, in the order the features were built. The
 [peer runtime reference](../../docs/peer-runtime.md) collects every API,
@@ -14,11 +14,11 @@ socket buffer measurements, upgrade notes and the tested environment.
 ## Build and run
 
 ```sh
-make gogo-cmd peer-server
+make gogo-cmd server
 build/gogo build examples/peer_echo -o build/peer-echo.ggb   # target host: wide
-build/gogopeer --peer-config /absolute/path/peer.conf \
+build/gogo-server --peer-config /absolute/path/peer.conf \
   --domain 1:build/peer-echo.ggb --domain 2:build/peer-echo.ggb \
-  --workers 2 --stats-ms 1000
+  --stats-ms 1000
 ```
 
 The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
@@ -67,18 +67,19 @@ does **not** encrypt traffic or provide mTLS-style individual credentials.
 
 ## Mutual TLS
 
-Build `make peer-server-tls` to obtain `build/gogopeer-tls` (OpenSSL >= 3.0
-development headers and pkg-config required). This binary supports explicit
+`make server` builds `build/gogo-server` with TLS (OpenSSL >= 3.0
+development headers and pkg-config required). It supports explicit
 `mutual-tls` and `experimental-hmac` configurations. A listener uses one
-configured mode; it never detects or downgrades between protocols. The
-default `gogopeer` build rejects TLS configuration with no network fallback.
+configured mode; it never detects or downgrades between protocols. A build
+made with `make server PEER_TLS=0` has no OpenSSL and refuses
+`security=mutual-tls` at startup, with no network fallback.
 Use `PEER_TLS_CFLAGS` / `PEER_TLS_LIBS` to override pkg-config paths.
 
 Create the effective-user-owned state directory (0700), then provision an
 identity without starting workers or opening a listener:
 
 ```sh
-build/gogopeer-tls --init-peer-id /srv/gogo/peer-a
+build/gogo-server init-id /srv/gogo/peer-a
 ```
 
 The command prints 32 lowercase hex digits, creates `peer.id` atomically if
@@ -94,9 +95,9 @@ in a fresh private credential directory, create a CSR using OpenSSL 3:
 
 ```sh
 umask 077
-peer_binary=/absolute/path/to/gogo/build/gogopeer-tls
+peer_binary=/absolute/path/to/gogo/build/gogo-server
 peer_cluster=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-peer_id=$("$peer_binary" --init-peer-id /srv/gogo/peer-a)
+peer_id=$("$peer_binary" init-id /srv/gogo/peer-a)
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
   -keyout peer.key -out peer.csr -subj /CN=gogo-peer \
   -addext "subjectAltName=URI:urn:gogo:peer:$peer_cluster:$peer_id" \
@@ -122,7 +123,7 @@ tls-ca-file=/srv/gogo/credentials/ca.pem
 
 `psk-file` is forbidden in TLS mode; TLS paths are forbidden in HMAC mode.
 The cluster, static peer IDs/addresses, worker options and application entry
-remain the same. Start with `build/gogopeer-tls --peer-config ... --domain ...`.
+remain the same. Start with `build/gogo-server --peer-config ... --domain ...`.
 TLS 1.3 and ALPN `gogo-peer/2` are mandatory; both sides validate certificates.
 Only after certificate identity/allowlist checks does HELLO/READY negotiate
 the exact boot, version and capabilities inside the encrypted channel.
@@ -152,7 +153,7 @@ record](../../docs/plans/2026-11-29-peer-tls.md).
 
 ## Automatic discovery
 
-`gogopeer-tls` can build a direct mesh from seed addresses, with no `peer=`
+`gogo-server` can build a direct mesh from seed addresses, with no `peer=`
 list. Provision each host's persistent identity and certificate as above.
 On the initial host, add these lines to its TLS configuration:
 
@@ -501,10 +502,10 @@ keys `peer.id`, `peer.boot`, `domain.id` and `domain.boot` cannot be
 shadowed by user settings. Wide images require Ref64 and domain mux support
 from their peers; compact node images remain on the v1 server.
 
-`gogopeer` accepts only images that declare `wide_identity`. A compact image
+`gogo-server` accepts only images that declare `wide_identity`. A compact image
 fails at startup (`domain N image does not require wide_identity`; the
 library returns `SERVER_INVALID` from `server_runtime_new`) instead of running
-compact-compiled code under wide semantics. On the wire, `gogopeer` offers
+compact-compiled code under wide semantics. On the wire, `gogo-server` offers
 and requires the wide identity profile (capability 2048) together with
 Ref64. A compact-profile peer fails the handshake with `PEER_PROFILE` on the
 wide side (an older peer reports an unknown required capability); the
@@ -513,7 +514,7 @@ route is created, and nothing is downgraded. The accepting side, which reads
 the dialer's HELLO before sending its own, also counts it in
 `profile_rejected`; the dialer only observes the connection closing.
 
-**Upgrade note: no rolling upgrade.** A `gogopeer` built before the wide
+**Upgrade note: no rolling upgrade.** A `gogo-server` built before the wide
 profile capability and one built after it never form a session (the old one
 reports `PEER_CAPABILITY`, the new one `PEER_PROFILE`). Stop and upgrade all
 hosts of a cluster together; there is no mixed-version mode. Compact images
@@ -839,10 +840,10 @@ Capacities are configured with repeatable `--limit KEY=VALUE` options
 previous fixed constants, so nothing changes unless configured:
 
 ```sh
-build/gogopeer --peer-config peer.conf --domain 1:app.ggb --domain 2:app.ggb \
+build/gogo-server --peer-config peer.conf --domain 1:app.ggb --domain 2:app.ggb \
   --memory-mb 64 --limit process-bytes=96m --limit total-bytes=256m \
   --limit domain-rx-bytes=1m --stats-ms 1000
-build/gogopeer --limit process-bytes=96m --print-limits   # effective values
+build/gogo-server limits --limit process-bytes=96m   # effective values
 ```
 
 Keys: `process-bytes` (or `unlimited`), `process-control-bytes` (or `auto`),
@@ -926,7 +927,7 @@ domain's other Actors, timers and peer traffic go on. Unlike a lookup, a
 file call is never `Busy` for lack of room: it waits on the owner until
 the pool has room; only the process budget gives `errors.NoMemory`.
 `--limit fs-open=N` (64) and `--limit fs-timeout-ms=N` (0: none) are
-accepted beside the budget keys and listed by `--print-limits`;
+accepted beside the budget keys and listed by `gogo-server limits`;
 `--stats-ms` adds `server fs domain=...` lines. A drained or rebuilt
 domain detaches its calls: requests still on the medium finish on their
 thread and close their files, and no completion reaches the new boot.
@@ -1083,7 +1084,7 @@ more than 64 queued frames to one remote domain fences that session. See the
 ## Soak test
 
 `tools/peersoak` is a long-running mixed-load stability harness (not part
-of `make test`). A Go driver starts a cluster of `gogopeer-tls` processes on
+of `make test`). A Go driver starts a cluster of `gogo-server` processes on
 one host (mutual TLS, discovery: node 0 bootstraps, the others join through
 seeds n0/n1), each with three domains running `tools/peersoak/app`, and
 injects faults while every domain generates load against every ready domain

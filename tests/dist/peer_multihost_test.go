@@ -9,8 +9,8 @@ package disttest
 //	GOGO_PEER_REMOTE=workstation            ssh destination (BatchMode)
 //	GOGO_PEER_REMOTE_ADDR=192.168.1.96      remote numeric IPv4 address
 //	GOGO_PEER_LOCAL_ADDR=192.168.1.16       local numeric IPv4 address
-//	GOGO_PEER_REMOTE_BUILD=/tmp/gogo-x/build  remote dir with gogopeer,
-//	                                         gogopeer-tls and peer-worker.ggb
+//	GOGO_PEER_REMOTE_BUILD=/tmp/gogo-x/build  remote dir with gogo-server
+//	                                         and peer-worker.ggb
 //	GOGO_PEER_REMOTE_EXEC="taskset -c 0-15"  optional command prefix for the
 //	                                         remote processes (must exec)
 //
@@ -118,9 +118,9 @@ func (h *mhHost) run(t *testing.T, stdin []byte, script string) []byte {
 }
 
 func (h *mhHost) binary(tls bool) string {
-	name, env := "gogopeer", "GOGO_PEER_SERVER"
+	name, env := "gogo-server", "GOGO_PEER_SERVER"
 	if tls {
-		name, env = "gogopeer-tls", "GOGO_PEER_TLS_SERVER"
+		name, env = "gogo-server", "GOGO_PEER_TLS_SERVER"
 	}
 	if h.remote != "" {
 		return h.build + "/" + name

@@ -1,5 +1,5 @@
 // Package peer locates local or remote domains and public Actor services
-// in gogopeer. It requires a wide identity image. The main Actor remains
+// in gogo-server (peer mode). It requires a wide identity image. The main Actor remains
 // its domain's door; Register and Whereis use a separate query directory.
 //
 //gogo:optional peer

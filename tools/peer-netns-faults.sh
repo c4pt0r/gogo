@@ -24,7 +24,7 @@ PREFIX=${GOGO_NETNS_PREFIX:-gf$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')}
 # ever cleaned up, so a prefix cannot select unrelated namespaces.
 echo "$PREFIX" | grep -Eqx '[a-z][a-z0-9]{3,5}' ||
 	{ echo "GOGO_NETNS_PREFIX: 4-6 characters, a lowercase letter then [a-z0-9]" >&2; exit 2; }
-make BUILD="$BUILD" EXTRA_CFLAGS="$EXTRA" peer-server peer-server-tls peer-worker-images >/dev/null
+make BUILD="$BUILD" EXTRA_CFLAGS="$EXTRA" server peer-worker-images >/dev/null
 go test -c -o "$BUILD/dist-netns.test" ./tests/dist
 
 cleanup() {
@@ -39,7 +39,7 @@ trap 'exit 130' INT TERM
 root=$(pwd)
 sudo env GOGO_PEER_NETNS=1 GOGO_NETNS_PREFIX="$PREFIX" \
 	GOGO_NETNS_REPEAT="${GOGO_NETNS_REPEAT:-3}" GOGO_NETNS_ONLY="${GOGO_NETNS_ONLY:-}" \
-	GOGO_PEER_SERVER="$root/$BUILD/gogopeer" GOGO_PEER_TLS_SERVER="$root/$BUILD/gogopeer-tls" \
+	GOGO_PEER_SERVER="$root/$BUILD/gogo-server" GOGO_PEER_TLS_SERVER="$root/$BUILD/gogo-server" \
 	GOGO_PEER_WORKER_IMAGE="$root/$BUILD/peer-worker.ggb" \
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
 	"$BUILD/dist-netns.test" -test.run '^TestPeerNetns$' -test.v -test.timeout 7200s "$@"

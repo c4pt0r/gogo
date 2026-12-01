@@ -397,17 +397,17 @@ The VM core gains only the hooks; the rest is the `"node"` port
 chapter are tested as separate VMs on one machine by `tests/dist`
 (`go test ./tests/dist/`).
 
-## 20.10 Servers as peers: `gogopeer`
+## 20.10 Servers as peers: `gogo-server` peer mode
 
 The star of this chapter suits boards around one server. Servers that
-talk to each other use a separate, experimental profile, **`gogopeer`**:
+talk to each other use a separate, experimental profile, **peer mode** of `gogo-server`:
 one process runs several VMs (*domains*), one per core, and connects
 directly to the other server processes of its cluster, with no central
 server and no relay. Its programs are built for target `host` (plain
 `gogo build`, chapter 12), and a PID names the exact process, domain and
 actor instance. `Send`, `Call`, `Monitor`, `Link` and `Kill` work as in
 20.1, and the rules of 20.4 to 20.6 carry over. The two profiles do not
-mix: boards run compact images and join a star; `gogopeer` refuses them
-and talks only to other `gogopeer` processes.
+mix: boards run compact images and join a star; peer mode refuses them
+and talks only to other `gogo-server` processes.
 
 [Chapter 24](24-servers.md) teaches it from one domain to several hosts.

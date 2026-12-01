@@ -219,7 +219,7 @@ platform, not by VM threads:
   link, stdin script, wake pipe) with one `poll`; an embedded VM is driven
   from whatever thread its host program uses.
 
-A server is different: `gogopeer` runs several VMs in one process, each
+A server is different: `gogo-server` runs several VMs in one process, each
 still single-threaded on a thread of its own, plus one I/O thread for
 all sockets and a small pool for host calls that block (name lookups);
 see the next question.
@@ -688,7 +688,7 @@ Direct links between boards on the same network, with the server as
 directory and fallback relay, are the next step.
 
 ### Can gogo use many cores, or several servers?
-Yes, on a server, with the experimental `gogopeer` (book chapter 24).
+Yes, on a server, with the experimental `gogo-server` (book chapter 24).
 One process runs up to 32 VMs, its *domains*, each on its own thread;
 an actor lives in one domain and never moves, and domains talk only by
 messages, encoded as if they crossed the network. Server processes

@@ -1,6 +1,6 @@
 # Helpers for chapter 24's `peer` scripts (sourced, not run). run.sh runs
 # each script in a fresh directory with:
-#   GOGO_PEER  the gogopeer binary
+#   GOGO_SERVER  the gogo-server binary
 #   IMAGE      the example built with gogo build (target host: wide)
 # These helpers write the same files the chapter shows, with real paths.
 
@@ -22,7 +22,7 @@ free_port() {
 peer_init() {
     mkdir -p "$PWD/$1"
     chmod 700 "$PWD/$1"
-    "$GOGO_PEER" --init-peer-id "$PWD/$1"
+    "$GOGO_SERVER" init-id "$PWD/$1"
 }
 
 # peer_conf NAME PORT [ID@ADDR ...]: write NAME.conf, an HMAC peer

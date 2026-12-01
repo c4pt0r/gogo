@@ -4,9 +4,9 @@ Everything so far ran one VM: on a board, in `gogovm`, or inside another
 program. One VM runs its actors on one thread, which suits a board and
 is the reason an actor costs so little. A server has many cores, and
 servers talk to each other. This chapter is about the runtime for that:
-**`gogopeer`**, a server process that runs several VMs, its **domains**,
-each on a core of its own, and connects directly to the other
-`gogopeer` processes of a cluster.
+**`gogo-server`**, a server process that runs several VMs, its
+**domains**, each on a core of its own, and connects directly to the
+other `gogo-server` processes of a cluster.
 
 It builds on chapter 4 (actors, `Call`), chapter 5 (links, monitors,
 exit reasons) and chapter 20 (remote PIDs and what a message may hold).
@@ -23,11 +23,11 @@ affected by anything here.
 A **domain** is one gogo VM inside a server process, owned by one OS
 thread. It has everything a VM has: its actors with their heaps and
 mailboxes, its timers, its ports, its names. Only that thread ever
-touches them. A `gogopeer` process runs 1 to 32 domains, so up to 32
+touches them. A `gogo-server` process runs 1 to 32 domains, so up to 32
 cores run gogo code at once:
 
 ```text
-  gogopeer process (one PeerID)
+  gogo-server process (one PeerID)
   ┌──────────────────────────────────────────────────────────────────┐
   │ domain 1          domain 2          domain 3                     │
   │ thread gogo-d1    thread gogo-d2    thread gogo-d3               │
@@ -43,7 +43,7 @@ cores run gogo code at once:
   │  blocking pool gogo-blocking: host name lookups                  │
   └─────────────────────────┼────────────────────────────────────────┘
                             │ one authenticated TCP connection per peer
-                  other gogopeer processes
+                  other gogo-server processes
 ```
 
 Four rules follow from "one VM, one thread", and the rest of the chapter
@@ -129,16 +129,16 @@ one the compiler builds: `host`, the default, is the server, wide; a
 board target is compact.
 
 ```sh
-gogo build . -o app.ggb                     # target host: wide, for gogopeer
+gogo build . -o app.ggb                     # target host: wide, for gogo-server
 gogo build --target sticks3 . -o app.ggb    # a board: compact
 ```
 
-`gogopeer` refuses a compact image (`domain 1 image does not require
+`gogo-server` refuses a compact image (`domain 1 image does not require
 wide_identity`), and a wide image does not run on a board. `gogo run`
 does not run a server program yet: it runs host programs in `gogovm`,
 which has the compact identity, and says so (`gogo/peer needs the server
 runtime, which 'gogo run' does not use yet`); start such a program with
-`gogopeer`, as below. Using `gogo/peer` or `gogo/resolve` in a program for
+`gogo-server`, as below. Using `gogo/peer` or `gogo/resolve` in a program for
 a board is a compile error (`gogo/peer is not available on target
 sticks3 (host only)`). The two kinds of process do not
 talk to each other either: a board joins the star of chapter 20; servers
@@ -241,13 +241,13 @@ timeoutMs)` returns the door without waiting for readiness.)
 source (chapter 2.2), in the repository's root:
 
 ```sh
-make gogo-cmd peer-server            # build/gogo and build/gogopeer
+make gogo-cmd server                 # build/gogo and build/gogo-server
 demo=$HOME/peer-demo                 # any directory of yours
 mkdir -p $demo
 build/gogo build docs/book/examples/24-counter -o $demo/counter.ggb
 ```
 
-**Give the process an identity and a configuration.** A `gogopeer` needs
+**Give the process an identity and a configuration.** A `gogo-server` needs
 a *state directory* (mode 0700; it keeps the PeerID and a lock so that
 two processes cannot share it), a cluster ID shared by every process of
 the cluster, and a security mode. Here it is `experimental-hmac`: every
@@ -257,7 +257,7 @@ process holds the same 32-byte key and proves it on every connection
 ```sh
 mkdir -m 700 $demo/state-a
 openssl rand -hex 32 > $demo/cluster.psk && chmod 600 $demo/cluster.psk
-build/gogopeer --init-peer-id $demo/state-a       # prints the new PeerID
+build/gogo-server init-id $demo/state-a          # prints the new PeerID
 cat > $demo/a.conf <<EOF
 cluster=$(openssl rand -hex 16)
 state-dir=$demo/state-a
@@ -278,7 +278,7 @@ to no other: they are where peers would reach it.
 default role); domain 2 is a client, by a per-domain setting:
 
 ```sh
-build/gogopeer --peer-config $demo/a.conf \
+build/gogo-server --peer-config $demo/a.conf \
     --domain 1:$demo/counter.ggb --domain 2:$demo/counter.ggb --set 2:role=client
 ```
 
@@ -318,21 +318,21 @@ others with `peer=PEERID@ADDRESS`:
 
 ```sh
 mkdir -m 700 $demo/state-b
-A=$(build/gogopeer --init-peer-id $demo/state-a)
-B=$(build/gogopeer --init-peer-id $demo/state-b)
+A=$(build/gogo-server init-id $demo/state-a)
+B=$(build/gogo-server init-id $demo/state-b)
 sed -e "s/4371/4372/g" -e "s/state-a/state-b/" $demo/a.conf > $demo/b.conf
 echo "peer=$B@127.0.0.1:4372" >> $demo/a.conf
 echo "peer=$A@127.0.0.1:4371" >> $demo/b.conf
 chmod 600 $demo/b.conf
 ```
 
-`--init-peer-id` prints the existing PeerID once the directory has one.
+`init-id` prints the existing PeerID once the directory has one.
 Start the store in one terminal and the client in another; the client
 now names the store's process with `target.peer`:
 
 ```sh
-build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/counter.ggb
-build/gogopeer --peer-config $demo/b.conf --domain 2:$demo/counter.ggb \
+build/gogo-server --peer-config $demo/a.conf --domain 1:$demo/counter.ggb
+build/gogo-server --peer-config $demo/b.conf --domain 2:$demo/counter.ggb \
     --set 2:role=client --set 2:target.peer=$A
 ```
 
@@ -362,23 +362,23 @@ ID and the key file to both. Addresses are numeric IPv4.
 
 **Mutual TLS.** `experimental-hmac` proves membership but does not
 encrypt, and anyone with the key can claim any PeerID. For anything but
-a trusted network, use certificates: `make peer-server-tls` (OpenSSL 3
-headers needed) builds `build/gogopeer-tls`, the same server with TLS,
-which takes every option of `gogopeer`. Each process gets a
+a trusted network, use certificates: `gogo-server` has TLS built in
+(`make server` needs the OpenSSL 3 headers; a build made with
+`make server PEER_TLS=0` has none and refuses `security=mutual-tls` at
+start). Each process gets a
 certificate from a CA of your cluster that names exactly its cluster
 and PeerID, in one URI subject-alternative name
 `urn:gogo:peer:CLUSTER:PEERID`. With OpenSSL 3 (not the LibreSSL
 `openssl` of macOS), a test CA and the two certificates:
 
 ```sh
-make peer-server-tls
-peer_tls=$PWD/build/gogopeer-tls
+server=$PWD/build/gogo-server
 mkdir -m 700 $demo/tls && cd $demo/tls
 cluster=$(sed -n 's/^cluster=//p' $demo/a.conf)
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
     -keyout ca.key -out ca.pem -days 365 -subj /CN=example-cluster-ca
 for n in a b; do
-    id=$($peer_tls --init-peer-id $demo/state-$n)
+    id=$($server init-id $demo/state-$n)
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
         -keyout $n.key -out $n.csr -subj /CN=peer-$n \
         -addext "subjectAltName=URI:urn:gogo:peer:$cluster:$id" \
@@ -399,7 +399,7 @@ tls-key-file=/home/you/peer-demo/tls/a.key
 tls-ca-file=/home/you/peer-demo/tls/ca.pem
 ```
 
-The same two commands, with `build/gogopeer-tls`, print the same lines.
+The same two commands print the same lines.
 Connections use TLS 1.3, both sides check the other's certificate
 against the CA, and the certificate's PeerID must be the one the
 connection claims. Credentials are read at start; to rotate them,
@@ -428,7 +428,7 @@ allow-peer-cidr=127.0.0.0/8
 look up. The client can now find the store by name:
 
 ```sh
-build/gogopeer-tls --peer-config $demo/b.conf --domain 2:$demo/counter.ggb \
+build/gogo-server --peer-config $demo/b.conf --domain 2:$demo/counter.ggb \
     --set 2:role=client --set 2:target.name=store-a
 ```
 
@@ -497,7 +497,7 @@ func main() {
 
 ```sh
 build/gogo build docs/book/examples/24-isolation -o $demo/iso.ggb
-build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/iso.ggb --domain 2:$demo/iso.ggb \
+build/gogo-server --peer-config $demo/a.conf --domain 1:$demo/iso.ggb --domain 2:$demo/iso.ggb \
     --set 1:role=crash
 ```
 
@@ -569,7 +569,7 @@ With the store of 24.3 running alone, a `SIGHUP` and then a `SIGTERM`
 print
 
 ```sh
-build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/counter.ggb &
+build/gogo-server --peer-config $demo/a.conf --domain 1:$demo/counter.ggb &
 kill -HUP %1      # once it printed "store ready"
 kill -TERM %1     # once it printed "store ready" again
 ```
@@ -604,7 +604,6 @@ Each domain is sized by options that apply to every domain:
 | `--memory-mb N` | 64 | VM memory of each domain: actors, heaps, mailboxes, the actor table, pending Calls and watches |
 | `--max-actors N` | 16384 | live actors per domain, 1..64512 (actor and port PIDs share 65536 slots; 1024 are ports). Each slot costs 24 bytes of the domain's memory whether used or not; a `Spawn` past the table ends the spawning actor with `SystemLimit` |
 | `--cpu-limit ID:PCT` | 100 | CPU time of domain ID, 1..100% of one core, measured per 100 ms window (a soft quota) |
-| `--budget N` | 32 | scheduler passes between two checks of the control inbox, 1..4096 |
 | `--config ID:FILE`, `--set ID:KEY=VALUE` | | settings of domain ID for `sys.Config`, at most 128 |
 | `--cpu ID:CPU`, `--numa ID:NODE` | the OS's | Linux only: pin domain ID's thread to a CPU or to a NUMA node's CPUs (elsewhere the domain fails to start) |
 | `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` | 4, 256, 1 MiB | the pool of host threads for lookups (24.8) |
@@ -613,10 +612,10 @@ Every host buffer that carries traffic (each domain's inbox, the queue
 to the I/O thread, socket buffers inside the process, TLS sessions,
 discovery, the blocking pool) is charged to one **budget** tree before it
 is allocated. The defaults suit most servers; `--limit KEY=VALUE`
-changes one, and `--print-limits` shows the result:
+changes one, and `gogo-server limits` shows the result:
 
 ```sh
-build/gogopeer --limit process-bytes=96m --print-limits
+build/gogo-server limits --limit process-bytes=96m
 ```
 
 ```text
@@ -688,7 +687,7 @@ one PeerID, for instance a state directory copied to a second host: the
 first stays connected, the other is refused again and again, and a
 `server diag kind=conflict role=peer-id ...` line says so. Never copy a
 state directory to another live host; give every process its own
-(`--init-peer-id`). The diagnostics only observe: nothing in them evicts
+(`gogo-server init-id`). The diagnostics only observe: nothing in them evicts
 or prefers a process.
 
 **Blocking work.** A domain's thread must never block, or every actor
@@ -715,7 +714,7 @@ func main() {
 
 ```sh
 build/gogo build docs/book/examples/24-resolve -o $demo/resolve.ggb
-build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/resolve.ggb
+build/gogo-server --peer-config $demo/a.conf --domain 1:$demo/resolve.ggb
 ```
 
 ```text
@@ -777,14 +776,24 @@ domains per process under message load. The
 [tested environment](../peer-runtime.md#tested-environment) lists every
 run.
 
-## 24.10 `gogoserver`: the host of the star
+## 24.10 `gogo-server --star`: the host of the star
 
-`gogoserver` (`make server`) is the host for chapter 20's star: it runs
+`gogo-server --star` is the host for chapter 20's star: it runs
 **compact** images, the server node of the star among them, each in a
 domain of its own, with the options of 24.7 that are not about peers
 (`--max-actors` up to 61440 there). Its domains are ordinary VMs with
-the host's real sockets; they do not message each other by PID. Use
-`gogopeer` when servers must talk to each other by PID.
+the host's real sockets; they do not message each other by PID. The
+star and peer mode exclude each other (`--star` with `--peer-config` is
+an error), and so do their images: build a star program with
+`gogo build -actor-identity compact`, which the star asks for by name
+when it is given a wide one:
+
+```sh
+gogo build -actor-identity compact -o hub.ggb hub
+build/gogo-server --star --domain 1:hub.ggb --config 1:hub.conf
+```
+
+Use peer mode when servers must talk to each other by PID.
 
 ## 24.11 Further reading
 

@@ -2,5 +2,5 @@
 . "$PEER_LIB"
 peer_init peer-a >/dev/null
 peer_conf peer-a "$(free_port 0)"
-"$GOGO_PEER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" 2>a.err
+"$GOGO_SERVER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" 2>a.err
 echo "exit status $?"

@@ -1,7 +1,7 @@
 # Peer runtime reference
 
 This page is the reference for the fixed-shard **peer runtime**:
-`gogopeer` and `gogopeer-tls`, the wide-identity server profile that runs
+`gogo-server` in peer mode, the wide-identity server profile that runs
 several VM domains per process and connects processes directly as peers.
 It lists what is supported, every option, limit, error and metric, and the
 environment it has actually been tested in. The narrative guide with
@@ -12,7 +12,7 @@ records are under [plans/](plans/).
 sanitizer and short-run stability testing on two development machines and
 a dedicated two-socket Linux server, plus short microbenchmarks. It is not a production-readiness or capacity
 guarantee. The v1 star (`gogo/node` on boards, `gogovm --host-net`,
-`gogoserver`, book chapter 20) is a separate profile and is unchanged.
+`gogo-server --star`, book chapter 20) is a separate profile and is unchanged.
 
 Contents: [model](#model) · [program API](#program-api) ·
 [errors](#what-programs-see-errors-and-outcomes) · [command line](#command-line) ·
@@ -24,7 +24,7 @@ Contents: [model](#model) · [program API](#program-api) ·
 
 ## Model
 
-- A **process** (one `gogopeer`) has a persistent **PeerID** (128-bit, in
+- A **process** (one `gogo-server`) has a persistent **PeerID** (128-bit, in
   its state directory) and a fresh **PeerBoot** on every start.
 - It runs 1..32 **domains**. Each domain is one VM owned by one OS thread
   (`gogo-dN`) with its own heap, Actors, mailboxes, ports and codec. A
@@ -48,7 +48,7 @@ Contents: [model](#model) · [program API](#program-api) ·
 ## Program API
 
 Programs must be built for target host, the default of `gogo build`
-(the wide identity; book chapter 12, Targets). `gogopeer` refuses other
+(the wide identity; book chapter 12, Targets). `gogo-server` refuses other
 images.
 
 ### Actors across domains
@@ -102,7 +102,7 @@ reports a gap.
 `resolve.Lookup(name, timeoutMs)` / `LookupAll` return IPv4 addresses (at
 most 8) from the host resolver, run on the blocking pool. Errors:
 `NotFound`, `Timeout`, `Busy` (pool or domain share full), `NoMemory`
-(process budget), `BadArg`, `IO`. Also available on `gogoserver`; boards
+(process budget), `BadArg`, `IO`. Also available on `gogo-server --star`; boards
 answer `Unsupported`.
 
 ### `gogo/fs`
@@ -141,33 +141,39 @@ offending field or `--limit` key.
 ## Command line
 
 ```text
-gogopeer     --peer-config FILE --domain ID:IMAGE.ggb [--domain ...] [options]
-gogopeer-tls (same; also mutual-tls and discovery configurations)
-gogopeer     --init-peer-id /absolute/state-directory   # print or create the PeerID
+gogo-server --peer-config FILE --domain ID:IMAGE.ggb [--domain ...] [options]
+gogo-server init-id /absolute/state-directory   # print or create the PeerID
+gogo-server limits [--limit KEY=VALUE]...       # print the effective limits
 ```
+
+`gogo-server -h` groups the flags by task (Start, Cluster, Resources,
+Placement, Operations); `--help-all` adds the maintainer flags (`--budget`,
+`--rebuild-on-usr1`, `--workers`). Flags are written `-name` or `--name`.
+`--star` instead of `--peer-config` is the v1 star (book chapter 24.10);
+the two exclude each other.
 
 | Option | Default | Range / meaning |
 |---|---|---|
 | `--peer-config FILE` | required | [peer configuration file](#peer-configuration-file) |
 | `--domain ID:IMAGE` | required, 1..32 | uint32 IDs, unique; each image runs its own `main`; images at most 16 MiB, 64 MiB in total |
-| `--workers N` | number of domains | optional assertion; must equal the domain count |
 | `--config ID:FILE`, `--set ID:KEY=VALUE` | | per-domain `sys.Config` settings, at most 128 per domain |
 | `--memory-mb N` | 64 | VM memory per domain, 1..1048576 MiB |
 | `--max-actors N` | 16384 | live Actors per domain, 1..64512 (actor and port PIDs share 65536 slots; 1024 ports) |
-| `--budget N` | 32 | scheduler passes per control check, 1..4096 |
 | `--cpu-limit ID:PCT` | 100 | CPU time budget of one domain, 1..100% of a core |
 | `--cpu ID:CPU`, `--numa ID:NODE` | OS placement | Linux thread affinity |
 | `--blocking-threads N` | 4 | 1..64 |
 | `--blocking-queue N` | 256 | 1..65536 waiting tasks |
 | `--blocking-bytes N` | 1048576 | task memory, at least one resolve task |
 | `--limit KEY=VALUE` | | repeatable; [host buffer limits](#host-buffer-limits---limit) |
-| `--print-limits` | | print the effective limits and exit |
 | `--stats-ms N` | off | report [metrics](#metrics---stats-ms) every N ms, 1..60000 |
 | `--peer-diag MODE` | `conflicts` | with `--stats-ms`: `all` also prints every diagnostic entry |
+| `--budget N` | 32 | maintainer: scheduler passes per control check, 1..4096 |
+| `--workers N` | number of domains | maintainer: optional assertion; must equal the domain count |
 | `--rebuild-on-usr1 ID` | off | `SIGUSR1` rebuilds domain ID |
 
 Exit status: 0 after a clean stop; 1 when a domain failed, a rebuild
-failed, or setup failed; 2 for invalid arguments or configuration.
+failed, setup failed, or for invalid arguments or configuration (a usage
+mistake is one line and `Run 'gogo-server -h' for usage.`).
 
 ## Peer configuration file
 
@@ -181,7 +187,7 @@ writable by group or others. Numeric IPv4 addresses only.
 | `state-dir` | required | absolute path, mode 0700, holds `peer.id` and `peer.lock` |
 | `listen` | required | `a.b.c.d:port`; `0.0.0.0` allowed |
 | `advertise` | required | address peers dial |
-| `security` | required | `experimental-hmac` or `mutual-tls` (`gogopeer-tls` only) |
+| `security` | required | `experimental-hmac` or `mutual-tls` (not in a `PEER_TLS=0` build) |
 | `psk-file` | HMAC only | 64 hex digits + newline, mode 0600 |
 | `tls-cert-file`, `tls-key-file`, `tls-ca-file` | mTLS only | [certificate rules](../runtime/server/PEER_SERVER.md#mutual-tls) |
 | `peer` | none | `PEERID@a.b.c.d:port`, repeatable, at most 256 (and `max-peers`) |
@@ -307,7 +313,7 @@ serials, Link edge serials and route tokens retire at their maximum (new
 work then fails with `SystemLimit` or `PEER_FULL`), and a stale ID is
 answered as gone. The compact proxy (3072), origin (65535, never freed) and
 export tables of the experimental compact profile are not used by
-`gogopeer`. Measured with `make test-peer-churn`: 2,048,000 remote Actor
+`gogo-server`. Measured with `make test-peer-churn`: 2,048,000 remote Actor
 lifecycles, 32,000 reconnects and 8,000 domain restarts with memory
 identical (0 B deviation) at every checkpoint;
 see [identity capacity and churn](../runtime/dist/peer/README.md#identity-capacity-and-churn).
@@ -362,7 +368,7 @@ the Mac to Linux (Linux autotuned its receive buffer to 20 MB) and 8.3 MB the
 other way. 256 such connections would be gigabytes, bounded only by the
 global caps.
 
-`gogopeer` traffic does not reach those sizes, because Actor data travels
+`gogo-server` traffic does not reach those sizes, because Actor data travels
 only under wire credit: a sender transmits a data frame only after the
 receiver has reserved a whole frame buffer for it in the destination
 domain's RX inbox. So the Actor data a connection holds in kernel buffers is
@@ -400,18 +406,18 @@ credit, plus pending handshakes).
 
 ## Upgrade and migration
 
-- **No rolling upgrade across the wide-profile change.** A `gogopeer` that
+- **No rolling upgrade across the wide-profile change.** A `gogo-server` that
   offers and requires the wide identity profile (capability 2048) and one
   built before it never form a session (`PEER_PROFILE` on the new side,
   `PEER_CAPABILITY` on the old). Stop and upgrade every host of a cluster
   together. The same applies to earlier required capabilities (DOMAIN_STATUS
   512, DIRECTORY 1024, LEAVE 256, CREDIT): there is no mixed-version mode.
-- **Images.** `gogopeer` runs only `wide_identity` images (`gogo build`
+- **Images.** Peer mode runs only `wide_identity` images (`gogo build`
   for target host, image format 15.9) and refuses a compact one at
   startup with `domain N image does not require wide_identity`. Rebuild
   programs; a program that used `node.Listen`/`Connect` must let the host
   own the transport and address domains as `name/domain`.
-- **v1 is unchanged.** Compact images, `gogovm`, `gogoserver`, boards and the
+- **v1 is unchanged.** Compact images, `gogovm`, `gogo-server --star`, boards and the
   v1 star protocol keep their formats; a v1 node of the release before the
   peer runtime interoperates with the current one
   ([compatibility record](plans/2026-11-30-peer-compat.md)). v1 and peer

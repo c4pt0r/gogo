@@ -422,8 +422,8 @@ func TestPeerWorkersCLI(t *testing.T) {
 		}
 	}
 	// A v1 (compact) image is not a peer domain, with one worker or many:
-	// gogopeer refuses it by name at startup, before any domain runs. v1
-	// programs run on gogovm or gogoserver (make test-dist-server1).
+	// gogo-server refuses it by name at startup, before any domain runs. v1
+	// programs run on gogovm or gogo-server --star (make test-dist-server1).
 	root := t.TempDir()
 	key := filepath.Join(root, "key")
 	if err := os.WriteFile(key, []byte(strings.Repeat("72", 32)+"\n"), 0600); err != nil {
@@ -432,7 +432,7 @@ func TestPeerWorkersCLI(t *testing.T) {
 	p := writeIdentityPeer(t, root, "v1", fmt.Sprintf("%032x", 1), "security=experimental-hmac\npsk-file="+key+"\n", "")
 	out, err := exec.Command(server, "--workers", "1", "--peer-config", p.config, "--domain", "1:"+build(t, "server")).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "domain 1 image does not require wide_identity") {
-		t.Fatalf("gogopeer and a v1 image: %v %s", err, out)
+		t.Fatalf("peer mode and a v1 image: %v %s", err, out)
 	}
 	// --max-actors: 1..64512 (65536 PID slots less the 1024 ports). A wide
 	// domain fills its table and the failed Spawn ends the spawner with

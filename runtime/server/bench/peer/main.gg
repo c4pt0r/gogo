@@ -1,5 +1,5 @@
 // Peer runtime benchmark fixture (tools/peerbench). Build with
-// -actor-identity wide and run in gogopeer; each domain's role comes from
+// plain gogo build and run in gogo-server (peer mode); each domain's role comes from
 // its --set bench.* settings:
 //
 //	bench.role=server   the main Actor is the door; "echo" spawns an echo Actor

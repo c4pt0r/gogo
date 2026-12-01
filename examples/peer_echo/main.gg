@@ -1,5 +1,5 @@
 // Build with gogo build (target host, the default: the wide identity) and
-// run in gogopeer.
+// run in gogo-server (peer mode).
 package main
 
 import (

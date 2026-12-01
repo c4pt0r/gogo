@@ -33,7 +33,7 @@ type budgetLine struct {
 	refusedData, refusedControl  uint64
 }
 
-// node is one gogopeer process slot: a fixed identity, address and state
+// node is one gogo-server process slot: a fixed identity, address and state
 // directory, restarted as new incarnations.
 type node struct {
 	idx       int

@@ -246,16 +246,17 @@ void server_domain_defaults(ServerDomainConfig *c) {
     c->cpu_percent = 100;
     c->cpu = c->numa_node = -1;
 }
-uint32_t server_domain_max_actors(const ServerDomainConfig *c) {
+uint32_t server_domain_max_actors_for(const ServerDomainConfig *c, bool peer) {
     if (!c) return 0;
     uint32_t ports = c->vm.max_ports ? c->vm.max_ports : 1024u;
     uint32_t top = ports < PORT_SLOT_TOP ? PORT_SLOT_TOP - ports : 0;
     if (top > 0xFFF0u) top = 0xFFF0u; /* gogo_new's own ceiling */
-#if !GOGO_WIDE_IDENTITY
     /* A larger table would turn the v1 node port's links off. */
-    if (top > DIST_SLOT_BASE) top = DIST_SLOT_BASE;
-#endif
+    if (!peer && top > DIST_SLOT_BASE) top = DIST_SLOT_BASE;
     return top;
+}
+uint32_t server_domain_max_actors(const ServerDomainConfig *c) {
+    return server_domain_max_actors_for(c, GOGO_WIDE_IDENTITY);
 }
 bool server_domain_terminal(ServerDomainState s) {
     return s == SERVER_DOMAIN_DONE || s == SERVER_DOMAIN_STOPPED || s == SERVER_DOMAIN_FAILED;
@@ -579,8 +580,6 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     *out = NULL;
 #if !GOGO_WIDE_IDENTITY
     if (c && c->peer) return SERVER_INVALID;
-#else
-    if (c && !c->peer) return SERVER_INVALID;
 #endif
     /* The resolve port needs a whole name in and 8 addresses out: smaller
      * per-task caps would refuse every lookup, so refuse the config. */
@@ -592,7 +591,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         c->blocking.max_bytes < server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u) ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
-    if (server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
+    if (c->peer && server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
 #endif
     size_t bytes = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -600,11 +599,12 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         if (!d->image || !d->image_bytes || d->image_bytes % 4 || d->image_bytes > c->max_image_bytes - bytes ||
             !d->step_budget || d->step_budget > 4096 || !d->cpu_percent || d->cpu_percent > 100 ||
             d->cpu < -1 || d->numa_node < -1 || d->vm.grant || d->vm.fs_root ||
-            d->vm.max_actors > server_domain_max_actors(d) ||
+            d->vm.max_actors > server_domain_max_actors_for(d, c->peer != NULL) ||
             d->setting_count > 128 || (d->setting_count && !d->settings)) return SERVER_INVALID;
         bytes += d->image_bytes;
 #if GOGO_WIDE_IDENTITY
-        if (!server_image_wide(d->image, d->image_bytes)) return SERVER_INVALID;
+        /* Peer domains run wide images only; the v1 star (no peer) compact ones. */
+        if (server_image_wide(d->image, d->image_bytes) != (c->peer != NULL)) return SERVER_INVALID;
 #endif
         for (uint32_t j = 0; j < i; j++) if (configs[j].id == d->id) return SERVER_INVALID;
         for (size_t j = 0; j < d->setting_count; j++) {
@@ -636,7 +636,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     r->config.fs_mounts = NULL; r->config.fs_mount_count = 0; /* opened below, per domain */
     if (!r->config.fs_open) r->config.fs_open = SERVER_FS_OPEN_DEFAULT;
 #if GOGO_WIDE_IDENTITY
-    r->app_drain_ms = c->peer->app_drain_ms ? c->peer->app_drain_ms : 5000;
+    if (c->peer) r->app_drain_ms = c->peer->app_drain_ms ? c->peer->app_drain_ms : 5000;
 #endif
     r->domains = calloc(n, sizeof *r->domains);
     if (!r->domains) { pthread_mutex_destroy(&r->mu); free(r); return SERVER_NOMEM; }
@@ -689,14 +689,15 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         result = SERVER_NOMEM;
     }
 #if GOGO_WIDE_IDENTITY
-    uint32_t ids[256];
-    for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
-    ServerBudgetLimits process = server_budget_config_process(&c->budget);
-    result = server_budget_new(NULL, "process", &process, &r->budget);
-    if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n, &r->peer);
-#else
-    result = server_reactor_new(&c->reactor, &r->reactor);
+    if (c->peer) {
+        uint32_t ids[256];
+        for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
+        ServerBudgetLimits process = server_budget_config_process(&c->budget);
+        result = server_budget_new(NULL, "process", &process, &r->budget);
+        if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n, &r->peer);
+    } else
 #endif
+    result = server_reactor_new(&c->reactor, &r->reactor);
     r->config.peer = NULL;
     if (result != SERVER_OK) goto fail;
     ServerBlockingConfig blocking = c->blocking;

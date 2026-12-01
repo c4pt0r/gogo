@@ -142,7 +142,7 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 		usage:   buildUsage,
 		text: `Compiles a program, the gogo libraries and your packages it imports into
 one image file (.ggb) for the target (see 'gogo help target'): for host,
-an image for the server runtime (gogopeer); for a board, one that
+an image for the host runtime ('gogo run', gogo-server); for a board, one that
 'gogo flash' installs and gogo-sim runs. Without -o the image is named
 after the directory or file (app/ -> app.ggb, hello.gg -> hello.ggb), in
 the current directory.
@@ -152,7 +152,7 @@ the current directory.
 			{[]string{"o"}, "file.ggb", "where to write the image (default: <name>.ggb in the\ncurrent directory)", everyday},
 			targetFlagHelp,
 			pathFlagHelp,
-			{[]string{"actor-identity"}, "compact|wide", "old: the actor identity, which the target decides\n(host: wide, a board: compact); only accepted when\nit says the same", hidden},
+			{[]string{"actor-identity"}, "compact", "host: build the compact identity, for the v1 star\n(gogo-server --star) and libgogo (default: the\ntarget's: wide on host, compact on a board)", advanced},
 		},
 		examples: []string{
 			"gogo build hello.gg\twrite hello.ggb",

@@ -7,15 +7,15 @@ port_b=$(free_port 1)
 
 echo "== 24.3 one process, two domains"
 peer_conf peer-a "$port_a"
-"$GOGO_PEER" --peer-config "$PWD/peer-a.conf" \
+"$GOGO_SERVER" --peer-config "$PWD/peer-a.conf" \
     --domain 1:"$IMAGE" --domain 2:"$IMAGE" --set 2:role=client 2>one.err
 echo "exit status $?"
 
 echo "== 24.4 two processes"
 peer_conf peer-a "$port_a" "$B@127.0.0.1:$port_b"
 peer_conf peer-b "$port_b" "$A@127.0.0.1:$port_a"
-"$GOGO_PEER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" >a.out 2>a.err &
-"$GOGO_PEER" --peer-config "$PWD/peer-b.conf" --domain 2:"$IMAGE" \
+"$GOGO_SERVER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" >a.out 2>a.err &
+"$GOGO_SERVER" --peer-config "$PWD/peer-b.conf" --domain 2:"$IMAGE" \
     --set 2:role=client --set 2:target.peer="$A" >b.out 2>b.err
 echo "b: exit status $?"
 wait $!
@@ -25,7 +25,7 @@ echo "-- b"; cat b.out
 
 echo "== 24.6 rebuild (SIGHUP) and stop (SIGTERM)"
 peer_conf peer-a "$port_a"
-"$GOGO_PEER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" >c.out 2>c.err &
+"$GOGO_SERVER" --peer-config "$PWD/peer-a.conf" --domain 1:"$IMAGE" >c.out 2>c.err &
 pid=$!
 wait_for c.out "[domain 1/1] store ready"
 kill -HUP $pid

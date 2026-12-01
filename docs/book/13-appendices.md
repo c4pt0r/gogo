@@ -309,7 +309,7 @@ Chapter 20 describes it.
 ### gogo/peer and gogo/resolve (servers)
 
 Only in images built for target `host` (plain `gogo build`), run by
-`gogopeer` (chapter 24); a program for a board that uses them does not
+`gogo-server` (chapter 24); a program for a board that uses them does not
 compile. Domains are `uint32` here (an `int` in `Door`);
 `timeoutMs` is 1..60000.
 
@@ -491,7 +491,7 @@ taken.
 | holders per module (`code.Hold`, the loader) | 4 | 4 |
 | module code in memory (`code.mem`) | 64 KB (config key `code.mem`, `K`/`M` suffix) | 64 KB |
 
-On a server (`gogopeer`, chapter 24), per process: 1 to 32 domains, 256
+On a server (`gogo-server`, chapter 24), per process: 1 to 32 domains, 256
 remote peers. Per domain: `--memory-mb` (64 MB by default), 16384 live
 actors by default and at most 64512, 1024 ports, 1024 pending remote
 Calls and 4096 remote monitors and links, 256 public names. An idle
@@ -604,7 +604,7 @@ actor in another domain, since `actor.Spawn` creates in its own.
 queue toward it is full: its Calls and watches fail with
 `NoConnection`. Senders never block instead.
 
-**peer.** One server process (`gogopeer`), named by its persistent
+**peer.** One server process (`gogo-server`), named by its persistent
 PeerID. Peers connect to each other directly, one connection per pair,
 which carries every domain of both.
 
@@ -620,4 +620,4 @@ use, and what `gogo run` does.
 **wide identity.** The PID form of servers: the full PeerID, PeerBoot,
 DomainID, DomainBoot and ActorID in every PID, with no tables for
 remote actors. What `gogo build` makes for target `host`, the default;
-required by `gogopeer`.
+required by `gogo-server`.

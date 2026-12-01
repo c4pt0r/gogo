@@ -29,7 +29,7 @@ func localThreads(pid int) (map[string]float64, error) {
 			text.WriteString(strings.TrimSpace(string(comm)) + " " + f[0] + "\n")
 		}
 	}
-	return parseThreadLines(text.String(), "gogopeer"), nil
+	return parseThreadLines(text.String(), "gogo-server"), nil
 }
 
 func localRSS(pid int) int64 {

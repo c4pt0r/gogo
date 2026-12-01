@@ -1,8 +1,8 @@
 package disttest
 
 // gogo/fs on the server runtime (runtime/server/fs.h): the golden fs
-// programs of tests/golden (the ones with an fsroot file) run on gogoserver
-// and gogopeer with --fs mounts and must print what gogovm prints
+// programs of tests/golden (the ones with an fsroot file) run on gogo-server
+// (--star and peer mode) with --fs mounts and must print what gogovm prints
 // (expected.out; expected.err lines on stderr), and the --fs / --limit
 // command line refuses what it must. make test-server-fs sets
 // GOGO_SERVER and GOGO_PEER_SERVER.
@@ -164,7 +164,7 @@ func TestServerFsGolden(t *testing.T) {
 			image := compileGolden(t, g.dir, false)
 			// fs-open 4: the board's (and gogovm's) open-file limit, so that
 			// TooMany comes where it comes there.
-			args := append([]string{"--domain", "1:" + image, "--stats-ms", "50", "--limit", "fs-open=4"}, fsRoots(t, g.mark, g.quota)...)
+			args := append([]string{"--star", "--domain", "1:" + image, "--stats-ms", "50", "--limit", "fs-open=4"}, fsRoots(t, g.mark, g.quota)...)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, server, args...)
@@ -182,7 +182,7 @@ func TestServerFsGolden(t *testing.T) {
 			}
 			_, fail := os.Stat(filepath.Join(g.dir, "exitfail"))
 			if fail != nil && err != nil {
-				t.Errorf("gogoserver: %v\n%s", err, stderr.Bytes())
+				t.Errorf("gogo-server --star: %v\n%s", err, stderr.Bytes())
 			}
 			if !strings.Contains(stderr.String(), "server fs domain=1 ") && strings.Contains(stderr.String(), "server blocking") {
 				t.Errorf("no fs stats line\n%s", stderr.Bytes())
@@ -220,7 +220,7 @@ func TestServerFsGoldenPeer(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := append([]string{"--peer-config", path, "--domain", "1:" + image, "--limit", "fs-open=4"}, fsRoots(t, g.mark, g.quota)...)
-			n := launch(t, "gogopeer "+g.name, exec.Command(server, args...))
+			n := launch(t, "gogo-server "+g.name, exec.Command(server, args...))
 			// A peer domain waits for peer calls after main: wait for the
 			// whole expected output, then stop the process.
 			lines := strings.Split(strings.TrimSuffix(string(want), "\n"), "\n")
@@ -239,7 +239,7 @@ func TestServerFsGoldenPeer(t *testing.T) {
 			n.cmd.Process.Signal(syscall.SIGTERM)
 			n.wait()
 			if !strings.Contains(g.mark, "sd") && strings.Contains(n.errs, "image requires /sd, which this VM lacks") {
-				return // refused, as on gogoserver
+				return // refused, as in the star
 			}
 			var out bytes.Buffer
 			for _, l := range n.output() {
@@ -288,7 +288,7 @@ func TestServerFsCLI(t *testing.T) {
 		{[]string{"--limit", "fs-open=4097"}, "invalid --limit"},
 	}
 	for _, c := range cases {
-		cmd := exec.Command(server, append([]string{"--domain", "1:" + image}, c.args...)...)
+		cmd := exec.Command(server, append([]string{"--star", "--domain", "1:" + image}, c.args...)...)
 		out, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(out), c.want) {
 			t.Errorf("%v: %v, want a refusal with %q\n%s", c.args, err, c.want, out)
@@ -319,7 +319,7 @@ func main() {
 	if err := os.WriteFile(filepath.Join(dir, "seed"), []byte("s"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err = exec.Command(server, "--domain", "1:"+prog, "--fs", "1:/flash="+dir+",ro,quota=1m").CombinedOutput()
+	out, err = exec.Command(server, "--star", "--domain", "1:"+prog, "--fs", "1:/flash="+dir+",ro,quota=1m").CombinedOutput()
 	want := "[domain 1/1] write 18\n[domain 1/1] mkdir 18\n[domain 1/1] read 0\n[domain 1/1] total 1048576\n"
 	if err != nil || !strings.HasPrefix(string(out), want) {
 		t.Errorf("ro mount: %v\n%s\nwant prefix\n%s", err, out, want)

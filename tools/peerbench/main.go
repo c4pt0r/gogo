@@ -1,4 +1,4 @@
-// peerbench runs the gogopeer performance matrix (work package 11) and
+// peerbench runs the gogo-server peer-mode performance matrix (work package 11) and
 // writes JSONL. The load generator is a gogo program running inside the
 // measured processes (runtime/server/bench/peer); this driver configures
 // and starts the processes (locally, or on a LAN host over ssh), samples
@@ -75,7 +75,7 @@ type Case struct {
 	// Procs splits the Workers domains of a cpu/self case over this many
 	// processes (a process holds at most 32 domains); 0 means 1.
 	Procs int `json:"procs,omitempty"`
-	// Place pins domain threads (Linux, gogopeer --cpu/--numa); empty is
+	// Place pins domain threads (Linux, gogo-server --cpu/--numa); empty is
 	// OS placement. cpu: the n-th domain of the case on CPU n-1;
 	// numa-same: every domain on node 0; numa-split: client domains on
 	// node 0, server domains on node 1; cpu-same / cpu-split: one CPU per
@@ -87,7 +87,7 @@ type Case struct {
 type domainSpec struct {
 	id       int
 	settings []string
-	place    []string // gogopeer arguments, e.g. --cpu 1:3
+	place    []string // gogo-server arguments, e.g. --cpu 1:3
 }
 
 type proc struct {
@@ -269,7 +269,7 @@ func (p *proc) threads() map[string]float64 {
 		if err != nil {
 			return nil
 		}
-		return parseThreadLines(s, "gogopeer")
+		return parseThreadLines(s, "gogo-server")
 	}
 	m, err := localThreads(pid)
 	if err != nil {
@@ -745,9 +745,9 @@ func runCase(c Case, local, remote *Host, runRoot func(*Host, string) string, st
 	if err := prepare(procs, c.Security, runID); err != nil {
 		return nil, err
 	}
-	binary := "gogopeer"
+	binary := "gogo-server"
 	if c.Security == "tls" {
-		binary = "gogopeer-tls"
+		binary = "gogo-server"
 	}
 	hosts := map[string]*Host{local.Name: local}
 	for _, p := range procs {
@@ -1029,7 +1029,7 @@ func fileHash(path string) string {
 }
 
 func hostEnv(h *Host) map[string]any {
-	script := `uname -srm; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 || true); sysctl -n machdep.cpu.brand_string 2>/dev/null || true; (nproc 2>/dev/null || sysctl -n hw.ncpu); cat ` + h.Dir + `/` + h.Build + `/.cflags 2>/dev/null; echo; sha256sum ` + h.Dir + `/` + h.Build + `/gogopeer 2>/dev/null || shasum -a 256 ` + h.Dir + `/` + h.Build + `/gogopeer; uptime`
+	script := `uname -srm; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2 || true); sysctl -n machdep.cpu.brand_string 2>/dev/null || true; (nproc 2>/dev/null || sysctl -n hw.ncpu); cat ` + h.Dir + `/` + h.Build + `/.cflags 2>/dev/null; echo; sha256sum ` + h.Dir + `/` + h.Build + `/gogo-server 2>/dev/null || shasum -a 256 ` + h.Dir + `/` + h.Build + `/gogo-server; uptime`
 	s, _ := h.run(script)
 	return map[string]any{"type": "environment", "host": h.Name, "ip": h.IP, "dir": h.Dir, "probe": s}
 }
@@ -1045,7 +1045,7 @@ func main() {
 	remoteDir := flag.String("remote-dir", "", "tree with build/ on the remote host")
 	localIP := flag.String("local-ip", "127.0.0.1", "address of this host for peers")
 	remoteIP := flag.String("remote-ip", "", "address of the remote host")
-	statsMS := flag.Int("stats-ms", 500, "gogopeer --stats-ms")
+	statsMS := flag.Int("stats-ms", 500, "gogo-server --stats-ms")
 	build := flag.String("build", "build", "build directory (make BUILD=...) on every host")
 	summary := flag.Bool("summary", false, "print a markdown table of the JSONL files given as arguments and exit")
 	flag.Parse()

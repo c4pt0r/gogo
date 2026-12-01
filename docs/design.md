@@ -3305,7 +3305,7 @@ readiness, and nothing is replayed into it.
 The design and its measurements are recorded in
 [plans/2026-11-29-peer-runtime-design.md](plans/2026-11-29-peer-runtime-design.md)
 and the `plans/2026-11-29-peer-*` and `plans/2026-11-30-peer-*` records.
-`gogoserver` (the same workers with compact images and v1 networking,
+`gogo-server --star` (the same workers with compact images and v1 networking,
 no cross-domain PIDs) hosts the star of §5.13.
 
 ## 6. Status and roadmap

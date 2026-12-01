@@ -714,10 +714,10 @@ programs need.
 
 ## 2.7 Running on a server
 
-The same programs can also run on a server, many at once: `gogopeer` is
+The same programs can also run on a server, many at once: `gogo-server` is
 a server process that runs several VMs, its *domains*, each on a core of
-its own, and connects directly to other `gogopeer` processes, so that a
+its own, and connects directly to other `gogo-server` processes, so that a
 PID can name an actor in another domain or on another host. It is built
-from source (`make peer-server`) and runs programs compiled for target
+from source (`make server`) and runs programs compiled for target
 `host` with `gogo build`. Chapter 24 starts from one domain and ends with
 a cluster of hosts.

@@ -190,14 +190,19 @@ gogo build [-target T] [-o out.ggb] <dir|file.gg>
 
 Compiles the `package main` in `<dir>` (all its `.gg` files), the gogo
 libraries and the packages of your own it imports into one image file,
-for the target (above): for `host` an image for the server runtime
-(`gogopeer`, chapter 24); for a board one that `gogo flash` installs and
+for the target (above): for `host` an image for the host runtime
+(`gogo-server`, chapter 24); for a board one that `gogo flash` installs and
 `gogo-sim` runs. Without `-o` the image is named after the directory,
 `<dir>.ggb`, in the current directory. Given a `.gg` file instead (or a
 file starting with `#!`), it compiles that file alone as `package main`,
 into `<name>.ggb`.
 
 Advanced: `-path dirs` is the package search path (below).
+`-actor-identity compact` builds a host program with the compact
+identity instead, for the host runtimes that run it: the star
+(`gogo-server --star`, above) and libgogo (chapter 18). On a board the
+identity is compact already; `-actor-identity wide` for a board is an
+error.
 
 Errors are printed as `file:line:col: message` and the exit status is 1
 (every `gogo` command exits 1 on an error; `gogo run` has its own
@@ -1091,11 +1096,6 @@ USB adapter. They work as described here.
   `USBDEVFS_RESET` ioctl on `/dev/bus/usb/BBB/DDD`, which needs the udev
   rule of the known issues; Windows has no `usb-reset` (replug the
   board).
-- `gogo build -actor-identity compact|wide`: the old way to choose the
-  identity, which the target decides now; kept for one release. `wide`
-  for a board is an error; `compact` for host builds for the host
-  runtimes that run the compact identity today (gogovm, libgogo, the v1
-  star server `gogoserver`), as the Makefile's test images do.
 
 ## gogo version
 
@@ -1113,51 +1113,74 @@ details. To choose the
 switches from what your programs need, use `gogo firmware` (above).
 `gogo setup` flashes a prebuilt firmware from a release instead.
 
-## The server program
+## gogo-server
 
-The server runtime of chapter 24 is a separate program, built from
-source (not part of a release) on macOS and Linux:
-
-```sh
-make peer-server         # build/gogopeer: shared-key (HMAC) authentication
-make peer-server-tls     # build/gogopeer-tls: also mutual TLS and discovery (OpenSSL 3)
-```
+`gogo-server` is the host runtime of chapter 24: one program for servers
+that call each other (peer mode) and for the host of chapter 20's star.
+It is built from source on macOS and Linux (`make server`, which needs
+the OpenSSL 3 headers; `make server PEER_TLS=0` builds it without TLS,
+and that build refuses `security=mutual-tls` at start):
 
 ```text
-gogopeer --peer-config FILE --domain ID:IMAGE.ggb [--domain ...] [options]
-gogopeer --init-peer-id /absolute/state-directory
-gogopeer [--limit KEY=VALUE]... --print-limits
+gogo-server --peer-config FILE --domain ID:APP.ggb [--domain ...] [flags]
+gogo-server --star --domain ID:APP.ggb [--domain ...] [flags]
+gogo-server init-id /absolute/state-directory
+gogo-server limits [--limit KEY=VALUE]...
+gogo-server help                      # -h, -help, --help; --help-all adds maintainer flags
 ```
 
-It runs images built for target host (plain `gogo build`), one VM
-(domain) per `--domain`, 1 to 32, each running its own `main`.
-`--init-peer-id` creates (or prints) the process's persistent PeerID
-in its state directory. The main options:
+Each `--domain` runs one image as one VM (a *domain*) on its own thread,
+each running its own `main`. The mode is always given:
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--peer-config FILE` | required | the peer configuration: cluster, state directory, addresses, security, peers or discovery ([keys](../peer-runtime.md#peer-configuration-file)) |
-| `--domain ID:IMAGE` | required | a domain: its uint32 ID and image (16 MiB each, 64 MiB in all) |
-| `--set ID:KEY=VALUE`, `--config ID:FILE` | | the domain's `sys.Config` settings, at most 128 |
-| `--memory-mb N` | 64 | VM memory of each domain |
-| `--max-actors N` | 16384 | live actors per domain, at most 64512 |
-| `--cpu-limit ID:PCT` | 100 | CPU share of a domain, 1..100% of one core |
-| `--cpu ID:CPU`, `--numa ID:NODE` | | pin a domain's thread (Linux only) |
-| `--budget N` | 32 | scheduler passes between control checks |
-| `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` | 4, 256, 1 MiB | the pool for blocking host work (`gogo/resolve`) |
-| `--limit KEY=VALUE` | | a host buffer budget ([keys](../peer-runtime.md#host-buffer-limits---limit)); `--print-limits` prints the effective values |
-| `--stats-ms N` | off | statistics on standard error every N ms; `--peer-diag all` adds every diagnostic entry |
-| `--rebuild-on-usr1 ID` | off | `SIGUSR1` rebuilds domain ID |
-| `--workers N` | | optional check that N domains are given |
+- **Peer mode** (`--peer-config FILE`): images built for target host
+  (plain `gogo build`, the wide identity), 1 to 32 domains; the file
+  holds the cluster, the state directory, the addresses and the
+  security, `mutual-tls` (TLS 1.3) or `experimental-hmac`
+  ([keys](../peer-runtime.md#peer-configuration-file)). `init-id` creates
+  (or prints) the process's persistent PeerID in its state directory.
+- **The star** (`--star`): compact images, built with
+  `gogo build -actor-identity compact`, up to 256 domains, for v1 boards
+  that link to them with `gogo/node` (chapter 20). Its domains do not
+  message each other by PID. A wide image, or `--star` with
+  `--peer-config`, is refused at start with the reason.
 
-`SIGINT`/`SIGTERM` drain and stop, `SIGHUP` rebuilds the domains one at
-a time. Exit status: 0 after a clean stop, 1 if a domain or a rebuild
-failed, 2 for a bad option or configuration. Program output is
-prefixed `[domain ID/BOOT] `. `make server` builds `build/gogoserver`,
-the host for chapter 20's star, which runs compact images (for now built
-with `gogo build -actor-identity compact`, above) with the
-options above that do not concern peers. The full reference is
+The help groups the flags by task:
+
+| Group | Flags |
+|---|---|
+| Start | `--domain ID:APP.ggb`; `--config ID:FILE`, `--set ID:KEY=VALUE` (the domain's `sys.Config` settings, at most 128) |
+| Cluster | `--peer-config FILE`, `--star` |
+| Resources | `--memory-mb N` (64), `--max-actors N` (16384; at most 64512 in peer mode, 61440 in the star), `--cpu-limit ID:PCT` (100), `--fs ID:/flash=DIR[,quota=BYTES][,ro]`, `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` (4, 256, 1 MiB), `--limit KEY=VALUE` |
+| Placement | `--cpu ID:CPU`, `--numa ID:NODE` (Linux only) |
+| Operations | `--stats-ms N` (statistics on standard error), `--peer-diag all` (with it, in peer mode: every diagnostic entry) |
+
+`--limit KEY=VALUE` sets one host buffer budget or file limit; the help
+does not list the keys: `gogo-server limits` prints every key with its
+effective value, and the [reference](../peer-runtime.md#host-buffer-limits---limit)
+explains them. Flags are written `-name` or `--name`. A usage mistake is
+one line saying what is wrong and `Run 'gogo-server -h' for usage.`
+
+`SIGINT`/`SIGTERM` drain and stop; in peer mode `SIGHUP` rebuilds the
+domains one at a time. Exit status: 0 after a clean stop, 1 for a usage
+or configuration error or when a domain or a rebuild failed. Program
+output is prefixed `[domain ID/BOOT] `. The full reference is
 [docs/peer-runtime.md](../peer-runtime.md); chapter 24 is the guide.
+
+**Maintainer flags** (`--help-all`): `--budget N` (scheduler passes
+between control checks, 32), `--rebuild-on-usr1 ID` (`SIGUSR1` rebuilds
+domain ID), and `--workers N`, which older releases required and which
+is accepted when it equals the number of domains.
+
+**Old names.** Until this release the server was three programs:
+`gogoserver` (the star), `gogopeer` (peer mode, HMAC only) and
+`gogopeer-tls` (peer mode with TLS). For one release `make server` still
+links these names to `gogo-server`, and each runs it with its old
+defaults: `gogoserver` is `gogo-server --star`; `gogopeer-tls` refuses
+to start in a build without TLS. Each says on standard error, once, that
+its name is deprecated. `--init-peer-id DIR` and `--print-limits` are
+the old spellings of `init-id` and `limits`, and the Makefile targets
+`peer-server` and `peer-server-tls` build `gogo-server`. All of these go
+in the next release (see the [known issues](../known-issues.md#deprecated-removed-in-the-next-release)).
 
 ## Running the book's examples
 
@@ -1172,7 +1195,7 @@ docs/book/examples/run.sh 04-call      # one
 `expected.out` and `expected.err` files next to it. An example of several
 packages keeps its program in `app/` (the build root, so its imports
 start with `app/`); `run.sh` runs it from there, with an empty search
-path. Chapter 24's programs run in the server (`make peer-server`):
+path. Chapter 24's programs run in the server (`make server`):
 each has a `peer` script, the chapter's commands on 127.0.0.1, which
 `run.sh` runs instead of `gogo run`.
 

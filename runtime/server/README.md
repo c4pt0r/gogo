@@ -2,7 +2,7 @@
 
 The optional [TLS transport adapter](../../docs/plans/2026-11-29-peer-tls.md)
 provides TLS 1.3, mutual certificates and PeerID/cluster SAN binding on the
-I/O owner. It is connected to the `gogopeer-tls` entry; see
+I/O owner. It is connected to `gogo-server`'s peer mode; see
 [TLS provisioning and configuration](PEER_SERVER.md#mutual-tls).
 TLS discovery channels can learn an unknown seed's certified PeerID.
 The server supports explicit join/bootstrap, bounded periodic seed snapshots
@@ -15,7 +15,7 @@ Actors, allocator, mailbox, ports and codec. The code in this directory is
 host-only and is not linked into MCU firmware. The implementation roadmap
 is [peer-runtime-plan.md](../../docs/plans/2026-11-29-peer-runtime-plan.md).
 
-The default `gogoserver` uses v1 networking. The separate `gogopeer` entry
+`gogo-server --star` uses v1 networking. `gogo-server --peer-config` (peer mode)
 runs wide identity images with fixed workers and the peer dispatcher;
 see [PEER_SERVER.md](PEER_SERVER.md). A `wide_identity` image requires the
 wide VM profile described in [the peer runtime](../dist/peer/README.md).
@@ -41,7 +41,7 @@ See the [factory contract](../../docs/plans/2026-11-29-peer-factory.md).
 `peer_config.h` and `peer_host.h` provide process-level inputs for the peer
 controller. They have no VM dependency and are separate from the default
 v1 server build. `peer_network.h` now consumes this snapshot for real
-listening/static dialing, described below. `gogopeer` connects this controller
+listening/static dialing, described below. `gogo-server` connects this controller
 to VM workers through the bounded owner bridge.
 
 The parser accepts at most 64 KiB, 2047 bytes per line, 256 static peers,
@@ -52,7 +52,7 @@ or addresses, self advertise addresses and malformed values fail. Errors
 contain only a static field label, line number and optional system errno.
 No key material or arbitrary configuration values appear in diagnostics.
 
-Example configuration for `gogopeer --peer-config`:
+Example configuration for `gogo-server --peer-config`:
 
 ```ini
 cluster=632bb7d20404a9f65d915cb10fef3892
@@ -95,7 +95,7 @@ This is a local process ownership guard, not distributed identity consensus.
 The descriptor uses CLOEXEC, and inherited descriptors retain the lock
 until all copies close. See [flock ownership](https://man7.org/linux/man-pages/man2/flock.2.html).
 
-On first HMAC open (or offline `--init-peer-id`), `peer.id` is created with a random nonzero 128-bit PeerID,
+On first HMAC open (or offline `init-id`), `peer.id` is created with a random nonzero 128-bit PeerID,
 using the format `gogo-peer-id-v1\n` followed by 32 hex digits and newline.
 The file is owner-only (0600). Creation writes a private exclusive temp file,
 flushes it, publishes with `linkat` without overwriting an existing name,
@@ -145,7 +145,7 @@ engine as v1 through `server_reactor_new_owned`: the process I/O owner calls
 framing, HMAC/sequence checks and session state on that one thread. It
 creates no extra thread and has no VM dependency. The runtime must assign
 it an I/O owner; it must not be driven on an Actor worker. The default
-`gogoserver` entry still uses v1.
+`gogo-server --star` entry still uses v1.
 
 Startup binds the configured IPv4 listener or releases partial setup on
 failure. The lower PeerID initiates each persistent connection; every
@@ -441,7 +441,7 @@ until the last inbox reference, so detached buffers that outlive
 `server_inbox_free` stay accounted. `rejected_budget` counts ancestor
 refusals. A reactor with `budget_name` creates a node from its TX limits and
 control headroom: `reserve_data` charges DATA, the other writes CONTROL.
-Without a name nothing changes; v1 `gogoserver` and `gogovm` pass none.
+Without a name nothing changes; v1 `gogo-server --star` and `gogovm` pass none.
 `budget_control_bytes/items` give an inbox node its own control headroom,
 and `server_message_reserve_class` overrides the class per message. A
 reactor with `rx_data` reads the first body byte before reserving each RX
@@ -450,7 +450,7 @@ Actor frames DATA), so an inbound data flood cannot take control headroom.
 
 `ServerBudgetConfig` holds the peer runtime's capacities with
 `server_budget_config_set/format/check` for `KEY=VALUE` text; its defaults
-equal the earlier constants. `gogopeer` exposes it as `--limit`, see
+equal the earlier constants. `gogo-server` exposes it as `--limit`, see
 [resource budgets](PEER_SERVER.md#resource-budgets). Tests:
 `make test-server` (`test_server_budget`, including an 8-thread
 reserve/release run under TSan) and the budget groups of `test-peer-worker`.
@@ -541,24 +541,24 @@ and [Apple kqueue](https://developer.apple.com/library/archive/documentation/Sys
 ## Fixed domain workers (experimental, implemented)
 
 `worker.h` / `worker_posix.c` provide a controller and one owner thread per
-explicit VM domain. `make server` builds `build/gogoserver`, a separate host
-entry point. It uses one shared v1 carrier reactor and an independent receive
+explicit VM domain. `make server` builds `build/gogo-server`, whose `--star`
+mode is this entry point. It uses one shared v1 carrier reactor and an independent receive
 inbox per VM. The existing `gogovm` and MCU startup paths remain available.
 
 For a runnable example with the test bytecode:
 
 ```sh
 GOTOOLCHAIN=go1.27.1 make BUILD=build/peer-runtime server worker-images
-build/peer-runtime/gogoserver \
+build/peer-runtime/gogo-server --star \
   --domain 10:build/peer-runtime/worker/domain.ggb \
   --domain 20:build/peer-runtime/worker/domain.ggb \
-  --workers 2 --set 10:test.mode=busy --set 20:test.mode=timer \
+  --set 10:test.mode=busy --set 20:test.mode=timer \
   --cpu-limit 10:25 --budget 32 --memory-mb 64 --stats-ms 1000
 # SIGINT/SIGTERM stops the remaining busy domain.
 ```
 
 Each listed image runs its own `main`; domain IDs must be unique. `--workers`
-is an optional count assertion, not permission to replicate an entry point.
+(maintainer flag) is an optional count assertion, not permission to replicate an entry point.
 Use `--config ID:FILE` for per-domain `key=value` settings or repeat
 `--set ID:KEY=VALUE`. Duplicate keys and attempts to override `domain.id`,
 `domain.boot` or `server.clock_us` are rejected. `sys.Config` exposes those
@@ -578,7 +578,7 @@ copied images and thread stacks. Each domain's actor table holds 16384 live
 Actors by default; `--max-actors N` sets it for every domain (the VM's
 `vm.max_actors`; the config key itself is not read, since the server sets
 the field). Actor and port PIDs share 65536 slots and each domain has 1024
-ports, so `gogopeer` accepts 1..64512; `gogoserver` stops at 61440, below the
+ports, so `gogo-server` accepts 1..64512; `gogo-server --star` stops at 61440, below the
 v1 node links' remote PIDs, as `gogovm` does (book 6.2). The runtime refuses
 a larger `vm.max_actors` (`server_domain_max_actors`). A Spawn past the
 table ends the spawning Actor (`OutOfMemory` in a compact domain,
@@ -615,20 +615,20 @@ Runtime lifecycle and observability:
   the configuration **array index**, while emitted `id` is the configured ID.
 - A terminal domain may restart with the same immutable image/config via
   the C API. Its boot increases without wrapping; old stop/probe requests
-  return `SERVER_STALE`. `gogoserver` has no restart command; `gogopeer`
+  return `SERVER_STALE`. `gogo-server --star` has no restart command; `gogo-server`
   rebuilds domains on `SIGHUP` and `--rebuild-on-usr1`
   ([PEER_SERVER.md](PEER_SERVER.md#application-lifecycle)).
 - A load failure, placement failure or main Actor crash marks that domain
   failed and leaves other owners running. A normal main return permits its
   remaining Actors to finish. The CLI reports each terminal domain and exits
   nonzero if any domain failed, once all domains stop.
-- A `gogoserver` domain is done exactly when `gogovm` would end: no Actor
+- A `gogo-server --star` domain is done exactly when `gogovm` would end: no Actor
   can run again (no runnable Actor, no pending timer, no port that can still
   produce an event). The server never posts to a domain, so it closes posts
   (`gogo_close_posts`) after start: a registered name does not keep a
   domain alive, as it does in a libgogo host with open posts. A v1 board
   domain whose node link ended therefore finishes, as under `gogovm`.
-  `gogopeer` domains keep the embedding rule (registered services wait for
+  `gogo-server` domains keep the embedding rule (registered services wait for
   peer calls).
   The entry marker lives on that Actor and is not inherited by Spawn;
   recycling its compact PID cannot turn a later child's crash into a main
@@ -645,12 +645,12 @@ Runtime lifecycle and observability:
 
 ### v1 compatibility and the single-worker fallback
 
-A v1 program runs unchanged as the one domain of a one-worker `gogoserver`
-(`--workers 1 --domain 1:IMAGE --config 1:FILE`; the node config keys as in
+A v1 program runs unchanged as the one domain of `gogo-server --star`
+(`--star --domain 1:IMAGE --config 1:FILE`; the node config keys as in
 `GOGO_CONFIG`). `make test-dist-server1` runs the whole `tests/dist` v1
 suite that way: every node `gogovm --host-net` would run (no VM flags, no
-program arguments) runs as a `gogoserver` domain, the line prefix
-`[domain 1/1] ` aside; boards on `gogovm_mcu` stay as they are. `gogopeer`
+program arguments) runs as a `gogo-server --star` domain, the line prefix
+`[domain 1/1] ` aside; boards on `gogovm_mcu` stay as they are. Peer mode
 runs only wide images and refuses a v1 image at startup with
 `domain N image does not require wide_identity`, with one worker or many.
 
@@ -660,9 +660,9 @@ gogovm, gogovm_mcu and CLI) and of the current tree in one star, each side
 as the server. See
 [the compatibility record](../../docs/plans/2026-11-30-peer-compat.md).
 
-`gogoserver` uses v1 connections only. Peer v2 identities, one inter-peer
+`gogo-server --star` uses v1 connections only. Peer v2 identities, one inter-peer
 connection multiplexing domains, in-process cross-domain Actor delivery and
-placement are the separate `gogopeer` entry ([PEER_SERVER.md](PEER_SERVER.md)).
+placement are peer mode ([PEER_SERVER.md](PEER_SERVER.md)).
 The worker API is internal and experimental, not a new public libgogo
 ABI commitment.
 
@@ -722,7 +722,7 @@ A resolve task holds at most about 420 bytes (header + name + 32 output
 bytes).
 `ServerBlockingConfig.charge/uncharge/refused` is the single hook through
 which the unified budget charges each task. In the peer runtime
-(`gogopeer`) the runtime installs it on a `blocking` child of the process
+(`gogo-server`) the runtime installs it on a `blocking` child of the process
 node (bytes = `max_bytes`, `--blocking-bytes`; items = domains ×
 `client_tasks` + threads, the most tasks that can be outstanding; twice
 the domains' share when gogo/fs is mounted, one client each), so the
@@ -730,7 +730,7 @@ pool appears in `--stats-ms` budget lines, `server_runtime_budget_next`
 and `budget_refusal`; caller-supplied hooks are replaced there. The pool
 checks its own limits first and reports those refusals to the node with
 `refused` (program: `errors.Busy`); a refusal by the process cap comes from
-`charge` (program: `errors.NoMemory`). `gogoserver` (v1) has no budget
+`charge` (program: `errors.NoMemory`). `gogo-server --star` (v1) has no budget
 tree and keeps the caller's hooks, normally none. `charge`
 runs before allocation and may refuse; `uncharge` runs exactly once when
 the task memory is freed, whichever thread frees it, and never after
@@ -806,8 +806,8 @@ timers and the same domain's other Actor keep running and the owner keeps
 answering probes; stop and restart a domain with its lookup in flight and
 check that boot 2 receives only its own answer; time out a lookup; free a
 runtime with a lookup stuck in the resolver; and use the real `getaddrinfo`
-for `localhost` (also from a wide `gogopeer` domain and through the
-`gogoserver` CLI).
+for `localhost` (also from a wide `gogo-server` domain and through the
+`gogo-server --star` CLI).
 See the [plan record](../../docs/plans/2026-11-30-peer-blocking-pool.md).
 
 ## gogo/fs on server domains (implemented)
@@ -821,7 +821,7 @@ other Actors keep running while the medium works (book 9.8; design
 `docs/plans/2026-12-01-host-async-fs-design.md`).
 
 ```sh
-gogoserver --domain 1:app.ggb \
+gogo-server --star --domain 1:app.ggb \
   --fs 1:/flash=/srv/app1/flash,quota=256m --fs 1:/sd=/srv/app1/archive,ro \
   --limit fs-open=128 --limit fs-timeout-ms=5000 --stats-ms 1000
 ```
@@ -848,7 +848,7 @@ gogoserver --domain 1:app.ggb \
   slots, a WriteFile's claim on its target and its File keep the path
   Busy (another writer would race its late write), and then they are
   released (its descriptor closed, a WriteFile's temporary removed).
-  Both binaries accept these keys; `--print-limits` prints them.
+  Both modes accept these keys; `gogo-server limits` prints them.
 - Path rules, `Read`'s 4096-byte limit, Busy, owner-only, Handoff and
   every error code are the board's (`lib/fs/fs.gg`), so a program behaves
   the same on a board, `gogovm` and a server domain: the golden fs
@@ -942,7 +942,7 @@ directories: a medium held for 2 s while the same domain's 10 ms timer
 fires (at least 150 times) and its Call latency stays put; a domain
 stopped and restarted under a stuck request; fs-timeout-ms isolating a
 stuck domain from another domain's file calls and lookups; configuration
-refusals; and the golden fs programs on `gogoserver` and `gogopeer`
+refusals; and the golden fs programs on `gogo-server`, in the star and peer mode,
 compared with `gogovm`'s output. Performance:
 [plan record](../../docs/plans/2026-12-01-host-async-fs.md).
 
@@ -1002,9 +1002,9 @@ they do not establish production throughput or tail-latency guarantees.
 
 ## Runnable wide peer workers
 
-`make peer-server` builds `gogopeer`, joining the static controller/domain
-mux to wide VM owners. `--peer-config FILE` explicitly selects this entry;
-`gogoserver` remains the compact v1 entry. See [PEER_SERVER.md](PEER_SERVER.md)
+`make server` builds `gogo-server`, whose peer mode joins the static controller/domain
+mux to wide VM owners. `--peer-config FILE` explicitly selects it;
+`--star` is the compact v1 mode, and the two exclude each other. See [PEER_SERVER.md](PEER_SERVER.md)
 for setup, the `gogo/peer.Door` API, budgets, shutdown and remaining limits.
 `server_runtime_stop` on a peer runtime first runs the application drain
 (`server_domain_drain` does it for one domain before `server_runtime_restart`);

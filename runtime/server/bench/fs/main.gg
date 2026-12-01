@@ -1,6 +1,6 @@
 // Command fs measures gogo/fs per-call cost (docs/plans/2026-12-01-host-
 // async-fs.md): the same loops on gogovm --fs-root (every call on the VM
-// thread) and on a gogoserver domain with --fs (each call a blocking-pool
+// thread) and on a gogo-server --star domain with --fs (each call a blocking-pool
 // round trip, only the caller waiting). It prints the mean nanoseconds
 // per call of each operation, then the throughput of N actors calling Stat
 // at once. Settings: bench.n (calls per loop, default 20000),

@@ -24,7 +24,7 @@ typedef struct ServerDomainConfig {
 typedef struct ServerRuntimeConfig {
     ServerReactorConfig reactor; /* v1 transport; the peer runtime takes TX limits from budget */
     ServerBudgetConfig budget;   /* peer runtime host-buffer capacities (budget.h) */
-    const struct ServerPeerConfig *peer; /* optional; copied by new; wide build only */
+    const struct ServerPeerConfig *peer; /* optional (NULL: the v1 star); copied by new; wide build only */
     size_t max_image_bytes; /* sum of copied images */
     /* Bounded blocking pool shared by all domains (blocking.h). ops are
      * set by the runtime; threads/queue/bytes/budget hooks are the
@@ -89,13 +89,18 @@ void server_domain_defaults(ServerDomainConfig *config);
 /* The largest vm.max_actors (the domain's actor table; default 16384) that
  * new accepts for this config: actor and port PIDs share 65536 slots, so
  * 65536 - vm.max_ports (64512 with the default 1024 ports) in the peer
- * build; a v1 (gogoserver) domain also keeps its table below the node
+ * build; a v1 (gogo-server --star) domain also keeps its table below the node
  * links' remote PIDs, 61440 (book 6.2, as gogovm). */
 uint32_t server_domain_max_actors(const ServerDomainConfig *config);
+/* The same for a peer runtime (peer true: no node links) or a v1 one;
+ * server_domain_max_actors is this build's default (peer in the wide build). */
+uint32_t server_domain_max_actors_for(const ServerDomainConfig *config, bool peer);
 /* Copies images and settings; 1..256 explicit domains, unique IDs.
  * vm.grant/fs_root are unsupported: a domain's storage is fs_mounts.
- * The wide (peer) build returns SERVER_INVALID for any image that does not
- * declare `wide_identity` (see server_image_wide); compact images stay on v1.
+ * The wide build runs both: with config->peer, every image must declare
+ * `wide_identity` (see server_image_wide); without one (the v1 star,
+ * gogo-server --star) every image must be compact. Either is SERVER_INVALID
+ * otherwise. The compact build refuses config->peer.
  * new/start/restart/join/free belong to one controller thread. */
 #if GOGO_WIDE_IDENTITY
 /* True only for a well-formed image requiring the wide identity profile. */

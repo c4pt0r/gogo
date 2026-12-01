@@ -136,7 +136,7 @@ The chapters build on each other:
 | 21. Best Practices | Actors as small machines, backpressure, Call discipline, restarts, streams |
 | 22. Extending gogo with C | Port drivers in C, host ports |
 | 23. Bluetooth LE | The `"ble"` port: a peripheral a phone app talks to |
-| 24. Servers: Domains and Peers | `gogopeer`: several VMs per server process on their own cores, servers that talk to each other directly |
+| 24. Servers: Domains and Peers | `gogo-server`: several VMs per server process on their own cores, servers that talk to each other directly |
 
 Actors need not share a board: chapter 20, Distributed Actors, lets a PID
 name an actor on another board or a server, with the same Send, Call,

@@ -17,7 +17,7 @@ Targets). What changed for existing commands and scripts:
 - **`gogo build` builds target host, the wide identity**, by default (it
   built compact before). A `.ggb` for a board needs the board's target:
   `gogo build --target sticks3`, or `target = "sticks3"` in a `gogo.toml`.
-  A host image is for the server runtime (`gogopeer`): `gogo flash` and
+  A host image is for the host runtime (`gogo-server`): `gogo flash` and
   `gogo run` refuse it with a pointer to the right command.
 - **`gogo flash dir` / `file.gg` needs a board target**; it says so when
   the target is host. `gogo flash app.ggb` of a board's image is as before.
@@ -30,6 +30,15 @@ Targets). What changed for existing commands and scripts:
   a board.
 - **`gogo-font` is now `tools/fontgen`** (`go run ./tools/fontgen`), a
   maintainer tool.
+- **One server program, `gogo-server`**, replaces `gogoserver`,
+  `gogopeer` and `gogopeer-tls` (book chapter 12, gogo-server). Its mode
+  is explicit: `--peer-config FILE` for peer mode, `--star` for the v1
+  star; a command with neither, or both, is a usage error. TLS is built
+  in (`make server` needs OpenSSL 3; `PEER_TLS=0` builds without).
+  `init-id DIR` and `limits` are the new spellings of `--init-peer-id`
+  and `--print-limits`; `--workers` is optional. A usage or configuration
+  error now exits 1 (was 2). The old names still work for one release
+  (below).
 
 ## Breaking changes since v0.2.0
 
@@ -253,15 +262,15 @@ rebuilt:
 
 ## Deprecated, removed in the next release
 
-- `gogo build -actor-identity compact|wide`: the target decides the
-  identity (host wide, a board compact). The flag is hidden and still
-  accepted for one release: `wide` on a board target is an error;
-  `compact` on host builds a compact host image, the only way to make one
-  for the host runtimes that run the compact identity today (`gogovm`
-  used directly, libgogo, the v1 star server `gogoserver`; the
-  Makefile's test images use it). It goes away when the server merge
-  (design 2026-12-01 §8, step 3) and the host runtime (step 4) settle
-  what those images are.
+- **The old server program names** `gogoserver`, `gogopeer` and
+  `gogopeer-tls`: `make server` links them to `gogo-server`, which run
+  under them keeps their defaults (`gogoserver` is `gogo-server --star`;
+  `gogopeer-tls` refuses to start in a build without TLS) and says once on
+  standard error that the name is deprecated. Likewise `--init-peer-id
+  DIR` (now `gogo-server init-id DIR`), `--print-limits` (now `gogo-server
+  limits`) and the Makefile targets `peer-server` and `peer-server-tls`
+  (now `server`). Scripts should switch to `gogo-server` now: the names
+  go in the next release.
 
 - `gogo monitor -t seconds` is `-timeout seconds`; `-t` still works and
   says so on standard error.
@@ -979,7 +988,7 @@ rebuilt:
   sender knowing; the link stays up (frames carry their number, gaps are
   accepted). The counters (`dist_stats`) are visible to C only.
 - **Peer server identity diagnostics are observations, not decisions**
-  (`gogopeer`, `peer.Diagnostics`). Nothing evicts or chooses between
+  (`gogo-server`, `peer.Diagnostics`). Nothing evicts or chooses between
   two processes sharing a PeerID: the first authenticated session stays
   and the other keeps being rejected with backoff. A rival is only seen by
   peers it dials (or through discovery metadata), an HMAC rival's boot is
@@ -995,7 +1004,7 @@ rebuilt:
   reserves the memory of a local link's or monitor's note in advance; a
   remote one is allocated when it fires, so under memory exhaustion it
   can be lost.
-- **The peer application drain is cooperative and local** (`gogopeer`,
+- **The peer application drain is cooperative and local** (`gogo-server`,
   `peer.WatchDrain`). Remote peers see only the withdrawn Ready (no
   draining flag on the wire); the drain never rejects transport traffic, so
   handlers must refuse new work themselves (`peer.Draining()`). During a
@@ -1010,27 +1019,27 @@ rebuilt:
   does not restart domains that already ended. Calls outstanding at a deadline have unknown results: use
   idempotency keys and reconcile (see
   [PEER_SERVER.md](../runtime/server/PEER_SERVER.md#unknown-results-idempotency-and-reconciliation)).
-- **No rolling upgrade of experimental `gogopeer` across the wide-profile
-  change.** `gogopeer` now offers and requires the wide identity profile
+- **No rolling upgrade of experimental `gogo-server` across the wide-profile
+  change.** `gogo-server` now offers and requires the wide identity profile
   (peer capability 2048) and only loads `wide_identity` images. A
-  `gogopeer` built before this change and one built after it cannot form a
+  `gogo-server` built before this change and one built after it cannot form a
   session: the old binary reports `PEER_CAPABILITY` (an unknown required
   capability), the new one `PEER_PROFILE` (counted in `profile_rejected`
   when it accepts). There is no compatibility mode or downgrade.
   *Workaround:* upgrade every host of a cluster together, and rebuild
   compact images with `gogo build` (target host builds wide). See
   [PEER_SERVER.md](../runtime/server/PEER_SERVER.md).
-- **`gogopeer` reconnects slowly after repeated failures.** Each peer's dial
+- **`gogo-server` reconnects slowly after repeated failures.** Each peer's dial
   backoff doubles from 250 ms up to a fixed 30 s cap (jittered between half
   and the full cap) and is not configurable. Only the lower PeerID dials, so
   after a partition that flapped many times the mesh can take up to 30 s to
   re-form even though the network is healthy again.
-- **A burst to one remote `gogopeer` domain can fence the session.** Sends
+- **A burst to one remote `gogo-server` domain can fence the session.** Sends
   never block: more than one channel's 64 queued frames (or 256 KiB) to one
   remote domain, faster than the peer grants credit, fails that whole peer
   session with NoConnection (messages already accepted are not replayed).
   *Workaround:* pace streams, for example a Call every few dozen Sends.
-- **`gogopeer` communication does not scale with workers.** Domains that
+- **`gogo-server` communication does not scale with workers.** Domains that
   only compute (or only message within their own VM) scale with workers,
   but traffic between domains of one process is serialized by one bridge
   lock and all network traffic by one I/O thread; a remote Call with
@@ -1044,7 +1053,7 @@ rebuilt:
   `experimental-hmac` for throughput, and raise `bridge-tx-items` for many
   concurrent remote sends. See the
   [performance record](plans/2026-11-30-peer-performance.md).
-- **`gogopeer` budgets do not count kernel or library memory.** The
+- **`gogo-server` budgets do not count kernel or library memory.** The
   `--limit` tree covers host buffers only: kernel socket buffers, OpenSSL's
   real allocations (estimated by `tls-connection-bytes`) and thread stacks
   are outside it, and `process-bytes` is unlimited by default. Wire credit
@@ -1056,14 +1065,14 @@ rebuilt:
   socket buffers system-wide (`net.ipv4.tcp_rmem`/`tcp_wmem`/`tcp_mem`,
   `net.inet.tcp.autorcvbufmax`/`autosndbufmax`) and keep `max-pending`
   small. See the [peer runtime reference](peer-runtime.md#kernel-socket-buffers).
-- **The `gogopeer` peer runtime has been tested on three machines only**
+- **The `gogo-server` peer runtime has been tested on three machines only**
   (macOS 15/kqueue, Linux 6.17 and 6.12/epoll, one LAN on which every host
   pair crossed at least one Wi-Fi hop, Linux network namespaces), with at
   most 8 communicating processes and 16 domains per process under message
   load (380 idle processes of 32 domains in the capacity run) and soak runs
   of at most 90 minutes (a 24-hour run is pending); see the
   [tested environment](peer-runtime.md#tested-environment).
-- **`gogopeer` messaging is much slower on older server CPUs.** On a
+- **`gogo-server` messaging is much slower on older server CPUs.** On a
   Broadwell Xeon (E5-2650 v4) with current Linux mitigations a syscall
   costs about 12x more than on a current desktop CPU, and the syscall- and
   wakeup-bound message paths ran 5-11x slower (loopback 10-16k Calls/s).
@@ -1086,7 +1095,7 @@ rebuilt:
 
 - **Storage calls are synchronous.** Every `gogo/fs` call stops all
   actors until it finishes (see "Some operations cannot be preempted").
-  On a server domain (`gogoserver`, `gogopeer` with `--fs`) only the
+  On a server domain (`gogo-server` with `--fs`) only the
   calling actor waits (book 9.8); the entries below marked *server* are
   about that runtime.
 - **Server: a waiting actor handles no messages.** While its file call
@@ -1596,7 +1605,7 @@ LE".
   identity and not the server's ports, so `gogo run` compiles a host
   program compact, refuses a program that uses `gogo/peer` or
   `gogo/resolve` ("needs the server runtime, which 'gogo run' does not
-  use yet": build it with `gogo build` and run it in `gogopeer`), and
+  use yet": build it with `gogo build` and run it in `gogo-server`), and
   refuses a host image built by `gogo build` (wide). Hot-load modules
   for a program under `gogo run` are built compact, with a board target
   (`gogo build --target sticks3`). *Cost:* `gogo build x && gogo run

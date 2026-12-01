@@ -1,6 +1,6 @@
 // Package resolve looks up host names with the server host's own resolver
 // (getaddrinfo: /etc/hosts, DNS, whatever the host is configured with).
-// It works on gogoserver and gogopeer, whose "resolve" port runs each
+// It works on gogo-server (every mode), whose "resolve" port runs each
 // lookup on the bounded blocking pool so that a slow name server never
 // stalls the domain's other Actors, timers or I/O, nor any other domain's.
 // Lookups themselves share the pool's threads: one domain may run at most

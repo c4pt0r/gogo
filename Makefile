@@ -139,9 +139,9 @@ test-examples: vm $(BUILD)/gogovm_mcu gogo-cmd
 
 # Every example in the book runs and prints what the book shows
 # (docs/book/examples/run.sh, with this build's gogo and gogovm, and
-# gogopeer for chapter 24's server programs).
-test-book: vm gogo-cmd peer-server
-	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_PEER=$(CURDIR)/$(BUILD)/gogopeer docs/book/examples/run.sh
+# gogo-server for chapter 24's server programs).
+test-book: vm gogo-cmd server
+	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server docs/book/examples/run.sh
 
 # The website, plain files with relative links: the landing page
 # (site/index.html) as $(BUILD)/site/index.html and the book built by
@@ -179,10 +179,9 @@ site-check:
 	fi
 
 # COMPACT builds a host program with the compact identity, for the host
-# runtimes that run it today (gogovm, libgogo, the v1 star server
-# gogoserver): gogo build builds target host wide by default. It uses the
-# old -actor-identity, kept hidden for that one release
-# (docs/plans/2026-12-01-toolchain.md); the server merge decides its successor.
+# runtimes that run it (gogovm, libgogo, the v1 star gogo-server --star):
+# gogo build builds target host wide by default. -actor-identity compact is
+# the explicit way to ask for it (docs/plans/2026-12-01-toolchain-server.md).
 COMPACT = -actor-identity compact
 
 # The gogo command, one rule for every target that needs it, so that
@@ -810,7 +809,7 @@ $(BUILD)/bench_vm: runtime/server/bench/bench_vm.c runtime/dist/dist.c runtime/d
 # Peer runtime matrix (tools/peerbench; docs/plans/2026-11-30-peer-performance.md).
 # PEERBENCH_ARGS, e.g. -matrix full -reps 2 -out build/peerbench.jsonl.
 .PHONY: peer-bench bench-peer
-peer-bench: peer-server peer-server-tls gogo-cmd
+peer-bench: server gogo-cmd
 	$(BUILD)/gogo build runtime/server/bench/peer -o $(BUILD)/peer-bench.ggb
 bench-peer: peer-bench
 	go run ./tools/peerbench $(PEERBENCH_ARGS)
@@ -929,10 +928,10 @@ test-dist-compat: $(BUILD)/gogovm $(BUILD)/gogovm_mcu
 
 # The host single-worker fallback: every tests/dist v1 node that runs on a
 # plain gogovm (no VM flags or program arguments) runs instead as the one
-# domain of a one-worker gogoserver; boards on gogovm_mcu stay as they are.
+# domain of gogo-server --star; boards on gogovm_mcu stay as they are.
 .PHONY: test-dist-server1
-test-dist-server1: $(BUILD)/gogoserver $(BUILD)/gogovm $(BUILD)/gogovm_mcu
-	GOGO_DIST_SERVER=$(CURDIR)/$(BUILD)/gogoserver GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
+test-dist-server1: server $(BUILD)/gogovm $(BUILD)/gogovm_mcu
+	GOGO_DIST_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu go test -count=1 ./tests/dist/
 test: test-server
 
 test-server: $(BUILD)/test_server_budget $(BUILD)/test_server_inbox $(BUILD)/test_server_reactor
@@ -1181,12 +1180,9 @@ SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) $(SERV
 # Sources: hostnet, embed inbox, resolve, and with peers the dispatcher and bridge.
 SERVER_WORKER_FLAGS = -DGOGO_EMBED -DGOGO_FS_ASYNC=1 -DGOGO_MAX_SOURCES=6u -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
 
-$(BUILD)/gogoserver: platform/unix/server_main.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -o $@ platform/unix/server_main.c $(SERVER_WORKER_SRCS)
-
 .PHONY: server
-server: $(BUILD)/gogoserver
+server: $(BUILD)/gogo-server
+	@for a in $(SERVER_ALIASES); do ln -sf gogo-server $(BUILD)/$$a; done
 
 .PHONY: test-workers worker-images
 worker-images: gogo-cmd
@@ -1203,7 +1199,7 @@ test-workers: $(BUILD)/test_server_worker worker-images
 # gogo/fs on the server runtime (runtime/server/fs.h): domains running
 # runtime/server/test/progs/fs on gated host directories (non-blocking,
 # restart, timeout isolation, configuration refusals), then the Go tests:
-# the golden fs programs on gogoserver and gogopeer with the output gogovm
+# the golden fs programs on gogo-server (star and peer) with the output gogovm
 # gives, and the --fs / --limit command line.
 .PHONY: test-server-fs test-server-fs-san test-server-fs-tsan server-fs-images
 test: test-server-fs
@@ -1213,9 +1209,9 @@ server-fs-images: gogo-cmd
 $(BUILD)/test_server_fs: runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c runtime/vfs/test/async_fixture.h $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/vm/test -Iruntime/vfs/test -o $@ runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c $(SERVER_WORKER_SRCS)
-test-server-fs: $(BUILD)/test_server_fs server-fs-images server peer-server
+test-server-fs: $(BUILD)/test_server_fs server-fs-images server
 	GOGO_FS_IMAGE=$(CURDIR)/$(BUILD)/worker/fs.ggb $(BUILD)/test_server_fs
-	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogoserver GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer go test -count=1 -timeout=180s -run '^TestServerFs' ./tests/dist/
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server go test -count=1 -timeout=180s -run '^TestServerFs' ./tests/dist/
 test-server-fs-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/server-fs-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-fs
 test-server-fs-tsan:
@@ -1223,13 +1219,21 @@ test-server-fs-tsan:
 
 .PHONY: test-server-workers test-workers-san test-workers-tsan
 test-server-workers: server test-workers
-	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogoserver go test -count=1 -run '^TestServerWorker' ./tests/dist/
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server go test -count=1 -run '^TestServer(Worker|Alias|Mode)' ./tests/dist/
 
 test-workers-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-workers
 
 test-workers-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/worker-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-workers
+
+# gogo-server built without TLS (PEER_TLS=0): it refuses security=mutual-tls,
+# and so does its gogopeer-tls name.
+.PHONY: test-server-notls
+test: test-server-notls
+test-server-notls: peer-worker-images
+	$(MAKE) BUILD=$(BUILD)/notls PEER_TLS=0 server
+	GOGO_SERVER_NOTLS=$(CURDIR)/$(BUILD)/notls/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -run '^TestServerNoTLS$$' ./tests/dist/
 $(BUILD)/test_hostnet: $(HOSTNET_TEST_SRCS) $(VM_SRCS) $(PLAT_HDRS) $(wildcard runtime/vm/*.h) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/board -Iruntime/dist -Iplatform/unix -pthread -o $@ $(HOSTNET_TEST_SRCS) $(VM_SRCS)
@@ -1348,15 +1352,29 @@ $(STAMPED): $(FLAGS_STAMP)
 
 # Server entry for the explicitly selected wide/static-peer profile.
 SERVER_PEER_WORKER_SRCS = $(sort $(SERVER_WORKER_SRCS) $(SERVER_PEER_MUX_SRCS) $(PEER_SRCS) $(PEER_VALUE_SRCS) $(PEER_DISPATCH_SRCS) runtime/server/peer_bridge_posix.c)
+# gogo-server (platform/unix/server_main.c): the host runtime, one program
+# for the v1 star (--star) and peer mode (--peer-config), built with the
+# wide identity and, unless PEER_TLS=0, OpenSSL (mutual-tls). `make server`
+# also links the old names gogoserver, gogopeer and gogopeer-tls to it
+# (aliases for one release; argv[0] selects their defaults).
+PEER_TLS ?= 1
+SERVER_TLS_ON = $(filter 1,$(PEER_TLS))
+SERVER_TLS_FLAGS = $(if $(SERVER_TLS_ON),$(PEER_TLS_CFLAGS) -DGOGO_PEER_TLS=1)
+SERVER_TLS_SRCS = $(if $(SERVER_TLS_ON),runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS))
+SERVER_TLS_LIBS = $(if $(SERVER_TLS_ON),$(PEER_TLS_LIBS))
+SERVER_ALIASES = gogoserver gogopeer gogopeer-tls
+# PEER_TLS is part of what the binary was built with.
+SERVER_TLS_STAMP = $(BUILD)/.server-tls
+$(SERVER_TLS_STAMP): FORCE
+	@mkdir -p $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != '$(PEER_TLS)' ]; then echo '$(PEER_TLS)' > $@; fi
+$(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_TLS_FLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_TLS_SRCS) $(SERVER_TLS_LIBS)
+
+# The old targets: gogo-server and its alias links.
 .PHONY: peer-server peer-server-tls
-peer-server: $(BUILD)/gogopeer
-peer-server-tls: $(BUILD)/gogopeer-tls
-$(BUILD)/gogopeer-tls: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -DGOGO_PEER_TLS=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(PEER_TLS_LIBS)
-$(BUILD)/gogopeer: platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS)
+peer-server peer-server-tls: server
 
 .PHONY: test-peer-worker test-peer-worker-san test-peer-worker-tsan peer-worker-images
 peer-worker-images: gogo-cmd
@@ -1375,46 +1393,46 @@ test-peer-worker-tsan:
 .PHONY: test-peer-server test-peer-server-tls test-peer-server-tls-san test-peer-server-tls-tsan
 test: test-peer-worker test-peer-server
 test-peer-server: peer-server peer-worker-images
-	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
 test-peer-server-tls: peer-server-tls peer-worker-images test-peer-discovery
-	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
 # Long-running mixed-load stability harness (tools/peersoak; not part of
 # `make test`). `peer-soak` builds the driver, image and server into
 # $(BUILD); `test-peer-soak` runs a short foreground soak (SOAK_ARGS adds
 # driver flags). tools/peersoak/run.sh starts detached long runs.
 .PHONY: peer-soak peer-soak-san test-peer-soak test-peer-soak-san
-peer-soak: peer-server-tls gogo-cmd
+peer-soak: server gogo-cmd
 	$(BUILD)/gogo build tools/peersoak/app -o $(BUILD)/peersoak.ggb
 	go build -o $(BUILD)/peersoak ./tools/peersoak
 peer-soak-san:
 	$(MAKE) BUILD=build/peer-soak-san EXTRA_CFLAGS="$(SAN_FLAGS)" peer-soak
 test-peer-soak: peer-soak
-	$(BUILD)/peersoak -bin $(BUILD)/gogopeer-tls -image $(BUILD)/peersoak.ggb -duration 3m \
+	$(BUILD)/peersoak -bin $(BUILD)/gogo-server -image $(BUILD)/peersoak.ggb -duration 3m \
 		-quiet-period 60s -quiet 20s -fault-every 10s -warmup 1m $(SOAK_ARGS)
 test-peer-soak-san:
 	$(MAKE) BUILD=build/peer-soak-san EXTRA_CFLAGS="$(SAN_FLAGS)" SOAK_ARGS="-san $(SOAK_ARGS)" test-peer-soak
 
 .PHONY: test-peer-server-discovery
 test-peer-server-discovery: peer-server-tls peer-worker-images test-peer-discovery
-	GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=45s -run '^TestPeerWorkersDiscovery$$' ./tests/dist/
+	GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=45s -run '^TestPeerWorkersDiscovery$$' ./tests/dist/
 test-peer-server-tls-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-server-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-server-tls
 test-peer-server-tls-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/peer-server-tls-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-peer-server-tls
 
 # Two physical hosts (not in CI). The remote host needs the same tree built
-# with `make peer-server peer-server-tls peer-worker-images`; set
+# with `make server peer-worker-images`; set
 # GOGO_PEER_REMOTE (ssh destination), GOGO_PEER_REMOTE_ADDR,
 # GOGO_PEER_REMOTE_BUILD (its build directory) and GOGO_PEER_LOCAL_ADDR.
 # Network-namespace fault injection (Linux, sudo): tools/peer-netns-faults.sh.
 .PHONY: test-peer-multihost
-test-peer-multihost: peer-server peer-server-tls peer-worker-images
-	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -v -timeout=1800s -run '^TestPeerMultiHost$$' ./tests/dist/
+test-peer-multihost: server peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -v -timeout=1800s -run '^TestPeerMultiHost$$' ./tests/dist/
 # Three physical hosts, one process per host (not in CI): also set
 # GOGO_PEER_REMOTE2, GOGO_PEER_REMOTE2_ADDR and GOGO_PEER_REMOTE2_BUILD;
 # GOGO_PEER_REMOTE[2]_EXEC optionally prefixes remote commands (taskset).
 # PEER_HOST_COUNT repeats the whole set.
 PEER_HOST_COUNT ?= 1
 .PHONY: test-peer-threehost
-test-peer-threehost: peer-server peer-server-tls peer-worker-images
-	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogopeer-tls GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=$(PEER_HOST_COUNT) -v -timeout=7200s -run '^TestPeerThreeHost$$' ./tests/dist/
+test-peer-threehost: server peer-worker-images
+	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=$(PEER_HOST_COUNT) -v -timeout=7200s -run '^TestPeerThreeHost$$' ./tests/dist/

@@ -19,7 +19,7 @@ that directory exists). Without `--fs-root` there is no storage at all and
 every call fails with `NotMounted`. Programs stay inside those
 directories: a symlink in them is not followed (it is listed as a file,
 and opening it is `BadPath`). The examples in this chapter are run that
-way. On a server (`gogoserver`, `gogopeer`) each domain gets its own
+way. On a server (`gogo-server`, either mode) each domain gets its own
 directories with `--fs`, and a file call makes only its own actor wait
 (section 9.8).
 
@@ -770,12 +770,12 @@ storage on real boards.
 
 ## 9.8 Storage on a server
 
-The server runtimes (`gogoserver`, `gogopeer`; the server's own guide is
-`runtime/server/README.md`) give each domain host directories as its
+The server runtime (`gogo-server`, in either mode; the server's own guide is
+`runtime/server/README.md`) gives each domain host directories as its
 media:
 
 ```sh
-gogoserver --domain 1:app.ggb \
+gogo-server --star --domain 1:app.ggb \
   --fs 1:/flash=/srv/app1/flash,quota=256m \
   --fs 1:/sd=/srv/app1/archive,ro \
   --limit fs-open=128 --limit fs-timeout-ms=5000

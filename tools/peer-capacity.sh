@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Idle-Actor capacity of gogopeer on one Linux host
-# (docs/plans/2026-11-30-peer-box1.md). Starts PROCS gogopeer processes with
+# Idle-Actor capacity of gogo-server (peer mode) on one Linux host
+# (docs/plans/2026-11-30-peer-box1.md). Starts PROCS gogo-server processes with
 # DOMAINS domains each; every domain runs the benchmark fixture's hold role
 # (runtime/server/bench/peer: ACTORS idle Actors blocked in Receive). Waits
 # until every domain reported, samples memory and kernel resources, stops
@@ -8,7 +8,7 @@
 #
 #   tools/peer-capacity.sh PROCS DOMAINS ACTORS [BUILD]
 #
-# BUILD (default build) must hold gogopeer and peer-bench.ggb
+# BUILD (default build) must hold gogo-server and peer-bench.ggb
 # (make peer-bench). Environment: CAP_MAX_ACTORS (--max-actors, default
 # ACTORS + 2), CAP_MEMORY_MB (--memory-mb, default 64), CAP_MIN_AVAIL_GB
 # (refuse to start another process below this MemAvailable, default 30),
@@ -28,7 +28,7 @@ memory_mb=${CAP_MEMORY_MB:-64}
 min_avail_gb=${CAP_MIN_AVAIL_GB:-30}
 timeout=${CAP_TIMEOUT:-1800}
 batch=${CAP_BATCH:-8}
-bin=$(cd "$build" && pwd)/gogopeer
+bin=$(cd "$build" && pwd)/gogo-server
 image=$(cd "$build" && pwd)/peer-bench.ggb
 dir=${CAP_DIR:-$(mktemp -d /tmp/gogo-cap-XXXXXX)}
 mkdir -p "$dir"

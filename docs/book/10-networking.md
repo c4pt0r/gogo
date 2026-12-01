@@ -150,7 +150,7 @@ as is. Behind it is a resolver actor registered as `"dns"`, started by the
 first lookup; it sends one query at a time, retries twice, and caches 4
 answers by their time-to-live. You rarely call it directly: `http.Get` does.
 
-On a server (`gogoserver`, `gogopeer`) there is no DHCP and no UDP port;
+On a server (`gogo-server`, either mode) there is no DHCP and no UDP port;
 names go to the host's own resolver instead, with `gogo/resolve`:
 
 ```go

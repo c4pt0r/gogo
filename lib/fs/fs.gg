@@ -75,7 +75,7 @@
 // results in large pieces (or use WriteFile) and keep such calls out of
 // time-critical actors.
 //
-// On a server domain (gogoserver, gogopeer, --fs) only the calling actor
+// On a server domain (gogo-server, --fs) only the calling actor
 // waits: the medium's work runs on host threads while the domain's other
 // actors go on, and the caller handles no messages until the call
 // returns. There a domain may open 64 files by default (--limit fs-open),

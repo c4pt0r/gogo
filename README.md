@@ -106,7 +106,7 @@ the boards, in the host VM, and inside other programs through
 | `runtime/net/` | the TCP/IP stack (Ethernet, ARP, IPv4, ICMP, UDP, TCP), pure C; `runtime/net/tls/`, the TLS client port over it (mbedTLS) |
 | `runtime/dist/` | the `node` port of distributed actors: remote PIDs, the wire codec, remote links and monitors, the relay ([book chapter 20](docs/book/20-distributed.md)) |
 | `runtime/vfs/`, `runtime/stream/`, `runtime/input/`, `runtime/console/`, `runtime/screen/` | file systems, the stream protocol of every byte port (`Chunk`/`Out`/`Done`/`Closed`), input and audio ports, the screen console and fonts, the `screen` port (a text grid; `gogo/tui` builds on it) |
-| `runtime/server/`, `runtime/dist/peer/` | the experimental server runtime (host only): several VMs per process, one per thread, connected to other servers as peers over one authenticated connection each (`gogopeer`; [book chapter 24](docs/book/24-servers.md), [reference](docs/peer-runtime.md)) |
+| `runtime/server/`, `runtime/dist/peer/` | the experimental server runtime (host only): several VMs per process, one per thread, connected to other servers as peers over one authenticated connection each (`gogo-server`; [book chapter 24](docs/book/24-servers.md), [reference](docs/peer-runtime.md)) |
 | `runtime/ble/` | the `ble` port: a Bluetooth LE peripheral (GATT server) the program declares, over NimBLE on the boards and a local socket in `gogovm` ([book chapter 23](docs/book/23-bluetooth.md)) |
 | `platform/unix/` | the host VM (`build/gogovm`) and its simulated hardware |
 | `platform/esp32s3/` | the ESP-IDF firmware for both boards ([README](platform/esp32s3/README.md)) |
@@ -300,7 +300,7 @@ Done:
   monitors and links with `NoConnection` and fails Calls with
   `errors.NoConnection` (book chapter 20). Frames are
   authenticated, not encrypted: trusted networks only.
-- **Servers (experimental):** `gogopeer` runs up to 32 VMs (domains) per
+- **Servers (experimental):** `gogo-server` runs up to 32 VMs (domains) per
   process, each on its own thread (its programs are built with plain
   `gogo build`, for target host), and connects server processes
   directly as peers (shared-key or mutual TLS, static or discovered);

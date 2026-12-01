@@ -438,11 +438,12 @@ func build(args []string) error {
 	return buildFor(pos[0], *out, path().path(), tc, wide, false)
 }
 
-// checkIdentityFlag checks the old -actor-identity, kept hidden for one
-// release: the target decides the identity. wide on a board contradicts
-// it and is an error. compact on host builds for a host runtime with the
-// compact identity (gogovm, libgogo, the v1 star server gogoserver), as
-// the transition does (docs/plans/2026-12-01-toolchain.md).
+// checkIdentityFlag checks -actor-identity: the target decides the
+// identity, and -actor-identity compact on host is the explicit way to
+// build for the host runtimes that run the compact identity (the v1 star,
+// gogo-server --star, and libgogo; docs/plans/2026-12-01-toolchain-server.md).
+// wide on a board contradicts the target and is an error; the target's own
+// identity is accepted with a note.
 func checkIdentityFlag(identity string, tc targetConf) error {
 	if identity != "compact" && identity != "wide" {
 		return usageError("build", "actor-identity must be compact or wide", buildUsage)
@@ -450,7 +451,9 @@ func checkIdentityFlag(identity string, tc targetConf) error {
 	if identity == "wide" && !tc.wide() {
 		return fmt.Errorf("gogo build: -actor-identity wide contradicts target %s (from %s): a board runs the compact identity; drop -actor-identity, and build for target host (--target host) for a server", tc.name, tc.from)
 	}
-	fmt.Fprintf(os.Stderr, "gogo build: -actor-identity is going away: the target (%s) decides the identity\n", tc.name)
+	if (identity == "wide") == tc.wide() {
+		fmt.Fprintf(os.Stderr, "gogo build: -actor-identity %s is what target %s builds anyway; drop it\n", identity, tc.name)
+	}
 	return nil
 }
 
