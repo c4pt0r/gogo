@@ -103,26 +103,30 @@ with the computer's network, `GOGO_NET=host`.
 
 ## Running on the host
 
-On the host every setting can also be given as an argument `KEY=VALUE`
+In the simulator every setting can also be given as an argument `KEY=VALUE`
 (without `mailbox.`), and `send=NAME:TEXT` (repeatable) queues a mail at
-start. `-fs-root` gives each one its own `/flash`; `log=1` prints what
+start. `--fs-root` gives each one its own `/flash`; `log=1` prints what
 happens.
 
 ```sh
-go build -o build/gogo ./cmd/gogo
 printf 'node.token=<a long random string>\n' >> ~/.gogo/config
+go build -o build/gogo ./cmd/gogo && make vm
+build/gogo build --target cardputer -o mailbox.ggb examples/mailbox
 
 # terminal 1: the hub
-GOGO_NET=host build/gogo run --target host -fs-root /tmp/alice examples/mailbox name=alice
+GOGO_NET=host build/gogo-sim --board cardputer --fs-root /tmp/alice mailbox.ggb name=alice
 
 # terminal 2
-GOGO_NET=host build/gogo run --target host -fs-root /tmp/bob examples/mailbox \
+GOGO_NET=host build/gogo-sim --board cardputer --fs-root /tmp/bob mailbox.ggb \
     name=bob hub=127.0.0.1 send=alice:hello
 ```
 
-When you start one in the background, give it `< /dev/null`: with a
-keyboard driver open, the host VM reads keys from standard input, and a
-standard input that stays open without data stalls it.
+gogo/node is a board's port, so on a computer the program runs in the
+board simulator, `gogo-sim`, not under `gogo run --target host`.
+`GOGO_NET=host` gives it the computer's real sockets. When you start one
+in the background, give it `< /dev/null`: with a keyboard driver open,
+the simulator reads keys from standard input, and a standard input that
+stays open without data stalls it.
 
 `tests/dist/mailbox_test.go` runs it as separate VMs on one machine
 (`go test ./tests/dist/ -run Mailbox`, with `GOGO_VM` set; `make test-go`
