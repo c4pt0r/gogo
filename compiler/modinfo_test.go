@@ -276,3 +276,28 @@ func Unused() int { return 2 }
 		t.Errorf("a.Unused compiled:\n%s", dis)
 	}
 }
+
+// RequirementSources names the package (and the call) each requirement
+// comes from, once per package: a library's own opens under its import
+// path, package main's under "main".
+func TestRequirementSources(t *testing.T) {
+	src := "package main\nimport (\n\t\"gogo/http\"\n\t\"gogo/port\"\n)\nfunc main() {\n\t_, _ = http.Get(\"http://x/\", 0)\n\t_, _ = port.Open(\"kbd\", 1)\n\t_, _ = port.Open(\"kbd\", 2)\n}\n"
+	prog, err := Load(writeProg(t, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := RequirementSources(prog, CompileOptions{})
+	var got []string
+	for _, s := range srcs {
+		got = append(got, s.Pkg+":"+s.Name)
+		if s.Pkg == "main" && (s.Pos.Line != 8 || !strings.HasSuffix(s.Pos.Filename, "main.gg")) {
+			t.Errorf("main's kbd at %v, want main.gg:8", s.Pos)
+		}
+		if s.Name == "tcp" && !strings.HasPrefix(s.Pkg, "gogo/") {
+			t.Errorf("tcp from %q, want a gogo library", s.Pkg)
+		}
+	}
+	if strings.Count(strings.Join(got, " "), "main:kbd") != 1 {
+		t.Errorf("sources %v: want main:kbd once", got)
+	}
+}
