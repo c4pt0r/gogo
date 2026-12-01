@@ -628,7 +628,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     if (result != SERVER_OK) goto fail;
     ServerBlockingConfig blocking = c->blocking;
     memset(blocking.ops, 0, sizeof blocking.ops);
-    blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ server_resolve_op, (void *)c->resolve };
+    blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ .fn = server_resolve_op, .ctx = (void *)c->resolve };
     if (r->budget) {
         /* The pool's tasks are host buffers of the process: a "blocking"
          * node charged through the pool's hook. Its limits are the pool's

@@ -23,6 +23,18 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+/* TEST_FS_ASYNC (make test-vfs-async): the same tests through the server's
+ * non-blocking B_FS (vfs.h; blocking pool + fs executor, async_fixture.h):
+ * each call is run again after each park until done, and every call,
+ * Close and exit settles (closes included) before the test looks. Their
+ * results must be the synchronous ones. */
+#if TEST_FS_ASYNC
+#include "async_fixture.h"
+static void settle(void);
+#define port_close(v, f) (port_close((v), (f)), settle())
+#define actor_exit(v, a, c, fn) (actor_exit((v), (a), (c), (fn)), settle())
+#endif
+
 extern void (*platform_unix_err_hook)(const char *, size_t);
 static char err_buf[256]; static size_t err_len;
 static void capture_err(const char *s, size_t n) {
@@ -39,7 +51,14 @@ static Image img;
 static Vm vm;
 static VfsState vs;
 
+#if TEST_FS_ASYNC
+static void settle(void) { afx_settle(&vm); }
+#endif
+
 static void setup(void) {
+#if TEST_FS_ASYNC
+    afx_detach(&vm);
+#endif
     va_reset(&vm);
     vfs_reset(&vs);
     memfs_init(0, false, true, 4000);        /* /flash: LittleFS-like, budget */
@@ -56,6 +75,9 @@ static void setup(void) {
     CHECK_EQ(image_load(&img, w, IMG_WORDS), IMG_OK);
     CHECK_EQ(test_vm_init(&vm, &img, 8), 0);
     vfs_init(&vm, &vs);
+#if TEST_FS_ASYNC
+    afx_attach(&vm, GOGO_FS_MAX_OPEN, 0);
+#endif
 }
 
 static Actor *actor(uint16_t max_words) {
@@ -122,7 +144,13 @@ static uint32_t fs_at(Actor *a, uint32_t ra, int op, const char *fmt, ...) {
     }
     va_end(ap);
     R(a)[0] = R(a)[1] = T_NIL;
+#if TEST_FS_ASYNC
+    uint32_t r = afx_call(&vm, a, ra, 2, 1 + n, NREGS);
+    settle();
+    return r;
+#else
     return vm.fs_builtin(&vm, a, ra, 2, 1 + n, NREGS);
+#endif
 }
 #define fs(a, op, ...) fs_at(a, 0, op, __VA_ARGS__)
 
@@ -733,8 +761,14 @@ static const char *run_fs(int op, Actor **out) {
     c[24] = OP_MAKE(OP_BUILTIN, 0, 0, 0); c[25] = B_RECEIVE;
     c[26] = 1u | 8u;                         /* v7 const map: strings at 0, 3 */
     CHECK_EQ(image_load(&im, c, RUN_WORDS), IMG_OK);
+#if TEST_FS_ASYNC
+    afx_detach(&vm);
+#endif
     CHECK_EQ(test_vm_init(&vm, &im, 4), 0);
     if (!no_storage) vfs_init(&vm, &vs);
+#if TEST_FS_ASYNC
+    if (!no_storage) afx_attach(&vm, GOGO_FS_MAX_OPEN, 0);
+#endif
     Actor *a = actor_new(&vm, 32);
     CHECK(a != NULL);
     CHECK(heap_push_frame(&vm, a, 3, -1));
@@ -742,6 +776,14 @@ static const char *run_fs(int op, Actor **out) {
     err_len = 0; err_buf[0] = 0;
     platform_unix_err_hook = capture_err;
     int rc = interp_run(&vm, a);
+#if TEST_FS_ASYNC
+    while (rc == RUN_WAIT && a->pc == im.code + 4) {   /* parked on the B_FS: wait, run it again */
+        a->state = A_WAITING;
+        CHECK(afx_pump(&vm, a, 10000));
+        rc = interp_run(&vm, a);
+    }
+    if (rc != RUN_EXIT) settle();
+#endif
     platform_unix_err_hook = NULL;
     *out = rc == RUN_EXIT ? NULL : a;
     return err_buf;
@@ -790,7 +832,12 @@ static int32_t fs_on(Vm *v, Actor *a, int op, const char *p, int32_t arg, term *
     r[2] = term_from_int(op);
     r[3] = term_from_ref(off);
     r[4] = term_from_int(arg);
+#if TEST_FS_ASYNC
+    CHECK_EQ(afx_call(v, a, 0, 2, op == FS_STAT ? 2u : 3u, NREGS), R_NORMAL);
+    if (v->vfs->as) afx_settle(v);
+#else
     CHECK_EQ(v->fs_builtin(v, a, 0, 2, op == FS_STAT ? 2u : 3u, NREGS), R_NORMAL);
+#endif
     r = (term *)a->mem + a->fp;
     if (res) *res = r[0];
     return ival(r[1]);

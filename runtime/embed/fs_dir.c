@@ -30,7 +30,10 @@ struct FsDir {
     void *hctx;
     int root;            /* the directory's fd: every access starts here */
     int64_t quota;       /* -1: none */
-    int64_t used;        /* bytes in regular files under root (tracked with a quota), >= 0 */
+    /* Bytes in regular files under root (tracked with a quota), >= 0.
+     * Atomic: a server domain's requests run on several pool threads at
+     * once (vfs.h "Non-blocking execution"), each on its own file. */
+    int64_t used;
     bool ci;             /* the host file system ignores case under root */
 };
 
@@ -66,11 +69,32 @@ static int open_err(int fd, const char *name, int e) {
 
 static int clamp32(int64_t v) { return v > INT32_MAX ? INT32_MAX : v < 0 ? 0 : (int)v; }
 
+static int64_t used_now(const FsDir *d) { return __atomic_load_n(&d->used, __ATOMIC_RELAXED); }
+
 /* Room given back (a truncation, removal or replacement). used never goes
  * below 0, whatever the host did behind the count. */
-static void refund(FsDir *d, int64_t n) { d->used = n >= d->used ? 0 : d->used - n; }
+static void refund(FsDir *d, int64_t n) {
+    int64_t u = used_now(d), v;
+    do v = n >= u ? 0 : u - n;
+    while (!__atomic_compare_exchange_n(&d->used, &u, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
 
-static int64_t room(const FsDir *d) { return d->quota > d->used ? d->quota - d->used : 0; }
+/* Takes up to want bytes of the room left (all of it when all is set, else
+ * nothing): the bytes taken, which the caller settles with settle(). */
+static int64_t take(FsDir *d, int64_t want, bool all) {
+    int64_t u = used_now(d), k;
+    do {
+        int64_t room = d->quota > u ? d->quota - u : 0;
+        k = want <= room ? want : all ? 0 : room;
+        if (k <= 0) return 0;
+    } while (!__atomic_compare_exchange_n(&d->used, &u, u + k, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return k;
+}
+/* A write that took `taken` grew the file by `grew`: the difference back. */
+static void settle(FsDir *d, int64_t taken, int64_t grew) {
+    if (grew > taken) __atomic_add_fetch(&d->used, grew - taken, __ATOMIC_RELAXED);
+    else if (grew < taken) refund(d, taken - grew);
+}
 
 static void put_dir(const FsDir *d, int fd) {
     if (fd != d->root) close(fd);
@@ -200,11 +224,13 @@ static int h_write(void *c, void *f, const uint8_t *buf, uint32_t n) {
     if (fstat(h->fd, &before) != 0) return map_errno(errno);
     if (h->append) start = before.st_size;
     else if ((start = lseek(h->fd, 0, SEEK_CUR)) < 0) return map_errno(errno);
-    /* The most that fits: up to before.st_size + room. */
-    int64_t fit = (int64_t)before.st_size + room(d) - (int64_t)start;
+    /* The most that fits: up to before.st_size + the room taken. */
+    int64_t want = (int64_t)start + n - (int64_t)before.st_size, got = want > 0 ? take(d, want, false) : 0;
+    int64_t fit = (int64_t)before.st_size + got - (int64_t)start;
     uint32_t k = fit >= (int64_t)n ? n : fit > 0 ? (uint32_t)fit : 0u;
     int e = write_all(h->fd, buf, k, &done);
-    if (fstat(h->fd, &after) == 0 && after.st_size > before.st_size) d->used += after.st_size - before.st_size;
+    int64_t grew = fstat(h->fd, &after) == 0 && after.st_size > before.st_size ? after.st_size - before.st_size : 0;
+    settle(d, got, grew);
     return e ? e : k < n ? GOGO_E_NOSPACE : GOGO_E_OK;
 }
 
@@ -216,8 +242,7 @@ static int h_write_at(void *c, void *f, uint32_t off, const uint8_t *buf, uint32
     if (d->quota >= 0) {
         if (fstat(((H *)f)->fd, &st) != 0) return map_errno(errno);
         int64_t grow = (int64_t)off + n - (int64_t)st.st_size;
-        if (grow > room(d)) return GOGO_E_NOSPACE;
-        if (grow > 0) d->used += grow;
+        if (grow > 0 && !take(d, grow, true)) return GOGO_E_NOSPACE;
     }
     while (n > 0) {
         ssize_t k = pwrite(((H *)f)->fd, buf, n, (off_t)off);   /* inside the file (vfs checked): no growth */
@@ -348,7 +373,7 @@ static int h_usage(void *c, int32_t *used, int32_t *total) {
     FsDir *d = c;
     if (d->quota >= 0) {
         *total = clamp32(d->quota);
-        *used = clamp32(d->used);
+        *used = clamp32(used_now(d));
         return GOGO_E_OK;
     }
     struct statvfs sv;
@@ -359,6 +384,20 @@ static int h_usage(void *c, int32_t *used, int32_t *total) {
     *used = u > INT32_MAX ? INT32_MAX : (int32_t)u;
     return GOGO_E_OK;
 }
+
+#if GOGO_FS_ASYNC
+/* Positioned read (vfs.h VfsBackendAt): the owner keeps the offset. */
+static int h_read_at(void *c, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got) {
+    (void)c;
+    ssize_t k;
+    do k = pread(((H *)f)->fd, buf, n, (off_t)off); while (k < 0 && errno == EINTR);
+    if (k < 0) return map_errno(errno);
+    *got = (uint32_t)k;
+    return GOGO_E_OK;
+}
+static const VfsBackendAt fs_dir_at_ops = { h_read_at };
+const VfsBackendAt *fs_dir_at(void) { return &fs_dir_at_ops; }
+#endif
 
 const VfsBackend fs_dir_backend = { false, h_open, h_read, h_write, h_sync, h_size, h_close, h_stat, h_readdir,
                                     h_mkdir, h_remove, h_rename, h_usage, h_write_at };

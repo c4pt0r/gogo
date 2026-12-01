@@ -19,6 +19,8 @@ struct ServerBlockingTask {
     uint32_t op, state, client_id;
     int abandoned; /* atomic: cancelled, client closed */
     bool uncharged; /* the budget charge was returned early (pool free) */
+    bool ran; /* the op's fn was called */
+    ServerBlockingRelease release; void *release_ctx; /* the op's hook, copied at submit */
     ServerResult result;
     int code;
     size_t input_length, output_capacity, output_length, cost;
@@ -109,13 +111,24 @@ static uint32_t id_running(const ServerBlockingPool *p, uint32_t id) {
 }
 static void ready_store(ServerBlockingClient *c, size_t n) { __atomic_store_n(&c->ready, n, __ATOMIC_RELEASE); }
 
-/* Locked. Returns the task's charge and memory. */
-static void task_free(ServerBlockingPool *p, ServerBlockingTask *t) {
+/* Locked. Returns the task's charge; its memory goes now, or, when its op
+ * has a release hook, onto *grave for bury() to free after the unlock. */
+static void task_free(ServerBlockingPool *p, ServerBlockingTask *t, ServerBlockingTask **grave) {
     if (!t->uncharged) {
         p->stats.held_bytes -= t->cost;
         if (p->config.uncharge) p->config.uncharge(p->config.budget_ctx, t->client_id, t->cost);
     }
-    free(t);
+    if (!t->release) { free(t); return; }
+    t->next = *grave; *grave = t;
+}
+/* Unlocked: the release hooks of the tasks task_free set aside, then their memory. */
+static void bury(ServerBlockingTask *grave) {
+    while (grave) {
+        ServerBlockingTask *t = grave;
+        grave = t->next;
+        t->release(t->release_ctx, t->data, t->input_length, t->ran);
+        free(t);
+    }
 }
 /* Locked. Moves a queued/running task of a live client to its completed list. */
 static void task_complete(ServerBlockingPool *p, ServerBlockingTask *t, ServerResult result) {
@@ -129,7 +142,7 @@ static void task_complete(ServerBlockingPool *p, ServerBlockingTask *t, ServerRe
 /* Locked. Detaches t from its owner, who will never see it. Queued and
  * completed tasks are freed now; a running one is flagged and freed by
  * its thread when the operation returns. */
-static void task_drop(ServerBlockingPool *p, ServerBlockingTask *t, bool closing) {
+static void task_drop(ServerBlockingPool *p, ServerBlockingTask *t, bool closing, ServerBlockingTask **grave) {
     ServerBlockingClient *c = t->client;
     if (t->state == TASK_RUNNING) outstanding_unlink(c, t); /* still counted until it returns */
     else outstanding_remove(c, t);
@@ -137,11 +150,11 @@ static void task_drop(ServerBlockingPool *p, ServerBlockingTask *t, bool closing
     case TASK_QUEUED:
         list_remove(&p->queue, t); p->stats.queued--;
         if (closing) p->stats.closed_dropped++; else p->stats.canceled_queued++;
-        task_free(p, t); break;
+        task_free(p, t, grave); break;
     case TASK_COMPLETED:
         list_remove(&c->completed, t); p->stats.completed--; ready_store(c, c->ready - 1);
         if (closing) p->stats.closed_dropped++; else p->stats.canceled_completed++;
-        task_free(p, t); break;
+        task_free(p, t, grave); break;
     default: /* running */
         __atomic_store_n(&t->abandoned, 1, __ATOMIC_RELEASE);
         if (!closing) p->stats.canceled_running++;
@@ -176,7 +189,7 @@ static void *run(void *ctx) {
         if (t->deadline && server_blocking_now_ms() >= t->deadline) {
             p->stats.expired++; task_complete(p, t, SERVER_TIMEOUT); continue;
         }
-        t->state = TASK_RUNNING; p->stats.running++; p->stats.busy_threads++; th->in_op = true; th->task = t;
+        t->state = TASK_RUNNING; t->ran = true; p->stats.running++; p->stats.busy_threads++; th->in_op = true; th->task = t;
         t->client->running++;
         const ServerBlockingOp op = p->config.ops[t->op];
         ServerBlockingWork work = { .input = t->data, .input_length = t->input_length,
@@ -189,8 +202,9 @@ static void *run(void *ctx) {
         th->in_op = false; th->task = NULL; p->stats.running--; p->stats.busy_threads--;
         ServerBlockingClient *c = t->client;
         c->running--;
+        ServerBlockingTask *grave = NULL;
         if (__atomic_load_n(&t->abandoned, __ATOMIC_ACQUIRE)) {
-            p->stats.late_dropped++; c->count--; t->client = NULL; task_free(p, t);
+            p->stats.late_dropped++; c->count--; t->client = NULL; task_free(p, t, &grave);
             client_release(p, c);
         } else {
             t->code = code; t->output_length = length > t->output_capacity ? t->output_capacity : length;
@@ -198,6 +212,7 @@ static void *run(void *ctx) {
         }
         pthread_cond_broadcast(&p->work); /* a domain may be below its share again */
         pthread_cond_broadcast(&p->idle);
+        if (grave) { pthread_mutex_unlock(&p->mu); bury(grave); pthread_mutex_lock(&p->mu); }
     }
     th->exited = true;
     bool detached = th->detached, last = --p->refs == 0;
@@ -343,12 +358,14 @@ ServerResult server_blocking_client_new(ServerBlockingPool *p, uint32_t id, uint
 void server_blocking_client_close(ServerBlockingClient *c) {
     if (!c) return;
     ServerBlockingPool *p = c->pool;
+    ServerBlockingTask *grave = NULL;
     pthread_mutex_lock(&p->mu);
-    while (c->outstanding) task_drop(p, c->outstanding, true);
+    while (c->outstanding) task_drop(p, c->outstanding, true, &grave);
     p->stats.clients--;
     c->closed = true; c->wake = NULL;
     client_release(p, c); /* now, or when its last abandoned task returns */
     pthread_mutex_unlock(&p->mu);
+    bury(grave);
 }
 
 /* Locked: frees queued tasks whose deadline passed, making room. */
@@ -399,6 +416,7 @@ ServerResult server_blocking_submit(ServerBlockingClient *c, uint32_t op, const 
     t->generation = c->generation; t->op = op; t->state = TASK_QUEUED; t->cost = cost;
     t->deadline = timeout_ms ? now + timeout_ms : 0;
     t->input_length = input_length; t->output_capacity = output_capacity;
+    t->release = cfg->ops[op].release; t->release_ctx = cfg->ops[op].ctx;
     if (input_length) memcpy(t->data, input, input_length);
     t->cnext = c->outstanding; if (c->outstanding) c->outstanding->cprev = t; c->outstanding = t; c->count++;
     list_push(&p->queue, t);
@@ -417,11 +435,13 @@ out:
 bool server_blocking_cancel(ServerBlockingClient *c, uint64_t id) {
     if (!c || !id) return false;
     ServerBlockingPool *p = c->pool;
+    ServerBlockingTask *grave = NULL;
     pthread_mutex_lock(&p->mu);
     ServerBlockingTask *t = c->outstanding;
     while (t && t->id != id) t = t->cnext;
-    if (t) task_drop(p, t, false);
+    if (t) task_drop(p, t, false, &grave);
     pthread_mutex_unlock(&p->mu);
+    bury(grave);
     return t != NULL;
 }
 
@@ -460,7 +480,9 @@ const void *server_blocking_task_output(const ServerBlockingTask *t, size_t *len
 void server_blocking_release(ServerBlockingTask *t) {
     if (!t) return;
     ServerBlockingPool *p = t->pool;
-    pthread_mutex_lock(&p->mu); p->taken--; task_free(p, t); pthread_mutex_unlock(&p->mu);
+    ServerBlockingTask *grave = NULL;
+    pthread_mutex_lock(&p->mu); p->taken--; task_free(p, t, &grave); pthread_mutex_unlock(&p->mu);
+    bury(grave);
 }
 bool server_blocking_canceled(const ServerBlockingTask *t) {
     return __atomic_load_n(&t->abandoned, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->pool->stopping, __ATOMIC_ACQUIRE);

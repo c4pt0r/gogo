@@ -30,6 +30,13 @@ typedef struct FsDir FsDir;
 /* The backend; its ctx is the FsDir * fs_dir_open returns. */
 extern const VfsBackend fs_dir_backend;
 
+#if GOGO_FS_ASYNC
+/* Positioned reads for vfs_mount_at (server builds). The backend may run
+ * on several threads at once, one call per open file at a time (its quota
+ * count is atomic; paths are walked from the root's fd). */
+const VfsBackendAt *fs_dir_at(void);
+#endif
+
 /* The table to mount d with: fs_dir_backend, or its case-insensitive twin
  * when the host file system under d ignores case (macOS by default), so
  * that vfs treats /a and /A as the one file they are. */

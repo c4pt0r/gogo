@@ -5,6 +5,7 @@
 #define GOGO_VFS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "../include/gogo_errors.h"
 
@@ -114,6 +115,145 @@ int vfs_remove(VfsState *st, const char *p, uint32_t len);
 int vfs_rename(VfsState *st, const char *a, uint32_t alen, const char *b, uint32_t blen);
 int vfs_replace(VfsState *st, const char *tmp, uint32_t tlen, const char *p, uint32_t len); /* rename-over (WriteFile) */
 int vfs_usage(VfsState *st, const char *prefix, uint32_t len, int32_t *used, int32_t *total);
+
+#if GOGO_FS_ASYNC
+struct Vm;
+/* ---- Non-blocking execution (GOGO_FS_ASYNC: server builds only) ----
+ *
+ * A board runs every gogo/fs call on the VM thread. A server domain hands
+ * the medium's work to host threads (an executor: the server's blocking
+ * pool) so that only the calling actor waits. B_FS then works in three
+ * parts:
+ *  - the owner thread decodes the arguments and makes every decision that
+ *    reads the slot table (path rules, Busy, TooMany, Closed, owner-only)
+ *    exactly as the synchronous code does, reserves the slots the call
+ *    needs and submits a VfsReq: a copy of the backend call with its data;
+ *  - an executor thread runs it (vfs_exec, exec.c): backend calls on host
+ *    buffers only, never the VM;
+ *  - the owner takes the completion and wakes the actor, which runs the
+ *    same B_FS instruction again (the interpreter parks it: VM_BUILTIN_PARK,
+ *    actor.h) and builds the result on its own heap.
+ * Large Write, WriteAt, ReadFile and WriteFile go in VFS_CHUNK pieces,
+ * one request at a time. Read stays at most VFS_READ_MAX bytes. */
+#define VFS_CHUNK (64u * 1024u)
+
+/* Positioned reads for a mount (Read and ReadFile track their offset on
+ * the owner, so a result that no longer fits the caller leaves nothing
+ * consumed). NULL for a backend without: its reads are then sequential. */
+typedef struct VfsBackendAt {
+    int (*read_at)(void *ctx, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got);
+} VfsBackendAt;
+
+/* vfs_mount plus a read-only switch (writes are GOGO_E_REFUSED: Open
+ * Write/Append, WriteFile, Mkdir, Remove, Rename) and positioned reads. */
+bool vfs_mount_at(VfsState *st, const char *prefix, const VfsBackend *b, void *be_ctx, const VfsBackendAt *at, bool ro);
+
+typedef struct VfsFile VfsFile;   /* vfs_int.h */
+
+/* The request kinds an executor runs. */
+enum {
+    VFS_Q_OPEN, VFS_Q_READ, VFS_Q_WRITE, VFS_Q_WRITEAT, VFS_Q_SYNC, VFS_Q_SIZE, VFS_Q_CLOSE,
+    VFS_Q_RFOPEN, VFS_Q_STAT, VFS_Q_READDIR, VFS_Q_MKDIR, VFS_Q_REMOVE, VFS_Q_RENAME, VFS_Q_USAGE,
+    VFS_Q_WFBEGIN, VFS_Q_WFEND, VFS_Q_KINDS
+};
+/* VfsReq.flags */
+enum {
+    VFS_QF_FIRST = 1,     /* WRITEAT: check off + total against the size first */
+    VFS_QF_LAST = 2,      /* READ of a ReadFile: close the file after it (or on an error) */
+    VFS_QF_BUSYDIR = 4,   /* RENAME: a file is open on the mount: a directory source is Busy */
+    VFS_QF_CASEONLY = 8   /* RENAME: a case-only rename on a case-insensitive mount */
+};
+/* A request: this header and (WRITE, WRITEAT) its data bytes.
+ * Paths are backend-relative ("/" for the root). The file reference it
+ * names belongs to the request: vfs_req_release drops it. */
+typedef struct VfsReq {
+    uint8_t kind, mode, flags, pad;
+    int32_t err;                 /* WFEND: nonzero aborts (close, remove the temporary) with it */
+    int32_t max;                 /* RFOPEN: ReadFile's max (a larger file is NoMemory) */
+    uint32_t off, n, total;      /* position, data or result length, whole length */
+    const VfsBackend *be;
+    void *ctx;
+    const VfsBackendAt *at;
+    VfsFile *file;
+    char a[VFS_PATH_MAX + 1], b[VFS_PATH_MAX + 1];
+} VfsReq;
+/* The result: this header, then n data bytes (READ, RFOPEN, READDIR).
+ * READDIR data is entries of [is_dir (1)][name length (1)][name]; more:
+ * the output was full, ask again with off = entries so far. */
+typedef struct VfsRes {
+    int32_t err, v, w;
+    uint32_t n;
+    uint8_t d, more, closed, pad;
+} VfsRes;
+
+/* Any thread: runs req (with its n data bytes) into out (cap bytes, at
+ * least sizeof(VfsRes); no alignment needed: the VfsRes is copied in, and
+ * a reader copies it out); returns the bytes of out used. */
+uint32_t vfs_exec(const VfsReq *req, const uint8_t *data, uint32_t n, uint8_t *out, uint32_t cap);
+/* Any thread, once per submitted request when its executor frees it: drops
+ * the file reference it holds (CLOSE dropped it itself when it ran). */
+void vfs_req_release(const VfsReq *req, bool ran);
+/* A new file handle for be/ctx with refs references (not open yet). */
+VfsFile *vfs_file_new(const VfsBackend *be, void *ctx, void *(*alloc)(size_t), void (*free)(void *), int refs);
+void vfs_file_ref(VfsFile *f);
+void vfs_file_unref(VfsFile *f);   /* the last one closes it (if open) and frees it */
+
+/* What a server domain gives B_FS to run its requests. Every callback but
+ * now_us, file_alloc and file_free runs on the owner thread. */
+enum { VFS_X_OK, VFS_X_AGAIN, VFS_X_NOMEM };
+typedef struct VfsExecutor {
+    void *ctx;
+    /* Copies req and its n data bytes (one request of sizeof *req + n
+     * bytes for vfs_exec) and reserves cap result bytes. VFS_X_OK and
+     * *ticket (nonzero); VFS_X_AGAIN: no room now (the caller queues and
+     * retries, never fails the call); VFS_X_NOMEM: the memory budget said
+     * no (the call fails with NoMemory). Nothing is kept on refusal. */
+    int (*submit)(void *ctx, const VfsReq *req, const uint8_t *data, uint32_t n, uint32_t cap, uint64_t cookie,
+                  uint64_t *ticket);
+    /* The request will never complete for the caller (freed now, or
+     * dropped when it returns). */
+    void (*cancel)(void *ctx, uint64_t ticket);
+    bool (*ready)(void *ctx);
+    /* One completion, or NULL. *out and *n stay valid until done(); ran false:
+     * the executor stopped before running it (out is empty). */
+    void *(*take)(void *ctx, uint64_t *cookie, uint64_t *ticket, const uint8_t **out, uint32_t *n, bool *ran);
+    void (*done)(void *ctx, void *completion);
+    /* Host memory held for results (ReadFile, ReadDir) between pieces:
+     * charged to the budget first (false: NoMemory). */
+    bool (*charge)(void *ctx, size_t bytes);
+    void (*uncharge)(void *ctx, size_t bytes);
+    uint64_t (*now_us)(void);
+    void *(*file_alloc)(size_t n);   /* thread-safe: VfsFiles die on any thread */
+    void (*file_free)(void *p);
+} VfsExecutor;
+
+/* Live counters of one VM's fs (read by any thread: relaxed atomics). */
+#define VFS_LAT_BUCKETS 32u   /* bucket i: latency < 2^i microseconds */
+typedef struct VfsAsyncStats {
+    uint64_t ops, bytes_r, bytes_w, timeouts, late, cancelled, nomem, queued_total;
+    uint64_t queued, running;            /* now */
+    uint64_t lat[VFS_LAT_BUCKETS];
+} VfsAsyncStats;
+void vfs_async_stats_read(const VfsAsyncStats *live, VfsAsyncStats *out);
+/* The latency under which q (0..100) percent of the ops finished, in us (a
+ * power of two: the bucket's upper bound); 0 without ops. */
+uint64_t vfs_async_percentile(const VfsAsyncStats *s, uint32_t q);
+
+/* builtin.c, owner thread. attach: B_FS of vm (vfs_init done, mounts in
+ * place) runs through ex from now on; max_open is the slot table's cap
+ * (it grows on demand from 8), timeout_ms 0: no deadline, else a call not
+ * done by then is Timeout (and its File, if any, Closed from then on);
+ * stats (may be NULL) gets the counters and must outlive the
+ * attachment. False: out of memory or a source slot (nothing changed).
+ * detach (after vm_stop closed every port and the executor dropped every
+ * request): frees the waits and the slot table and drops every file
+ * reference left. */
+bool vfs_async_attach(struct Vm *vm, const VfsExecutor *ex, uint32_t max_open, uint32_t timeout_ms,
+                      VfsAsyncStats *stats);
+void vfs_async_detach(struct Vm *vm);
+/* No request in flight or queued and no close pending (tests, shutdown). */
+bool vfs_async_idle(const struct Vm *vm);
+#endif
 
 /* builtin.c (links against vm/): attaches st to vm (vm->vfs), points
  * vm's fs_builtin hook at the B_FS implementation and its private `file`

@@ -103,9 +103,9 @@ static ServerBlockingConfig config(uint32_t threads, uint32_t queue) {
     ServerBlockingConfig c; server_blocking_defaults(&c);
     c.threads = threads; c.queue_capacity = queue; c.client_tasks = queue + threads;
     c.client_threads = threads; /* share tests set their own */
-    c.ops[0] = (ServerBlockingOp){ op_echo, NULL };
-    c.ops[1] = (ServerBlockingOp){ op_block, NULL };
-    c.ops[2] = (ServerBlockingOp){ op_block, (void *)1 };
+    c.ops[0] = (ServerBlockingOp){ .fn = op_echo };
+    c.ops[1] = (ServerBlockingOp){ .fn = op_block };
+    c.ops[2] = (ServerBlockingOp){ .fn = op_block, .ctx = (void *)1 };
     return c;
 }
 
@@ -441,9 +441,63 @@ static void thread_share(void) {
     waker_end(&w);
 }
 
+/* The release hook: exactly once per accepted task, outside the pool lock
+ * (it may call back into the pool), with ran telling whether the operation
+ * function was called: taken, cancelled queued/completed, dropped by a
+ * client close (queued, completed) and late (running when cancelled). */
+static pthread_mutex_t rel_mu = PTHREAD_MUTEX_INITIALIZER;
+static int rel_ran, rel_not_ran;
+static ServerBlockingPool *rel_pool;
+static void op_release(void *ctx, const void *input, size_t n, bool ran) {
+    (void)ctx; CHECK(n == 1 && ((const char *)input)[0] == 'r');
+    ServerBlockingStats s; server_blocking_stats(rel_pool, &s); /* not under the pool lock */
+    pthread_mutex_lock(&rel_mu); if (ran) rel_ran++; else rel_not_ran++; pthread_mutex_unlock(&rel_mu);
+}
+static void rel_counts(int *ran, int *not_ran) {
+    pthread_mutex_lock(&rel_mu); *ran = rel_ran; *not_ran = rel_not_ran; pthread_mutex_unlock(&rel_mu);
+}
+static void release_hook(void) {
+    gate_reset();
+    ServerBlockingConfig c = config(1, 8);
+    c.ops[0].release = op_release; c.ops[2].release = op_release;
+    ServerBlockingPool *p; CHECK(server_blocking_new(&c, &p) == SERVER_OK); rel_pool = p;
+    Waker w; waker_init(&w);
+    ServerBlockingClient *cl; CHECK(server_blocking_client_new(p, 1, 1, wake, &w, &cl) == SERVER_OK);
+    uint64_t id, blocked, queued; int ran, not_ran;
+    CHECK(server_blocking_submit(cl, 0, "r", 1, 4, 0, 0, &id, NULL) == SERVER_OK);
+    ServerBlockingTask *t = take_wait(cl, &w);
+    rel_counts(&ran, &not_ran); CHECK(ran == 0 && not_ran == 0); /* held until release */
+    server_blocking_release(t);
+    rel_counts(&ran, &not_ran); CHECK(ran == 1 && not_ran == 0);
+    /* A running task holds the only thread; one waits behind it. */
+    CHECK(server_blocking_submit(cl, 2, "r", 1, 4, 0, 0, &blocked, NULL) == SERVER_OK);
+    gate_wait_entered(1);
+    CHECK(server_blocking_submit(cl, 0, "r", 1, 4, 0, 0, &queued, NULL) == SERVER_OK);
+    CHECK(server_blocking_cancel(cl, queued));                 /* queued: released at once, not ran */
+    rel_counts(&ran, &not_ran); CHECK(ran == 1 && not_ran == 1);
+    CHECK(server_blocking_cancel(cl, blocked));                /* running: released when it returns */
+    rel_counts(&ran, &not_ran); CHECK(ran == 1 && not_ran == 1);
+    for (int i = 0; i < 5000 && (rel_counts(&ran, &not_ran), ran < 2); i++) sleep_ms(1);
+    CHECK(ran == 2 && not_ran == 1 && stats(p).late_dropped == 1);
+    /* Client close drops a completed and a queued task (and a running one). */
+    gate_reset();
+    CHECK(server_blocking_submit(cl, 0, "r", 1, 4, 0, 0, &id, NULL) == SERVER_OK);
+    for (int i = 0; i < 5000 && !server_blocking_ready(cl); i++) sleep_ms(1);
+    CHECK(server_blocking_submit(cl, 2, "r", 1, 4, 0, 0, &blocked, NULL) == SERVER_OK);
+    gate_wait_entered(1);
+    CHECK(server_blocking_submit(cl, 0, "r", 1, 4, 0, 0, &queued, NULL) == SERVER_OK);
+    server_blocking_client_close(cl);
+    rel_counts(&ran, &not_ran); CHECK(ran == 3 && not_ran == 2);
+    gate_open();
+    CHECK(server_blocking_free(p, -1) == 0);
+    rel_counts(&ran, &not_ran); CHECK(ran == 4 && not_ran == 2);
+    waker_end(&w);
+}
+
 int main(void) {
+    release_hook();
     basic(); bounds(); cancellation(); deadlines(); generations(); shutdown_in_flight(); concurrent();
     budget_after_free(); thread_share();
-    puts("server blocking pool: 9 passed, 0 failed");
+    puts("server blocking pool: 10 passed, 0 failed");
     return 0;
 }

@@ -69,14 +69,26 @@ typedef struct ServerBlockingWork {
  * (at most output_capacity). Must not touch any VM, and should return
  * soon after server_blocking_canceled turns true. */
 typedef int (*ServerBlockingFn)(void *ctx, const ServerBlockingWork *work, size_t *output_length);
+/* Optional, per op: called exactly once for every accepted task, when its
+ * memory is freed (taken and released, cancelled, dropped by a client
+ * close or a pool stop, or late), with the task's input; ran tells whether
+ * fn was called for it. It runs OUTSIDE the pool lock, on whichever thread
+ * frees the task (an owner, a pool thread, or a detached thread when its
+ * operation finally returns), so it may block briefly (an fs op closes a
+ * file descriptor here when it drops the last reference) and may call the
+ * pool's stats, but not submit, cancel or close. ctx is the op's ctx. */
+typedef void (*ServerBlockingRelease)(void *ctx, const void *input, size_t input_length, bool ran);
 typedef struct ServerBlockingOp {
     ServerBlockingFn fn;
     void *ctx;
+    ServerBlockingRelease release;
 } ServerBlockingOp;
 
 #define SERVER_BLOCKING_MAX_OPS 8u
 #define SERVER_BLOCKING_MAX_THREADS 64u
-#define SERVER_BLOCKING_MAX_IO (64u * 1024u) /* max_input, max_output cap */
+/* max_input, max_output cap: 64 KiB of data plus a request header (an fs
+ * write chunk is 64 KiB behind its header, runtime/vfs/vfs.h). */
+#define SERVER_BLOCKING_MAX_IO (64u * 1024u + 512u)
 
 typedef struct ServerBlockingConfig {
     uint32_t threads;        /* 1..64 */

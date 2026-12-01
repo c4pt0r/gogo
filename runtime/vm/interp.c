@@ -1437,6 +1437,9 @@ int interp_run(Vm *vm, Actor *a) {
 #endif
                              : strs_builtin(vm, a, ext, ra, rb, rc);
                 RELOAD();
+#if GOGO_FS_ASYNC
+                if (err == VM_BUILTIN_PARK) { a->pc = code + pc; return RUN_WAIT; }   /* retry when woken */
+#endif
                 if (err != R_NORMAL) CRASH(err);
                 break;
             }

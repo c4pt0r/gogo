@@ -102,6 +102,14 @@ const VmDist *vm_dist_of(const struct Vm *vm, term pid);
 /* PID table: a live slot holds its Actor*; a free slot holds
  * (gen << 1) | 1, where gen is the 12-bit generation the next actor in
  * that slot will get. Actor pointers are aligned, so bit 0 tells them apart. */
+#if GOGO_FS_ASYNC
+/* (server builds) fs_builtin's "not done yet": the interpreter leaves pc on
+ * the BUILTIN and the actor waits (RUN_WAIT), as B_RECEIVE does without a
+ * message; whoever wakes it (the fs completion, a message, an exit mark)
+ * makes it run the same instruction again. Never a crash reason. */
+#define VM_BUILTIN_PARK 0xFFFFFFFFu
+#endif
+
 typedef struct Vm {
     /* First: every host.c wrapper loads these (offsets in short-load range). */
     const gogo_host *host;    /* the host's hooks (host.h wrappers only) */

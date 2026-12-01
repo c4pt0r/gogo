@@ -14,13 +14,72 @@ typedef struct {
     uint32_t hash;
     union { void *p; uint32_t u; uint8_t b[GOGO_FS_SLOT_BYTES]; } f;
 } VfsSlot;
+#if GOGO_FS_ASYNC
+/* Server builds (vfs.h, "Non-blocking execution"): the slot table is
+ * slots[n_slots] once the owner gives it one (vfs_slots_set), else the 4
+ * fixed ones; `as` is the async state (builtin.c) while attached. */
+struct VfsAsync;
+struct VfsState {
+    VfsMount mounts[VFS_MAX_MOUNTS];
+    uint32_t n_mounts;
+    VfsSlot *slots;
+    uint32_t n_slots;
+    uint8_t ro[VFS_MAX_MOUNTS];                 /* read-only mount: writes are Refused */
+    const VfsBackendAt *at[VFS_MAX_MOUNTS];     /* positioned reads (vfs_mount_at) */
+    struct VfsAsync *as;
+    VfsSlot fixed[GOGO_FS_MAX_OPEN];
+};
+#define VFS_SLOTS(st) ((st)->slots ? (st)->slots : (st)->fixed)
+#define VFS_NSLOTS(st) ((st)->slots ? (st)->n_slots : GOGO_FS_MAX_OPEN)
+/* VfsSlot.used bits beyond 1 (in use). A CLOSING slot still holds its
+ * descriptor (it counts against the table) but is gone for the program:
+ * the path rules and vfs_slot_mode skip it. */
+enum {
+    VFS_S_USED = 1, VFS_S_ASYNC = 2, /* f.p is a VfsFile * (or NULL) */
+    VFS_S_BUSY = 4,                  /* a request runs on it */
+    VFS_S_CLOSING = 8,               /* its File was closed; freed when its last request returns */
+    VFS_S_DEAD = 16,                 /* a request timed out: every file op is Closed */
+    VFS_S_PSEUDO = 32                /* a WriteFile's claim on its target: no file */
+};
+#define VFS_LIVE(s) ((s)->used && !((s)->used & VFS_S_CLOSING))
+
+/* A backend file handle shared by the owner and the requests that use it:
+ * the last reference closes it (if open) and frees it, on whatever thread
+ * drops it. */
+struct VfsFile {
+    int refs;                        /* atomic */
+    bool opened;                     /* written by the request that opens it */
+    const VfsBackend *be;
+    void *ctx;
+    void (*free)(void *p);
+    union { void *p; uint32_t u; uint8_t b[GOGO_FS_SLOT_BYTES]; } f;
+};
+#else
 struct VfsState {
     VfsMount mounts[VFS_MAX_MOUNTS];
     uint32_t n_mounts;
     VfsSlot slots[GOGO_FS_MAX_OPEN];
 };
+#define VFS_SLOTS(st) ((st)->slots)
+#define VFS_NSLOTS(st) GOGO_FS_MAX_OPEN
+#define VFS_LIVE(s) ((s)->used)
+#endif
 #define VFS_STATE_BYTES (sizeof(VfsState))
 typedef char vfs_plen_fits[VFS_PATH_MAX <= 255u ? 1 : -1];
+
+#if GOGO_FS_ASYNC
+/* vfs.c: the owner's checks of a non-blocking call, as the synchronous
+ * functions make them, filling the request's backend and relative paths.
+ * path: STAT, READDIR, USAGE (a mount root allowed), MKDIR, REMOVE.
+ * reserve: vfs_open's rules; the slot is taken USED|ASYNC|BUSY.
+ * writefile: the temporary reserved for Write (*tslot) and the target
+ * claimed (*pslot, PSEUDO) when neither is open; q->a target, q->b temp. */
+int vfs_q_path(VfsState *st, const char *p, uint32_t len, int kind, VfsReq *q);
+int vfs_q_reserve(VfsState *st, const char *p, uint32_t len, int mode, int *slot, VfsReq *q);
+int vfs_q_rename(VfsState *st, const char *a, uint32_t alen, const char *b, uint32_t blen, VfsReq *q);
+int vfs_q_writefile(VfsState *st, const char *p, uint32_t len, const char *tmp, uint32_t tl, int *tslot, int *pslot,
+                    VfsReq *q);
+#endif
 
 /* path.c */
 /* 0 if p is a valid absolute path (>= 1 segment); *first = length of the first segment incl. '/' */

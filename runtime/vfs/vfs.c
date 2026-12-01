@@ -44,8 +44,9 @@ static int resolve(const VfsState *st, const char *p, uint32_t len, bool root_ok
 static bool same_path(const Slot *s, uint32_t hash, uint32_t len) { return s->hash == hash && s->plen == len; }
 
 static bool is_open(const VfsState *st, uint32_t hash, uint32_t len) {
-    for (uint32_t i = 0; i < GOGO_FS_MAX_OPEN; i++)
-        if (st->slots[i].used && same_path(&st->slots[i], hash, len)) return true;
+    const Slot *slots = VFS_SLOTS(st);
+    for (uint32_t i = 0; i < VFS_NSLOTS(st); i++)
+        if (VFS_LIVE(&slots[i]) && same_path(&slots[i], hash, len)) return true;
     return false;
 }
 
@@ -56,10 +57,14 @@ int vfs_open(VfsState *st, const char *p, uint32_t len, int mode, int *slot) {
     if (e) return e;
     if (mode < VFS_READ || mode > VFS_APPEND) return GOGO_E_BADPATH;
     const Mount *m = &st->mounts[mi];
-    Slot *slots = st->slots;
+#if GOGO_FS_ASYNC
+    if (mode != VFS_READ && st->ro[mi]) return GOGO_E_REFUSED;
+#endif
+    Slot *slots = VFS_SLOTS(st);
     int s = -1;
-    for (uint32_t i = 0; i < GOGO_FS_MAX_OPEN; i++) {
+    for (uint32_t i = 0; i < VFS_NSLOTS(st); i++) {
         if (!slots[i].used) { if (s < 0) s = (int)i; }
+        else if (!VFS_LIVE(&slots[i])) continue;
         else if (mode != VFS_READ && same_path(&slots[i], h, len) &&
                  (slots[i].mode != VFS_READ || (mode == VFS_WRITE && m->be->case_insensitive)))
             return GOGO_E_BUSY;   /* one writer; on FAT no truncate under a reader */
@@ -77,7 +82,7 @@ int vfs_open(VfsState *st, const char *p, uint32_t len, int mode, int *slot) {
 }
 
 static Slot *get(VfsState *st, int s) {
-    return (s >= 0 && s < (int)GOGO_FS_MAX_OPEN && st->slots[s].used) ? &st->slots[s] : 0;
+    return (s >= 0 && s < (int)VFS_NSLOTS(st) && VFS_LIVE(&VFS_SLOTS(st)[s])) ? &VFS_SLOTS(st)[s] : 0;
 }
 
 /* The mount slot s is open on. */
@@ -152,10 +157,17 @@ int vfs_readdir(VfsState *st, const char *p, uint32_t len, VfsDirCb cb, void *ct
     return e ? e : st->mounts[mi].be->readdir(st->mounts[mi].ctx, rel, cb, ctx);
 }
 
+#if GOGO_FS_ASYNC
+#define RO(st, mi) ((st)->ro[mi] ? GOGO_E_REFUSED : GOGO_E_OK)
+#else
+#define RO(st, mi) GOGO_E_OK
+#endif
+
 int vfs_mkdir(VfsState *st, const char *p, uint32_t len) {
     char rel[VFS_PATH_MAX + 1];
     uint32_t mi, h;
     int e = resolve(st, p, len, false, &mi, rel, &h);
+    if (!e) e = RO(st, mi);
     return e ? e : st->mounts[mi].be->mkdir(st->mounts[mi].ctx, rel);
 }
 
@@ -163,6 +175,7 @@ int vfs_remove(VfsState *st, const char *p, uint32_t len) {
     char rel[VFS_PATH_MAX + 1];
     uint32_t mi, h;
     int e = resolve(st, p, len, false, &mi, rel, &h);
+    if (!e) e = RO(st, mi);
     if (e) return e;
     if (is_open(st, h, len)) return GOGO_E_BUSY;
     return st->mounts[mi].be->remove(st->mounts[mi].ctx, rel);
@@ -176,6 +189,7 @@ static int resolve2(const VfsState *st, const char *a, uint32_t alen, const char
     if (!e) e = resolve(st, b, blen, false, &mj, rb, &hb);
     if (e) return e;
     if (*mi != mj) return GOGO_E_BADPATH;          /* no cross-mount rename */
+    if ((e = RO(st, *mi))) return e;
     if (is_open(st, ha, alen) || is_open(st, hb, blen)) return GOGO_E_BUSY;
     return GOGO_E_OK;
 }
@@ -206,8 +220,8 @@ int vfs_rename(VfsState *st, const char *a, uint32_t alen, const char *b, uint32
      * A missing source falls through to the backend's NotFound. */
     e = be->stat(c, ra, &sz, &d);
     if (e == GOGO_E_OK && d) {
-        for (uint32_t i = 0; i < GOGO_FS_MAX_OPEN; i++)
-            if (st->slots[i].used && st->slots[i].mnt == mi) return GOGO_E_BUSY;
+        for (uint32_t i = 0; i < VFS_NSLOTS(st); i++)
+            if (VFS_LIVE(&VFS_SLOTS(st)[i]) && VFS_SLOTS(st)[i].mnt == mi) return GOGO_E_BUSY;
     } else if (e && e != GOGO_E_NOTFOUND) return e;
     /* A case-only rename on a case-insensitive mount: b names a itself, so
      * skip the Exists check (FatFs renames the same object in place). */
@@ -236,3 +250,112 @@ int vfs_usage(VfsState *st, const char *prefix, uint32_t len, int32_t *used, int
     int e = resolve(st, prefix, len, true, &mi, rel, &h);
     return e ? e : st->mounts[mi].be->usage(st->mounts[mi].ctx, used, total);
 }
+
+#if GOGO_FS_ASYNC
+/* ---- The owner's half of a non-blocking call (vfs.h): the same checks
+ * as the functions above, in the same order, without the backend; the
+ * backend calls go into a VfsReq for vfs_exec. ---- */
+
+bool vfs_mount_at(VfsState *st, const char *prefix, const VfsBackend *b, void *be_ctx, const VfsBackendAt *at, bool ro) {
+    if (!vfs_mount(st, prefix, b, be_ctx)) return false;
+    st->ro[st->n_mounts - 1u] = ro;
+    st->at[st->n_mounts - 1u] = at;
+    return true;
+}
+
+static void route(const VfsState *st, uint32_t mi, VfsReq *q) {
+    q->be = st->mounts[mi].be;
+    q->ctx = st->mounts[mi].ctx;
+    q->at = st->at[mi];
+}
+
+int vfs_q_path(VfsState *st, const char *p, uint32_t len, int kind, VfsReq *q) {
+    uint32_t mi, h;
+    bool root_ok = kind == VFS_Q_STAT || kind == VFS_Q_READDIR || kind == VFS_Q_USAGE;
+    int e = resolve(st, p, len, root_ok, &mi, q->a, &h);
+    if (!e && (kind == VFS_Q_MKDIR || kind == VFS_Q_REMOVE)) e = RO(st, mi);
+    if (e) return e;
+    if (kind == VFS_Q_REMOVE && is_open(st, h, len)) return GOGO_E_BUSY;
+    route(st, mi, q);
+    q->kind = (uint8_t)kind;
+    return GOGO_E_OK;
+}
+
+int vfs_q_reserve(VfsState *st, const char *p, uint32_t len, int mode, int *slot, VfsReq *q) {
+    uint32_t mi, h;
+    int e = resolve(st, p, len, true, &mi, q->a, &h);
+    if (e) return e;
+    if (mode < VFS_READ || mode > VFS_APPEND) return GOGO_E_BADPATH;
+    const Mount *m = &st->mounts[mi];
+    if (mode != VFS_READ && st->ro[mi]) return GOGO_E_REFUSED;
+    Slot *slots = VFS_SLOTS(st);
+    int s = -1;
+    for (uint32_t i = 0; i < VFS_NSLOTS(st); i++) {
+        if (!slots[i].used) { if (s < 0) s = (int)i; }
+        else if (!VFS_LIVE(&slots[i])) continue;
+        else if (mode != VFS_READ && same_path(&slots[i], h, len) &&
+                 (slots[i].mode != VFS_READ || (mode == VFS_WRITE && m->be->case_insensitive)))
+            return GOGO_E_BUSY;
+    }
+    if (s < 0) return GOGO_E_TOOMANY;
+    slots[s].used = VFS_S_USED | VFS_S_ASYNC | VFS_S_BUSY;
+    slots[s].mode = (uint8_t)mode;
+    slots[s].mnt = (uint8_t)mi;
+    slots[s].hash = h;
+    slots[s].plen = (uint8_t)len;
+    slots[s].f.p = NULL;
+    route(st, mi, q);
+    q->mode = (uint8_t)mode;
+    *slot = s;
+    return GOGO_E_OK;
+}
+
+int vfs_q_rename(VfsState *st, const char *a, uint32_t alen, const char *b, uint32_t blen, VfsReq *q) {
+    uint32_t mi;
+    int e = resolve2(st, a, alen, b, blen, &mi, q->a, q->b);
+    if (e) return e;
+    bool ci = st->mounts[mi].be->case_insensitive;
+    if (blen > alen && b[alen] == '/' && same(a, b, alen, ci)) return GOGO_E_BADPATH;   /* into its own subtree */
+    route(st, mi, q);
+    q->kind = VFS_Q_RENAME;
+    q->flags = 0;
+    for (uint32_t i = 0; i < VFS_NSLOTS(st); i++)
+        if (VFS_LIVE(&VFS_SLOTS(st)[i]) && VFS_SLOTS(st)[i].mnt == mi) q->flags |= VFS_QF_BUSYDIR;
+    if (ci && blen == alen && memcmp(a, b, alen) && same(a, b, alen, true)) q->flags |= VFS_QF_CASEONLY;
+    return GOGO_E_OK;
+}
+
+int vfs_q_writefile(VfsState *st, const char *p, uint32_t len, const char *tmp, uint32_t tl, int *tslot, int *pslot,
+                    VfsReq *q) {
+    uint32_t mi, mj, ht, hp;
+    VfsReq r;
+    /* The temporary: vfs_open(Write)'s rules. */
+    int e = vfs_q_reserve(st, tmp, tl, VFS_WRITE, tslot, q);
+    if (e) return e;
+    /* The target: the final replace's rules (vfs_replace: neither open),
+     * decided now; the target stays claimed (a pseudo slot) until the
+     * replace is done, so the decision holds. */
+    Slot *t = &VFS_SLOTS(st)[*tslot];
+    t->used = 0;
+    e = resolve(st, p, len, false, &mj, r.a, &hp);
+    if (!e) e = resolve(st, tmp, tl, false, &mi, r.b, &ht);
+    if (!e && mi != mj) e = GOGO_E_BADPATH;
+    if (!e && (is_open(st, ht, tl) || is_open(st, hp, len))) e = GOGO_E_BUSY;
+    int s = -1;
+    for (uint32_t i = 0; !e && i < VFS_NSLOTS(st); i++)
+        if (!VFS_SLOTS(st)[i].used && (int)i != *tslot) { s = (int)i; break; }
+    if (!e && s < 0) e = GOGO_E_TOOMANY;
+    if (e) return e;
+    t->used = VFS_S_USED | VFS_S_ASYNC | VFS_S_BUSY;
+    Slot *ps = &VFS_SLOTS(st)[s];
+    *ps = *t;
+    ps->used = VFS_S_USED | VFS_S_ASYNC | VFS_S_PSEUDO;
+    ps->hash = hp;
+    ps->plen = (uint8_t)len;
+    ps->f.p = NULL;
+    *pslot = s;
+    memcpy(q->b, q->a, sizeof q->b);   /* b: the temporary, a: the target */
+    memcpy(q->a, r.a, sizeof q->a);
+    return GOGO_E_OK;
+}
+#endif

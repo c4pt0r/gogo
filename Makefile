@@ -270,6 +270,26 @@ $(BUILD)/test_vfs_mcu: $(VFS_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(MCU_FLAGS) -Os -DGOGO_FS_MAX_OPEN=4u -DGOGO_FS_SLOT_BYTES=160u $(VFS_INC) -o $@ $(VFS_SRCS) $(VFS_TEST_SRCS) $(VM_SRCS)
 
+# Non-blocking B_FS (runtime/vfs/vfs.h, GOGO_FS_ASYNC: server builds only):
+# the builtin tests again through the server's blocking pool and fs executor
+# (TEST_FS_ASYNC: same results as the synchronous run), the vfs core tests
+# in that build, and the async tests (runtime/vfs/test/test_async.c: parked
+# calls, a gate backend that holds, delays and fails, real directories for
+# the 1 MiB pieces). -san / -tsan: sanitizers, as the server targets.
+VFS_ASYNC_SRCS = runtime/server/blocking_posix.c runtime/server/fs_posix.c runtime/server/budget_posix.c runtime/server/inbox_posix.c runtime/embed/fs_dir.c
+VFS_ASYNC_FLAGS = -DGOGO_FS_ASYNC=1 -DTEST_FS_ASYNC=1 -Iruntime/server -Iruntime/embed -Iruntime/include -pthread
+.PHONY: test-vfs-async test-vfs-async-san test-vfs-async-tsan
+test: test-vfs-async
+test-vfs-async: $(BUILD)/test_vfs_async
+	$(BUILD)/test_vfs_async
+$(BUILD)/test_vfs_async: $(VFS_DEPS) $(VFS_ASYNC_SRCS) $(SERVER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(VFS_ASYNC_FLAGS) $(VFS_INC) -o $@ $(VFS_SRCS) $(VFS_TEST_SRCS) $(VM_SRCS) $(VFS_ASYNC_SRCS)
+test-vfs-async-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/vfs-async-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-vfs-async
+test-vfs-async-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/vfs-async-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-vfs-async
+
 # input (pure C99): the kbd port and the input source against a fake InputHw
 # (runtime/input/test/fakehw.c) on a real VM, in the host and MCU VM configs.
 INPUT_SRCS = $(wildcard runtime/input/*.c)
