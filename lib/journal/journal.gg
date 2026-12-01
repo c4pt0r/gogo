@@ -3,10 +3,11 @@
 // batch, instead of one each. It is written in the gogo subset on top of
 // gogo/fs and gogo/actor and compiled into every image that imports it.
 //
-// A journal is an actor (its PID is PID(j)) that owns the file, opened in
-// fs.Append mode, and a second, linked actor that does the file calls, so
-// that records keep arriving while a batch is written (on a server whose
-// file calls do not stall the other actors). Records are appended in the
+// A journal is an actor (its PID is PID(j)) that queues the records and
+// builds the batches, and a second, linked actor that owns the file,
+// opened in fs.Append mode, and does the file calls, so that records keep
+// arriving while a batch is written (on a server whose file calls do not
+// stall the other actors). Records are appended in the
 // order the journal receives them: each caller's in its own order, the
 // callers' interleaved as their messages arrive. A batch is written when
 // the writer is idle and the first record of the batch has waited
@@ -50,8 +51,8 @@
 // as for gogo/kv: an interface value cannot be matched as a []byte in
 // the gogo subset, so Append rejects it); a bytes.Bytes of more than
 // 64 bytes off the heap is shared, not copied, and so counts against the
-// VM's table of off-heap Bytes until the journal has copied it into its
-// batch.
+// VM's table of off-heap Bytes until the journal's actor, having copied
+// it into a batch, next collects its garbage.
 //
 // Framing. With Options.Framed every record is written as a frame: its
 // length and the CRC-32 (IEEE) of length and record, both 4-byte
