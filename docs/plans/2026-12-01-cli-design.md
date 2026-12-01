@@ -1,6 +1,6 @@
 # 设计：梳理 gogo 的命令行（一个入口、一个服务器程序）
 
-状态：2026-12-01 修订。用户否决了"开发/服务器两个入口"和"按依赖自动推断"（隐含太多），选定 Rust/cargo 式的显式 **target** 模型；同日用户去掉了 runner 概念，板子模拟改为单独的 `gogo sim` 命令。
+状态：2026-12-01 修订。用户否决了"开发/服务器两个入口"和"按依赖自动推断"（隐含太多），选定 Rust/cargo 式的显式 **target** 模型；同日用户去掉了 runner 概念和单独的模拟器命令：**只有 target**。
 
 ## 1. 问题（用户视角）
 
@@ -23,7 +23,7 @@
 - 用户只记一个命令 `gogo`，只学一个概念 **target**（程序给谁跑）。没有"开发命令"与"服务器命令"之分，也没有隐式推断。
 - target 显式：项目里写一次，命令行可临时覆盖；不写就是 `host`（这台电脑，也是服务器）。
 - `gogo run` 的行为只由 target 决定：host 在本机运行，板子 target 装到板子并显示串口。没有 runner 概念。
-- 在电脑上模拟板子是单独的命令 `gogo sim`。
+- 没有模拟器命令：想在电脑上试板子程序，就用 `gogo run --target host`——host 运行时模拟屏幕、按键、GPIO 等本机能模拟的板子端口。
 - 程序与 target 不匹配在**编译时**报错，而不是运行时。
 - 服务器只有一个部署用程序 `gogo-server`（合并 gogoserver / gogopeer / gogopeer-tls），它就是 host target 的运行时，进入 release 与 `install.sh`。
 - 所有程序遵守同一套约定（§5）；已有脚本、测试、文档在一个版本内不被破坏。
@@ -32,7 +32,7 @@
 - 不改语言语义、镜像格式、peer 协议。
 - `tools/*`（peerbench、peersoak、sitecheck…）是开发者工具，不进入用户帮助。
 
-## 3. target（参照 cargo 的 `--target`）与 simulator
+## 3. target（参照 cargo 的 `--target`）
 
 ### 3.1 概念
 
@@ -42,7 +42,7 @@
 | `sticks3` | M5StickS3 | 紧凑 identity，板子的端口/内存规则 | 编译 → 装到板子 → 显示串口输出（= build + flash + monitor） |
 | `cardputer` | M5Cardputer | 同上 | 同上 |
 
-**模拟器是单独的命令**：`gogo sim [--target sticks3] [程序]` 在电脑上按板子 target 的规则（紧凑 identity、内存、端口、屏幕尺寸）模拟运行——今天 gogovm 做的事。target 取自 gogo.toml 或 `--target`；对 host target 使用 `gogo sim` 报错（host 程序直接 `gogo run`）。
+**没有单独的模拟器**：板子程序要在电脑上试，用 `gogo run --target host`。host 运行时提供本机能模拟的板子端口（终端屏幕、按键、GPIO 模拟、`--fs-root` 的 /flash），所以只用这些端口的板子程序在 host 上照常运行；用到 host 无法模拟的硬件（如 IMU、IR、音频硬件）则在编译时报错。代价：host 上不再按板子的内存/端口上限和紧凑 identity 模拟，"能否装进板子"由编译时检查和真机运行来确认；今天的 gogovm 板子模拟能力（`gogovm_mcu` 等）只作为仓库内测试工具保留。
 
 cargo 对照：`target` ≈ `--target <triple>` / `[build] target`；host 默认 ≈ cargo 默认编本机；"不匹配编译失败" ≈ `#![no_std]` crate 用 std 编译失败。cargo 的 runner 配置不引入（用户决定）：真机与模拟用两个明确的命令区分。
 
@@ -73,7 +73,6 @@ gogo                      简短总览，结尾 "Run 'gogo help <command>' for d
 
 Develop
   run       Build and run the program on its target (see 'gogo help target')
-  sim       Run a board program in a simulator on this computer
   build     Build a .ggb for the target
   info      Show what a .ggb contains and requires
   dis       Disassemble a .ggb
@@ -114,8 +113,8 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 
 做法（分期，§8）：
 1. 服务器程序获得"本机模式"：单 domain 时可挂上终端屏幕/按键/GPIO 模拟/`--fs-root` 这些 board 端口（来自 gogovm 的 platform/unix 与 runtime/embed 代码）。
-2. `gogo run`（host）改用它；`gogovm` 只剩 `gogo sim` 的职责：按板子规则模拟（紧凑 identity、板子参数）。
-3. 是否把模拟器也并进同一个程序（以参数选择板子规则），在第 2 步之后按代码量和体积评估。
+2. `gogo run`（host）改用它；`gogovm` 不再面向用户，只作为仓库内的板子模拟测试工具。
+3. release 是否还附带 gogovm，在第 2 步之后决定。
 
 ### 4.2 合并后的服务器程序 `gogo-server`
 
@@ -152,16 +151,16 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 
 ## 6. 文档
 
-- 新增 book 小节"Targets"（第 2 章入门里介绍，第 12 章参考里列全）：target、gogo.toml、`--target`、`gogo sim`，编译时检查的报错样例；`gogo help target` 同文。
+- 新增 book 小节"Targets"（第 2 章入门里介绍，第 12 章参考里列全）：target、gogo.toml、`--target`、在电脑上试板子程序（`gogo run --target host`），编译时检查的报错样例；`gogo help target` 同文。
 - book 第 12 章按 §3.4 分组重写；第 24 章服务器以 `gogo build` + `gogo-server` 为准；所有板子示例的说明改为 `gogo run`（gogo.toml 里 target = sticks3）。
-- examples/ 下面向板子的示例各加一个 gogo.toml（target）；说明里给出 `gogo run`（真机）与 `gogo sim`（模拟）两种用法。
+- examples/ 下面向板子的示例各加一个 gogo.toml（target）；说明里给出 `gogo run`（真机）与 `gogo run --target host`（电脑上试）两种用法。
 - README、install.sh、`docs/peer-runtime.md`、runtime/server/README.md、PEER_SERVER.md 统一使用 `gogo-server`，一处写明旧名字的别名期；known-issues 记录别名与 `-actor-identity` 的删除计划。
 
 ## 7. 测试
 
-- cmd/gogo：target 解析（默认 host、gogo.toml 向上查找、`--target` 覆盖、单文件、冲突与错误的 target 名）；每个 target 的 `gogo run` 路径（板子用假串口/假 esptool 测试）、`gogo sim` 路径与对 host 的报错；编译时 target 检查的报错；`gogo env` 显示来源；帮助与每个参数都有说明；did-you-mean；`gogo font`；`-h/--help` 退出码 0。
+- cmd/gogo：target 解析（默认 host、gogo.toml 向上查找、`--target` 覆盖、单文件、冲突与错误的 target 名）；每个 target 的 `gogo run` 路径（板子用假串口/假 esptool 测试）、板子程序在 `--target host` 下的运行与无法模拟的硬件包的编译报错；编译时 target 检查的报错；`gogo env` 显示来源；帮助与每个参数都有说明；did-you-mean；`gogo font`；`-h/--help` 退出码 0。
 - 编译器：按 target 选择 identity；库包 target 支持声明与检查；旧 `-actor-identity` 兼容。
-- 运行时：host 运行时本机模式下现有 gogovm 用例（屏幕、按键、fs-root、tcp）通过；`gogo sim` 下板子示例输出与今天一致。
+- 运行时：host 运行时本机模式下现有 gogovm 用例（屏幕、按键、fs-root、tcp）通过；板子示例在 `--target host` 下的输出与今天 gogovm 一致（屏幕/按键/GPIO 示例）。
 - gogo-server：三个旧名字的别名与提示；`--star` 与 peer 模式互斥检查；`init-id`、`limits` 与旧参数等价；`PEER_TLS=0` 构建拒绝 mutual-tls；全部现有星形/peer 测试改为针对 `gogo-server` 并通过。
 - release：CI 构建并跑 `gogo-server` mTLS 冒烟；`install.sh` 安装三件套。
 - `make test` 全绿；peer/server 的 -san/-tsan 目标在 macOS 与 Linux 通过；`make vmsize` 不变（VM 核心不应受影响）。
@@ -169,9 +168,9 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 ## 8. 分期
 
 1. **`gogo` 帮助与约定**：基于 CLI 分支 80fddfe7 的帮助体系，按 §3.4 分组；报错修正（70affee5、b527893d）；`gogo font`；§5 约定落在 `gogo` 与 `gogovm`。（可立即开始。）
-2. **target 与 simulator**：gogo.toml、`--target`、编译时检查、identity 由 target 决定、`gogo run`（host 本机 / 板子真机）、`gogo sim`、`gogo env`、示例的 gogo.toml、文档"Targets"。host 的 `gogo run` 暂用 gogovm（仅紧凑 identity 能力），服务器能力的程序在 host 上暂时提示"use gogo-server"。
+2. **target**：gogo.toml、`--target`、编译时检查、identity 由 target 决定、`gogo run`（host 本机 / 板子真机）、`gogo env`、示例的 gogo.toml、文档"Targets"。host 的 `gogo run` 暂用 gogovm（仅紧凑 identity 能力），服务器能力的程序在 host 上暂时提示"use gogo-server"。
 3. **`gogo-server` 合并**：一个构建、`--star`、子命令、别名、参数整理、帮助；测试与 Makefile 改指向。（等服务器异步文件 I/O 合入 main 之后再开始：两者都改 server_main.c。）
-4. **host 运行时统一**：`gogo-server` 本机模式（终端屏幕/按键/GPIO 模拟/fs-root）；host 的 `gogo run` 改用它；`gogovm` 只服务 `gogo sim`；评估是否并为一个程序。
+4. **host 运行时统一**：`gogo-server` 本机模式（终端屏幕/按键/GPIO 模拟/fs-root）；host 的 `gogo run` 改用它；`gogovm` 只作为仓库内测试工具；评估是否并为一个程序。
 5. **发布与改名**：release / install.sh / 文档统一，known-issues 记录别名期。
 
 ## 附录 A：CLI 调查结论（2026-12-01）
