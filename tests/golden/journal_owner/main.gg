@@ -1,0 +1,62 @@
+// gogo/journal: the opener dies while Open is still checking a framed
+// journal (2000 records and a torn tail to scan and cut). The journal must
+// not outlive it: once the file is open it closes again, so the path is
+// free for a new writer.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/fs"
+	"gogo/journal"
+)
+
+const path = "/flash/o.log"
+
+// free reports whether path is free for writing once the journal had 1 s
+// to finish its check (while it only reads the file, a writer could open
+// it).
+func free() bool {
+	actor.Sleep(1000)
+	f, e := fs.Open(path, fs.Append)
+	if e != fs.OK {
+		return false
+	}
+	f.Close()
+	return true
+}
+
+// openAndDie starts an actor that opens the journal, kills it after ms
+// (0: before it runs) and reports whether the path is free afterwards.
+func openAndDie(ms int) bool {
+	o := actor.Spawn(func() {
+		journal.Open(path, journal.Options{Framed: true})
+		actor.Receive()
+	})
+	if ms > 0 {
+		actor.Sleep(ms)
+	}
+	actor.Kill(o, actor.Killed)
+	return free()
+}
+
+func main() {
+	j, _ := journal.Open(path, journal.Options{Framed: true, MaxBytes: 4096})
+	rec := ""
+	for i := 0; i < 100; i++ {
+		rec += "r"
+	}
+	for i := 0; i < 2000; i++ {
+		journal.Post(j, rec)
+	}
+	journal.Close(j)
+	f, _ := fs.Open(path, fs.Append)
+	f.Write("xyz") // a torn tail for the next framed Open to cut
+	f.Close()
+
+	println("killed during open, path free:", openAndDie(20))
+	println("killed at once, path free:", openAndDie(0))
+	println("killed later, path free:", openAndDie(500))
+	r, err := journal.Scan(path, 4096, func(rec bytes.Bytes) bool { return true })
+	println("records", r.Records, "intact", r.Valid == r.Size, err == nil)
+}

@@ -35,7 +35,8 @@
 //
 // Lifetime. Close writes what is queued, syncs and closes; every call
 // after it is errors.Closed. The journal belongs to the actor that opened
-// it: when that actor exits, the journal closes as by Close. If the
+// it: when that actor exits, the journal closes as by Close (also when it
+// exits while Open is still checking the file). If the
 // journal's actor dies (actor.Kill, out of memory), every caller waiting
 // in a call returns errors.Closed at once (a helper actor per call
 // monitors it, so no call hangs), the file is closed, and what was
@@ -353,16 +354,20 @@ func run(path string, opt Options, owner actor.PID) {
 	actor.Link(io)
 	actor.Monitor(owner)
 	// Open: the opener's helper and the file actor's result, in any order.
+	// The opener may die meanwhile (before it even sent its request): the
+	// journal then closes the file as soon as it is open.
 	to := actor.NoPID
 	code := errors.OK
-	opening := true
-	for to == actor.NoPID || opening {
+	opening, orphan := true, false
+	for to == actor.NoPID && !orphan || opening {
 		switch m := actor.Receive().(type) {
 		case openReq:
 			to = m.To
 		case opened:
 			code = m.Code
 			opening = false
+		case actor.DownMsg: // the opener exited
+			orphan = true
 		case actor.ExitMsg:
 			if m.From == io && opening {
 				code = errors.Closed
@@ -370,11 +375,14 @@ func run(path string, opt Options, owner actor.PID) {
 			}
 		}
 	}
-	actor.Send(to, answer{Code: code})
+	if to != actor.NoPID {
+		actor.Send(to, answer{Code: code})
+	}
 	if code != errors.OK {
 		return
 	}
 	w := &writer{io: io, opt: opt, buf: bytes.NewBuffer(opt.MaxBytes + FrameHeader)}
+	w.closing, w.flush = orphan, orphan
 	for {
 		var m any
 		if w.busy || w.n == 0 && !w.flush {
