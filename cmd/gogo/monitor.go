@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const monitorUsage = "usage: gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]"
+const monitorUsage = "usage: gogo monitor [flags]"
 
 type monitorOpts struct {
 	port  string

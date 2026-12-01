@@ -323,20 +323,41 @@ Run it without arguments to see what it can do:
 
 ```text
 $ build/gogo
-usage: gogo build [-path dirs] [-actor-identity compact|wide] [-o out.ggb] <dir|file.gg>
-       gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
-       gogo env [-path dirs]
-       gogo dis <file.ggb>
-       gogo info [-path dirs] <file.ggb|dir|file.gg>
-       gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
-       gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
-       gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
-       gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
-       gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
-       gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset
-       gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]
-       gogo version
+gogo builds and runs gogo programs (Go syntax, .gg files) and puts them on a board.
+
+usage: gogo <command> [flags] [arguments]
+
+Develop on this computer:
+  run       build a program and run it on this computer
+  build     compile a program to an image file (.ggb)
+  info      show what an image needs and contains
+  dis       print an image's bytecode
+  env       show the version, package search path and VM in use
+
+Work with a board:
+  setup     take a new board to a running program (firmware, Wi-Fi, hello)
+  flash     write a program to the board
+  push      copy an image (a module) to the board's /flash
+  monitor   show the board's console output
+  config    edit the configuration store (Wi-Fi, ...) on the board or locally
+  device    show, scan or format the board
+  firmware  choose the firmware features a set of programs needs
+
+Other:
+  version   print gogo's version
+  help      show help for a command
+
+A program is a single .gg file or a directory of .gg files:
+  gogo run hello.gg        run one file
+  gogo run ./app           run all the .gg files in app/ as one program
+
+Flags are written -name or --name. Run 'gogo help <command>' for a
+command's flags and examples.
 ```
+
+`gogo help <command>` (or `gogo <command> -h`) prints one command's
+help: what it does, every flag with its default, and examples.
+Chapter 12 has the full reference.
 
 The rest of this book writes `gogo` for `build/gogo`. Put it on your `PATH`
 if you like.

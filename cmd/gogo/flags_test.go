@@ -113,8 +113,8 @@ func TestFirmwareDetectsBoard(t *testing.T) {
 	}
 }
 
-// Book chapter 2 shows what `gogo` without arguments prints: the usage of
-// every command, as it is.
+// Book chapter 2 shows what `gogo` without arguments prints: the
+// overview of the commands, as it is.
 func TestBookShowsTheUsage(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "book", "02-getting-started.md"))
 	if err != nil {
@@ -127,7 +127,7 @@ func TestBookShowsTheUsage(t *testing.T) {
 		t.Fatal("chapter 2 has no `$ build/gogo` block")
 	}
 	text = text[i+len(start):]
-	if got := text[:strings.Index(text, "```")]; got != usage+"\n" {
-		t.Errorf("chapter 2 shows\n%s\nbut gogo prints\n%s", got, usage)
+	if got := text[:strings.Index(text, "```")]; got != overview()+"\n" {
+		t.Errorf("chapter 2 shows\n%s\nbut gogo prints\n%s", got, overview())
 	}
 }

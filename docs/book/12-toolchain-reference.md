@@ -37,9 +37,16 @@ gogo version
 - The names are the same everywhere: `-port` (the board's serial port),
   `-board`, `-o` (where the output goes), `-timeout` (seconds),
   `-esptool`, `-path`, `-yes`, `-no-usb-reset` (below).
-- `-h` (or `-help`) prints the command's usage and exits 0. A mistake
-  (an unknown flag, a missing value or argument) prints what is wrong and
-  the usage, and exits 1.
+- `gogo help <command>`, `gogo <command> -h` (or `-help`, `--help`)
+  print the command's help on standard output and exit 0: its usage
+  line, what it does, every flag with its default, and examples.
+  `gogo`, `gogo help` and `gogo -h` print the list of commands, grouped
+  (`gogo` alone exits 1, the others 0). A mistake (an unknown flag, a
+  missing value or argument) prints what is wrong, the usage line and
+  `Run 'gogo help <command>' for details.`, and exits 1. An unknown
+  command says so, suggests a command with a similar name, or `gogo run`
+  for a `.gg` or `.ggb` file or a directory (`gogo hello.gg`), and
+  exits 1.
 
 **A board that stops answering over USB.** The boards' USB serial link
 sometimes goes silent while the program keeps running

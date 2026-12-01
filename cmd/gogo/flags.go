@@ -8,8 +8,10 @@ package main
 //   - flags may come before, between or after the positional arguments;
 //     "--" ends the flags (everything after it is positional), and a lone
 //     "-" is a positional argument;
-//   - -h or -help prints the command's usage on standard output and exits 0;
-//   - any other mistake is an error naming it, followed by the usage.
+//   - -h, -help or --help prints the command's help (help.go) on standard
+//     output and exits 0;
+//   - any other mistake is an error naming it, followed by the usage line
+//     and a pointer to `gogo help <command>`.
 //
 // The names are the same everywhere: -port (the board's serial port),
 // -board, -o (output), -timeout (seconds), -esptool, -path, -yes.
@@ -22,9 +24,13 @@ import (
 	"strings"
 )
 
-// helpError is a request for a command's usage (-h): printed on standard
-// output, exit status 0.
-type helpError struct{ usage string }
+// helpError is a request for help (-h): printed on standard output, exit
+// status 0. cmd, when set, is the command whose help (helpText) is printed
+// instead of usage.
+type helpError struct {
+	usage string
+	cmd   string
+}
 
 func (e helpError) Error() string { return e.usage }
 
@@ -34,8 +40,14 @@ func newFlags(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
+	if newFlagsHook != nil {
+		newFlagsHook(fs)
+	}
 	return fs
 }
+
+// newFlagsHook, when set (by tests), sees every flag set newFlags makes.
+var newFlagsHook func(*flag.FlagSet)
 
 // parseFlags parses args with fs, flags and positional arguments in any
 // order, and returns the positional ones in order. usage is the command's
@@ -57,9 +69,9 @@ func parseFlagsRaw(fs *flag.FlagSet, args []string, usage string, raw func(pos [
 		}
 		if err := fs.Parse(args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				return nil, helpError{usage}
+				return nil, helpError{usage, fs.Name()}
 			}
-			return nil, fmt.Errorf("gogo %s: %v\n%s", fs.Name(), err, usage)
+			return nil, fmt.Errorf("gogo %s: %v\n%s%s", fs.Name(), err, usage, helpPointer(fs.Name()))
 		}
 		rest := fs.Args()
 		// fs.Parse stops at the first positional argument, or after "--"
@@ -106,7 +118,16 @@ func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 // usageError is a usage mistake found after parsing (a missing or extra
 // argument): why, then the usage.
 func usageError(cmd, why, usage string) error {
-	return fmt.Errorf("gogo %s: %s\n%s", cmd, why, usage)
+	return fmt.Errorf("gogo %s: %s\n%s%s", cmd, why, usage, helpPointer(cmd))
+}
+
+// helpPointer is the line after a usage error that says where the
+// command's full help is.
+func helpPointer(cmd string) string {
+	if _, ok := lookupHelp(cmd); !ok {
+		return ""
+	}
+	return fmt.Sprintf("\nRun 'gogo help %s' for details.", cmd)
 }
 
 // flagSet reports whether the flag name was given.

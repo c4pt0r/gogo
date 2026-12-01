@@ -29,7 +29,7 @@ import (
 	"gogotools/compiler"
 )
 
-const pushUsage = "usage: gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file" + imageExt + "> [/flash/path]"
+const pushUsage = "usage: gogo push [flags] <file" + imageExt + "> [/flash/path]"
 
 // pushChunk is the bytes per data frame (CFG_PUSH_CHUNK in config_esp.c):
 // a frame stays under the board's 256-byte console input buffer.

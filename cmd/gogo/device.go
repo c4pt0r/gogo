@@ -38,7 +38,7 @@ import (
 	"time"
 )
 
-const deviceUsage = "usage: gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset"
+const deviceUsage = "usage: gogo device [flags] info | scan | stats | format-flash | usb-reset"
 
 // deviceEnv holds the side effects of gogo device, replaced in tests.
 type deviceEnv struct {

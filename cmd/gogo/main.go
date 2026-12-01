@@ -1,7 +1,7 @@
 // Command gogo compiles gogo programs to VM images, runs and disassembles
-// them, and puts them on a board. `gogo` without arguments prints the
-// usage of every command (the usage variable); flags.go says how every
-// command parses its flags.
+// them, and puts them on a board. `gogo` without arguments prints an
+// overview of the commands, and `gogo help <command>` the help of one
+// (help.go); flags.go says how every command parses its flags.
 //
 // `gogo build` compiles a directory (the build root) or one .gg file. Imports
 // outside gogo/ are user packages, found in the build root and then in the
@@ -42,26 +42,8 @@ import (
 	"gogotools/compiler"
 )
 
-// usage lists every command; each command's own usage text (buildUsage,
-// runUsage, ...) is printed with its errors.
-var usage = "usage: " + strings.Join([]string{
-	strings.TrimPrefix(buildUsage, "usage: "),
-	strings.TrimPrefix(runUsage, "usage: "),
-	strings.TrimPrefix(envUsage, "usage: "),
-	strings.TrimPrefix(disUsage, "usage: "),
-	strings.TrimPrefix(infoUsage, "usage: "),
-	strings.TrimPrefix(flashUsage, "usage: "),
-	strings.TrimPrefix(pushUsage, "usage: "),
-	strings.TrimPrefix(monitorUsage, "usage: "),
-	strings.TrimPrefix(firmwareUsage, "usage: "),
-	strings.TrimPrefix(configUsage, "usage: "),
-	strings.TrimPrefix(deviceUsage, "usage: "),
-	strings.TrimPrefix(setupUsage, "usage: "),
-	"gogo version",
-}, "\n       ")
-
 const (
-	buildUsage = "usage: gogo build [-path dirs] [-actor-identity compact|wide] [-o out" + imageExt + "] <dir|file" + sourceExt + ">"
+	buildUsage = "usage: gogo build [flags] <file" + sourceExt + "|dir>"
 	envUsage   = "usage: gogo env [-path dirs]"
 	disUsage   = "usage: gogo dis <file" + imageExt + ">"
 )
@@ -76,7 +58,11 @@ func main() {
 	}
 	var help helpError
 	if errors.As(err, &help) {
-		fmt.Println(help.usage)
+		text := help.usage
+		if c, ok := lookupHelp(help.cmd); ok {
+			text = helpText(c)
+		}
+		fmt.Println(text)
 		os.Exit(0)
 	}
 	if err != nil {
@@ -85,7 +71,7 @@ func main() {
 	os.Exit(code)
 }
 
-const runUsage = "usage: gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N] [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file" + sourceExt + "|file" + imageExt + "> [args...]"
+const runUsage = "usage: gogo run [flags] <file" + sourceExt + "|dir|file" + imageExt + "> [args...]"
 
 // runVMFlags are the VM's parameters (runtime/board/params.h) gogo run
 // forwards to gogovm as they are; gogovm checks them.
@@ -293,7 +279,7 @@ func isGogoModule(path string) bool {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New(usage)
+		return errors.New(overview())
 	}
 	switch args[0] {
 	case "build":
@@ -319,17 +305,19 @@ func run(args []string) error {
 	case "setup":
 		return setupCmd(args[1:])
 	case "version":
-		if _, err := parseFlags(newFlags("version"), args[1:], "usage: gogo version"); err != nil {
+		if pos, err := parseFlags(newFlags("version"), args[1:], versionUsage); err != nil {
 			return err
-		} else if len(args) > 1 {
-			return usageError("version", "no arguments expected", "usage: gogo version")
+		} else if len(pos) > 0 {
+			return usageError("version", "no arguments expected", versionUsage)
 		}
 		fmt.Printf("gogo %s (image format %d.%d)\n", version, compiler.ImageMajor, compiler.ImageMinor)
 		return nil
-	case "-h", "-help", "--help", "help":
-		return helpError{usage}
+	case "-h", "-help", "--help":
+		return helpError{usage: overview()}
+	case "help":
+		return helpCmd(args[1:])
 	}
-	return fmt.Errorf("gogo: unknown command %q\n%s", args[0], usage)
+	return unknownCommand(args[0])
 }
 
 // pathFlag parses the value of -path: nil (the default search path,

@@ -14,7 +14,7 @@ import (
 	"gogotools/compiler"
 )
 
-const infoUsage = "usage: gogo info [-path dirs] <file" + imageExt + "|dir|file" + sourceExt + ">"
+const infoUsage = "usage: gogo info [flags] <file" + imageExt + "|file" + sourceExt + "|dir>"
 
 func infoCmd(args []string, out io.Writer) error {
 	fs := newFlags("info")

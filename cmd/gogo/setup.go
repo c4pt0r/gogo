@@ -42,7 +42,7 @@ import (
 	"gogotools/compiler"
 )
 
-const setupUsage = "usage: gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]"
+const setupUsage = "usage: gogo setup [flags]"
 
 // version is this gogo's release version, set at link time by
 // tools/release.sh (-ldflags "-X main.version=v1.2.3").

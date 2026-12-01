@@ -163,10 +163,13 @@ Without building from source, put `gogovm-<os>-<arch>` from the release
 next to `gogo`, named `gogovm`, and `gogo run` works too (macOS and
 Linux).
 
-`gogo` with no arguments prints its commands: `build`, `run`, `env`,
-`dis`, `info`, `flash`, `push`, `monitor`, `firmware`, `config`,
-`device`, `setup` and `version`. Flags take one dash or two and may follow
-the arguments (`gogo build app -o app.ggb`). `gogo run` exits with the
+`gogo` with no arguments (or `gogo help`) lists its commands, grouped
+by what they are for: `run`, `build`, `info`, `dis` and `env` on your
+computer; `setup`, `flash`, `push`, `monitor`, `config`, `device` and
+`firmware` with a board; and `version`. `gogo help <command>` (or `gogo
+<command> -h`) shows a command's flags, defaults and examples. Flags take
+one dash or two and may follow the arguments (`gogo build app -o
+app.ggb`). `gogo run` exits with the
 status of the program's `main` (0, 4 if it crashed, or its
 `actor.Exit` code).
 

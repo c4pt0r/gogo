@@ -32,7 +32,7 @@ const (
 	partOffset  = "0x210000" // `gogo` partition offset (partitions.csv)
 	partSize    = 0x100000   // `gogo` partition size
 	partHdrSize = 16
-	flashUsage  = "usage: gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app" + imageExt + "|dir|file" + sourceExt + ">"
+	flashUsage  = "usage: gogo flash [flags] <file" + sourceExt + "|dir|app" + imageExt + ">"
 )
 
 // checkImage reports why img cannot go into the image partition, or nil.
