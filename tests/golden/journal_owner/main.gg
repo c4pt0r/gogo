@@ -7,26 +7,30 @@ package main
 import (
 	"gogo/actor"
 	"gogo/bytes"
+	"gogo/errors"
 	"gogo/fs"
 	"gogo/journal"
 )
 
 const path = "/flash/o.log"
 
-// free reports whether path becomes free for writing once the journal
-// finished its check and closed (while it only reads the file, a writer
-// could open it). The check of 2000 records takes a variable time (a
-// loaded machine, a server where it runs beside other actors), so it waits
-// up to 20 s instead of a fixed second; a journal that outlived its opener
-// keeps the path Busy for good.
+// free reports whether path becomes free for a new writer: a new journal
+// opens it (Busy while the old journal, whose opener died, still checks or
+// holds it). The check of 2000 records takes a variable time (a loaded
+// machine, a server where it runs beside other actors), so it tries for
+// up to 20 s instead of looking once after a fixed second; and it probes
+// with journal.Open, whose own check finishes before it returns, not with
+// fs.Open(Append), which would create the file in the moment a repair has
+// removed it and leave the records in the temporary. A journal that
+// outlived its opener keeps the path Busy for good.
 func free() bool {
 	for t := 0; t < 400; t++ {
-		actor.Sleep(50)
-		f, e := fs.Open(path, fs.Append)
-		if e == fs.OK {
-			f.Close()
+		j, e := journal.Open(path, journal.Options{Framed: true})
+		if e == nil {
+			journal.Close(j)
 			return true
 		}
+		actor.Sleep(50)
 	}
 	return false
 }
@@ -52,7 +56,12 @@ func main() {
 		rec += "r"
 	}
 	for i := 0; i < 2000; i++ {
-		journal.Post(j, rec)
+		// Busy (MaxPending records already wait) is not written: retry.
+		// Whether it happens depends on how fast the file actor writes
+		// (on a server it does not stall the VM).
+		for journal.Post(j, rec) == errors.Busy {
+			actor.Sleep(1)
+		}
 	}
 	journal.Close(j)
 	f, _ := fs.Open(path, fs.Append)
