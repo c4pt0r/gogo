@@ -81,3 +81,15 @@ func TestBuildSingleFileMistakes(t *testing.T) {
 		t.Errorf("gogo run missing.gg: %d %v", code, err)
 	}
 }
+
+// A file that is neither source (.gg or #!) nor an image is a plain usage
+// error, not the VM's "size is not a multiple of 4".
+func TestRunNotAProgram(t *testing.T) {
+	dir := t.TempDir()
+	notes := filepath.Join(dir, "notes.txt")
+	writeFiles(t, dir, map[string]string{"notes.txt": "hello\n"})
+	code, err := runCmd([]string{notes})
+	if code != exitUsage || err == nil || !strings.Contains(err.Error(), "notes.txt: not a gogo program: want a .gg file") {
+		t.Errorf("gogo run notes.txt: %d %v", code, err)
+	}
+}

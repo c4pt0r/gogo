@@ -27,6 +27,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -60,7 +61,7 @@ func main() {
 	if errors.As(err, &help) {
 		text := help.usage
 		if c, ok := lookupHelp(help.cmd); ok {
-			text = helpText(c)
+			text = helpTextTiers(c, help.all)
 		}
 		fmt.Println(text)
 		os.Exit(0)
@@ -132,6 +133,8 @@ func runCmd(args []string) (int, error) {
 		}
 	} else if path.set {
 		return exitUsage, usageError("run", "-path is for building a directory or "+sourceExt+" file, not for an image", runUsage)
+	} else if !isImageFile(target) {
+		return exitUsage, fmt.Errorf("gogo run: %s: not a gogo program: want a %s file, a directory of %s files or a %s image (a file of source without %s must start with #!)", target, sourceExt, sourceExt, imageExt, sourceExt)
 	}
 	vm, _, err := findVM()
 	if err != nil {
@@ -436,6 +439,18 @@ func isSourceFile(target string) bool {
 	head := make([]byte, 2)
 	n, _ := f.Read(head)
 	return string(head[:n]) == "#!"
+}
+
+// isImageFile reports whether target starts with the image magic.
+func isImageFile(target string) bool {
+	f, err := os.Open(target)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	n, _ := io.ReadFull(f, head)
+	return n == 4 && binary.LittleEndian.Uint32(head) == imageMagic
 }
 
 // statProgram is os.Stat of the program target of `gogo cmd`, with a

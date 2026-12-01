@@ -66,26 +66,32 @@ func commandHelp(t *testing.T, name string, h string) (helpError, *flag.FlagSet)
 }
 
 // Every command's help has its usage, a description and examples, and
-// lists exactly the flags the command defines (old names excepted), with
-// the default of each flag that has one; -h and --help ask for it.
+// lists exactly the flags the command defines, each in its tier (help.go):
+// everyday flags in the body, advanced ones in the Advanced section, the
+// hidden ones only with --help-all; with the default of each flag that has
+// one. -h, --help and --help-all ask for it.
 func TestHelpListsEveryFlag(t *testing.T) {
-	hidden := map[string]bool{"monitor -t": true} // deprecated: -timeout
 	for _, c := range commands {
 		if c.name == "help" {
 			continue
 		}
 		t.Run(c.name, func(t *testing.T) {
 			help, fs := commandHelp(t, c.name, "-h")
-			if help.cmd != c.name {
-				t.Errorf("help for %q, want %q", help.cmd, c.name)
+			if help.cmd != c.name || help.all {
+				t.Errorf("help for %q (all %v), want %q", help.cmd, help.all, c.name)
 			}
 			if h2, _ := commandHelp(t, c.name, "--help"); h2.cmd != c.name {
 				t.Errorf("--help: help for %q", h2.cmd)
 			}
+			if h3, _ := commandHelp(t, c.name, "--help-all"); h3.cmd != c.name || !h3.all {
+				t.Errorf("--help-all: help for %q (all %v)", h3.cmd, h3.all)
+			}
 			text := helpText(c)
+			all := helpTextTiers(c, true)
 			if !strings.HasPrefix(text, "usage: gogo "+c.name) || c.text == "" || len(c.examples) == 0 {
 				t.Errorf("help of %s lacks the usage, a description or examples:\n%s", c.name, text)
 			}
+			body, adv, _ := strings.Cut(text, "\nAdvanced:")
 			documented := map[string]flagHelp{}
 			for _, f := range c.flags {
 				for _, n := range f.names {
@@ -95,26 +101,45 @@ func TestHelpListsEveryFlag(t *testing.T) {
 			defined := map[string]bool{}
 			if fs != nil {
 				fs.VisitAll(func(f *flag.Flag) {
-					defined[f.Name] = true
-					if hidden[c.name+" -"+f.Name] {
+					if f.Name == helpAllFlag {
 						return
 					}
+					defined[f.Name] = true
 					d, ok := documented[f.Name]
 					if !ok {
-						t.Errorf("flag -%s is not in the help", f.Name)
+						t.Errorf("flag -%s has no help (and no tier)", f.Name)
 						return
 					}
-					if def := f.DefValue; def != "" && def != "false" && !strings.Contains(d.text, "default") {
+					if def := f.DefValue; def != "" && def != "false" && !strings.Contains(d.text, "default") && d.tier != hidden {
 						t.Errorf("flag -%s (default %s): the help does not give its default", f.Name, def)
 					}
 				})
 			}
-			for n := range documented {
+			for n, d := range documented {
 				if !defined[n] {
 					t.Errorf("the help lists -%s, which %s does not define", n, c.name)
 				}
+				line := "\n  -" + strings.Join(d.names, ", -")
+				has := func(s string) bool { return strings.Contains(s+"\n", line+" ") || strings.Contains(s+"\n", line+"\n") }
+				inBody, inAdv, inAll := has(body), has(adv), has(all)
+				switch {
+				case d.tier == everyday && (!inBody || inAdv):
+					t.Errorf("everyday flag -%s: in body %v, in Advanced %v", n, inBody, inAdv)
+				case d.tier == advanced && (inBody || !inAdv):
+					t.Errorf("advanced flag -%s: in body %v, in Advanced %v", n, inBody, inAdv)
+				case d.tier == hidden && (inBody || inAdv || !inAll):
+					t.Errorf("hidden flag -%s: in the usual help %v, with --help-all %v", n, inBody || inAdv, inAll)
+				}
+			}
+			if c.hiddenText != "" && (strings.Contains(text, c.hiddenText) || !strings.Contains(all, c.hiddenText)) {
+				t.Errorf("hidden text of %s shown in the usual help, or not with --help-all", c.name)
 			}
 		})
+	}
+	// gogo help -all <command> is --help-all.
+	var help helpError
+	if err := run([]string{"help", "-all", "setup"}); !errors.As(err, &help) || !strings.Contains(help.usage, "-release-url") {
+		t.Errorf("gogo help -all setup: %v", err)
 	}
 }
 
@@ -123,7 +148,7 @@ func TestHelpCommand(t *testing.T) {
 	if err := run([]string{"help", "run"}); !errors.As(err, &help) {
 		t.Fatalf("gogo help run: %v", err)
 	}
-	for _, want := range []string{"usage: gogo run [flags] <file.gg|dir|file.ggb> [args...]", "single source file, compiled alone", "Flags:\n  -path dirs", "Examples:\n  gogo run hello.gg", `write "gogo/fmt", not`} {
+	for _, want := range []string{"usage: gogo run [flags] <file.gg|dir|file.ggb> [args...]", "single source file, compiled alone", "Flags:\n  -fs-root DIR", "Advanced:\n  -path dirs", "Examples:\n  gogo run hello.gg", `write "gogo/fmt", not`} {
 		if !strings.Contains(help.usage, want) {
 			t.Errorf("gogo help run lacks %q:\n%s", want, help.usage)
 		}

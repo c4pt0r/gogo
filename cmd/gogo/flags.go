@@ -30,6 +30,7 @@ import (
 type helpError struct {
 	usage string
 	cmd   string
+	all   bool // --help-all: the hidden flags too
 }
 
 func (e helpError) Error() string { return e.usage }
@@ -40,11 +41,16 @@ func newFlags(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
+	fs.Bool(helpAllFlag, false, "")
 	if newFlagsHook != nil {
 		newFlagsHook(fs)
 	}
 	return fs
 }
+
+// helpAllFlag asks for the help with the maintainer and test flags
+// (help.go's hidden tier); every command takes it.
+const helpAllFlag = "help-all"
 
 // newFlagsHook, when set (by tests), sees every flag set newFlags makes.
 var newFlagsHook func(*flag.FlagSet)
@@ -60,6 +66,14 @@ func parseFlags(fs *flag.FlagSet, args []string, usage string) ([]string, error)
 // arguments so far, says whether the next argument is positional whatever
 // it looks like: `gogo config set k -5` sets k to "-5".
 func parseFlagsRaw(fs *flag.FlagSet, args []string, usage string, raw func(pos []string) bool) ([]string, error) {
+	pos, err := parseFlagsLoop(fs, args, usage, raw)
+	if err == nil && flagSet(fs, helpAllFlag) {
+		return nil, helpError{usage, fs.Name(), true}
+	}
+	return pos, err
+}
+
+func parseFlagsLoop(fs *flag.FlagSet, args []string, usage string, raw func(pos []string) bool) ([]string, error) {
 	var pos []string
 	for {
 		if raw != nil && len(args) > 0 && raw(pos) {
@@ -69,7 +83,7 @@ func parseFlagsRaw(fs *flag.FlagSet, args []string, usage string, raw func(pos [
 		}
 		if err := fs.Parse(args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				return nil, helpError{usage, fs.Name()}
+				return nil, helpError{usage, fs.Name(), false}
 			}
 			return nil, fmt.Errorf("gogo %s: %v\n%s%s", fs.Name(), err, usage, helpPointer(fs.Name()))
 		}

@@ -3,17 +3,34 @@ package main
 // The help of gogo: `gogo`, `gogo help` and `gogo -h` print the overview
 // (overview), one line per command in groups; `gogo help <command>`,
 // `gogo <command> -h` and `gogo <command> --help` print that command's
-// help (helpText): its usage line, what it does, its flags with their
-// defaults, and examples. A usage mistake prints the error, the usage line
-// and a pointer to `gogo help <command>` (flags.go).
+// help (helpText): its usage line, what it does, its everyday flags with
+// their defaults, examples, and an Advanced section. A usage mistake
+// prints the error, the usage line and a pointer to `gogo help <command>`
+// (flags.go).
+//
+// Every flag, subcommand and environment variable is in one of three
+// tiers (design 2026-12-01 §5.1): everyday (in the help's body), advanced
+// (in its Advanced section and the book's reference chapter) and
+// maintainer/test (hidden: only `gogo help -all <command>` or
+// `gogo <command> --help-all` shows them; they keep working).
 //
 // The flags listed here must be the flags each command defines:
-// TestHelpListsEveryFlag checks it.
+// TestHelpListsEveryFlag checks it, and that each appears only where its
+// tier says.
 
 import (
 	"fmt"
 	"os"
 	"strings"
+)
+
+// tier is where a flag or an operation is shown.
+type tier int
+
+const (
+	everyday tier = iota // the help's body
+	advanced             // the help's Advanced section
+	hidden               // only with --help-all
 )
 
 // cmdHelp is the help of one command.
@@ -25,15 +42,20 @@ type cmdHelp struct {
 	flags   []flagHelp
 	// examples: a command line, a tab, what it does.
 	examples []string
+	// advText and hiddenText describe the advanced and the hidden
+	// operations (subcommands, environment variables), shown with the
+	// flags of their tier.
+	advText, hiddenText string
 }
 
 // flagHelp documents one flag: its names without the dash (an alias
-// second: "n", "dry-run"), the name of its value ("" for a switch), and
-// what it does, with its default.
+// second: "n", "dry-run"), the name of its value ("" for a switch), what
+// it does, with its default, and its tier.
 type flagHelp struct {
 	names []string
 	arg   string
 	text  string
+	tier  tier
 }
 
 // helpGroups orders the overview.
@@ -41,16 +63,16 @@ var helpGroups = []struct {
 	title string
 	cmds  []string
 }{
-	{"Develop on this computer", []string{"run", "build", "info", "dis", "env"}},
-	{"Work with a board", []string{"setup", "flash", "push", "monitor", "config", "device", "firmware"}},
-	{"Other", []string{"version", "help"}},
+	{"Develop", []string{"run", "build", "info", "env"}},
+	{"Boards", []string{"setup", "flash", "push", "monitor", "config", "device", "firmware"}},
+	{"Other", []string{"version", "help", "dis"}},
 }
 
 var (
-	pathFlagHelp = flagHelp{[]string{"path"}, "dirs", "where to look for packages of your own, separated by " + listSepName + "\n(default $GOGOPATH, else $HOME/gogo)"}
-	portFlagHelp = flagHelp{[]string{"port"}, "P", "the board's serial port (default: the only board\nconnected; on Windows always needed: -port COM5)"}
-	esptoolHelp  = flagHelp{[]string{"esptool"}, "path", "the esptool to run (default: esptool or esptool.py\non PATH)"}
-	noResetHelp  = flagHelp{[]string{"no-usb-reset"}, "", "do not reset the board's USB link when it stops\nanswering (also GOGO_NO_USB_RESET=1)"}
+	pathFlagHelp = flagHelp{[]string{"path"}, "dirs", "where to look for packages of your own, separated by " + listSepName + "\n(default $GOGOPATH, else $HOME/gogo)", advanced}
+	portFlagHelp = flagHelp{[]string{"port"}, "P", "the board's serial port (default: the only board\nconnected; on Windows always needed: -port COM5)", everyday}
+	esptoolHelp  = flagHelp{[]string{"esptool"}, "path", "the esptool to run (default: esptool or esptool.py\non PATH)", advanced}
+	noResetHelp  = flagHelp{[]string{"no-usb-reset"}, "", "do not reset the board's USB link when it stops\nanswering (also GOGO_NO_USB_RESET=1)", hidden}
 )
 
 // programHelp says what a program argument may be, for run, build, info
@@ -73,7 +95,7 @@ directory on the search path ($GOGOPATH, see 'gogo help env').`
 var commands = []cmdHelp{
 	{
 		name:    "run",
-		summary: "build a program and run it on this computer",
+		summary: "Build and run a program",
 		usage:   runUsage,
 		text: `Builds a program and runs it on this computer, in the host VM (gogovm).
 Given a .ggb image (from 'gogo build'), runs it as it is.
@@ -87,15 +109,15 @@ Exit status: the program's. 0 when main returned, 4 when it crashed, the
 code main gave actor.Exit (100..255), 1 for a usage or build error, 2 for
 a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 		flags: []flagHelp{
+			{[]string{"fs-root"}, "DIR", "back /flash with DIR/flash and /sd with DIR/sd\n(default: no storage)", everyday},
 			pathFlagHelp,
-			{[]string{"fs-root"}, "DIR", "back /flash with DIR/flash and /sd with DIR/sd\n(default: no storage)"},
-			{[]string{"key"}, "c=pin", "in a terminal, key c presses GPIO input pin (repeatable)"},
-			{[]string{"actor-memory"}, "SIZE", "memory of each actor, e.g. 64K (default 1M)"},
-			{[]string{"memory"}, "SIZE", "memory of all actors together (default: no limit)"},
-			{[]string{"max-actors"}, "N", "actors alive at once (default 16384)"},
-			{[]string{"max-ports"}, "N", "ports open at once (default 1024)"},
-			{[]string{"max-links"}, "N", "node links of distributed actors (default 512)"},
-			{[]string{"bytes-handles"}, "N[/M]", "off-heap Bytes in the VM, M per actor (default 4096/256)"},
+			{[]string{"key"}, "c=pin", "in a terminal, key c presses GPIO input pin (repeatable)", advanced},
+			{[]string{"actor-memory"}, "SIZE", "memory of each actor, e.g. 64K (default 1M)", advanced},
+			{[]string{"memory"}, "SIZE", "memory of all actors together (default: no limit)", advanced},
+			{[]string{"max-actors"}, "N", "actors alive at once (default 16384)", advanced},
+			{[]string{"max-ports"}, "N", "ports open at once (default 1024)", advanced},
+			{[]string{"max-links"}, "N", "node links of distributed actors (default 512)", advanced},
+			{[]string{"bytes-handles"}, "N[/M]", "off-heap Bytes in the VM, M per actor (default 4096/256)", advanced},
 		},
 		examples: []string{
 			"gogo run hello.gg\trun one file",
@@ -106,19 +128,19 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 	},
 	{
 		name:    "build",
-		summary: "compile a program to an image file (.ggb)",
+		summary: "Build a program into an image file (.ggb)",
 		usage:   buildUsage,
 		text: `Compiles a program, the gogo libraries and your packages it imports into
-one image file, which runs unchanged on this computer ('gogo run app.ggb')
-and on a board ('gogo flash app.ggb'). Without -o the image is named after
-the directory or file (app/ -> app.ggb, hello.gg -> hello.ggb), in the
-current directory.
+one image file (.ggb), which runs unchanged on this computer
+('gogo run app.ggb') and on a board ('gogo flash app.ggb'). Without -o
+the image is named after the directory or file (app/ -> app.ggb,
+hello.gg -> hello.ggb), in the current directory.
 
 ` + programHelp,
 		flags: []flagHelp{
-			{[]string{"o"}, "file.ggb", "where to write the image (default: <name>.ggb in the\ncurrent directory)"},
+			{[]string{"o"}, "file.ggb", "where to write the image (default: <name>.ggb in the\ncurrent directory)", everyday},
 			pathFlagHelp,
-			{[]string{"actor-identity"}, "compact|wide", "actor identity format: compact for boards, wide for\nservers (default compact)"},
+			{[]string{"actor-identity"}, "compact|wide", "old: the actor identity format (default compact)", hidden},
 		},
 		examples: []string{
 			"gogo build hello.gg\twrite hello.ggb",
@@ -127,7 +149,7 @@ current directory.
 	},
 	{
 		name:    "info",
-		summary: "show what an image needs and contains",
+		summary: "Show what a .ggb contains and requires",
 		usage:   infoUsage,
 		text: `Prints an image's format version, size, the drivers and mounts it
 requires from a firmware, and its entry points. Given a directory or a
@@ -140,56 +162,56 @@ requires from a firmware, and its entry points. Given a directory or a
 	},
 	{
 		name:     "dis",
-		summary:  "print an image's bytecode",
+		summary:  "Disassemble a .ggb (to debug the compiler's output)",
 		usage:    disUsage,
 		text:     `Prints the bytecode of an image, function by function.`,
 		examples: []string{"gogo dis hello.ggb"},
 	},
 	{
 		name:    "env",
-		summary: "show the version, package search path and VM in use",
+		summary: "Show the package search path, runtime and version",
 		usage:   envUsage,
 		text: `Prints gogo's version, the search path for packages of your own (from
 -path, $GOGOPATH, or $HOME/gogo when GOGOPATH is unset) and the VM
 (gogovm) that 'gogo run' uses, with where it was found.
 
-Environment: GOGOPATH (package search path), GOGO_VM (the VM to use),
-GOGO_CONFIG (the local configuration file, default ~/.gogo/config).`,
-		flags:    []flagHelp{pathFlagHelp},
-		examples: []string{"gogo env", "GOGOPATH=$HOME/gogo:$HOME/libs gogo env"},
+Environment: GOGOPATH (package search path), GOGO_CONFIG (the local
+configuration file, default ~/.gogo/config).`,
+		flags:      []flagHelp{pathFlagHelp},
+		examples:   []string{"gogo env", "GOGOPATH=$HOME/gogo:$HOME/libs gogo env"},
+		hiddenText: "Environment: GOGO_VM (the VM 'gogo run' starts).",
 	},
 	{
 		name:    "setup",
-		summary: "take a new board to a running program (firmware, Wi-Fi, hello)",
+		summary: "Get a new board running: firmware, Wi-Fi, your program",
 		usage:   setupUsage,
 		text: `Takes a board from new to running a program: finds esptool and the
-board, identifies it, downloads (or builds) its firmware, flashes it
-unless the board already runs it, sets up Wi-Fi, then flashes a hello
-program and waits for it. It never erases the chip or the board's
-settings, and it is safe to run again.`,
+board, identifies it, downloads its firmware, flashes it unless the
+board already runs it, sets up Wi-Fi, then flashes a hello program and
+waits for it. It never erases the chip or the board's settings, and it
+is safe to run again.`,
 		flags: []flagHelp{
 			portFlagHelp,
-			{[]string{"board"}, "sticks3|cardputer", "the board (default: detected, then confirmed)"},
-			{[]string{"version"}, "vX.Y.Z", "the release to install (default: this gogo's, else\nthe latest)"},
-			{[]string{"release-url"}, "URL|DIR", "take the release files from URL or DIR\n(also $GOGO_RELEASE_URL)"},
+			{[]string{"board"}, "sticks3|cardputer", "the board (default: detected, then confirmed)", everyday},
+			{[]string{"version"}, "vX.Y.Z", "the release to install (default: this gogo's, else\nthe latest)", everyday},
+			{[]string{"skip-wifi"}, "", "leave the board's Wi-Fi settings as they are", everyday},
+			{[]string{"yes"}, "", "take the default answer to every question\n(skips Wi-Fi)", everyday},
 			esptoolHelp,
-			{[]string{"offline"}, "", "build the firmware locally instead of downloading it"},
-			{[]string{"skip-wifi"}, "", "leave the board's Wi-Fi settings as they are"},
-			{[]string{"new-layout"}, "", "flash although the board's partition layout differs"},
-			{[]string{"reflash"}, "", "flash the firmware even if the board already runs it"},
-			{[]string{"yes"}, "", "take the default answer to every question\n(skips Wi-Fi)"},
-			{[]string{"dry-run"}, "", "only read and print what would be written"},
+			{[]string{"release-url"}, "URL|DIR", "take the release files from URL or DIR\n(also $GOGO_RELEASE_URL)", hidden},
+			{[]string{"offline"}, "", "build the firmware locally instead of downloading it", hidden},
+			{[]string{"new-layout"}, "", "flash although the board's partition layout differs", hidden},
+			{[]string{"reflash"}, "", "flash the firmware even if the board already runs it", hidden},
+			{[]string{"dry-run"}, "", "only read and print what would be written", hidden},
 			noResetHelp,
 		},
 		examples: []string{
 			"gogo setup\tset up the one board connected",
 			"gogo setup -board sticks3 -skip-wifi",
-			"gogo setup -dry-run\tshow what would happen",
 		},
 	},
 	{
 		name:    "flash",
-		summary: "write a program to the board",
+		summary: "Install a program on the board",
 		usage:   flashUsage,
 		text: `Writes an image to the board's program partition; the board runs it at
 boot. Given a directory or a .gg file, builds it first (as 'gogo run'
@@ -204,14 +226,14 @@ does). The board must already have gogo's firmware ('gogo setup').
 	},
 	{
 		name:    "push",
-		summary: "copy an image (a module) to the board's /flash",
+		summary: "Replace a program file on the board without reflashing (hot load)",
 		usage:   pushUsage,
 		text: `Copies an image to the board's /flash over the serial console while the
 board runs: to /flash/<file name>, or to the path given. The target is
 replaced only once the whole file arrived intact.`,
 		flags: []flagHelp{
 			portFlagHelp,
-			{[]string{"timeout"}, "seconds", "how long to wait for each answer of the board\n(default 5)"},
+			{[]string{"timeout"}, "seconds", "how long to wait for each answer of the board\n(default 5)", advanced},
 			noResetHelp,
 		},
 		examples: []string{
@@ -221,25 +243,25 @@ replaced only once the whole file arrived intact.`,
 	},
 	{
 		name:    "monitor",
-		summary: "show the board's console output",
+		summary: "Show the board's serial output",
 		usage:   monitorUsage,
 		text: `Copies the board's console to standard output for a while (10 seconds
 by default). It is not interactive.`,
 		flags: []flagHelp{
 			portFlagHelp,
-			{[]string{"timeout"}, "seconds", "stop after this long (default 10)"},
-			{[]string{"until"}, "text", "stop after the first line containing text"},
-			{[]string{"reset"}, "", "reset the board first, to capture from boot"},
+			{[]string{"timeout"}, "seconds", "stop after this long (default 10)", everyday},
+			{[]string{"reset"}, "", "reset the board first, to capture from boot", advanced},
+			{[]string{"until"}, "text", "stop after the first line containing text", hidden},
+			{[]string{"t"}, "seconds", "old name of -timeout", hidden},
 			noResetHelp,
 		},
 		examples: []string{
-			"gogo monitor -reset -timeout 30",
-			`gogo monitor -until "gogo: vm exited"`,
+			"gogo monitor -timeout 30",
 		},
 	},
 	{
 		name:    "config",
-		summary: "edit the configuration store (Wi-Fi, ...) on the board or locally",
+		summary: "Read and change the board's settings",
 		usage:   configUsage,
 		text: `Edits the configuration store that programs read with sys.Config: on the
 board (the one connected, or -port), or with -local in the file that
@@ -250,12 +272,11 @@ board (the one connected, or -port), or with -local in the file that
   rm <key>              remove a key
   import <file|->       set every key=value line of a file
   export                print the store in the form import reads
-  keys                  list the keys gogo itself uses
-  scan, stats           old names of 'gogo device scan' and 'gogo device stats'`,
+  keys                  list the keys gogo itself uses`,
 		flags: []flagHelp{
 			portFlagHelp,
-			{[]string{"local"}, "", "use the local file instead of a board"},
-			{[]string{"n", "dry-run"}, "", "import only: check and print, write nothing"},
+			{[]string{"local"}, "", "use the local file instead of a board", everyday},
+			{[]string{"n", "dry-run"}, "", "import only: check and print, write nothing", everyday},
 			noResetHelp,
 		},
 		examples: []string{
@@ -263,58 +284,60 @@ board (the one connected, or -port), or with -local in the file that
 			"gogo config set wifi.password -\tread the password from standard input",
 			"gogo config -local list",
 		},
+		hiddenText: "  scan, stats           old names of 'gogo device scan' and 'gogo device stats'",
 	},
 	{
 		name:    "device",
-		summary: "show, scan or format the board",
+		summary: "Board status and maintenance (info, scan, stats, format-flash)",
 		usage:   deviceUsage,
 		text: `Operations on the board itself:
   info           the firmware the board runs, its limits and drivers
-  scan           the Wi-Fi networks the board sees
-  stats          network counters, free memory, VM table use
-  format-flash   erase every file on /flash (asks first)
-  usb-reset      reset a USB link that went silent`,
+  format-flash   erase every file on /flash (asks first)`,
 		flags: []flagHelp{
 			portFlagHelp,
-			{[]string{"yes"}, "", "format-flash without asking"},
+			{[]string{"yes"}, "", "format-flash without asking", everyday},
 			noResetHelp,
 		},
-		examples: []string{"gogo device info", "gogo device -port /dev/ttyACM0 scan"},
+		examples: []string{"gogo device info", "gogo device -port /dev/ttyACM0 info"},
+		advText: `  scan           the Wi-Fi networks the board sees
+  stats          network counters, free memory, VM table use`,
+		hiddenText: "  usb-reset      reset a USB link that went silent",
 	},
 	{
 		name:    "firmware",
-		summary: "choose the firmware features a set of programs needs",
+		summary: "Build a custom firmware (advanced)",
 		usage:   firmwareUsage,
 		text: `Reads what the given images and modules require and writes the firmware
 build configuration (sdkconfig.gogo) with only the features they need,
 then prints the idf.py command that builds it (-build runs it). It never
 flashes. Needs ESP-IDF to build.`,
 		flags: []flagHelp{
-			{[]string{"board"}, "sticks3|cardputer", "the board to build for"},
-			{[]string{"port"}, "P", "instead of -board, ask the board on this port"},
+			{[]string{"board"}, "sticks3|cardputer", "the board to build for", everyday},
+			{[]string{"port"}, "P", "instead of -board, ask the board on this port", everyday},
+			{[]string{"o"}, "dir", "the build directory (default build-fw-<board>)", everyday},
+			{[]string{"build"}, "", "run the build command", everyday},
+			{[]string{"with"}, "list", "add features, e.g. -with net,tls", everyday},
+			{[]string{"without"}, "list", "remove features", everyday},
+			{[]string{"component"}, "dir", "build in a driver component of your own\n(repeatable)", everyday},
 			esptoolHelp,
 			noResetHelp,
-			{[]string{"o"}, "dir", "the build directory (default build-fw-<board>)"},
-			{[]string{"build"}, "", "run the build command"},
-			{[]string{"with"}, "list", "add features, e.g. -with net,tls"},
-			{[]string{"without"}, "list", "remove features"},
-			{[]string{"component"}, "dir", "build in a driver component of your own\n(repeatable)"},
 		},
 		examples: []string{"gogo firmware -board sticks3 app.ggb", "gogo firmware -board cardputer -build -with net app.ggb"},
 	},
 	{
 		name:     "version",
-		summary:  "print gogo's version",
+		summary:  "Print the version",
 		usage:    versionUsage,
 		text:     `Prints the version of gogo and the image format it writes.`,
 		examples: []string{"gogo version"},
 	},
 	{
 		name:    "help",
-		summary: "show help for a command",
-		usage:   "usage: gogo help [command]",
+		summary: "Show help for a command",
+		usage:   "usage: gogo help [-all] [command]",
 		text: `Prints the list of commands, or the help of one command (as
-'gogo <command> -h' does).`,
+'gogo <command> -h' does). With -all (or 'gogo <command> --help-all'),
+also the maintainer and test flags, which the usual help leaves out.`,
 		examples: []string{"gogo help run"},
 	},
 }
@@ -362,37 +385,58 @@ A program is a single .gg file or a directory of .gg files:
   gogo run hello.gg        run one file
   gogo run ./app           run all the .gg files in app/ as one program
 
-Flags are written -name or --name. Run 'gogo help <command>' for a
-command's flags and examples.
+Flags are written -name or --name.
+Run 'gogo help <command>' for details.
 `)
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// helpText is what `gogo help <name>` and `gogo <name> -h` print.
-func helpText(c cmdHelp) string {
+// writeFlags prints the flags of tier t.
+func writeFlags(b *strings.Builder, flags []flagHelp, t tier) {
+	for _, f := range flags {
+		if f.tier != t {
+			continue
+		}
+		left := "  -" + strings.Join(f.names, ", -")
+		if f.arg != "" {
+			left += " " + f.arg
+		}
+		lines := strings.Split(f.text, "\n")
+		const col = 24
+		if len(left) < col {
+			fmt.Fprintf(b, "%-*s%s\n", col, left, lines[0])
+		} else {
+			fmt.Fprintf(b, "%s\n%*s%s\n", left, col, "", lines[0])
+		}
+		for _, l := range lines[1:] {
+			fmt.Fprintf(b, "%*s%s\n", col, "", l)
+		}
+	}
+}
+
+func hasTier(flags []flagHelp, t tier) bool {
+	for _, f := range flags {
+		if f.tier == t {
+			return true
+		}
+	}
+	return false
+}
+
+// helpText is what `gogo help <name>` and `gogo <name> -h` print: the
+// everyday flags, examples, then the advanced ones; all adds the hidden
+// ones (--help-all).
+func helpText(c cmdHelp) string { return helpTextTiers(c, false) }
+
+func helpTextTiers(c cmdHelp, all bool) string {
 	var b strings.Builder
 	b.WriteString(c.usage)
 	b.WriteString("\n\n")
 	b.WriteString(c.text)
 	b.WriteString("\n")
-	if len(c.flags) > 0 {
+	if hasTier(c.flags, everyday) {
 		b.WriteString("\nFlags:\n")
-		for _, f := range c.flags {
-			left := "  -" + strings.Join(f.names, ", -")
-			if f.arg != "" {
-				left += " " + f.arg
-			}
-			lines := strings.Split(f.text, "\n")
-			const col = 24
-			if len(left) < col {
-				fmt.Fprintf(&b, "%-*s%s\n", col, left, lines[0])
-			} else {
-				fmt.Fprintf(&b, "%s\n%*s%s\n", left, col, "", lines[0])
-			}
-			for _, l := range lines[1:] {
-				fmt.Fprintf(&b, "%*s%s\n", col, "", l)
-			}
-		}
+		writeFlags(&b, c.flags, everyday)
 	}
 	if len(c.examples) > 0 {
 		b.WriteString("\nExamples:\n")
@@ -405,21 +449,43 @@ func helpText(c cmdHelp) string {
 			}
 		}
 	}
+	if hasTier(c.flags, advanced) || c.advText != "" {
+		b.WriteString("\nAdvanced:\n")
+		if c.advText != "" {
+			b.WriteString(c.advText + "\n")
+		}
+		writeFlags(&b, c.flags, advanced)
+	}
+	if all && (hasTier(c.flags, hidden) || c.hiddenText != "") {
+		b.WriteString("\nMaintainer and test (not in the usual help):\n")
+		if c.hiddenText != "" {
+			b.WriteString(c.hiddenText + "\n")
+		}
+		writeFlags(&b, c.flags, hidden)
+	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// helpCmd implements `gogo help [command]`.
+// helpCmd implements `gogo help [-all] [command]`.
 func helpCmd(args []string) error {
+	all := false
+	if len(args) > 0 && (args[0] == "-all" || args[0] == "--all") {
+		all, args = true, args[1:]
+	}
 	switch len(args) {
 	case 0:
 		return helpError{usage: overview()}
 	case 1:
 		if c, ok := lookupHelp(args[0]); ok {
-			return helpError{usage: helpText(c)}
+			return helpError{usage: helpTextTiers(c, all)}
 		}
-		return fmt.Errorf("gogo help: unknown command %q\nRun 'gogo help' for the list of commands.", args[0])
+		msg := fmt.Sprintf("gogo help: unknown command %q", args[0])
+		if near := nearCommand(args[0]); near != "" {
+			msg += fmt.Sprintf(" (did you mean %q?)", near)
+		}
+		return fmt.Errorf("%s\nRun 'gogo help' for the list of commands.", msg)
 	}
-	return fmt.Errorf("gogo help: want one command\nusage: gogo help [command]")
+	return fmt.Errorf("gogo help: want one command\nusage: gogo help [-all] [command]")
 }
 
 // unknownCommand is the error for `gogo <name>` with no such command:

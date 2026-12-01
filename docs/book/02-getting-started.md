@@ -327,36 +327,37 @@ gogo builds and runs gogo programs (Go syntax, .gg files) and puts them on a boa
 
 usage: gogo <command> [flags] [arguments]
 
-Develop on this computer:
-  run       build a program and run it on this computer
-  build     compile a program to an image file (.ggb)
-  info      show what an image needs and contains
-  dis       print an image's bytecode
-  env       show the version, package search path and VM in use
+Develop:
+  run       Build and run a program
+  build     Build a program into an image file (.ggb)
+  info      Show what a .ggb contains and requires
+  env       Show the package search path, runtime and version
 
-Work with a board:
-  setup     take a new board to a running program (firmware, Wi-Fi, hello)
-  flash     write a program to the board
-  push      copy an image (a module) to the board's /flash
-  monitor   show the board's console output
-  config    edit the configuration store (Wi-Fi, ...) on the board or locally
-  device    show, scan or format the board
-  firmware  choose the firmware features a set of programs needs
+Boards:
+  setup     Get a new board running: firmware, Wi-Fi, your program
+  flash     Install a program on the board
+  push      Replace a program file on the board without reflashing (hot load)
+  monitor   Show the board's serial output
+  config    Read and change the board's settings
+  device    Board status and maintenance (info, scan, stats, format-flash)
+  firmware  Build a custom firmware (advanced)
 
 Other:
-  version   print gogo's version
-  help      show help for a command
+  version   Print the version
+  help      Show help for a command
+  dis       Disassemble a .ggb (to debug the compiler's output)
 
 A program is a single .gg file or a directory of .gg files:
   gogo run hello.gg        run one file
   gogo run ./app           run all the .gg files in app/ as one program
 
-Flags are written -name or --name. Run 'gogo help <command>' for a
-command's flags and examples.
+Flags are written -name or --name.
+Run 'gogo help <command>' for details.
 ```
 
 `gogo help <command>` (or `gogo <command> -h`) prints one command's
-help: what it does, every flag with its default, and examples.
+help: what it does, its flags with their defaults, examples, and an
+Advanced section with the flags few programs need.
 Chapter 12 has the full reference.
 
 The rest of this book writes `gogo` for `build/gogo`. Put it on your `PATH`
