@@ -307,7 +307,7 @@ footer span { color: var(--muted); font-size: 13px; }
   └────────────────────────┬───────────────────────┘
                            │  gogo build
                            ▼
-                        app.ggb   one image for every target
+                        app.ggb   built for its target
   ═════════════════════════╪════════════════════════
   TARGET                   ▼
   ┌────────────────────────┴───────────────────────┐
@@ -345,7 +345,7 @@ footer span { color: var(--muted); font-size: 13px; }
     <div class="body">
       <div><span class="status">IN PROGRESS</span></div>
       <p>Boards join a server node over TCP. A remote PID is an ordinary PID: Send, Call, Monitor and Link work unchanged, and a node that goes away sends its watchers a DownMsg with the reason NoConnection. The server can be a computer, serving many boards.</p>
-<pre><span class="p">$ </span><span class="cmd">gogo run nodehello client</span>
+<pre><span class="p">$ </span><span class="cmd">gogo run --target host nodehello client</span>
 client: found counter &lt;pid 4@1&gt;
 added 1 total 1
 added 2 total 3

@@ -141,12 +141,10 @@ GOGO_CONFIG=/tmp/snake.cfg build/gogo-sim --board cardputer snake.ggb    # about
 
 ```sh
 go build -o build/gogo ./cmd/gogo
-build/gogo run examples/snake                     # in a terminal on the host
-build/gogo run --fs-root /tmp/snake examples/snake  # keeps the high score
+build/gogo run --target host examples/snake                     # in a terminal on the host
+build/gogo run --target host --fs-root /tmp/snake examples/snake  # keeps the high score
 
-build/gogo build examples/snake -o snake.ggb
-build/gogo flash snake.ggb                        # the Cardputer ADV
-build/gogo monitor -timeout 60
+build/gogo run examples/snake          # on the Cardputer ADV (gogo.toml: target = "cardputer")
 ```
 
 The image needs a firmware with the `screen`, `netif` and `udp` drivers

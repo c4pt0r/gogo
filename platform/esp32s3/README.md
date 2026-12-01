@@ -67,11 +67,11 @@ Programs go to the separate `gogo` partition, so changing the program does
 not rebuild or reflash the firmware:
 
     go build -o build/gogo ./cmd/gogo
-    build/gogo build tests/golden/hello -o hello.ggb
-    build/gogo flash hello.ggb              # [-port P] [-esptool path]
-    build/gogo monitor -reset -timeout 5 -until "gogo: vm exited"
+    build/gogo run --target sticks3 tests/golden/hello   # [-port P] [-esptool path]
 
-`gogo flash` needs `esptool` (or `esptool.py`) in `PATH` (export.sh puts it
+`gogo run` on a board target builds the program for the board, flashes it
+(`gogo flash`, the step on its own) and shows the console from boot until
+the program ends. It needs `esptool` (or `esptool.py`) in `PATH` (export.sh puts it
 there) or `-esptool`; `-port` defaults to the only `/dev/cu.usbmodem*`.
 `gogo monitor` copies the console to stdout for `-t` seconds or until a
 line containing `-until`; `-reset` resets the chip first (RTS pulse) so the
@@ -1057,8 +1057,7 @@ netdemo usage (after the Wi-Fi setup above; the password is never written
 to a file or the command line, only typed to `gogo config set wifi.password -`):
 
     build/gogo config set demo.url http://example.com/   # optional fetch target
-    build/gogo build examples/netdemo -o netdemo.ggb
-    build/gogo flash netdemo.ggb
+    build/gogo run examples/netdemo     # gogo.toml: target = "sticks3"
 
 The screen shows `gogo: wifi connected ...`, then `gogo: ip <addr> (gateway
 <g>)` and the page URL; open `http://<addr>/` in a browser on the same LAN.

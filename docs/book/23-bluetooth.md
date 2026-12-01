@@ -325,13 +325,11 @@ driver answered them.
 ## 23.5 With a phone: nRF Connect
 
 Any generic BLE app works; Nordic's free **nRF Connect for Mobile**
-(Android and iOS) shows everything the port does. Flash the example and
-open the app:
+(Android and iOS) shows everything the port does. Run the example on the
+board and open the app:
 
 ```
-$ gogo build docs/book/examples/23-ble-status -o status.ggb
-$ gogo flash status.ggb
-$ gogo monitor
+$ gogo run --target sticks3 docs/book/examples/23-ble-status
 advertising as gogo-demo
 ```
 

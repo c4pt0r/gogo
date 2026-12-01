@@ -660,7 +660,8 @@ The current supervisor handles **one child**. To supervise several
 independent workers, give each its own supervisor; for workers that must
 restart together, start them from one child function and link them.
 
-`examples/sticks3_demo` in the gogo tree runs this on a real M5StickS3:
+`examples/sticks3_demo` in the gogo tree runs this on a real M5StickS3
+(`gogo run examples/sticks3_demo`: its `gogo.toml` names the board):
 pressing KEY1 makes a worker divide by zero, the supervisor restarts it, and
 the demo stops when crashes come too fast.
 

@@ -304,7 +304,7 @@ Then one command builds a firmware with it, for the images that need
 it:
 
 ```
-$ gogo build examples/dice-driver -o dice.ggb
+$ gogo build --target sticks3 examples/dice-driver -o dice.ggb
 $ gogo firmware -board sticks3 -component examples/dice-driver/dice -build dice.ggb
 board ports: dice
 ...

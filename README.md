@@ -145,8 +145,7 @@ build/gogo run docs/book/examples/02-hello
 Or without building the command first:
 
 ```sh
-go run ./cmd/gogo build docs/book/examples/02-hello -o hello.ggb
-go run ./cmd/gogo run hello.ggb
+go run ./cmd/gogo run docs/book/examples/02-hello
 ```
 
 A program can be one file, or a script: `gogo run hello.gg` builds and
@@ -164,26 +163,39 @@ next to `gogo`, named `gogovm`, and `gogo run` works too (macOS and
 Linux).
 
 `gogo` with no arguments (or `gogo help`) lists its commands, grouped
-by what they are for: `run`, `build`, `info`, `dis` and `env` on your
-computer; `setup`, `flash`, `push`, `monitor`, `config`, `device` and
-`firmware` with a board; and `version`. `gogo help <command>` (or `gogo
-<command> -h`) shows a command's flags, defaults and examples. Flags take
-one dash or two and may follow the arguments (`gogo build app -o
-app.ggb`). `gogo run` exits with the
+as Develop (`run`, `build`, `info`, `env`), Boards (`setup`, `flash`,
+`push`, `monitor`, `config`, `device`, `firmware`) and Other (`version`,
+`help`, `dis`). `gogo help <command>` (or `gogo <command> -h`) shows a
+command's flags, defaults and examples, with the rarely needed flags in
+an Advanced section. Flags take one dash or two and may follow the
+arguments (`gogo build app -o app.ggb`). `gogo run` exits with the
 status of the program's `main` (0, 4 if it crashed, or its
 `actor.Exit` code).
 
-Once a board runs the firmware, flash programs on their own (`gogo flash`
-builds a directory first), and copy modules to its `/flash` for hot
-loading:
+**Targets.** A program is built for a *target*: `host` (this computer,
+and a server; the default), `sticks3` or `cardputer`. Write it once in a
+`gogo.toml` next to the program (`target = "sticks3"`), or give
+`--target` on the command line; `gogo env` shows the one in use and
+where it came from, and `gogo help target` explains it. On a board
+target `gogo run` builds the program, installs it on the board connected
+and shows the board's output; using what the target lacks (`gogo/peer`
+on a board, the keyboard on the StickS3) is a compile error. To try a
+board program by the board's rules without the board, build it for the
+board and run it in `gogo-sim` (`make vm` builds it):
 
 ```sh
-build/gogo flash docs/book/examples/02-hello
-build/gogo monitor -reset -timeout 5
+build/gogo build --target sticks3 -o hello.ggb docs/book/examples/02-hello
+build/gogo-sim --board sticks3 hello.ggb                         # simulated
+```
+
+Once a board runs the firmware, `gogo run` puts programs on it; copy
+modules to its `/flash` for hot loading:
+
+```sh
+build/gogo run --target sticks3 docs/book/examples/02-hello
 build/gogo push greeter.ggb               # to /flash/greeter.ggb, for code.Load
 build/gogo device info                    # the firmware the board runs
 build/gogo device stats                   # the board's counters and memory
-build/gogo device usb-reset               # bring back a USB link gone silent (done on its own when needed)
 ```
 
 [Chapter 2 of the book](docs/book/02-getting-started.md) has the details,
@@ -289,7 +301,8 @@ Done:
   `errors.NoConnection` (book chapter 20). Frames are
   authenticated, not encrypted: trusted networks only.
 - **Servers (experimental):** `gogopeer` runs up to 32 VMs (domains) per
-  process, each on its own thread, and connects server processes
+  process, each on its own thread (its programs are built with plain
+  `gogo build`, for target host), and connects server processes
   directly as peers (shared-key or mutual TLS, static or discovered);
   PIDs name the exact process, domain and actor instance, so a restart
   never revives an old address (book chapter 24,

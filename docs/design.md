@@ -2247,7 +2247,8 @@ together with `mbox_words` through `actor_charged_words`).
   whole `ProcInfo` row), so programs that only read `Memory` would stop
   running on 15.7 firmware; the builtin is stamped only where it is used.
   15.9 adds the `wide_identity` runtime requirement, explicitly selected by
-  `compiler.CompileWithOptions` or `gogo build -actor-identity wide`. It
+  `compiler.CompileWithOptions` or `gogo build` for target host (book
+  chapter 12, Targets). It
   requires installed full PID/Ref semantics, not just a wide-capable build,
   and also emits own-struct wire shapes without importing `gogo/node`.
   The minor independently excludes older loaders; a port or mount cannot
@@ -2410,14 +2411,31 @@ together with `mbox_words` through `actor_charged_words`).
 ### 5.9 Toolchain and workflow
 
 ```
-gogo build ./app -o app.ggb           # compile the .gg files of ./app
-gogo run app.ggb                      # run on the host VM (simulated peripherals)
+gogo run ./app                        # on the target: this computer (host), or build + flash + monitor on a board
+gogo build ./app -o app.ggb           # compile the .gg files of ./app for the target
+gogo build --target sticks3 ./app     # for a board, whatever gogo.toml says
+gogo-sim --board sticks3 app.ggb      # a board's image by the board's rules, on the host
 gogo dis app.ggb                      # disassemble
-gogo flash app.ggb                    # write the image to the board's image partition (needs esptool)
-gogo monitor -reset -timeout 30 -until "vm exited"   # capture the serial output
+gogo flash app.ggb                    # write a board's image to the board's image partition (needs esptool)
+gogo monitor -reset -timeout 30       # capture the serial output
 ```
 
-`gogo` with no arguments prints its usage. `gogo run` builds a directory
+**Targets.** A program is built for a target: `host` (the default; this
+computer and the server runtime, wide identity), `sticks3` or `cardputer`
+(compact identity). It comes from `--target`, else the nearest
+`gogo.toml` at or above the program's directory (up to the repository
+root or `$HOME`), else `host`; nothing infers it (cmd/gogo/target.go,
+docs/plans/2026-12-01-cli-design.md). The target's provides are what a
+board firmware can build (`fwBoards`/`fwFeatures` in cmd/gogo/firmware.go)
+or, for host, all of them plus the server-only `peer` and `resolve`; a
+requirement the target lacks, or a package whose `//gogo:targets` leaves
+the target out (`gogo/peer`, `gogo/resolve`: host only), is a compile
+error, checked only for the packages the image uses
+(`compiler.UsedPackages`). Until the host runtime is one program, `gogo
+run` on host runs gogovm and so compiles compact and refuses the
+server-only packages (docs/plans/2026-12-01-toolchain.md).
+
+`gogo` with no arguments prints its commands. `gogo run` on host builds a directory
 to a temporary image, runs `$GOGO_VM` or `<repo>/build/gogovm` and exits
 with its status: 0 when `main` exited Normal, 1 for a usage, toolchain or
 build error, 2 for a bad image or version, 3 for a missing requirement, 4
@@ -2435,7 +2453,7 @@ without reflashing it:
 . ~/esp/esp-idf/export.sh
 idf.py -C platform/esp32s3 build flash         # firmware (VM + platform + screen console)
 gogo flash app.ggb                             # image, into the gogo partition at 0x210000 (header + CRC)
-gogo monitor [-port P] [-timeout seconds] [-until text] [-reset]
+gogo monitor [-port P] [-timeout seconds] [-reset]
 ```
 
 `gogo flash` uses the only board port by default (`/dev/cu.usbmodem*` on
@@ -3241,8 +3259,8 @@ boards included. Fixed shards keep the VM unchanged, at the price of
 explicit placement (factories, `peer.Create`) and encoded messages
 between domains; one actor never runs faster than one core.
 
-**Identity.** Server images are built with `gogo build -actor-identity
-wide` (requirement `wide_identity`, image format 15.9). A wide PID is a
+**Identity.** Server images are built for target host, plain `gogo
+build` (requirement `wide_identity`, image format 15.9). A wide PID is a
 heap value naming PeerID (persistent, 128 bits) and PeerBoot (random per
 process start), DomainID and DomainBoot (incremented on every domain
 restart), and ActorID (`incarnation << 16 | slot`, 48-bit incarnations

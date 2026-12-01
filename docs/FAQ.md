@@ -693,7 +693,7 @@ an actor lives in one domain and never moves, and domains talk only by
 messages, encoded as if they crossed the network. Server processes
 connect to each other directly, one authenticated connection (shared key
 or mutual TLS) per pair, with static peers or discovery from seeds.
-Programs are built with `gogo build -actor-identity wide`, which makes a
+Programs are built for target `host` (plain `gogo build`), which makes a
 PID name the exact process, domain and actor instance, so an address
 from before a restart never reaches the new instance. Work that stays in
 its domain scales with the cores; traffic between domains is serialized

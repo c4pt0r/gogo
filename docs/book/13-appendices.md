@@ -294,8 +294,9 @@ Chapter 20 describes it.
 
 ### gogo/peer and gogo/resolve (servers)
 
-Only in images built with `gogo build -actor-identity wide`, run by
-`gogopeer` (chapter 24). Domains are `uint32` here (an `int` in `Door`);
+Only in images built for target `host` (plain `gogo build`), run by
+`gogopeer` (chapter 24); a program for a board that uses them does not
+compile. Domains are `uint32` here (an `int` in `Door`);
 `timeoutMs` is 1..60000.
 
 ```go
@@ -505,7 +506,7 @@ nodes.
 | multiple packages, the standard library | one `package main`; `gogo/...` packages only |
 | `fmt.Println` | `println` (prints slices' elements; Go's `println` prints an address) |
 | UTF-8 aware `range` over strings | bytes |
-| `go run` | `gogo run`; `gogo build` + `gogo flash` |
+| `go run` | `gogo run` (on this computer, or on a board with `--target`) |
 | runtime panics crash the program | runtime errors end only the actor |
 
 ## F. Requirement names
@@ -567,7 +568,7 @@ rather than wait.
 
 **compact identity.** The PID form of boards, `gogovm` and the star of
 chapter 20: a small slot number, with a table of proxies for remote
-actors. The default of `gogo build`.
+actors. What `gogo build` makes for a board target.
 
 **domain.** One VM inside a server process, run by one thread of its
 own, with its own actors, heaps, timers and ports. Actors never move
@@ -597,7 +598,12 @@ which carries every domain of both.
 (`peer.SetReady`), false at every boot. Advice for others
 (`peer.WaitReady`), not a lock.
 
+**target.** Who a program is built for: `host` (this computer and a
+server, the default), `sticks3` or `cardputer`; set in `gogo.toml` or with
+`--target` (chapter 12). It decides the identity and what the program may
+use, and what `gogo run` does.
+
 **wide identity.** The PID form of servers: the full PeerID, PeerBoot,
 DomainID, DomainBoot and ActorID in every PID, with no tables for
-remote actors. Built with `gogo build -actor-identity wide`; required by
-`gogopeer`.
+remote actors. What `gogo build` makes for target `host`, the default;
+required by `gogopeer`.

@@ -395,8 +395,8 @@ The star of this chapter suits boards around one server. Servers that
 talk to each other use a separate, experimental profile, **`gogopeer`**:
 one process runs several VMs (*domains*), one per core, and connects
 directly to the other server processes of its cluster, with no central
-server and no relay. Its programs are built with `gogo build
--actor-identity wide`, and a PID names the exact process, domain and
+server and no relay. Its programs are built for target `host` (plain
+`gogo build`, chapter 12), and a PID names the exact process, domain and
 actor instance. `Send`, `Call`, `Monitor`, `Link` and `Kill` work as in
 20.1, and the rules of 20.4 to 20.6 carry over. The two profiles do not
 mix: boards run compact images and join a star; `gogopeer` refuses them

@@ -572,26 +572,53 @@ drivers, Wi-Fi, file systems and the screen console) is flashed once, by
 image** goes into its own flash partition and can be replaced in a
 second, without touching the firmware.
 
-### Build, flash and watch a program
+### Targets: who a program is for
 
-```sh
-gogo build docs/book/examples/02-hello -o hello.ggb
-gogo flash hello.ggb
-gogo monitor -reset -timeout 5 -until "gogo: vm exited"
+So far every program ran on your computer. A program is built for a
+**target**, who runs it: `host`, this computer (and a server, section
+2.7), is the default; `sticks3` and `cardputer` are the boards. The
+target decides how the program is compiled and what `gogo run` does with
+it: on `host` it runs the program here; on a board it builds the program
+for that board, installs it on the board connected, and shows the
+board's output.
+
+Give the target on the command line with `--target`, or write it once
+in a file `gogo.toml` next to the program (or in any directory above it,
+up to the repository root or your home directory):
+
+```toml
+target = "sticks3"
 ```
 
-- `gogo build` compiles the directory to an image file (`.ggb`; without
-  `-o` it writes `<directory name>.ggb` in the current directory).
-- `gogo flash` writes the image to the board's program partition. It needs
-  `esptool` on your `PATH` (the one you installed for `gogo setup`, or
-  ESP-IDF's, which its `export.sh` puts there) and uses
-  the only board port it finds (`/dev/cu.usbmodem*` on macOS,
-  `/dev/ttyACM*` on Linux); pass `-port` if there are several. It also takes a directory, and builds it first:
-  `gogo flash docs/book/examples/02-hello` does both steps.
-- `gogo monitor` copies the board's console to your terminal. `-reset`
-  restarts the board first, so you see the program from the beginning;
-  `-timeout 5` stops after 5 seconds; `-until` stops at the first line containing
-  that text.
+Without either, the target is `host`; nothing is guessed from the
+program. `gogo env` prints the target in the current directory and where
+it came from, and `gogo help target` explains it all. The examples in
+`examples/` that are made for a board carry such a `gogo.toml`.
+
+The target is checked when the program is compiled: a program that uses
+what its target does not have, such as the keyboard on the StickS3, or
+`gogo/peer` (a server's) on a board, does not build:
+
+```text
+main.gg:9:9: the "kbd" driver is not available on target sticks3 (available on host, cardputer)
+```
+
+### Run a program on the board
+
+```sh
+gogo run --target sticks3 docs/book/examples/02-hello
+```
+
+builds the program for the StickS3, installs it in the board's program
+partition and shows the board's console until the program ends (Ctrl-C
+stops watching earlier). It needs `esptool` on your `PATH` (the one you
+installed for `gogo setup`, or ESP-IDF's, which its `export.sh` puts
+there) and uses the only board port it finds (`/dev/cu.usbmodem*` on
+macOS, `/dev/ttyACM*` on Linux); pass `-port`, or write `port =
+"..."` in `gogo.toml`, if there are several. The steps are commands of
+their own too: `gogo build --target sticks3` writes the image (`.ggb`),
+`gogo flash` installs it, and `gogo monitor` copies the board's console
+to your terminal (`-timeout 5` stops after 5 seconds).
 
 The board prints a boot line, runs the program, and prints a line when the
 VM exits:
@@ -606,8 +633,18 @@ Everything the program prints also appears on the board's screen; crash
 reports (standard error) are shown in red.
 
 > **Note.** Only one program can use the serial port at a time. Close
-> `gogo monitor` (or any other serial terminal) before `gogo flash` or
-> `gogo config`.
+> `gogo monitor` (or any other serial terminal) before `gogo run` on a
+> board, `gogo flash` or `gogo config`.
+
+To try a board program without the board, run it here with `gogo run
+--target host`: this computer simulates the screen, the keys, the GPIO
+pins and the storage. `gogo-sim`, the board simulator, runs it by the
+board's own rules (its memory and only its hardware):
+
+```sh
+gogo build --target sticks3 -o hello.ggb docs/book/examples/02-hello
+gogo-sim --board sticks3 hello.ggb
+```
 
 > **Note.** The image format has a version. When you update gogo and the
 > version changes, reflash the firmware too (run `gogo setup` again, or
@@ -622,8 +659,7 @@ reports (standard error) are shown in red.
   Linux: when the board's USB device fails a descriptor request too (a
   board that runs other firmware does not), it bus-resets the device
   (the chip is not restarted), retries once and prints `gogo: the board's USB link was
-  silent; reset it (USB bus reset)`. `gogo device usb-reset` does the
-  same by hand. On Linux the reset needs a udev rule (`gogo` prints it
+  silent; reset it (USB bus reset)`. On Linux the reset needs a udev rule (`gogo` prints it
   when it is missing; `docs/known-issues.md` has it); on Windows, or if
   the board still does not answer, unplug it and plug it in again.
 - **The port is busy.** Another program has it open: close `gogo
@@ -633,9 +669,9 @@ reports (standard error) are shown in red.
 - **`gogo: bad image (unsupported version)`.** The firmware is older
   than the image format: update it (note above).
 
-You now have the whole loop: edit, `gogo run` on the computer, then `gogo
-build` and `gogo flash` for the board. The next chapter looks at the
-language itself.
+You now have the whole loop: edit, `gogo run` on the computer, then
+`gogo run` for the board (`--target sticks3`, or a `gogo.toml`). The next
+chapter looks at the language itself.
 
 ## 2.6 Flashing the firmware by hand
 
@@ -682,6 +718,6 @@ The same programs can also run on a server, many at once: `gogopeer` is
 a server process that runs several VMs, its *domains*, each on a core of
 its own, and connects directly to other `gogopeer` processes, so that a
 PID can name an actor in another domain or on another host. It is built
-from source (`make peer-server`) and runs programs compiled with
-`gogo build -actor-identity wide`. Chapter 24 starts from one domain and
-ends with a cluster of hosts.
+from source (`make peer-server`) and runs programs compiled for target
+`host` with `gogo build`. Chapter 24 starts from one domain and ends with
+a cluster of hosts.

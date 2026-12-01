@@ -124,16 +124,23 @@ number, and a remote PID is a slot in a table of proxies that its node
 fills (20.9). Compact PIDs keep a board's memory small; wide PIDs need
 no table at all for remote actors, so a server can hold PIDs of any
 number of actors on any number of hosts, at 56 bytes per PID value while
-it is alive. The compiler builds one or the other:
+it is alive. The program's target (chapter 12, Targets) decides which
+one the compiler builds: `host`, the default, is the server, wide; a
+board target is compact.
 
 ```sh
-gogo build -actor-identity wide . -o app.ggb   # for gogopeer
-gogo build . -o app.ggb                        # compact, the default
+gogo build . -o app.ggb                     # target host: wide, for gogopeer
+gogo build --target sticks3 . -o app.ggb    # a board: compact
 ```
 
 `gogopeer` refuses a compact image (`domain 1 image does not require
-wide_identity; build it with 'gogo build -actor-identity wide'`), and a
-wide image does not run on a board. The two kinds of process do not
+wide_identity`), and a wide image does not run on a board. `gogo run`
+does not run a server program yet: it runs host programs in `gogovm`,
+which has the compact identity, and says so (`gogo/peer needs the server
+runtime, which 'gogo run' does not use yet`); start such a program with
+`gogopeer`, as below. Using `gogo/peer` or `gogo/resolve` in a program for
+a board is a compile error (`gogo/peer is not available on target
+sticks3 (host only)`). The two kinds of process do not
 talk to each other either: a board joins the star of chapter 20; servers
 join each other as peers.
 
@@ -237,7 +244,7 @@ source (chapter 2.2), in the repository's root:
 make gogo-cmd peer-server            # build/gogo and build/gogopeer
 demo=$HOME/peer-demo                 # any directory of yours
 mkdir -p $demo
-build/gogo build -actor-identity wide docs/book/examples/24-counter -o $demo/counter.ggb
+build/gogo build docs/book/examples/24-counter -o $demo/counter.ggb
 ```
 
 **Give the process an identity and a configuration.** A `gogopeer` needs
@@ -489,7 +496,7 @@ func main() {
 ```
 
 ```sh
-build/gogo build -actor-identity wide docs/book/examples/24-isolation -o $demo/iso.ggb
+build/gogo build docs/book/examples/24-isolation -o $demo/iso.ggb
 build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/iso.ggb --domain 2:$demo/iso.ggb \
     --set 1:role=crash
 ```
@@ -707,7 +714,7 @@ func main() {
 ```
 
 ```sh
-build/gogo build -actor-identity wide docs/book/examples/24-resolve -o $demo/resolve.ggb
+build/gogo build docs/book/examples/24-resolve -o $demo/resolve.ggb
 build/gogopeer --peer-config $demo/a.conf --domain 1:$demo/resolve.ggb
 ```
 

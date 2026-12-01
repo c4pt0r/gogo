@@ -19,7 +19,7 @@ and assumes no knowledge of embedded programming or Erlang.
 9. [Storage](09-storage.md): `/flash` and `/sd`, `gogo/fs`, `gogo/kv`, `gogo/ringlog`
 10. [Networking](10-networking.md): DHCP, DNS, UDP, TCP, the HTTP client and server, the wall clock (`gogo/sys`, `gogo/sntp`)
 11. [Configuration and Devices](11-configuration-and-devices.md): `gogo config`, `sys.Config`, Wi-Fi, the two boards
-12. [Toolchain Reference](12-toolchain-reference.md): `gogo build`, `run`, `dis`, `flash`, `monitor`, `firmware`, `config`, `setup`
+12. [Toolchain Reference](12-toolchain-reference.md): targets and `gogo.toml`, `gogo run`, `build`, `flash`, `monitor`, `firmware`, `config`, `setup`, `gogovm` and `gogo-sim`
 13. [Appendices](13-appendices.md): library quick reference, exit reasons, error codes, limits, differences from Go, requirement names, bytecode reference, glossary
 14. [Hot Loading](14-hot-loading.md): loading code at run time, modules, supervised upgrades
 15. [IMU and IR](15-imu-and-ir.md): the motion sensor, infrared send and receive, streams (`Chunk`, `Out`, `Done`)
