@@ -119,6 +119,7 @@ static int fake_resolve(void *ctx, const char *name, uint32_t *ipv4, size_t cap,
 }
 static const ServerResolveHook resolver = { fake_resolve, NULL };
 
+static uint32_t pool_threads, pool_share;   /* 0: the defaults (4, threads - 1) */
 static ServerRuntime *runtime(ServerDomainConfig *d, ServerSetting *modes[], uint32_t n, ServerFsMount *m,
                               uint32_t nm, uint32_t timeout_ms) {
     for (uint32_t i = 0; i < n; i++) {
@@ -130,6 +131,8 @@ static ServerRuntime *runtime(ServerDomainConfig *d, ServerSetting *modes[], uin
     c.reactor.max_connections = 4; c.write = capture; c.ctx = NULL;
     c.fs_mounts = m; c.fs_mount_count = nm; c.fs_timeout_ms = timeout_ms;
     c.resolve = &resolver;
+    if (pool_threads) c.blocking.threads = pool_threads;
+    c.blocking.client_threads = pool_share;
     ServerRuntime *r;
     CHECK_EQ(server_runtime_new(&c, d, n, &r), SERVER_OK);
     CHECK_EQ(server_runtime_start(r), SERVER_OK);
@@ -204,10 +207,12 @@ static void restart(void) {
 }
 
 /* fs-timeout-ms: domain 0's medium is stuck (its five writers time out,
- * holding at most its thread share); domain 1's file calls and host lookup
- * on the same pool go on; domain 2's timed-out File is Closed afterwards. */
+ * holding at most its thread share, 3 of 6 threads); domain 2 sticks one
+ * more thread; domain 1's file calls and host lookup on the same pool go
+ * on; domain 2's timed-out File is Closed afterwards. */
 static void timeout_isolation(void) {
     out_reset();
+    pool_threads = 6; pool_share = 3;
     Medium a, b, c; medium_new(&a); medium_new(&b); medium_new(&c);
     ServerSetting s0[] = {{"test.mode", "stuck"}}, s1[] = {{"test.mode", "lively"}}, s2[] = {{"test.mode", "timeout"}};
     ServerSetting *modes[] = { s0, s1, s2 };
@@ -220,7 +225,12 @@ static void timeout_isolation(void) {
     CHECK(line(2, "ready", buf, sizeof buf, 5000));
     gate_hold(c.gate, true);
     CHECK(line(0, "ready", buf, sizeof buf, 5000));
-    CHECK(line(1, "lively done", buf, sizeof buf, 10000));
+    if (!line(1, "lively done", buf, sizeof buf, 10000)) {
+        pthread_mutex_lock(&out.mu);
+        fprintf(stderr, "domain 1 printed:\n%s\n", out.text[1]);
+        pthread_mutex_unlock(&out.mu);
+        CHECK(false);
+    }
     int code = -2, ms = -1;
     CHECK(sscanf(buf, "lively done %d %d", &code, &ms) == 2);
     printf("server fs isolation: lively domain done in %d ms (resolve %d) beside a stuck one\n", ms, code);
@@ -240,12 +250,14 @@ static void timeout_isolation(void) {
     CHECK(!strcmp(buf, "stat 0"));
     VfsAsyncStats fsst; CHECK(server_domain_fs_stats(r, 0, &fsst));
     CHECK(fsst.timeouts >= 5);
+    CHECK(gate_max_concurrent(a.gate) <= 3);   /* the domain's thread share */
     gate_hold(a.gate, false);
     server_runtime_free(r);
     for (uint64_t until = now_ms() + 5000; (gate_open_files(a.gate) || gate_open_files(c.gate)) && now_ms() < until;) sleep_ms(1);
     CHECK_EQ(gate_open_files(a.gate), 0);
     CHECK_EQ(gate_open_files(c.gate), 0);
     medium_free(&a); medium_free(&b); medium_free(&c);
+    pool_threads = pool_share = 0;
 }
 
 /* Configuration refusals: an unknown domain, a mount twice, a nested root,
@@ -289,6 +301,7 @@ static void refusals(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     image_read();
     refusals();
     nonblocking();

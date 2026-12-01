@@ -525,7 +525,7 @@ TEST(async_read_only) {
 TEST(async_readdir_pieces) {
     setup(true, -1, false, 8, 0);
     Actor *a = actor();
-    char p[64];
+    char p[400];
     for (int i = 0; i < 700; i++) {
         snprintf(p, sizeof p, "%s/a_rather_long_file_name_%04d", root, i);
         int fd = open(p, O_WRONLY | O_CREAT, 0644);
