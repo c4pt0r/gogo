@@ -131,10 +131,17 @@ The chapters build on each other:
 | 16. Audio | The microphone and speaker, WAV files |
 | 17. HTTPS | `https://` URLs, the clock, keep-alive `http.Client`, streaming uploads, the `"tls"` port |
 | 18. Embedding gogo | Running images inside a C program: `libgogo.a`, the host table, stepping, posts, host ports |
+| 19. Text UI | The `"screen"` port and `gogo/tui`: windows, menus, a line editor |
+| 20. Distributed Actors | `gogo/node`: boards around a server node, remote PIDs, lost nodes |
+| 21. Best Practices | Actors as small machines, backpressure, Call discipline, restarts, streams |
+| 22. Extending gogo with C | Port drivers in C, host ports |
+| 23. Bluetooth LE | The `"ble"` port: a peripheral a phone app talks to |
+| 24. Servers: Domains and Peers | `gogopeer`: several VMs per server process on their own cores, servers that talk to each other directly |
 
 Actors need not share a board: chapter 20, Distributed Actors, lets a PID
 name an actor on another board or a server, with the same Send, Call,
-links and monitors.
+links and monitors. Chapter 24 runs gogo on servers: several VMs per
+process, one per core, and servers that talk to each other directly.
 
 Every example in the book is a complete program in
 [`docs/book/examples/`](examples/), and the output shown is the real output

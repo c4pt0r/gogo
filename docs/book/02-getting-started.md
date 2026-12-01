@@ -632,3 +632,13 @@ ADV). Chapter 11 says more about the two boards.
 leaves the NVS partition (and so the Wi-Fi settings) alone.
 `gogo firmware` (chapter 12) builds a firmware with only the parts your
 programs need.
+
+## 2.7 Running on a server
+
+The same programs can also run on a server, many at once: `gogopeer` is
+a server process that runs several VMs, its *domains*, each on a core of
+its own, and connects directly to other `gogopeer` processes, so that a
+PID can name an actor in another domain or on another host. It is built
+from source (`make peer-server`) and runs programs compiled with
+`gogo build -actor-identity wide`. Chapter 24 starts from one domain and
+ends with a cluster of hosts.

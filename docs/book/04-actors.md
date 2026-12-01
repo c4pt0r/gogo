@@ -637,3 +637,10 @@ The counter on the server is an ordinary `Call` server like the one in
 4.3; `tests/dist` runs the program as a server and clients on separate
 host VMs. Chapter 20 shows how to set up the server node and the shared
 token, and covers delivery, limits and security.
+
+On a server, one process can run several VMs, its *domains*, each on its
+own thread (chapter 24). Every rule of this chapter holds inside a
+domain. Between domains, a PID works like a remote PID, even in one
+process, and **`Spawn` stays in its domain**: an actor is created in the
+caller's own domain and never moves. To put work in another domain, ask
+an actor there.

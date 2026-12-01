@@ -392,34 +392,14 @@ chapter are tested as separate VMs on one machine by `tests/dist`
 ## 20.10 Servers as peers: `gogopeer`
 
 The star of this chapter suits boards around one server. Servers that
-talk to each other use a separate, experimental profile: **`gogopeer`**.
-A `gogopeer` process runs up to 32 VMs, its *domains*, each on its own
-thread, and connects directly to the other `gogopeer` processes of its
-cluster: one authenticated TCP connection per pair of processes (mutual
-TLS, or a shared key), carrying every domain. There is no central server
-and no relay.
+talk to each other use a separate, experimental profile, **`gogopeer`**:
+one process runs several VMs (*domains*), one per core, and connects
+directly to the other server processes of its cluster, with no central
+server and no relay. Its programs are built with `gogo build
+-actor-identity wide`, and a PID names the exact process, domain and
+actor instance. `Send`, `Call`, `Monitor`, `Link` and `Kill` work as in
+20.1, and the rules of 20.4 to 20.6 carry over. The two profiles do not
+mix: boards run compact images and join a star; `gogopeer` refuses them
+and talks only to other `gogopeer` processes.
 
-Programs for it are built with `gogo build -actor-identity wide`. A PID
-then names the exact process, domain and Actor instance, so a PID from
-before a restart never reaches the new instance. `actor.Send`, `Call`,
-`Monitor`, `Link` and `Kill` work across domains as in 20.1; the domain's
-`main` is its door, which `peer.Door(peerID, domain, timeoutMs)` returns.
-`gogo/node`'s `Register`, `Whereis` (with a target such as
-`"worker-a/2"`), `Nodes`, `Self` and `Subscribe` work there too; `Listen`
-and `Connect` return `errors.Unsupported`, because the host makes the
-connections. `gogo/peer` adds readiness, a graceful drain, events and
-placement of Actors through factories.
-
-The rules of 20.4 to 20.6 carry over: a message of at most 4096 bytes, at
-most once, in order, and senders never block. A sender that outruns its
-peer does not wait: the connection ends and every Call and monitor on it
-fails with `NoConnection`, so pace long streams (a `Call` every few dozen
-`Send`s).
-
-Images of the two profiles do not mix: boards and `gogoserver` run
-compact images, `gogopeer` refuses them, and the two kinds of nodes do not
-talk to each other. The
-[peer runtime reference](../peer-runtime.md) lists the API, options,
-limits, errors, metrics and the environment `gogopeer` has been tested
-in; [PEER_SERVER.md](../../runtime/server/PEER_SERVER.md) is the guide
-with configuration examples.
+[Chapter 24](24-servers.md) teaches it from one domain to several hosts.

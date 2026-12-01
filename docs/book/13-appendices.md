@@ -292,6 +292,42 @@ func node.Subscribe()
 
 Chapter 20 describes it.
 
+### gogo/peer and gogo/resolve (servers)
+
+Only in images built with `gogo build -actor-identity wide`, run by
+`gogopeer` (chapter 24). Domains are `uint32` here (an `int` in `Door`);
+`timeoutMs` is 1..60000.
+
+```go
+func peer.Door(peerID string, domain, timeoutMs int) (actor.PID, error)            // a domain's door
+func peer.WaitReady(peerID string, domain uint32, timeoutMs int) (actor.PID, error) // door once Ready
+func peer.Resolve(name string, domain uint32, timeoutMs int) (actor.PID, error)    // by peer-name; Exists if ambiguous
+func peer.ResolveReady(name string, domain uint32, timeoutMs int) (actor.PID, error)
+func peer.SetReady(ready bool) error                                               // Closed once draining
+func peer.Register(name string, p actor.PID) error                                 // public names; Exists, TooMany
+func peer.Unregister(name string) error
+func peer.Whereis(peerID string, domain uint32, name string, timeoutMs int) (actor.PID, error)
+func peer.WhereisName(peerName string, domain uint32, name string, timeoutMs int) (actor.PID, error)
+func peer.Status(peerID string, domain uint32) (DomainStatus, error)
+func peer.Domains(cursor, limit int) ([]DomainStatus, int, error)                  // next == -1 at the end
+func peer.Peers(cursor, limit int) ([]PeerStatus, int, error)
+func peer.Diagnostics(cursor, limit int) ([]Diagnostic, int, error)
+func peer.Subscribe() (actor.PID, error)                                           // peer.Event messages
+func peer.Unsubscribe(subscription actor.PID)
+func peer.WatchDrain(stage int) (actor.PID, error)                                 // peer.Drain{Watch, Stage, Deadline}
+func peer.DrainDone(watch actor.PID) error
+func peer.Draining() (bool, error)
+func peer.StartFactory(name string, entries []FactoryEntry, options FactoryOptions) (actor.PID, error)
+func peer.ChooseFactory(targets []FactoryTarget, service, entry string, options Placement, timeoutMs int) (FactoryChoice, error)
+func peer.Create(choice FactoryChoice, argument any, timeoutMs int) (Creation, error) // Creation.Uncertain
+
+func resolve.Lookup(name string, timeoutMs int) (int, error)      // the host's resolver, first IPv4 address
+func resolve.LookupAll(name string, timeoutMs int) ([]int, error) // up to 8
+```
+
+Chapter 24 describes them; [docs/peer-runtime.md](../peer-runtime.md)
+lists every error.
+
 ### gogo/ble
 
 ```go
@@ -440,6 +476,14 @@ taken.
 | holders per module (`code.Hold`, the loader) | 4 | 4 |
 | module code in memory (`code.mem`) | 64 KB (config key `code.mem`, `K`/`M` suffix) | 64 KB |
 
+On a server (`gogopeer`, chapter 24), per process: 1 to 32 domains, 256
+remote peers. Per domain: `--memory-mb` (64 MB by default), 16384 live
+actors by default and at most 64512, 1024 ports, 1024 pending remote
+Calls and 4096 remote monitors and links, 256 public names. An idle
+actor there costs about 168 bytes (its 24-byte table slot included). A
+message between domains is at most 4096 bytes encoded, as between
+nodes.
+
 ## E. Differences from Go at a glance
 
 | Go | gogo |
@@ -506,3 +550,54 @@ effect, the builtins table, the reserved types and the image file layout) see
 the generated [bytecode reference](../bytecode.md). `gogo dis file.ggb`
 prints the bytecode of a program, and the design behind it is in
 [design.md](../design.md) section 5.6.
+
+## H. Glossary
+
+The words of the server runtime (chapter 24), with the ones they lean on.
+
+**boot.** One run of something that has a lasting identity. A process
+gets a new *PeerBoot* (random) every time it starts, a domain a new
+*DomainBoot* (1, 2, ...) every time it is rebuilt. A PID carries both,
+so a PID of an earlier boot never reaches the new one.
+
+**budget.** A limit on the host memory the server uses for traffic
+(queues, socket buffers, TLS sessions), set with `--limit`. Budgets form
+a tree under one `process` node; a refused frame cuts its connection
+rather than wait.
+
+**compact identity.** The PID form of boards, `gogovm` and the star of
+chapter 20: a small slot number, with a table of proxies for remote
+actors. The default of `gogo build`.
+
+**domain.** One VM inside a server process, run by one thread of its
+own, with its own actors, heaps, timers and ports. Actors never move
+between domains; domains talk only by messages.
+
+**door.** A domain's main actor, the one other domains reach by the
+domain's address alone (`peer.Door`, `peer.WaitReady`). Its ActorID is 0.
+
+**drain.** The graceful part of a stop or rebuild: the domain withdraws
+its readiness, tells its participants (`peer.WatchDrain`) stage by stage,
+and waits for their `peer.DrainDone`, up to one deadline
+(`app-drain-ms`).
+
+**factory.** An actor that spawns named entry functions on request from
+other domains (`peer.StartFactory`, `peer.Create`): the way to create an
+actor in another domain, since `actor.Spawn` creates in its own.
+
+**fence.** Cutting a connection (or a pair of local domains) because a
+queue toward it is full: its Calls and watches fail with
+`NoConnection`. Senders never block instead.
+
+**peer.** One server process (`gogopeer`), named by its persistent
+PeerID. Peers connect to each other directly, one connection per pair,
+which carries every domain of both.
+
+**readiness.** A domain's own statement that it can do its work
+(`peer.SetReady`), false at every boot. Advice for others
+(`peer.WaitReady`), not a lock.
+
+**wide identity.** The PID form of servers: the full PeerID, PeerBoot,
+DomainID, DomainBoot and ActorID in every PID, with no tables for
+remote actors. Built with `gogo build -actor-identity wide`; required by
+`gogopeer`.

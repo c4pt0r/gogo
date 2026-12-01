@@ -72,7 +72,7 @@ together. The limits are the VM's parameters, with a default per platform:
 |---|---|---|---|---|
 | memory per actor (default) | 16 KB, at most 256 KB | 1 MB, at most 1 GB | `vm.actor_memory` | `--actor-memory` |
 | memory for all actors | 160 KB (the arena; its ceiling) | no limit | `vm.memory` | `--memory` |
-| live actors | 1024 | 16384, at most 61440 (65520 in libgogo) | `vm.max_actors` | `--max-actors` |
+| live actors | 1024 | 16384, at most 61440 (65520 in libgogo; 64512 per domain in `gogopeer`, chapter 24) | `vm.max_actors` | `--max-actors` |
 | open ports | 16 | 1024, at most 2048 | `vm.max_ports` | `--max-ports` |
 | node links | 8 | 512, at most 2048 and the open ports | `node.max_links` | `--max-links` |
 | loaded module code | 64 KB | 16 MB | `code.mem` | |
@@ -259,6 +259,16 @@ string constants from your program (they stay in flash), and large frozen
 
 Closures can be sent in messages too: the function and its captured values
 travel together.
+
+A message to an actor in another VM (another board, chapter 20, or
+another domain of a server, chapter 24) is not copied but **encoded**:
+the sender's VM writes it into a buffer, the receiving VM decodes it
+into the receiver's heap. Nothing is shared at any point, which is why
+such a message may hold only values that can be written out (no
+pointers, maps or func values, at most about 4 KB, 20.4), even between
+two domains of one process. Each domain has its own memory limit
+(`gogopeer --memory-mb`) for all its actors together, as `vm.memory`
+is on a board.
 
 ## 6.4 Mailboxes count against the receiver
 

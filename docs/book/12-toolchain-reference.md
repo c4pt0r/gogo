@@ -941,6 +941,51 @@ details. To choose the
 switches from what your programs need, use `gogo firmware` (above).
 `gogo setup` flashes a prebuilt firmware from a release instead.
 
+## The server program
+
+The server runtime of chapter 24 is a separate program, built from
+source (not part of a release) on macOS and Linux:
+
+```sh
+make peer-server         # build/gogopeer: shared-key (HMAC) authentication
+make peer-server-tls     # build/gogopeer-tls: also mutual TLS and discovery (OpenSSL 3)
+```
+
+```text
+gogopeer --peer-config FILE --domain ID:IMAGE.ggb [--domain ...] [options]
+gogopeer --init-peer-id /absolute/state-directory
+gogopeer [--limit KEY=VALUE]... --print-limits
+```
+
+It runs images built with `gogo build -actor-identity wide`, one VM
+(domain) per `--domain`, 1 to 32, each running its own `main`.
+`--init-peer-id` creates (or prints) the process's persistent PeerID
+in its state directory. The main options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--peer-config FILE` | required | the peer configuration: cluster, state directory, addresses, security, peers or discovery ([keys](../peer-runtime.md#peer-configuration-file)) |
+| `--domain ID:IMAGE` | required | a domain: its uint32 ID and image (16 MiB each, 64 MiB in all) |
+| `--set ID:KEY=VALUE`, `--config ID:FILE` | | the domain's `sys.Config` settings, at most 128 |
+| `--memory-mb N` | 64 | VM memory of each domain |
+| `--max-actors N` | 16384 | live actors per domain, at most 64512 |
+| `--cpu-limit ID:PCT` | 100 | CPU share of a domain, 1..100% of one core |
+| `--cpu ID:CPU`, `--numa ID:NODE` | | pin a domain's thread (Linux only) |
+| `--budget N` | 32 | scheduler passes between control checks |
+| `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` | 4, 256, 1 MiB | the pool for blocking host work (`gogo/resolve`) |
+| `--limit KEY=VALUE` | | a host buffer budget ([keys](../peer-runtime.md#host-buffer-limits---limit)); `--print-limits` prints the effective values |
+| `--stats-ms N` | off | statistics on standard error every N ms; `--peer-diag all` adds every diagnostic entry |
+| `--rebuild-on-usr1 ID` | off | `SIGUSR1` rebuilds domain ID |
+| `--workers N` | | optional check that N domains are given |
+
+`SIGINT`/`SIGTERM` drain and stop, `SIGHUP` rebuilds the domains one at
+a time. Exit status: 0 after a clean stop, 1 if a domain or a rebuild
+failed, 2 for a bad option or configuration. Program output is
+prefixed `[domain ID/BOOT] `. `make server` builds `build/gogoserver`,
+the host for chapter 20's star, which runs compact images with the
+options above that do not concern peers. The full reference is
+[docs/peer-runtime.md](../peer-runtime.md); chapter 24 is the guide.
+
 ## Running the book's examples
 
 ```sh
@@ -954,7 +999,9 @@ docs/book/examples/run.sh 04-call      # one
 `expected.out` and `expected.err` files next to it. An example of several
 packages keeps its program in `app/` (the build root, so its imports
 start with `app/`); `run.sh` runs it from there, with an empty search
-path.
+path. Chapter 24's programs run in the server (`make peer-server`):
+each has a `peer` script, the chapter's commands on 127.0.0.1, which
+`run.sh` runs instead of `gogo run`.
 
 ## Checking a change to gogo
 
