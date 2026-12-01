@@ -5,7 +5,7 @@
 //	---------------------                       -----
 //	go run ./examples/logup/host -addr :8080    gogo config set logup.url \
 //	                                              'http://<host-ip>:8080/ingest?board=cardputer'
-//	                                            gogo flash examples/logup
+//	                                            gogo run examples/logup
 //
 //	go run ./examples/logup/host -stdin         # or over the serial link, no network:
 //	                                            gogo monitor -reset -timeout 60 |

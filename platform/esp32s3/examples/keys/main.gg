@@ -2,7 +2,8 @@
 // both edges, KEY2 (G12) only presses (falling edges); opening a pin the
 // platform reserves (G21, LCD reset) fails. Stops after 10 events.
 //
-//	gogo build platform/esp32s3/examples/keys -o keys.ggb && gogo flash keys.ggb
+//	gogo run platform/esp32s3/examples/keys   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o keys.ggb platform/esp32s3/examples/keys && gogo-sim --board sticks3 keys.ggb   # simulated
 package main
 
 import (

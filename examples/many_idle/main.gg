@@ -2,7 +2,8 @@
 // Spawns them, prints the count and the sum of their actor.Info memory, then
 // returns; the VM exiting reclaims them all.
 //
-//	gogo build examples/many_idle -o many_idle.ggb && gogo flash many_idle.ggb
+//	gogo run examples/many_idle   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o many_idle.ggb examples/many_idle && gogo-sim --board sticks3 many_idle.ggb   # simulated
 package main
 
 import "gogo/actor"

@@ -109,11 +109,11 @@ PID does nothing).
 
 ```sh
 printf 'snake.serve=4370\nnode.token=<a long random string>\n' > /tmp/snake-server.cfg
-GOGO_NET=host GOGO_CONFIG=/tmp/snake-server.cfg build/gogo run examples/snake
+GOGO_NET=host GOGO_CONFIG=/tmp/snake-server.cfg build/gogo run --target host examples/snake
 
 build/gogo config set snake.server 192.168.1.10:4370    # the host's address
 build/gogo config set node.token '<the same string>'
-build/gogo flash examples/snake
+build/gogo run examples/snake                           # gogo.toml: target = "cardputer"
 ```
 
 ## Checking the autopilot
@@ -133,8 +133,8 @@ A snake circling in a knot shows only after thousands of steps:
 
 ```sh
 printf 'snake.sim=20000\nsnake.seeds=20\n' > /tmp/snake.cfg
-build/gogo build examples/snake -o snake.ggb
-GOGO_CONFIG=/tmp/snake.cfg build/gogovm snake.ggb    # about 100 s
+build/gogo build examples/snake -o snake.ggb            # for the Cardputer (gogo.toml)
+GOGO_CONFIG=/tmp/snake.cfg build/gogo-sim --board cardputer snake.ggb    # about 100 s
 ```
 
 ## Build and run

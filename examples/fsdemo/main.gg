@@ -1,6 +1,7 @@
 // fsdemo: storage demo (M5StickS3).
 //
-//	gogo build examples/fsdemo -o fsdemo.ggb && gogo flash fsdemo.ggb
+//	gogo run examples/fsdemo   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o fsdemo.ggb examples/fsdemo && gogo-sim --board sticks3 fsdemo.ggb   # simulated
 //
 // Every boot adds one to the boot counter (kv key "boots") and appends a
 // line to the ringlog /flash/presses; the screen and serial show the

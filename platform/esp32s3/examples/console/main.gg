@@ -5,7 +5,8 @@
 // console rows exactly, so nothing scrolls off. The final ✓ is not in
 // GB2312, so it shows as a box glyph.
 //
-//	gogo build platform/esp32s3/examples/console -o console.ggb && gogo flash console.ggb
+//	gogo run platform/esp32s3/examples/console   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o console.ggb platform/esp32s3/examples/console && gogo-sim --board sticks3 console.ggb   # simulated
 package main
 
 import "gogo/actor"

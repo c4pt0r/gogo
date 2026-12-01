@@ -1,0 +1,4 @@
+# This example is for the M5StickS3: gogo run installs it on the board
+# connected (see gogo help target). To run it on this computer instead:
+# gogo run --target host platform/esp32s3/examples/printbench
+target = "sticks3"

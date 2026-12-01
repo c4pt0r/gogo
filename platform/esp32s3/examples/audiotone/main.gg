@@ -3,7 +3,8 @@
 // one board while audiolisten runs on the other, placed side by side: the
 // listener's level should rise for those 6 s.
 //
-//	gogo build platform/esp32s3/examples/audiotone -o tone.ggb && gogo flash tone.ggb
+//	gogo run platform/esp32s3/examples/audiotone   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o tone.ggb platform/esp32s3/examples/audiotone && gogo-sim --board sticks3 tone.ggb   # simulated
 package main
 
 import (
