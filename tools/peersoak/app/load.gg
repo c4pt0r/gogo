@@ -2,7 +2,9 @@ package main
 
 import (
 	"gogo/actor"
+	"gogo/bytes"
 	"gogo/errors"
+	"gogo/fs"
 	"gogo/peer"
 	"gogo/resolve"
 	"gogo/strconv"
@@ -725,6 +727,113 @@ func resolver(s *settings) {
 			}
 		}
 		idle(s.resolveGap, handle)
+	}
+	st.print()
+}
+
+// fsPayload is size bytes determined by seed (the reader regenerates it).
+func fsPayload(size, seed int) bytes.Bytes {
+	b := bytes.NewBuffer(size)
+	x := seed*7919 + 1
+	for i := 0; i < size; i++ {
+		x = x*1103515245 + 12345
+		b.WriteByte(byte(x >> 16))
+	}
+	return b.Freeze()
+}
+
+// filer is the gogo/fs load (soak.fs=1; the domain has /flash on a host
+// directory, -fs): each operation writes a file (WriteFile, or Open +
+// Write + Sync + Close), reads it back and compares, then records it in
+// /flash/manifest with WriteFile. A new boot first checks that the file
+// the manifest names is whole: what was synced survives kill -9, SIGHUP
+// rebuilds and restarts. Files carry the process and domain boot in their
+// names, so a request of an old boot still finishing on a pool thread
+// never touches this boot's files.
+func filer(s *settings, me identity) {
+	st := newStats("fs", s)
+	stop := false
+	handle := func(m any) {
+		if _, ok := m.(stopLoad); ok {
+			stop = true
+		}
+	}
+	tag := me.PeerBoot[0:8] + "_" + me.Boot
+	keep := ""
+	if m, err := fs.ReadFile("/flash/manifest", 128); err == fs.OK {
+		var f [3]string
+		k, start := 0, 0
+		text := m.String()
+		for i := 0; i <= len(text) && k < 3; i++ {
+			if i == len(text) || text[i] == ' ' {
+				f[k] = text[start:i]
+				k++
+				start = i + 1
+			}
+		}
+		size, _ := strconv.Atoi(f[1])
+		seed, _ := strconv.Atoi(f[2])
+		got, err := fs.ReadFile(f[0], size+1)
+		if k != 3 || err != fs.OK || !got.Equal(fsPayload(size, seed)) {
+			violation("fs-durability", "manifest="+text+" err="+strconv.Itoa(int(err))+" len="+strconv.Itoa(got.Len()))
+		} else {
+			st.add("survived")
+		}
+		keep = f[0]
+	}
+	// Files of earlier boots (and their temporaries) go, but the checked one.
+	if names, err := fs.ReadDir("/flash"); err == fs.OK {
+		for _, n := range names {
+			if len(n) > 2 && n[0:2] == "f_" && "/flash/"+n != keep {
+				fs.Remove("/flash/" + n)
+			}
+		}
+	}
+	n := 0
+	for !stop {
+		st.tick()
+		if pauseQuiet(s, handle) {
+			continue
+		}
+		n++
+		size := 1 + random(131072)
+		seed := random(1000000)
+		name := "/flash/f_" + tag + "_" + strconv.Itoa(n%4)
+		data := fsPayload(size, seed)
+		start := actor.Now()
+		e := fs.OK
+		if n%2 == 0 {
+			e = fs.WriteFile(name, data)
+		} else {
+			f, oe := fs.Open(name, fs.Write)
+			e = oe
+			if e == fs.OK {
+				e = f.Write(data)
+				if e == fs.OK {
+					e = f.Sync()
+				}
+				f.Close()
+			}
+		}
+		st.took(start, 10000, "fs-write")
+		st.add("ops")
+		if e != fs.OK {
+			violation("fs-write", "name="+name+" err="+strconv.Itoa(int(e)))
+			st.add("write_err")
+			idle(s.fsGap, handle)
+			continue
+		}
+		got, re := fs.ReadFile(name, size+1)
+		if re != fs.OK || !got.Equal(data) {
+			violation("fs-readback", "name="+name+" size="+strconv.Itoa(size)+" err="+strconv.Itoa(int(re))+
+				" len="+strconv.Itoa(got.Len()))
+			st.add("readback_err")
+		} else if me2 := fs.WriteFile("/flash/manifest", name+" "+strconv.Itoa(size)+" "+strconv.Itoa(seed)); me2 != fs.OK {
+			violation("fs-write", "manifest err="+strconv.Itoa(int(me2)))
+		} else {
+			st.add("ok")
+		}
+		idle(s.fsGap, handle)
 	}
 	st.print()
 }

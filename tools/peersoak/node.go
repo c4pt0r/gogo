@@ -95,7 +95,7 @@ func u64(s string) uint64 {
 // periodic lines are parsed but not copied into the node log.
 var periodic = []string{"server io_probe_ack=", "server blocking ", "server discovery=", "server leave_received=",
 	"server diag ", "server diag_summary ", "server local_channels=", "server queue_frames=", "server budget node=",
-	"server budget_refusal "}
+	"server budget_refusal ", "server fs domain="}
 
 func (s *soak) startNode(n *node) error {
 	args := []string{"--peer-config", n.config, "--stats-ms", strconv.Itoa(s.cfg.statsMs),
@@ -104,6 +104,9 @@ func (s *soak) startNode(n *node) error {
 		args = append(args, "--domain", fmt.Sprintf("%d:%s", d, s.cfg.image))
 		for _, set := range s.settings(d) {
 			args = append(args, "--set", fmt.Sprintf("%d:%s", d, set))
+		}
+		if s.cfg.fs {
+			args = append(args, "--fs", fmt.Sprintf("%d:/flash=%s", d, s.fsDir(n, d)))
 		}
 	}
 	if s.cfg.slowCPU > 0 && s.cfg.domains >= 2 {

@@ -45,6 +45,7 @@ type config struct {
 	extraArgs           []string
 	appDrainMs, drainMs int
 	mesh                time.Duration
+	fs                  bool
 }
 
 type soak struct {
@@ -108,6 +109,7 @@ func main() {
 	flag.Int64Var(&c.seed, "seed", 0, "random seed (0: time)")
 	flag.IntVar(&c.appDrainMs, "app-drain-ms", 5000, "peer file app-drain-ms")
 	flag.IntVar(&c.drainMs, "drain-ms", 2000, "peer file drain-ms")
+	flag.BoolVar(&c.fs, "fs", false, "give every domain /flash on a directory under -out (--fs) and run the gogo/fs load role")
 	flag.Var(&sets, "set", "extra soak.KEY=VALUE application setting for every domain (repeatable)")
 	flag.Var(&extra, "arg", "extra gogopeer argument (repeatable)")
 	flag.Parse()
@@ -160,6 +162,12 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+// fsDir is node n's /flash of domain d (-fs): it outlives the node's
+// incarnations, so a restarted domain finds what the last one synced.
+func (s *soak) fsDir(n *node, d int) string {
+	return filepath.Join(s.cfg.out, "fs", n.name(), fmt.Sprintf("d%d", d))
+}
+
 // settings returns the application settings of domain d.
 func (s *soak) settings(d int) []string {
 	out := []string{
@@ -168,6 +176,9 @@ func (s *soak) settings(d int) []string {
 	}
 	if d == s.cfg.domains && d > 1 {
 		out = append(out, "soak.slow=1", "soak.callers=1")
+	}
+	if s.cfg.fs {
+		out = append(out, "soak.fs=1")
 	}
 	return append(out, s.cfg.appSettings...)
 }
@@ -203,6 +214,11 @@ func (s *soak) setup() error {
 		state := filepath.Join(c.out, "state", n.name())
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
+		}
+		for d := 1; c.fs && d <= c.domains; d++ {
+			if err := os.MkdirAll(s.fsDir(n, d), 0700); err != nil {
+				return err
+			}
 		}
 		if err := os.WriteFile(filepath.Join(state, "peer.id"), []byte("gogo-peer-id-v1\n"+n.id+"\n"), 0600); err != nil {
 			return err

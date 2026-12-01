@@ -68,7 +68,8 @@ type settings struct {
 	watchGap, createGap   int
 	resolveGap, slowSleep int
 	callers, senders      int
-	slow                  bool
+	slow, fs              bool
+	fsGap                 int
 	statMs                int64
 }
 
@@ -97,6 +98,8 @@ func loadSettings() *settings {
 	s.callers = intSetting("soak.callers", 2)
 	s.senders = intSetting("soak.senders", 2)
 	s.slow = intSetting("soak.slow", 0) != 0
+	s.fs = intSetting("soak.fs", 0) != 0
+	s.fsGap = intSetting("soak.fs_gap_ms", 50)
 	s.statMs = int64(intSetting("soak.stat_ms", 10000))
 	return s
 }
@@ -275,6 +278,9 @@ func main() {
 	loads = append(loads, actor.Spawn(func() { watcher(s) }))
 	loads = append(loads, actor.Spawn(func() { creator(s, stream+".f") }))
 	loads = append(loads, actor.Spawn(func() { resolver(s) }))
+	if s.fs {
+		loads = append(loads, actor.Spawn(func() { filer(s, me) }))
+	}
 	if err := peer.SetReady(true); err != nil {
 		violation("setup", "ready "+err.Error())
 	}
