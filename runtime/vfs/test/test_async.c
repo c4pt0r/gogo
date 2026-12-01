@@ -220,9 +220,10 @@ TEST(async_does_not_block_the_vm) {
     CHECK_EQ(fs(a, FS_WRITEFILE, "ss", "/flash/x", "1"), R_NORMAL);
     gate_hold(gate, true);
     uint64_t t0 = ms_now();
+    int e0 = gate_entered(gate);
     CHECK_EQ(fs_start(a, FS_STAT, "s", "/flash/x"), VM_BUILTIN_PARK);
     CHECK_EQ(fs_start(b, FS_USAGE, "s", "/flash"), VM_BUILTIN_PARK);
-    CHECK(gate_wait_entered(gate, gate_entered(gate) + 2, 2000));   /* both on pool threads at once */
+    CHECK(gate_wait_entered(gate, e0 + 2, 2000));   /* both on pool threads at once */
     CHECK(ms_now() - t0 < 1000);
     CHECK_EQ(gate_max_concurrent(gate) >= 2, 1);
     CHECK(!afx_pump(&vm, a, 50));               /* held: no completion */

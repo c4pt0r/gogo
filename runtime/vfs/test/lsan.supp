@@ -1,0 +1,7 @@
+# test-vfs-async-san: the B_FS tests drop their test VMs (vm_init and
+# module memory from the test host's allocator, t_alloc) between tests, as
+# every VM C test does (test-c-asan runs without leak checks). Only those
+# are suppressed: the host memory of the non-blocking path (file handles,
+# pool tasks, result buffers, executor clients) is plain malloc and still
+# checked.
+leak:t_alloc

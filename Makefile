@@ -286,7 +286,7 @@ $(BUILD)/test_vfs_async: $(VFS_DEPS) $(VFS_ASYNC_SRCS) $(SERVER_HDRS) $(FLAGS_ST
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(VFS_ASYNC_FLAGS) $(VFS_INC) -o $@ $(VFS_SRCS) $(VFS_TEST_SRCS) $(VM_SRCS) $(VFS_ASYNC_SRCS)
 test-vfs-async-san:
-	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/vfs-async-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-vfs-async
+	ASAN_OPTIONS=$(LEAK_CHECK) LSAN_OPTIONS=suppressions=$(CURDIR)/runtime/vfs/test/lsan.supp $(MAKE) BUILD=build/vfs-async-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-vfs-async
 test-vfs-async-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/vfs-async-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-vfs-async
 
