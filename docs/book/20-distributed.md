@@ -315,6 +315,14 @@ On a StickS3 over Wi-Fi to a Mac on the same network, a `View` and its
 `Move` took 7 ms at best and 51 ms on average (50 round trips; Wi-Fi
 delays a few by several hundred ms).
 
+[examples/mailbox](../../examples/mailbox/README.md) sends messages
+between boards: every device exports a `"mailbox"` actor, one of them
+(a board or a computer) is the server, and a mail is an `actor.Call` to
+the recipient's mailbox, relayed through the server, whose reply is the
+ack. Mail to a board that is away waits in an outbox, kept with the
+history in a `gogo/journal` file on `/flash`, and goes out when
+`node.Up` says the board is back.
+
 ## 20.9 Limits
 
 | Limit | Value |
