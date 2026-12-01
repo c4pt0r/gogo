@@ -13,7 +13,7 @@
 | `gogoserver` | 服务器，v1 星形 | 与 gogopeer 大半参数相同；`--workers` 必须等于 domain 个数（多余） |
 | `gogopeer` | 服务器，peer，仅 HMAC | 与 `gogopeer-tls` 参数完全相同，只是链接的库不同；`-h` 报 `gogoserver: missing value for -h` |
 | `gogopeer-tls` | 服务器，peer，mTLS | 生产应该用它，但名字看不出来；usage 第一行写的是 `gogopeer` |
-| `gogo-font` | 生成字体 | 独立小工具，Go 默认帮助格式，`-h` 退出码 1 |
+| `gogo-font` | 把 BDF 点阵字体转成固件屏幕调试控制台内置的字体 blob | 只在维护者更新固件内置字体时用一次（runtime/console/font/README.md），不是用户功能，却放在 cmd/ 下像一个用户程序 |
 
 另外：报错里的术语（"build root"、"image"）、`import "fmt"` 这类新手错误的提示把修正放在最后、板子相关的 7 个命令边界不清（setup / firmware / flash / push；config / device）。CLI 调查记录见附录 A。
 
@@ -95,14 +95,13 @@ Boards
   firmware  Build a custom firmware (advanced)
 
 Other
-  font      Build a font file for the screen (was gogo-font)
   version   Print the version
   help      Show help for a command or topic (gogo help target)
 ```
 
 - 没有 `gogo server` 子命令，也没有 `--server` 参数：服务器就是 host target。
 - 板子命令保留为对设备的直接操作（相当于 cargo 生态里的 probe-rs / espflash）；日常开发只用 `gogo run`。
-- `gogo-font` 并入 `gogo font`（它不在 release 里，没有外部用户）。
+- `gogo-font` 是维护者工具，移到 `tools/fontgen`（`go run ./tools/fontgen ...`），更新 runtime/console/font/README.md 的命令；不进入 `gogo`。
 
 ### 3.5 部署到服务器
 
@@ -165,7 +164,7 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 
 ## 7. 测试
 
-- cmd/gogo：target 解析（默认 host、gogo.toml 向上查找、`--target` 覆盖、单文件、冲突与错误的 target 名）；每个 target 的 `gogo run` 路径（板子用假串口/假 esptool 测试）、板子程序在 `--target host` 下的运行与无法模拟的硬件包的编译报错；编译时 target 检查的报错；`gogo env` 显示来源；帮助与每个参数都有说明；did-you-mean；`gogo font`；`-h/--help` 退出码 0。
+- cmd/gogo：target 解析（默认 host、gogo.toml 向上查找、`--target` 覆盖、单文件、冲突与错误的 target 名）；每个 target 的 `gogo run` 路径（板子用假串口/假 esptool 测试）、板子程序在 `--target host` 下的运行与无法模拟的硬件包的编译报错；编译时 target 检查的报错；`gogo env` 显示来源；帮助与每个参数都有说明；did-you-mean；`tools/fontgen`；`-h/--help` 退出码 0。
 - 编译器：按 target 选择 identity；库包 target 支持声明与检查；旧 `-actor-identity` 兼容。
 - 运行时：host 运行时本机模式下现有 gogovm 用例（屏幕、按键、fs-root、tcp）通过；板子示例在 `--target host` 下的输出与今天 gogovm 一致（屏幕/按键/GPIO 示例）。
 - gogo-server：三个旧名字的别名与提示；`--star` 与 peer 模式互斥检查；`init-id`、`limits` 与旧参数等价；`PEER_TLS=0` 构建拒绝 mutual-tls；全部现有星形/peer 测试改为针对 `gogo-server` 并通过。
@@ -174,7 +173,7 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 
 ## 8. 分期
 
-1. **`gogo` 帮助与约定**：基于 CLI 分支 80fddfe7 的帮助体系，按 §3.4 分组；报错修正（70affee5、b527893d）；`gogo font`；§5 约定落在 `gogo` 与 `gogovm`。（可立即开始。）
+1. **`gogo` 帮助与约定**：基于 CLI 分支 80fddfe7 的帮助体系，按 §3.4 分组；报错修正（70affee5、b527893d）；`tools/fontgen`；§5 约定落在 `gogo` 与 `gogovm`。（可立即开始。）
 2. **target**：gogo.toml、`--target`、编译时检查、identity 由 target 决定、`gogo run`（host 本机 / 板子真机）、`gogo env`、示例的 gogo.toml、文档"Targets"。host 的 `gogo run` 暂用 gogovm（仅紧凑 identity 能力），服务器能力的程序在 host 上暂时提示"use gogo-server"。
 3. **`gogo-server` 合并**：一个构建、`--star`、子命令、别名、参数整理、帮助；测试与 Makefile 改指向。（等服务器异步文件 I/O 合入 main 之后再开始：两者都改 server_main.c。）
 4. **host 运行时统一**：`gogo-server` 本机模式（终端屏幕/按键/GPIO 模拟/fs-root）；host 的 `gogo run` 改用它；gogovm 收敛为 `gogo-sim`；评估是否并为一个程序。
