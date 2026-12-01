@@ -133,9 +133,10 @@ test-examples: vm $(BUILD)/gogovm_mcu gogo-cmd
 	tools/examples.sh $(BUILD)
 
 # Every example in the book runs and prints what the book shows
-# (docs/book/examples/run.sh, with this build's gogo and gogovm).
-test-book: vm gogo-cmd
-	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm docs/book/examples/run.sh
+# (docs/book/examples/run.sh, with this build's gogo and gogovm, and
+# gogopeer for chapter 24's server programs).
+test-book: vm gogo-cmd peer-server
+	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_PEER=$(CURDIR)/$(BUILD)/gogopeer docs/book/examples/run.sh
 
 # The website, plain files with relative links: the landing page
 # (site/index.html) as $(BUILD)/site/index.html and the book built by

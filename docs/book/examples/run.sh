@@ -17,15 +17,23 @@
 #   app/           a program of several packages: built and run from app/
 #                  (the build root, so its imports start with app/) when the
 #                  example directory itself has no .gg files
+#   peer           a server program (chapter 24): built with
+#                  -actor-identity wide, then this sh script runs it in
+#                  gogopeer in a fresh directory, with $GOGO_PEER, $IMAGE
+#                  (the built program) and $PEER_LIB (peerlib.sh); the
+#                  script's stdout and stderr are compared as above.
+#                  Built only when there is no gogopeer.
 #
 # Usage: docs/book/examples/run.sh [name...]   (from anywhere in the repo)
 # Needs build/gogo and build/gogovm (make vm; go build -o build/gogo ./cmd/gogo),
-# or the gogo named by $GOGO_CMD (make test-book passes its build's).
+# or the gogo named by $GOGO_CMD (make test-book passes its build's), and
+# for chapter 24 build/gogopeer (make peer-server) or $GOGO_PEER.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 gogo="${GOGO_CMD:-$repo/build/gogo}"
 [ -x "$gogo" ] || { echo "$gogo missing: go build -o build/gogo ./cmd/gogo" >&2; exit 2; }
+gogopeer="${GOGO_PEER:-$repo/build/gogopeer}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
@@ -42,6 +50,20 @@ for name in $names; do
             echo "FAIL $name: compiled, but should not"; fail=$((fail+1)); continue
         fi
         : >"$out"
+    elif [ -f "$d/peer" ]; then
+        img="$tmp/$name.ggb"
+        if ! (cd "$src" && "$gogo" build -actor-identity wide . -o "$img") >"$err" 2>&1; then
+            echo "FAIL $name: does not build"; cat "$err"; fail=$((fail+1)); continue
+        fi
+        if [ ! -x "$gogopeer" ]; then
+            echo "skip $name (built; no gogopeer: make peer-server)"; pass=$((pass+1)); continue
+        fi
+        work="$tmp/$name.peer"; mkdir -p "$work"
+        (cd "$work" && GOGO_PEER="$gogopeer" IMAGE="$img" PEER_LIB="$here/peerlib.sh" sh "$d/peer" </dev/null >"$out" 2>"$err")
+        code=$?
+        if [ $code -ne 0 ]; then
+            echo "FAIL $name: exit status $code"; cat "$err"; fail=$((fail+1)); continue
+        fi
     else
         args=""
         if [ -f "$d/fsroot" ] || [ -d "$d/mods" ]; then

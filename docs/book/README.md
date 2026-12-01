@@ -20,7 +20,7 @@ and assumes no knowledge of embedded programming or Erlang.
 10. [Networking](10-networking.md): DHCP, DNS, UDP, TCP, the HTTP client and server, the wall clock (`gogo/sys`, `gogo/sntp`)
 11. [Configuration and Devices](11-configuration-and-devices.md): `gogo config`, `sys.Config`, Wi-Fi, the two boards
 12. [Toolchain Reference](12-toolchain-reference.md): `gogo build`, `run`, `dis`, `flash`, `monitor`, `firmware`, `config`, `setup`
-13. [Appendices](13-appendices.md): library quick reference, exit reasons, error codes, limits, differences from Go, requirement names
+13. [Appendices](13-appendices.md): library quick reference, exit reasons, error codes, limits, differences from Go, requirement names, bytecode reference, glossary
 14. [Hot Loading](14-hot-loading.md): loading code at run time, modules, supervised upgrades
 15. [IMU and IR](15-imu-and-ir.md): the motion sensor, infrared send and receive, streams (`Chunk`, `Out`, `Done`)
 16. [Audio](16-audio.md): the microphone and speaker, recording to WAV files, playing them back
@@ -31,6 +31,7 @@ and assumes no knowledge of embedded programming or Erlang.
 21. [Best Practices](21-best-practices.md): actors as small machines, messages and `Bytes`, backpressure, shared state, Call discipline, restarts, receive order, C or gogo, high-bandwidth streams (audio, sensors, cameras), streaming TCP and HTTP, a checklist
 22. [Extending gogo with C](22-extending-with-c.md): why there is no FFI, port drivers in C (the driver table, events, memory, requirements, optional features, host simulation), a tested driver with generic types, host ports, pitfalls
 23. [Bluetooth LE](23-bluetooth.md): the `"ble"` port, a peripheral a phone app talks to: services and characteristics, events, values a phone reads, notifications with flow control, nRF Connect, the host simulation, memory and Wi-Fi
+24. [Servers: Domains and Peers](24-servers.md): `gogopeer`, a server process of several VMs (domains) on their own threads that connects directly to other servers: what a domain is, wide PIDs and boots, one process to several hosts, mutual TLS and discovery, readiness, drains and rebuilds, budgets, statistics, diagnostics, sizing
 
 [Known issues](../known-issues.md) lists gogo's open limitations, with
 workarounds.
@@ -57,6 +58,12 @@ Chapter 23's programs need a phone: each has a `phone` script that
 Chapter 20's programs need several VMs: they are the server and boards
 of [`tests/dist/progs`](../../tests/dist/progs/), run as separate host
 VMs over real TCP by `go test ./tests/dist/`.
+
+Chapter 24's programs run in `gogopeer`: each has a `peer` script that
+`run.sh` runs with the server (`make peer-server` builds it; `make
+test-book` does), the same commands the chapter shows, on 127.0.0.1;
+without the server they are only built. The chapter's mutual TLS and
+discovery commands need `gogopeer-tls` and OpenSSL and are not in it.
 
 Chapter 18's C programs are in [`examples/embed-c/`](../../examples/embed-c/);
 `make example-embed` builds them, runs them and checks that every C

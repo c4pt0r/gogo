@@ -1,0 +1,28 @@
+== 24.3 one process, two domains
+[domain 1/1] store ready
+[domain 2/1] added 1 total 1
+[domain 2/1] added 2 total 3
+[domain 2/1] added 3 total 6
+[domain 2/1] store domain 1 boot 1 ready true local true
+[domain 1/1] store stopped, total 6
+exit status 0
+== 24.4 two processes
+b: exit status 0
+a: exit status 0
+-- a
+[domain 1/1] store ready
+[domain 1/1] store stopped, total 6
+-- b
+[domain 2/1] added 1 total 1
+[domain 2/1] added 2 total 3
+[domain 2/1] added 3 total 6
+[domain 2/1] store domain 1 boot 1 ready true local false
+== 24.6 rebuild (SIGHUP) and stop (SIGTERM)
+exit status 0
+[domain 1/1] store ready
+[domain 1/1] store draining, total 0
+[domain 1/2] store ready
+[domain 1/2] store draining, total 0
+server rebuild domain=1 old_boot=1 boot=2
+server rebuild_ready domain=1 boot=2
+app_drain=1 app_drain_timeout=0

@@ -1,0 +1,27 @@
+// Host name lookups on a server: gogo/resolve runs each one on the
+// server's blocking pool, so a slow name server never stalls this
+// domain's other Actors or any other domain (chapter 24).
+package main
+
+import (
+	"gogo/resolve"
+	"gogo/strconv"
+)
+
+func dotted(ip int) string {
+	return strconv.Itoa(ip>>24&255) + "." + strconv.Itoa(ip>>16&255) + "." +
+		strconv.Itoa(ip>>8&255) + "." + strconv.Itoa(ip&255)
+}
+
+func main() {
+	// Each Lookup waits in an ordinary Receive: the domain's other
+	// Actors keep running meanwhile.
+	for _, name := range []string{"localhost", ""} {
+		ip, err := resolve.Lookup(name, 5000)
+		if err != nil {
+			println("\""+name+"\" ->", err.Error())
+		} else {
+			println(name, "->", dotted(ip))
+		}
+	}
+}
