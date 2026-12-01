@@ -388,7 +388,8 @@ static int usage(FILE *f, int rc, int all) {
               "computer, by the board's rules: its memory and table limits, and only the hardware it has.\n\n"
               "usage: gogo-sim --board sticks3|cardputer [flags] <file.ggb> [args...]\n\n", f);
     else
-        fputs("gogovm runs a gogo image (.ggb) on this computer; 'gogo run' starts it.\n\n"
+        fputs("gogovm runs a compact gogo image (.ggb) on this computer: the board simulator,\n"
+              "gogo-sim, without --board (the tests run it so; 'gogo run' uses gogo-server).\n\n"
               "usage: gogovm [flags] <file.ggb> [args...]\n\n", f);
     fputs("Everything after the image is the program's (sys.Args); flags come before it.\n"
           "Flags are written -name or --name.\n\n"

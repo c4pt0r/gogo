@@ -81,7 +81,7 @@ Both use one ESP-IDF firmware tree (`platform/esp32s3`), selected with
           ┌────────────────────────────┼─────────────────────────────┐
  ┌────────▼───────────────┐ ┌──────────▼───────────┐ ┌───────────────▼─────────┐
  │ platform/esp32s3       │ │ platform/unix        │ │ runtime/embed           │
- │ ESP-IDF · FreeRTOS     │ │ gogovm (host VM)     │ │ libgogo.a + gogo.h      │
+ │ ESP-IDF · FreeRTOS     │ │ gogo-server, gogo-sim│ │ libgogo.a + gogo.h      │
  │ M5StickS3   Cardputer  │ │ sim net / gpio / mic │ │ gogo_step · gogo_post   │
  │ Wi-Fi LCD I2S IR IMU   │ │ --fs-root --host-net │ │ host ports · sandbox fs │
  │ LittleFS FAT NVS PSRAM │ │                      │ │ → C, Rust, Go, Swift    │
@@ -107,8 +107,8 @@ the boards, in the host VM, and inside other programs through
 | `runtime/dist/` | the `node` port of distributed actors: remote PIDs, the wire codec, remote links and monitors, the relay ([book chapter 20](docs/book/20-distributed.md)) |
 | `runtime/vfs/`, `runtime/stream/`, `runtime/input/`, `runtime/console/`, `runtime/screen/` | file systems, the stream protocol of every byte port (`Chunk`/`Out`/`Done`/`Closed`), input and audio ports, the screen console and fonts, the `screen` port (a text grid; `gogo/tui` builds on it) |
 | `runtime/server/`, `runtime/dist/peer/` | the experimental server runtime (host only): several VMs per process, one per thread, connected to other servers as peers over one authenticated connection each (`gogo-server`; [book chapter 24](docs/book/24-servers.md), [reference](docs/peer-runtime.md)) |
-| `runtime/ble/` | the `ble` port: a Bluetooth LE peripheral (GATT server) the program declares, over NimBLE on the boards and a local socket in `gogovm` ([book chapter 23](docs/book/23-bluetooth.md)) |
-| `platform/unix/` | the host VM (`build/gogovm`) and its simulated hardware |
+| `runtime/ble/` | the `ble` port: a Bluetooth LE peripheral (GATT server) the program declares, over NimBLE on the boards and a local socket in `gogo-sim` ([book chapter 23](docs/book/23-bluetooth.md)) |
+| `platform/unix/` | the board simulator (`build/gogo-sim`, also `build/gogovm` for the tests), the host runtime's entry (`gogo-server`, `server_main.c`) and the simulated hardware both use |
 | `platform/esp32s3/` | the ESP-IDF firmware for both boards ([README](platform/esp32s3/README.md)) |
 | `compiler/`, `cmd/gogo/` | the compiler and the `gogo` command (Go module `gogotools`, the repository root) |
 | `lib/` | the standard library, `gogo/...`, as `.gg` sources embedded into the compiler ([package table](lib/README.md)) |
@@ -137,7 +137,7 @@ runs that firmware), sets up Wi-Fi and runs a first program.
 compiler and `make`.
 
 ```sh
-make vm                               # build/gogovm, the host VM
+make server vm                        # build/gogo-server (gogo run's runtime), build/gogo-sim
 go build -o build/gogo ./cmd/gogo     # the gogo command
 build/gogo run docs/book/examples/02-hello
 ```
@@ -155,12 +155,12 @@ runs by itself after `chmod +x`. A larger program is a directory, all of
 whose `.gg` files make one `package main` (`gogo run app`), with
 packages of its own (`import "app/util"` is `app/util/`); packages shared
 between programs go in `$GOGOPATH` (default `~/gogo`), and `gogo env`
-prints the search path and the VM `gogo run` uses. gogo's libraries are
+prints the search path and the runtime `gogo run` uses (`gogo-server`). gogo's libraries are
 imported as `gogo/<name>` (`"gogo/fmt"`, not `"fmt"`).
 
-Without building from source, put `gogovm-<os>-<arch>` from the release
-next to `gogo`, named `gogovm`, and `gogo run` works too (macOS and
-Linux).
+Without building from source, `install.sh` installs `gogo`,
+`gogo-server` and `gogo-sim` from a release (macOS and Linux); `gogo run`
+finds `gogo-server` next to `gogo`.
 
 `gogo` with no arguments (or `gogo help`) lists its commands, grouped
 as Develop (`run`, `build`, `info`, `env`), Boards (`setup`, `flash`,
@@ -268,11 +268,11 @@ Done:
 - **Peripherals:** GPIO; keyboard and battery; IMU and infrared; audio;
   the screen as a port plus `gogo/tui`, an ncurses-like text UI; a
   Bluetooth LE peripheral (`gogo/ble`: a GATT server a phone app talks
-  to, simulated in `gogovm`); Wi-Fi setup from a phone over Bluetooth
+  to, simulated in `gogo-sim`); Wi-Fi setup from a phone over Bluetooth
   (Espressif's provisioning app, a PIN on the screen; book section 2.1);
   one stream protocol for every byte port.
 - **Your own drivers:** one C driver API (`gogo.h`) for firmware,
-  `gogovm` and embedding hosts; a driver is an ESP-IDF component outside
+  `gogo-sim` and embedding hosts; a driver is an ESP-IDF component outside
   the tree, built in with `gogo firmware -component` (book chapter 22;
   stable from v0.3).
 - **Networking:** DHCP, DNS, UDP and TCP; HTTP client and server; HTTPS
@@ -286,7 +286,7 @@ Done:
   capture, read-only package-level variables, `gogo/fmt`;
   packages of your own with a `GOGOPATH` search;
   single-file programs and `#!` scripts; `gogo setup`; optional firmware
-  features; releases with the CLI, `gogovm` and firmware.
+  features; releases with the CLI, `gogo-server`, `gogo-sim` and firmware.
 - **API v0.2:** shared error codes across the libraries and the C side,
   a versioned C ABI, CLI exit codes and commands (`push`, `info`,
   `device`), and a platform layer (HALs, one boot path) that makes new

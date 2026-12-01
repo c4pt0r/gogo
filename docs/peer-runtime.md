@@ -11,7 +11,7 @@ records are under [plans/](plans/).
 **Status: experimental.** The evidence below is functional, fault-injection,
 sanitizer and short-run stability testing on two development machines and
 a dedicated two-socket Linux server, plus short microbenchmarks. It is not a production-readiness or capacity
-guarantee. The v1 star (`gogo/node` on boards, `gogovm --host-net`,
+guarantee. The v1 star (`gogo/node` on boards, `gogo-sim --host-net`,
 `gogo-server --star`, book chapter 20) is a separate profile and is unchanged.
 
 Contents: [model](#model) · [program API](#program-api) ·
@@ -417,7 +417,7 @@ credit, plus pending handshakes).
   startup with `domain N image does not require wide_identity`. Rebuild
   programs; a program that used `node.Listen`/`Connect` must let the host
   own the transport and address domains as `name/domain`.
-- **v1 is unchanged.** Compact images, `gogovm`, `gogo-server --star`, boards and the
+- **v1 is unchanged.** Compact images, `gogo-sim`, `gogo-server --star`, boards and the
   v1 star protocol keep their formats; a v1 node of the release before the
   peer runtime interoperates with the current one
   ([compatibility record](plans/2026-11-30-peer-compat.md)). v1 and peer

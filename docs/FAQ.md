@@ -22,7 +22,7 @@ restarts it while the rest keeps going. Typical uses:
 - **Devices that are updated in the field**: hot loading replaces modules
   without reflashing firmware or losing the rest of the running program.
 - **Fast iteration on hardware**: write Go-like code, test it on your
-  computer with simulated hardware (`gogovm`), then run the same image on
+  computer with simulated hardware (`gogo-sim`), then run the same image on
   the board.
 - **Scripting inside other programs**: embed the VM (`libgogo.a`) in a
   desktop, server or mobile app to run untrusted or user-written logic in a
@@ -149,26 +149,33 @@ Python (source interpreted on the device). It keeps the device small: the
 board never needs the compiler, and an image is portable, so the same
 `.ggb` runs on the boards, in the host VM and in embedded hosts.
 
-### What is gogovm?
-The gogo VM built for your computer (macOS or Linux): the same C runtime
-that runs on the boards, compiled as a command-line program: built from
-source as `build/gogovm` (`make vm`), or downloaded from a release
-(`gogovm-<os>-<arch>`, to put next to `gogo`). It runs `.ggb` images with simulated hardware:
-GPIO, keyboard, IMU, IR and the microphone are driven by script lines on
-standard input, the network can be simulated or connected, `/flash` and
-`/sd` map to host directories (`--fs-root`), and the screen renders in the
-terminal. `gogo run` builds a program and runs it in gogovm, which is how
-you develop and test without a board; all the golden tests and book examples
-run this way. `build/gogovm_mcu` is the same VM with the boards' memory
-limits, to check that a program fits. `gogovm -h` lists its flags and
-`gogovm --info` the limits it runs with (book chapter 12).
+### What are gogo-server and gogo-sim?
+Two builds of the same C runtime that runs on the boards, as command-line
+programs for your computer (macOS or Linux), built from source (`make
+server vm`) or downloaded from a release (`install.sh` puts them next to
+`gogo`):
+
+- **`gogo-server`** is the host runtime: `gogo run` builds a program for
+  target host and runs it there (`gogo-server app.ggb`), and a server runs
+  the same image as one of its domains (book chapter 24). It has the
+  computer's TCP sockets, `gogo/resolve` and `gogo/peer`, and emulates a
+  board's screen, keys, GPIO, battery, IMU, IR and audio (script lines on
+  standard input) and storage (`--fs-root`). This is how you develop and
+  test without a board; the book's examples run this way.
+- **`gogo-sim`** is the board simulator: it runs a board's image
+  (`gogo build --target sticks3`) by that board's rules (`--board`), with
+  its network stack (simulated, or the host's sockets with `--host-net`)
+  and Bluetooth. Earlier releases called it `gogo-sim`; the golden tests
+  still run it under that name, and `build/gogovm_mcu` is the same VM
+  built with the boards' memory limits. `gogo-sim -h` lists its flags and
+  `gogo-sim --board B --info` the limits it runs with (book chapter 12).
 
 ### How much memory can an actor use on a PC?
-1 MB by default, and up to 1 GB: on the host VM (gogovm, `gogo run`,
+1 MB by default, and up to 1 GB: on the host (`gogo run`, gogo-server,
 libgogo) an actor's word counts are 32-bit, where a board's are 16-bit
 (an actor there holds at most 65535 words, 256 KB, which keeps its
-record at 48 bytes). Raise the default for every actor with `gogovm
---actor-memory 64M` (or `gogo run --actor-memory 64M`, the config key
+record at 48 bytes). Raise the default for every actor with `gogo run
+--actor-memory 64M` (or `gogo-server --actor-memory 64M`, the config key
 `vm.actor_memory`, or `gogo_config.actor_memory` when embedding,
 `embed.Config.ActorMemory` from Go), or for
 one actor with `actor.SpawnOpt(f, actor.Options{MaxMemory: 64 << 20})`;
@@ -180,14 +187,14 @@ nodes, 4 KB: big data moves as off-heap `bytes.Bytes` (4096 of them in a
 host VM, 256 per actor, `vm.handles`). Book 6.2 has the limits of each
 platform.
 
-### Is gogo (or gogovm) an RTOS?
+### Is gogo (or gogo-server) an RTOS?
 No. gogo is a virtual machine that runs **on top of** an operating system,
 not instead of one:
 
 - On the ESP32-S3 boards it runs on ESP-IDF's FreeRTOS: the whole VM is one
   FreeRTOS task pinned to the second core, while Wi-Fi, the LCD renderer and
   the configuration service are ordinary FreeRTOS tasks beside it.
-- `gogovm` is a normal macOS or Linux process; an embedded VM runs inside
+- `gogo-server` and `gogo-sim` are normal macOS or Linux processes; an embedded VM runs inside
   whatever thread its host program gives it.
 
 Inside the VM, gogo has its own scheduler for actors. It is preemptive (each
@@ -215,7 +222,7 @@ platform, not by VM threads:
   ESP-IDF's Wi-Fi task delivers frames to gogo's network stack, a renderer
   task (`gogo_lcd`) pushes the screen to the LCD over SPI, and a
   configuration task (`gogo_cfg`) serves `gogo config` on USB serial.
-- **One poll loop on the host.** `gogovm` waits on its inputs (simulator
+- **One poll loop on the host.** `gogo-sim` waits on its inputs (simulator
   link, stdin script, wake pipe) with one `poll`; an embedded VM is driven
   from whatever thread its host program uses.
 
@@ -412,12 +419,12 @@ bridge to C is a port. A C function called from an actor could write
 anywhere and break the isolation between actors' heaps, could not be
 preempted and would stall every other actor while it ran, and would tie
 the image to one platform's symbols, while one image runs on every board,
-on `gogovm` and inside embedding programs, and can be hot-loaded. A port
+on `gogo-sim` and inside embedding programs, and can be hot-loaded. A port
 keeps all of that: its driver is C, but gogo code reaches it only with
 `port.Open` and messages, and the image names the drivers it needs, so a
 firmware without one refuses it at load. A driver is written against
 `gogo.h`, the same header an embedding program uses, and the same
-driver runs in a firmware, in `gogovm` and in a program that embeds
+driver runs in a firmware, in `gogo-sim` and in a program that embeds
 `libgogo` (next question). [Book chapter 22](book/22-extending-with-c.md)
 explains it, walks through a real driver, and lists what is still
 missing.
@@ -435,7 +442,7 @@ with it: `gogo firmware -board sticks3 -component path/to/sensor
 port.Host{Arg: ...})`, sends `port.Post` commands and gets `port.Post`
 events; `gogo device info` lists it among `provides`. The driver's own
 task or thread sends events through a `gogo_poster` (never from an
-interrupt handler). The same component builds into `gogovm` for tests
+interrupt handler). The same component builds into `gogo-sim` for tests
 (`make vm DRIVERS=path/to/sensor`), and an embedding program registers
 the same table with `gogo_register_port`. No fork, no VM header, no
 image format change. [`examples/dice-driver`](../examples/dice-driver/)
@@ -449,7 +456,7 @@ runs.
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | `gogo` CLI (build, flash, push, monitor, config, device, setup) | yes | yes | flash and setup only; no Wi-Fi step or console yet |
-| `gogovm` host VM | yes | yes | no (it uses POSIX APIs) |
+| `gogo-sim` (host) | yes | yes | no (it uses POSIX APIs) |
 | `libgogo.a` embedding | yes | yes | no |
 | Building firmware from source | yes (ESP-IDF) | yes (ESP-IDF) | ESP-IDF supports it; untested here |
 
@@ -462,11 +469,11 @@ has not run on Linux yet.
 **The VM** runs on:
 - **ESP32-S3** under ESP-IDF (v6.1.1) and FreeRTOS: the M5StickS3 and the
   Cardputer ADV.
-- **macOS and Linux** as `gogovm`, on 64-bit x86 and ARM.
+- **macOS and Linux** as `gogo-server` and `gogo-sim`, on 64-bit x86 and ARM.
 - **Inside other programs** through `libgogo.a` on POSIX hosts.
 
 Planned: RP2040 (bare metal on the Pico SDK), iOS and Android through the
-embedding API and its bindings, and Windows for `gogovm` and embedding
+embedding API and its bindings, and Windows for `gogo-server`, `gogo-sim` and embedding
 later. The VM itself is portable C99 with no OS dependencies; a platform
 supplies a small table of hooks (clock, memory, wake and wait, output) and
 its port drivers.
@@ -502,7 +509,7 @@ need the chip's other USB controller and is not planned for now.
 Each peripheral is a port and a named requirement, and each can be left
 out of a firmware build with a compile-time switch (`gogo firmware`).
 
-**Hosts:** `gogovm` on macOS and Linux (with simulated GPIO, keys, IMU, IR,
+**Hosts:** `gogo-server` and `gogo-sim` on macOS and Linux (with simulated GPIO, keys, IMU, IR,
 microphone, network, files, screen and a BLE phone over a local
 socket), and any program that embeds
 `libgogo.a` (C99; Rust, Go and mobile bindings planned), which can add its
@@ -521,7 +528,7 @@ Yes, as a **peripheral**: the `ble` port (`gogo/ble`, book chapter 23)
 makes the board a GATT server whose services the program declares, so a
 phone app can read values the program sets, write values the program
 receives as messages, and subscribe to notifications. It is in the
-default firmware of both boards, and `gogovm` simulates it over a local
+default firmware of both boards, and `gogo-sim` simulates it over a local
 socket so programs are tested without a radio. Setting up Wi-Fi from a
 phone is done by the firmware itself, not by a program.
 
@@ -708,7 +715,7 @@ A server on a host VM serves 512 boards with the defaults, and the tests
 fill one to 512. Each board's link costs the server one port (the node
 port takes the TCP connection over) and one of its node links; the
 defaults are 1024 ports and 512 links, and both can be raised to 2048
-with the config keys `vm.max_ports` and `node.max_links` or `gogovm
+with the config keys `vm.max_ports` and `node.max_links` or `gogo-sim
 --max-ports` / `--max-links`. The server's node agent's memory follows
 the link cap, so the link cap is what refuses the next board; the PID
 slots bound the caps themselves: with 1390 ports and 1380 links a server

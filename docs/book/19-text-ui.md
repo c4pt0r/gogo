@@ -90,7 +90,7 @@ The characters after a row show the style of each of its cells:
 | a hex digit | the foreground colour (`b` is BrightYellow) |
 
 In a terminal, `gogo run` draws the grid in place, with colours, on the
-terminal's alternate screen. `build/gogovm --screen ansi|text|none`
+terminal's alternate screen. `gogo-sim --screen ansi|text|none` (and `gogo-server --screen`)
 chooses explicitly.
 
 ## 19.2 Cells, colours and the drawing calls

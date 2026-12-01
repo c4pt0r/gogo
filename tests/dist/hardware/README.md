@@ -9,9 +9,9 @@ From the repository root:
 
 ```sh
 make gogo-cmd vm
-build/gogo build --target sticks3 -o build/p1-hardware.ggb tests/dist/hardware   # compact: gogovm and the board
+build/gogo build --target sticks3 -o build/p1-hardware.ggb tests/dist/hardware   # compact: gogo-sim and the board
 # On a host reachable from the board (copy the image there if needed):
-build/gogovm --host-net build/p1-hardware.ggb server
+build/gogo-sim --board sticks3 --host-net build/p1-hardware.ggb server
 ```
 
 With `PORT` set to the board's serial port and `SERVER_IP` to that host's

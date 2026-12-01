@@ -26,7 +26,7 @@ So it shows a package of the program (`app/sensors`), shared packages
 struct (`temp.Range`) built in one package (`units/stats`) and read in
 another (`main`).
 
-From the repository root (with `build/gogo` and `build/gogovm`: `make vm`
+From the repository root (with `build/gogo` and `build/gogo-server`: `make server`
 and `go build -o build/gogo ./cmd/gogo`):
 
 ```sh
@@ -53,7 +53,7 @@ version   dev (image format 15.1)
 GOGOPATH  /.../examples/packages/gopath ($GOGOPATH)
 search    1. the build root (imports starting with its directory's name)
           2. /.../examples/packages/gopath
-gogovm    /.../build/gogovm (next to gogo)
+runtime   /.../build/gogo-server (next to gogo)
 ```
 
 The script runs by itself once `gogo` is on your `PATH`; it imports from

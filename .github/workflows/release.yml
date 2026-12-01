@@ -1,16 +1,19 @@
 # Release: on a tag v*, build the firmware for both boards, the gogo
-# command for every OS and CPU and the host VM gogovm for macOS and Linux
-# with tools/release.sh, and attach them with
+# command for every OS and CPU, and for macOS and Linux the host runtime
+# gogo-server (OpenSSL 3 linked statically) and the board simulator
+# gogo-sim (also under its old name gogovm for one release) with
+# tools/release.sh, and attach them with
 # SHA256SUMS to a draft GitHub release for the tag (a pre-release if the tag
 # has a "-", e.g. v1.0.0-rc1). A maintainer checks the draft on both boards
 # and publishes it (platform/esp32s3/README.md, "Releases"); until then
 # `gogo setup` does not see it. It downloads the assets by name
 # (cmd/gogo/setup_release.go).
 #
-# The gogovm assets are best-effort: if a VM fails to build or to run, the
-# release goes ahead with the firmware and gogo, and the run's summary
-# lists the missing VMs. Run by hand (workflow_dispatch), it builds and
-# checks everything, the summary included, but creates no release.
+# The gogo-sim and gogo-server assets are best-effort: if one fails to
+# build or to run, the release goes ahead with the firmware and gogo, and
+# the run's summary lists the missing ones. Run by hand
+# (workflow_dispatch), it builds and checks everything, the summary
+# included, but creates no release.
 name: release
 
 on:
@@ -73,9 +76,9 @@ jobs:
           if-no-files-found: error
 
   vm:
-    # gogovm is C: macOS builds both CPUs with clang -arch, Linux its own
-    # CPU natively and arm64 with the Debian cross compiler. Each VM runs a
-    # program before it is uploaded: natively, with Rosetta for
+    # gogo-sim is C: macOS builds both CPUs with clang -arch, Linux its own
+    # CPU natively and arm64 with the Debian cross compiler. Each runs a
+    # board program before it is uploaded: natively, with Rosetta for
     # darwin-amd64 when the runner has it, with qemu for linux-arm64.
     strategy:
       fail-fast: false
@@ -115,7 +118,7 @@ jobs:
           failed=
           for t in "${targets[@]}"; do
             if ! GOGO_RELEASE_WORK="$RUNNER_TEMP/work" tools/release.sh vm out "$t"; then
-              echo "::error::gogovm for $t did not build"
+              echo "::error::gogo-sim for $t did not build"
               failed="$failed $t"
             fi
           done
@@ -126,14 +129,14 @@ jobs:
         shell: bash
         env:
           NATIVE: ${{ matrix.native }}
-        # A VM that fails is moved out of out/, so the ones that pass are
-        # still uploaded; the job fails at the end.
+        # One that fails is moved out of out/ (with its gogovm copy), so
+        # the ones that pass are still uploaded; the job fails at the end.
         run: |
           go build -o "$RUNNER_TEMP/gogo" ./cmd/gogo
-          "$RUNNER_TEMP/gogo" build tests/golden/pkgs -o "$RUNNER_TEMP/pkgs.ggb"
+          "$RUNNER_TEMP/gogo" build --target sticks3 tests/golden/pkgs -o "$RUNNER_TEMP/pkgs.ggb"
           mkdir -p "$RUNNER_TEMP/failed"
           failed=
-          for vm in out/gogovm-*; do
+          for vm in out/gogo-sim-*; do
             [ -e "$vm" ] || continue
             case "$vm" in
             *linux-arm64) run=(qemu-aarch64-static "$vm") ;;
@@ -145,25 +148,15 @@ jobs:
               run=(arch -x86_64 "$vm") ;;
             *) run=("$vm") ;;
             esac
-            if "${run[@]}" "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got" &&
+            if "${run[@]}" --board sticks3 "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got" &&
               diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
               echo "ran $vm"
             else
               echo "::error::$vm failed its smoke test"
               failed="$failed $vm"
-              mv "$vm" "$RUNNER_TEMP/failed/"
+              mv "$vm" "out/gogovm-${vm#out/gogo-sim-}" "$RUNNER_TEMP/failed/"
             fi
           done
-          # gogo run finds the VM next to itself.
-          if [ -f "out/gogovm-$NATIVE" ]; then
-            cp "out/gogovm-$NATIVE" "$RUNNER_TEMP/gogovm"
-            "$RUNNER_TEMP/gogo" env
-            if ! "$RUNNER_TEMP/gogo" run tests/golden/pkgs > "$RUNNER_TEMP/got" ||
-              ! diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
-              echo "::error::gogo run with gogovm-$NATIVE next to it failed"
-              failed="$failed gogo-run"
-            fi
-          fi
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -179,9 +172,127 @@ jobs:
           echo "not built:$BUILD_FAILED; failed to run:$SMOKE_FAILED"
           exit 1
 
+  server:
+    # gogo-server is C with OpenSSL 3, which tools/release.sh builds from
+    # source for each target and links statically: macOS builds both CPUs
+    # with clang -arch, Linux (22.04, for an older glibc) its own CPU
+    # natively and arm64 with the Debian cross compiler. Each runs a host
+    # program before it is uploaded (Rosetta for darwin-amd64 when the
+    # runner has it, qemu for linux-arm64); the native one also runs
+    # 'gogo run' from next to gogo and the mutual TLS smoke test, two
+    # processes and a Call between them (tools/server-smoke.sh).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin
+            runner: macos-15
+            targets: darwin/amd64 darwin/arm64
+            native: darwin-arm64
+          - name: linux
+            runner: ubuntu-22.04
+            targets: linux/amd64 linux/arm64
+            native: linux-amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.1"
+          cache: false
+      - name: Cross compiler, qemu and OpenSSL's command line
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static openssl
+      - name: OpenSSL's command line (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+      - name: Build
+        id: build
+        shell: bash
+        env:
+          CC_linux_arm64: aarch64-linux-gnu-gcc
+          SERVER_TARGETS: ${{ matrix.targets }}
+        run: |
+          read -ra targets <<< "$SERVER_TARGETS"
+          failed=
+          for t in "${targets[@]}"; do
+            if ! GOGO_RELEASE_WORK="$RUNNER_TEMP/work" tools/release.sh server out "$t"; then
+              echo "::error::gogo-server for $t did not build"
+              failed="$failed $t"
+            fi
+          done
+          file out/* || true
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+      - name: Smoke test
+        id: smoke
+        shell: bash
+        env:
+          NATIVE: ${{ matrix.native }}
+        run: |
+          go build -o "$RUNNER_TEMP/gogo" ./cmd/gogo
+          "$RUNNER_TEMP/gogo" build tests/golden/pkgs -o "$RUNNER_TEMP/pkgs.ggb"
+          mkdir -p "$RUNNER_TEMP/failed"
+          failed=
+          for s in out/gogo-server-*; do
+            [ -e "$s" ] || continue
+            case "$s" in
+            *linux-arm64) run=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "$s") ;;
+            *darwin-amd64)
+              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+                echo "::warning::no Rosetta on this runner: $s is built but not run"
+                continue
+              fi
+              run=(arch -x86_64 "$s") ;;
+            *) run=("$s") ;;
+            esac
+            if "${run[@]}" "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got" &&
+              diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
+              echo "ran $s"
+            else
+              echo "::error::$s failed its smoke test"
+              failed="$failed $s"
+              mv "$s" "$RUNNER_TEMP/failed/"
+            fi
+          done
+          # gogo run finds gogo-server next to itself; then mutual TLS.
+          if [ -f "out/gogo-server-$NATIVE" ]; then
+            cp "out/gogo-server-$NATIVE" "$RUNNER_TEMP/gogo-server"
+            "$RUNNER_TEMP/gogo" env
+            if ! "$RUNNER_TEMP/gogo" run tests/golden/pkgs > "$RUNNER_TEMP/got" ||
+              ! diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
+              echo "::error::gogo run with gogo-server-$NATIVE next to it failed"
+              failed="$failed gogo-run"
+            fi
+            if ! tools/server-smoke.sh "$RUNNER_TEMP/gogo" "$RUNNER_TEMP/gogo-server"; then
+              echo "::error::gogo-server-$NATIVE failed the mutual TLS smoke test"
+              failed="$failed mtls"
+              mv "out/gogo-server-$NATIVE" "$RUNNER_TEMP/failed/"
+            fi
+          fi
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-${{ matrix.name }}
+          path: out/
+          if-no-files-found: warn
+      - name: Fail if a server failed
+        if: steps.build.outputs.failed != '' || steps.smoke.outputs.failed != ''
+        env:
+          BUILD_FAILED: ${{ steps.build.outputs.failed }}
+          SMOKE_FAILED: ${{ steps.smoke.outputs.failed }}
+        run: |
+          echo "not built:$BUILD_FAILED; failed to run:$SMOKE_FAILED"
+          exit 1
+
   release:
-    needs: [firmware, cli, vm]
-    # The VMs are best-effort: only the firmware and gogo must have built.
+    needs: [firmware, cli, vm, server]
+    # gogo-sim and gogo-server are best-effort: only the firmware and gogo must have built.
     if: ${{ !cancelled() && needs.firmware.result == 'success' && needs.cli.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -199,18 +310,19 @@ jobs:
           tools/release.sh notices out
           test -f out/LICENSE-APACHE-2.0.txt
           tools/release.sh sums out && cat out/SHA256SUMS
-      - name: Report the VMs
+      - name: Report gogo-sim and gogo-server
         run: |
           missing=
           for t in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
-            [ -f "out/gogovm-$t" ] || missing="$missing gogovm-$t"
+            [ -f "out/gogo-sim-$t" ] || missing="$missing gogo-sim-$t"
+            [ -f "out/gogo-server-$t" ] || missing="$missing gogo-server-$t"
           done
-          [ -z "$missing" ] || echo "::warning::release without$missing (see the vm jobs)"
+          [ -z "$missing" ] || echo "::warning::release without$missing (see the vm and server jobs)"
           {
             if [ -n "$missing" ]; then
-              echo "**Missing host VMs:**$missing. The firmware and gogo assets are complete; see the vm jobs."
+              echo "**Missing:**$missing. The firmware and gogo assets are complete; see the vm and server jobs."
             else
-              echo "All four host VMs (gogovm) built and ran."
+              echo "All four gogo-server and gogo-sim builds built and ran."
             fi
             echo '```'
             cat out/SHA256SUMS
@@ -225,5 +337,5 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" out/* --draft $pre \
             --title "gogo $GITHUB_REF_NAME" \
-            --notes "Install: download gogo for your system, install esptool, run \`gogo setup\`. To run programs on your computer, put gogovm for your system next to gogo, named gogovm. See docs/book/02-getting-started.md." \
+            --notes "Install: run install.sh (or download gogo for your system), install esptool, run \`gogo setup\`. To run programs on your computer, put gogo-server for your system next to gogo, named gogo-server; gogo-sim runs board programs. gogovm-<os>-<arch> is gogo-sim under its old name, for one release. See docs/book/02-getting-started.md." \
             --verify-tag

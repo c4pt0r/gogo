@@ -19,7 +19,7 @@ runs in three places:
 1. **in a firmware**, as an ESP-IDF component of your own that registers
    itself with `GOGO_BOARD_PORT` and is built with `gogo firmware
    -component`: no fork of gogo, no gogo source file changed;
-2. **in `gogovm`**, built with the same component (`make vm DRIVERS=...`),
+2. **in `gogo-sim`**, built with the same component (`make vm DRIVERS=...`),
    so the driver can be tested on a computer;
 3. **in a program that embeds gogo**, registered with
    `gogo_register_port` (a host port, section 18.7).
@@ -50,7 +50,7 @@ break at the first such call.
   event is delivered. A port turns that around: a command returns at once,
   slow work happens in hardware (DMA, interrupts) or on another task, and
   the result comes back later as a message.
-- **Portability.** One image runs on the StickS3, the Cardputer, `gogovm`
+- **Portability.** One image runs on the StickS3, the Cardputer, `gogo-sim`
   on a laptop and inside any program that embeds `libgogo`, and it can be
   hot-loaded over the network (chapter 14). An image is bytecode and
   constants; it cannot bind to a C symbol, because there is no linker on
@@ -78,9 +78,9 @@ property above.
 | | The driver API, `gogo.h` (22.2 to 22.8) | The internal table, `PortDriver` (22.9 to 22.16) |
 |---|---|---|
 | Header | `runtime/include/gogo.h`: versioned, the rules of section 22.8 | `runtime/vm/port.h` and the VM's headers: change in any release |
-| Lives in | your own code: an ESP-IDF component, a source of a `gogovm` build, your embedding program | this tree (`runtime/`, `platform/`) |
-| Runs on | the boards, `gogovm`, embedding hosts: one table for all | the boards and `gogovm` |
-| Registered by | `GOGO_BOARD_PORT` (firmware, `gogovm`), `gogo_register_port` (a host) | the board's driver list (`esp_ports`, `unix_ports_all`) |
+| Lives in | your own code: an ESP-IDF component, a source of a `gogo-sim` build, your embedding program | this tree (`runtime/`, `platform/`) |
+| Runs on | the boards, `gogo-sim`, embedding hosts: one table for all | the boards and `gogo-sim` |
+| Registered by | `GOGO_BOARD_PORT` (firmware, `gogo-sim`), `gogo_register_port` (a host) | the board's driver list (`esp_ports`, `unix_ports_all`) |
 | Message types | `port.Host` to open, `port.Post` commands and events | any reserved types, plus the generic ones |
 | From an interrupt or another task | a task or thread posts through a `gogo_poster` (22.7) | the event ring, one writer (22.11) |
 | Choose it for | a product's own hardware, anything outside this tree | gogo's own drivers |
@@ -224,7 +224,7 @@ has begun answers `gogo_port_emit` and `gogo_port_close` with
 `GOGO_ECLOSED`, so the second end's attempt to close the first is
 harmless.
 
-## 22.4 Into a firmware or `gogovm`: `GOGO_BOARD_PORT`
+## 22.4 Into a firmware or `gogo-sim`: `GOGO_BOARD_PORT`
 
 A board registers drivers of its build at boot. One line, in a file of
 the driver's own, does it:
@@ -247,7 +247,7 @@ one too.
 `GOGO_BOARD_PORT(name, &driver, ctx)` puts a constant entry in a linker
 section; no code runs to register it, and no gogo file names it. At
 boot, after the VM is made and before the image loads, the firmware (and
-`gogovm`) walks the section and registers every entry as
+`gogo-sim`) walks the section and registers every entry as
 `gogo_register_port` would, so an image's requirement `example.dice` is
 satisfied. Entries are registered in name order. One the board refuses,
 because its name is a runtime driver's (`gpio`, `tcp`, ...) or the
@@ -262,7 +262,7 @@ gogo: board port "alpha" not registered: two board ports have this name (none of
 ```
 
 The registered ones join the board's requirement names: `gogo device
-info` lists them in `provides`, and `gogovm --provides` prints them.
+info` lists them in `provides`, and `gogo-sim --board B --provides` prints them.
 
 ### The component
 
@@ -332,23 +332,28 @@ firmware built with a board port. A
 fails to link, naming `gogo_board_ports_enabled`: turn on
 `CONFIG_GOGO_BOARD_PORTS`.
 
-### On `gogovm`
+### On `gogo-sim`
 
-`gogovm` always has the layer. `make vm DRIVERS=examples/dice-driver/dice`
-builds it with the component's `*.c` files (but `*_esp.c`, the
-ESP-only hardware files of a component, by convention; an entry with no
-source is an error), and then:
+`gogo-sim` (the board simulator) always has the layer. `make vm
+DRIVERS=examples/dice-driver/dice` builds it with the component's `*.c`
+files (but `*_esp.c`, the ESP-only hardware files of a component, by
+convention; an entry with no source is an error), and then, for a
+board's image:
 
 ```
-$ build/gogovm --provides | tail -1
+$ build/gogo-sim --board sticks3 --provides | tail -1
 example.dice
-$ gogo run examples/dice-driver
+$ gogo build --target sticks3 examples/dice-driver -o dice.ggb
+$ build/gogo-sim --board sticks3 dice.ggb
 open with seed 0: bad argument
 ...
 ```
 
+The host runtime, `gogo run`'s, has no board ports: a driver of your own
+is a board's (or an embedding host's, section 22.5).
+
 A driver with hardware puts it behind a small table of its own and gives
-`gogovm` a simulated backend in a host-only file, as the runtime's own
+`gogo-sim` a simulated backend in a host-only file, as the runtime's own
 drivers do (section 22.13): the driver's logic is tested on the
 computer, the board adds the real hardware.
 
@@ -404,7 +409,7 @@ func main() {
 	roll("main", p, 5)
 ```
 
-The output is the same on `gogovm` with the driver, in `host.c` and on
+The output is the same on `gogo-sim` with the driver, in `host.c` and on
 the StickS3.
 
 Its output:
@@ -423,7 +428,8 @@ main rolls 1 5 4
 
 Seed 0 is refused with `bad argument`, the code the driver returned. The
 second port starts the same sequence again, since each port has its own
-slot. On a plain `gogovm` the image does not start at all:
+slot. Where no driver provides it, the image does not start at all,
+in a plain `gogo-sim` or under `gogo run`:
 
 ```
 $ gogo run examples/dice-driver
@@ -431,8 +437,8 @@ gogo: image requires example.dice, which this VM lacks
 ```
 
 `make example-driver` (part of `make test`) runs the program on a
-`gogovm` built with the component and in `host.c`, compares both with
-`driver.out`, checks that a plain `gogovm` refuses the image and that
+`gogo-sim` built with the component and in `host.c`, compares both with
+`driver.out`, checks that a plain one refuses the image and that
 `dice/` includes only `gogo.h`, and checks that every C and Go block in
 this chapter is cut verbatim from the tree.
 
@@ -510,7 +516,7 @@ The rules:
 - **A post can fail.** `GOGO_EFULL` with 256 posts queued, or with the
   board's budget of queued bytes used up (the key `ports.postbytes`:
   16 KB on a board, whose internal RAM Wi-Fi and TLS need too, 1 MB in
-  `gogovm`, at least 1 KB; a post's data plus a few dozen bytes count):
+  `gogo-sim`, at least 1 KB; a post's data plus a few dozen bytes count):
   wait and try again, as the VM frees room when it takes the posts.
   `GOGO_E2BIG` for a post larger than the whole budget, which never
   fits, so do not retry it: send big data in pieces. `GOGO_ECLOSED` once
@@ -637,7 +643,7 @@ Each open port is a `Port` in the VM's port table. Besides its driver
 and owner, it has four words of driver-private state (`p->state`) and
 the memory the driver charges to the owner (section 22.11). A driver whose per-port state fits
 in 16 bytes needs nothing else. The table has a cap per VM: 16 ports by
-default on a board (`GOGO_MAX_PORTS`), 1024 on `gogovm` and in an
+default on a board (`GOGO_MAX_PORTS`), 1024 on `gogo-sim` and in an
 embedded VM, changed with the config key `vm.max_ports` or the embedding
 config's `max_ports`, at most 2048. The first 16 `Port`s live in the
 `Vm` itself, so opening them takes no memory from the actors' arena; a
@@ -884,7 +890,7 @@ const PortDriver gpio_esp_driver = GPIO_DRIVER(&gpio_esp_hal);
 ```
 
 `platform_notify` wakes the VM task (the latched wake: no wakeup is lost,
-section 18.4). On `gogovm` (`platform/unix/gpio_unix.c`) the "interrupt" is
+section 18.4). On `gogo-sim` (`platform/unix/gpio_unix.c`) the "interrupt" is
 a line `12 0` in the stdin script, which the input reader turns into the
 same call:
 
@@ -1046,8 +1052,8 @@ list. So adding a driver to the tree means:
   #endif
   ```
 
-  On `gogovm`, `unix_ports_all` in `platform/unix/main.c` lists them, and
-  `gogovm --without NAME,...` (for tests) leaves names out to model a
+  On `gogo-sim`, `unix_ports_all` in `platform/unix/main.c` lists them, and
+  `gogo-sim --without NAME,...` (for tests) leaves names out to model a
   firmware without them.
 - **A compile-time switch**, to make the driver optional like the existing
   features (design section 5.4.5): a `config GOGO_X` in
@@ -1076,7 +1082,7 @@ provides".
 
 A driver that exists only on the board can be tested only on the board.
 The existing devices avoid that by having a second hardware layer in
-`platform/unix`, so `gogovm` runs the same driver code on a computer, fed
+`platform/unix`, so `gogo-sim` runs the same driver code on a computer, fed
 by a script on stdin (the `input` file next to a book example):
 
 - `gpio`: `gpio_unix.c`, script lines `<pin> <0|1>`, and `gogo run --key
@@ -1090,7 +1096,7 @@ by a script on stdin (the `input` file next to a book example):
 `input_unix.c` is the only reader of stdin, so a new device adds its script
 lines there and its hardware layer next to it (`platform/unix/x_unix.c`),
 lists its instance in `unix_ports_all`, and adds the file to the Makefile's
-`gogovm` sources. Then a golden test or a book example can run programs
+`gogo-sim` sources. Then a golden test or a book example can run programs
 that use it under `make test`, and `--without x` covers the "board without
 it" case.
 
@@ -1165,7 +1171,7 @@ For a driver in the tree, in the order you write them:
    the sources in the `Makefile`.
 6. **Tests**: C tests of the driver over a fake hardware layer (as
    `runtime/gpio/test/test_gpio.c` and `runtime/input/test/` do), and a
-   golden test or example run by `gogovm` with an `input` script.
+   golden test or example run by `gogo-sim` with an `input` script.
 7. **Documentation**: the book (a chapter or section), `docs/design.md`,
    `docs/FAQ.md` and `docs/known-issues.md` where they apply, and the
    requirement names in chapter 13.
@@ -1205,7 +1211,7 @@ For a driver in the tree, in the order you write them:
   hardware layer's `ctx`; state that must outlive a port is board storage,
   declared by the platform and passed in through the hardware layer, like
   `gpio`'s `GpioPin pins[]`. Do not size a table by port index for 16
-  ports: the cap is per VM, 1024 by default on `gogovm` and in embedded
+  ports: the cap is per VM, 1024 by default on `gogo-sim` and in embedded
   VMs, up to 2048 (section 22.9). Index such state by the device (a pin,
   a channel), as `gpio` does, or keep it in the `Port`.
 - **Validate everything.** A command can come from any actor and any

@@ -151,7 +151,7 @@ grid. Three rough edges, all visible in the log rather than hidden:
 Measured with `logup.max` set far too high and 4000 lines pushed at once:
 the real ceiling is not `logup.max` but the collector's own mailbox and heap
 — **172 lines** on the board configuration (`gogovm_mcu`, 4096 words per
-actor) and 2296 on `gogovm` — and what happens past it is
+actor) and 2296 on `gogo-sim` without `--board` (`build/gogovm`) — and what happens past it is
 `actor <pid 1> crashed: mailbox_overflow`. Queued messages count against
 their receiver (design notes, decision 5), so trimming `logup.max` does not
 protect against a producer that outruns the post: the collector dies, nothing

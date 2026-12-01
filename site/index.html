@@ -372,7 +372,7 @@ server gone, reason 11</pre>
         </div>
         <div class="qa">
           <h3>Is gogo an RTOS?</h3>
-          <p>No. It runs on top of one. On the ESP32-S3 the VM is one FreeRTOS task, and gogovm is a normal macOS or Linux process. Inside, gogo has its own preemptive scheduler for actors, but not a real-time one: time-critical work stays in C drivers, which hand results to actors as messages.</p>
+          <p>No. It runs on top of one. On the ESP32-S3 the VM is one FreeRTOS task, and gogo-server (the host runtime) is a normal macOS or Linux process. Inside, gogo has its own preemptive scheduler for actors, but not a real-time one: time-critical work stays in C drivers, which hand results to actors as messages.</p>
         </div>
         <div class="qa">
           <h3>Will there be a JIT?</h3>

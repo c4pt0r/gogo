@@ -39,7 +39,7 @@ PC that breaks the rules is still listed by `ReadDir`, but cannot be opened.
 
 ### Where the media are
 
-| Path | On a board | `gogo run` / `gogovm` on a computer | A program that embeds gogo (chapter 18) |
+| Path | On a board | `gogo run` / `gogo-sim` on a computer | A program that embeds gogo (chapter 18) |
 |---|---|---|---|
 | `/flash` | the board's flash (LittleFS) | `DIR/flash` with `--fs-root DIR` (created if missing); without it, every call is `NotMounted` | the host's `fs_root` directory; without it, `NotMounted` |
 | `/sd` | the SD card (FAT), when one is inserted (Cardputer ADV) | `DIR/sd`, only if that directory exists | never mounted |

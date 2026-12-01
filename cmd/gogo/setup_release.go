@@ -13,8 +13,10 @@ package main
 //	<board>-partition-table.bin     } the files it names, each renamed to
 //	<board>-gogo.bin               /  <board>-<base name>
 //	gogo-<os>-<arch>[.exe]         the gogo command
-//	gogovm-<os>-<arch>             the host VM (darwin, linux), which gogo
-//	                               run finds next to gogo (findVM)
+//	gogo-server-<os>-<arch>        the host runtime (darwin, linux), which
+//	                               gogo run finds next to gogo (findServer)
+//	gogo-sim-<os>-<arch>           the board simulator (darwin, linux)
+//	gogovm-<os>-<arch>             gogo-sim's old name, for one release
 //
 // <board> is sticks3 or cardputer.
 

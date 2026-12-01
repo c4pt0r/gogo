@@ -30,7 +30,9 @@ The script (`install.sh` in the repository) picks the file for your
 system and CPU (amd64 or arm64), checks it against the release's
 `SHA256SUMS`, and installs `gogo` in `/usr/local/bin`, or in `~/.local/bin`
 when `/usr/local/bin` is not writable (it tells you if that directory is
-not on your `PATH`). It also installs `gogovm` when the release has one.
+not on your `PATH`). It also installs `gogo-server`, which runs programs
+on your computer, and `gogo-sim`, the board simulator, when the release
+has them for your computer (it warns when it has not).
 `GOGO_VERSION=v0.1.0` installs a given release and `GOGO_INSTALL_DIR=dir`
 chooses the directory, for example
 `curl -fsSL .../install.sh | GOGO_INSTALL_DIR=~/bin sh`.
@@ -173,21 +175,24 @@ installed (`idf.py` on `PATH`, `$IDF_PATH` or `~/esp/esp-idf`) and you run
 it inside the gogo source tree. Section 2.6 has the manual commands.
 
 The prebuilt `gogo` also compiles and flashes your own programs (section
-2.5). To run programs on your computer, as most of this book does, you
-also need the host VM, `gogovm`. Each release has it for macOS and Linux:
-`gogovm-darwin-arm64`, `gogovm-darwin-amd64`, `gogovm-linux-amd64` and
-`gogovm-linux-arm64`. Put it next to `gogo`, named `gogovm` (the asset
-name works too):
+2.5). To run programs on your computer, as most of this book does, `gogo
+run` needs the host runtime, `gogo-server`, which `install.sh` puts next
+to `gogo`. Each release has it for macOS and Linux
+(`gogo-server-darwin-arm64`, `gogo-server-darwin-amd64`,
+`gogo-server-linux-amd64`, `gogo-server-linux-arm64`), and the board
+simulator `gogo-sim` (`gogo-sim-<os>-<arch>`) beside it. To install one
+by hand, put it next to `gogo` under its plain name (the asset name works
+too):
 
 ```sh
-curl -L -o gogovm https://github.com/c4pt0r/gogo/releases/latest/download/gogovm-darwin-arm64
-chmod +x gogovm
-sudo mv gogovm /usr/local/bin/   # the directory where gogo is
-gogo env                         # shows the gogovm it found
+curl -L -o gogo-server https://github.com/c4pt0r/gogo/releases/latest/download/gogo-server-darwin-arm64
+chmod +x gogo-server
+sudo mv gogo-server /usr/local/bin/   # the directory where gogo is
+gogo env                              # shows the gogo-server it found
 ```
 
-The release VM has no `tls` port (HTTPS on the host, chapter 17); for
-that, build gogo from source (section 2.2).
+The release `gogo-sim` has no `tls` port (HTTPS in the simulator,
+chapter 17); for that, build it from source (section 2.2).
 
 ### Set up Wi-Fi from your phone
 
@@ -296,8 +301,11 @@ On your computer (macOS or Linux):
 
 - **Go 1.27 or newer**, to build the `gogo` command (the compiler and
   board tools). It uses only Go's standard library.
-- **A C compiler and `make`**, to build `gogovm`, the VM that runs
-  programs on your computer. Any C99 compiler works (`cc`, `clang`, `gcc`).
+- **A C compiler and `make`**, to build `gogo-server`, the runtime that
+  runs programs on your computer, and `gogo-sim`, the board simulator.
+  Any C99 compiler works (`cc`, `clang`, `gcc`).
+- **OpenSSL 3's headers** (`libssl-dev`, or Homebrew's `openssl@3`), for
+  `gogo-server`'s mutual TLS; `make server PEER_TLS=0` builds it without.
 - **The gogo source tree.**
 
 To flash firmware by hand you also need ESP-IDF, covered in section 2.6.
@@ -309,15 +317,15 @@ computer.
 From the root of the gogo source tree:
 
 ```sh
-make vm                          # builds build/gogovm, the host VM
+make server vm                   # builds build/gogo-server and build/gogo-sim
 go build -o build/gogo ./cmd/gogo
 ```
 
 `build/gogo` is the only command you use directly. When it runs a program it
-looks for the VM in this order: `$GOGO_VM`; `gogovm` in the directory of
-the `gogo` command itself (`build/gogovm` here, or wherever a release put
-it); `build/gogovm` in the gogo tree around `gogo` or your current
-directory. `gogo env` prints the one it would use.
+looks for the runtime in this order: `$GOGO_SERVER`; `gogo-server` in the
+directory of the `gogo` command itself (`build/gogo-server` here, or
+wherever a release put it); `build/gogo-server` in the gogo tree around
+`gogo` or your current directory. `gogo env` prints the one it would use.
 
 Run it without arguments to see what it can do:
 

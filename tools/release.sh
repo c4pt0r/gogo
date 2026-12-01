@@ -6,8 +6,10 @@
 #   tools/release.sh [version]          everything, into build/release/<version>/
 #   tools/release.sh firmware BOARD DIR  one board's firmware (sticks3, cardputer)
 #   tools/release.sh cli VERSION DIR     the gogo command for every OS and CPU
-#   tools/release.sh vm DIR [OS/ARCH...] the host VM, gogovm, for each target
-#                                        (default: every one in VM_TARGETS)
+#   tools/release.sh vm DIR [OS/ARCH...] the board simulator, gogo-sim, for each
+#                                        target (default: every one in VM_TARGETS)
+#   tools/release.sh server DIR [OS/ARCH...] the host runtime, gogo-server, for
+#                                        each target (VM_TARGETS), OpenSSL linked in
 #   tools/release.sh notices DIR         the license files (below)
 #   tools/release.sh sums DIR            DIR/SHA256SUMS over the other files
 #
@@ -23,16 +25,24 @@
 # under $GOGO_RELEASE_WORK (default build/release-work), each started
 # afresh. The gogo command is cross-compiled with GOOS/GOARCH (no cgo).
 #
-# gogovm (C, `make vm`) is built for macOS and Linux on amd64 and arm64 as
-# gogovm-<os>-<arch>; `gogo run` finds it next to the gogo command. The
-# compiler for a target is $CC_<os>_<arch> if set (e.g.
+# gogo-sim (C, `make vm`) is built for macOS and Linux on amd64 and arm64
+# as gogo-sim-<os>-<arch>, and for one release also under its old name
+# gogovm-<os>-<arch> (a gogo older than gogo-server looks for that next to
+# itself). gogo-server (C, `make server`) is built for the same targets as
+# gogo-server-<os>-<arch>; `gogo run` finds it next to the gogo command.
+# The compiler for a target is $CC_<os>_<arch> if set (e.g.
 # CC_linux_arm64=aarch64-linux-gnu-gcc), else on macOS `clang -arch` for
 # both darwin targets, else on Linux `cc` for the host's own CPU. The
-# Linux VMs are linked statically. The release VMs are built without the
-# tls port (it needs ESP-IDF's mbedTLS source): build gogovm from source
-# for HTTPS on the host. They are built with -Wno-error, and in a full
-# release they are best-effort: a VM this host cannot build is left out
-# with a warning (the workflow builds all four).
+# Linux gogo-sim is linked statically. gogo-server links OpenSSL
+# $OPENSSL_VERSION statically, built from its source for the target
+# (downloaded once into $GOGO_RELEASE_WORK, checked against
+# OPENSSL_SHA256): macOS has no OpenSSL of its own and a Linux one would
+# tie the binary to a distribution's libssl; the C library stays the
+# system's (dynamic on Linux: glibc's resolver). The release gogo-sim is
+# built without the tls port (it needs ESP-IDF's mbedTLS source): build it
+# from source for HTTPS in the simulator. Both are built with -Wno-error,
+# and in a full release they are best-effort: one this host cannot build
+# is left out with a warning (the workflow builds all four of each).
 set -eu
 cd "$(dirname "$0")/.."
 repo=$(pwd)
@@ -40,6 +50,8 @@ repo=$(pwd)
 BOARDS="sticks3 cardputer"
 TARGETS="darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64"
 VM_TARGETS="darwin/amd64 darwin/arm64 linux/amd64 linux/arm64"
+OPENSSL_VERSION=3.5.4
+OPENSSL_SHA256=967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99
 
 die() { echo "release.sh: $*" >&2; exit 1; }
 
@@ -138,8 +150,63 @@ vm() {
         rm -rf "$work" || return 1
         # MBEDTLS_DIR points nowhere: no tls port (above).
         make -s BUILD="$work" CC="$cc" EXTRA_CFLAGS="$flags" MBEDTLS_DIR=/nonexistent "$work/gogovm" || return 1
+        cp "$work/gogovm" "$out/gogo-sim-$os-$arch" || return 1
         cp "$work/gogovm" "$out/gogovm-$os-$arch" || return 1
-        echo "vm gogovm-$os-$arch"
+        echo "vm gogo-sim-$os-$arch gogovm-$os-$arch"
+    done
+}
+
+# openssl_static OS ARCH CC: OpenSSL's static libraries for the target,
+# built once under $GOGO_RELEASE_WORK; prints the install prefix.
+openssl_static() {
+    os=$1 arch=$2 cc=$3
+    base=${GOGO_RELEASE_WORK:-$repo/build/release-work}
+    prefix=$base/openssl-$OPENSSL_VERSION-$os-$arch
+    if [ -f "$prefix/lib/libssl.a" ] && [ -f "$prefix/lib/libcrypto.a" ]; then echo "$prefix"; return 0; fi
+    tarball=$base/openssl-$OPENSSL_VERSION.tar.gz
+    mkdir -p "$base" || return 1
+    if [ ! -f "$tarball" ]; then
+        curl -fsSL -o "$tarball.part" "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" >&2 || return 1
+        mv "$tarball.part" "$tarball" || return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tarball" | cut -d' ' -f1); else got=$(shasum -a 256 "$tarball" | cut -d' ' -f1); fi
+    [ "$got" = "$OPENSSL_SHA256" ] || { echo "release.sh: $tarball: checksum $got, want $OPENSSL_SHA256" >&2; return 1; }
+    src=$base/openssl-src-$os-$arch
+    rm -rf "$src" && mkdir -p "$src" && tar -xzf "$tarball" -C "$src" --strip-components 1 || return 1
+    case $os/$arch in
+    darwin/amd64) target=darwin64-x86_64-cc; extra=-mmacosx-version-min=11.0; ccx=clang ;;
+    darwin/arm64) target=darwin64-arm64-cc; extra=-mmacosx-version-min=11.0; ccx=clang ;;
+    linux/amd64) target=linux-x86_64; extra=; ccx=$cc ;;
+    linux/arm64) target=linux-aarch64; extra=; ccx=$cc ;;
+    *) echo "release.sh: no OpenSSL target for $os/$arch" >&2; return 1 ;;
+    esac
+    jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+    # shellcheck disable=SC2086 # $extra is empty or one flag
+    (cd "$src" && CC="$ccx" ./Configure "$target" no-shared no-tests no-docs no-apps no-module \
+        --prefix="$prefix" --libdir=lib $extra >&2 && make -s -j"$jobs" >&2 && make -s install_sw >&2) || return 1
+    echo "$prefix"
+}
+
+# server DIR [OS/ARCH...]: gogo-server for each target, as vm (above).
+server() {
+    out=$1; shift
+    # shellcheck disable=SC2086 # one target per word
+    [ $# -gt 0 ] || set -- $VM_TARGETS
+    mkdir -p "$out" || return 1
+    for t in "$@"; do
+        os=${t%/*} arch=${t#*/}
+        case " $VM_TARGETS " in *" $t "*) ;; *) die "no gogo-server for $t (targets: $VM_TARGETS)" ;; esac
+        cc=$(vm_cc "$os" "$arch")
+        [ -n "$cc" ] || die "cannot build gogo-server-$os-$arch on $(uname -s) $(uname -m): set CC_${os}_${arch} to a C compiler for it"
+        ossl=$(openssl_static "$os" "$arch" "$cc") || return 1
+        libs="$ossl/lib/libssl.a $ossl/lib/libcrypto.a"
+        [ "$os" = linux ] && libs="$libs -ldl -lpthread"
+        work=${GOGO_RELEASE_WORK:-$repo/build/release-work}/server-$os-$arch
+        rm -rf "$work" || return 1
+        make -s BUILD="$work" CC="$cc" EXTRA_CFLAGS="-g0 -Wno-error" PEER_TLS_CFLAGS="-I$ossl/include" \
+            PEER_TLS_LIBS="$libs" "$work/gogo-server" || return 1
+        cp "$work/gogo-server" "$out/gogo-server-$os-$arch" || return 1
+        echo "server gogo-server-$os-$arch"
     done
 }
 
@@ -179,9 +246,10 @@ case ${1:-} in
 firmware) [ $# -eq 3 ] || die "usage: tools/release.sh firmware BOARD DIR"; firmware "$2" "$3" ;;
 cli) [ $# -eq 3 ] || die "usage: tools/release.sh cli VERSION DIR"; cli "$2" "$3" ;;
 vm) [ $# -ge 2 ] || die "usage: tools/release.sh vm DIR [OS/ARCH...]"; shift; vm "$@" ;;
+server) [ $# -ge 2 ] || die "usage: tools/release.sh server DIR [OS/ARCH...]"; shift; server "$@" ;;
 notices) [ $# -eq 2 ] || die "usage: tools/release.sh notices DIR"; notices "$2" ;;
 sums) [ $# -eq 2 ] || die "usage: tools/release.sh sums DIR"; sums "$2" ;;
--*) die "usage: tools/release.sh [version] | firmware BOARD DIR | cli VERSION DIR | vm DIR [OS/ARCH...] | notices DIR | sums DIR" ;;
+-*) die "usage: tools/release.sh [version] | firmware BOARD DIR | cli VERSION DIR | vm DIR [OS/ARCH...] | server DIR [OS/ARCH...] | notices DIR | sums DIR" ;;
 *)
     v=${1:-$(git describe --tags --always --dirty)}
     case $v in
@@ -193,10 +261,11 @@ sums) [ $# -eq 2 ] || die "usage: tools/release.sh sums DIR"; sums "$2" ;;
     mkdir -p "$out"
     for b in $BOARDS; do firmware "$b" "$out"; done
     cli "$v" "$out"
-    # The VMs are best-effort, as in the release workflow: one that cannot
-    # be built here is left out, with a warning.
+    # gogo-sim and gogo-server are best-effort, as in the release workflow:
+    # one that cannot be built here is left out, with a warning.
     for t in $VM_TARGETS; do
-        ( vm "$out" "$t" ) || echo "release.sh: warning: gogovm-${t%/*}-${t#*/} not built" >&2
+        ( vm "$out" "$t" ) || echo "release.sh: warning: gogo-sim-${t%/*}-${t#*/} not built" >&2
+        ( server "$out" "$t" ) || echo "release.sh: warning: gogo-server-${t%/*}-${t#*/} not built" >&2
     done
     notices "$out"
     sums "$out"

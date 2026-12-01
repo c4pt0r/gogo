@@ -1,12 +1,14 @@
 #!/bin/sh
-# Installs the gogo command (and gogovm, when the release has one for this
-# computer) from a GitHub release:
+# Installs the gogo command, gogo-server (the host runtime 'gogo run' uses)
+# and gogo-sim (the board simulator), when the release has them for this
+# computer, from a GitHub release:
 #
 #   curl -fsSL https://raw.githubusercontent.com/c4pt0r/gogo/main/install.sh | sh
 #
-# It picks the file for this OS (macOS, Linux) and CPU (amd64, arm64),
-# checks it against the release's SHA256SUMS and installs it in
-# /usr/local/bin, or ~/.local/bin when /usr/local/bin is not writable.
+# It picks the files for this OS (macOS, Linux) and CPU (amd64, arm64),
+# checks them against the release's SHA256SUMS and installs them in
+# /usr/local/bin, or ~/.local/bin when /usr/local/bin is not writable. A
+# release without gogo-server or gogo-sim for this computer only warns.
 #
 #   GOGO_VERSION=v0.1.0       a release tag (default: the latest release)
 #   GOGO_INSTALL_DIR=~/bin    where to install
@@ -88,7 +90,10 @@ install_one() {
 }
 
 install_one gogo "gogo-$os-$arch" || die "the release has no gogo-$os-$arch"
-install_one gogovm "gogovm-$os-$arch" || say "the release has no gogovm-$os-$arch (gogo run needs one: build it with make vm)"
+install_one gogo-server "gogo-server-$os-$arch" ||
+	say "warning: the release has no gogo-server-$os-$arch ('gogo run' on this computer needs it: build it with make server)"
+install_one gogo-sim "gogo-sim-$os-$arch" ||
+	say "warning: the release has no gogo-sim-$os-$arch (the board simulator: build it with make vm)"
 
 case ":$PATH:" in
 *":$dir:"*) ;;

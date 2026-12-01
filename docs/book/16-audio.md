@@ -351,7 +351,7 @@ The speaker prints `spk: <n> bytes` on stderr for every write (at most 4096
 bytes) and plays in real time, so `Done` arrives as late as on the board.
 
 `--fs-root` gives `/flash` a directory on the host; for testing a full
-medium `gogovm` has the flag `--fs-quota <bytes>` (not in `gogo run`).
+medium `gogo-sim` and `gogo-server` have the flag `--fs-quota <bytes>` (not in `gogo run`).
 Each medium (`/flash`, and `/sd` if present) then holds at most that many
 bytes of files: what is already in its directory counts from the start,
 deleting or truncating a file gives its bytes back, a write that does not

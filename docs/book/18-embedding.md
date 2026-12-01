@@ -1,6 +1,6 @@
 # 18. Embedding gogo
 
-So far a gogo program has run on a board or under `gogovm`. **Embed mode**
+So far a gogo program has run on a board or on your computer (`gogo run`, `gogo-sim`). **Embed mode**
 puts the same VM inside a program of your own, the way Lua is embedded: a
 desktop or server program, a phone app, a test tool. The program (the
 **host**) loads an image that `gogo build` made, runs it, sends its actors
@@ -171,7 +171,7 @@ from its options:
 | `size` | the struct's size, set by `GOGO_CONFIG_INIT` (section 18.4 explains why) |
 | `flags` | `GOGO_CONFIG_CODE_LOAD` lets `code.Load` load modules (section 18.10) |
 | `mem_limit` | bytes the whole VM may allocate, on top of each actor's own limit; 0 = no cap (the parameter `vm.memory`) |
-| `max_actors` | live actors at once; 0 = the build's default (16384), at most 65520 (`vm.max_actors`; gogovm and boards stop at 61440, below the remote PIDs of node links, which an embedded VM does not have) |
+| `max_actors` | live actors at once; 0 = the build's default (16384), at most 65520 (`vm.max_actors`; gogo-sim and boards stop at 61440, below the remote PIDs of node links, which an embedded VM does not have) |
 | `grant` | the requirement names the VM may serve, a `NULL`-terminated list; `NULL` = all it has (section 18.9) |
 | `fs_root` | a host directory served as `/flash`, or `NULL` for no storage (section 18.8) |
 | `fs_quota` | bytes the files under `fs_root` may hold; 0 = no quota |
@@ -182,7 +182,7 @@ from its options:
 | `bytes_per_actor` | of those, how many one actor may hold; 0 = 256, at most `bytes_handles` |
 
 These are the VM's parameters, the same on every platform (chapter 6.2,
-the keys in 11.3, gogovm's flags in 12): a field set here beats the host's
+the keys in 11.3, `gogo run`'s flags in 12): a field set here beats the host's
 config key of the same parameter (read through its `config_get`, when it
 has one), which beats the library's default, and a value past the most is
 cut to it with one line on stream 2. `code.mem` has no field: its key or
@@ -478,7 +478,7 @@ The rules:
 
 A host can define ports of its own, which Go code opens by name like any
 port (chapter 7). This is gogo's one driver API: the same
-`gogo_port_driver` table, compiled into a firmware or `gogovm` and
+`gogo_port_driver` table, compiled into a firmware or `gogo-sim` and
 registered with `GOGO_BOARD_PORT` instead of `gogo_register_port`, is a
 driver of a board (chapter 22, which builds one driver all three ways).
 `examples/embed-c/port.c` defines one called `"echo"`:
@@ -728,7 +728,7 @@ memory. Bundled code (the image itself) is unaffected.
 `fs_root` and `GOGO_CONFIG_CODE_LOAD`:
 
 ```sh
-build/embed-c/main --flash dir --allow-load hotload.ggb   # runs as under gogovm
+build/embed-c/main --flash dir --allow-load hotload.ggb   # runs as under gogo-sim
 build/embed-c/main --flash dir hotload.ggb
 ```
 

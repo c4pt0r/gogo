@@ -201,3 +201,56 @@ Of the 3.6 ms: loading OpenSSL ~0.9 ms, the identity, key and listener
 first version took 60 ms: the controller polled every 5 ms (now 1 ms)
 and the bridge's stop waited its 50 ms tick (fixed above).
 
+## Phase 5: releases and names
+
+### What was built
+
+- `tools/release.sh server DIR [OS/ARCH...]` builds `gogo-server-<os>-<arch>`
+  for darwin/linux on amd64/arm64 with OpenSSL 3.5.4 built from source for
+  each target (`no-shared`, checksum pinned) and linked statically; the C
+  library stays the system's. `tools/release.sh vm` now writes
+  `gogo-sim-<os>-<arch>` and, for one release, the same file as
+  `gogovm-<os>-<arch>`. The full release builds both, best-effort.
+- `.github/workflows/release.yml`: a `server` job (macOS: both CPUs with
+  clang -arch; Linux on ubuntu-22.04: amd64 natively, arm64 with the Debian
+  cross compiler) runs each binary on a host program (Rosetta, qemu), then
+  for the native one `gogo run` from next to gogo and
+  `tools/server-smoke.sh`: two processes with certificates from a
+  throwaway CA, the counter client Calls the store over mutual TLS. The
+  `vm` job tests `gogo-sim --board sticks3` on a board image. The release
+  job needs both and reports missing assets in its summary.
+- `install.sh` installs `gogo`, `gogo-server` and `gogo-sim`; a missing
+  `gogo-server` or `gogo-sim` warns, as gogovm did.
+- `gogo` finds `gogo-server` as it found the VM (phase 4).
+- Docs: every book chapter, README, FAQ, design, known issues, the site,
+  example READMEs and server docs say `gogo-server` / `gogo-sim`; the old
+  names (gogoserver, gogopeer, gogopeer-tls, the gogovm asset,
+  `--init-peer-id`, `--print-limits`, `peer-server[-tls]`) are described
+  in one place: book chapter 12 (gogo-server, "Old names") and the known
+  issues ("Deprecated, removed in the next release"). `build/gogovm` stays
+  the tests' name of the simulator binary (maintainer docs only).
+
+### Rulings
+
+Ruling: OpenSSL is built from source in the release, not taken from the
+runner. — macOS runners have one CPU's Homebrew OpenSSL (and no static
+x86_64 one); Linux arm64 would need a multiarch libssl. One recipe
+(`openssl_static`) covers the four targets the same way, and the version
+is pinned with its checksum. — Cost if wrong: ~3 minutes per target per
+release run; bumping OpenSSL is two lines.
+
+Ruling: Linux gogo-server links glibc dynamically (built on ubuntu-22.04)
+while gogo-sim stays fully static. — A static glibc's resolver cannot
+load NSS modules, and gogo-server's `resolve` port is getaddrinfo; 22.04's
+glibc 2.35 runs on most current distributions. — Cost if wrong: a distro
+older than glibc 2.35 cannot run the release gogo-server (build it from
+source).
+
+Ruling: the mTLS smoke test is a script (`tools/server-smoke.sh`) rather
+than inline YAML, so it runs the same on a developer's machine. It needs
+OpenSSL 3's command line (Homebrew's on macOS).
+
+Ruling: the release keeps `gogovm-<os>-<arch>` (a copy of gogo-sim) for
+one release; install.sh does not install it. — A gogo before this release
+looks for gogovm next to itself; the new install.sh installs the new
+names only.

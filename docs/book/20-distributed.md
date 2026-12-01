@@ -14,7 +14,7 @@ connection whatever it talks to.
 ```text
    board "cardputer" ---\                      /--- board "sticks3"
                          >--- server node ----<
-   board "kitchen" -----/    (gogovm --host-net)
+   board "kitchen" -----/    (gogo-sim --host-net)
 ```
 
 ## 20.1 Remote PIDs
@@ -40,9 +40,11 @@ again, so `actor.Self()` sent away and back is `== actor.Self()`.
 
 ## 20.2 A server node
 
-The server is a gogo program on a host VM that uses the host's sockets:
-`gogovm --host-net`, or `GOGO_NET=host` in the environment, which also
-works through `gogo run`. (Without it the host VM's `tcp` port is the
+The server is a gogo program on a computer, built for a board's compact
+identity (`gogo build --target sticks3`), that uses the host's sockets:
+`gogo-sim --board sticks3 --host-net`, or `GOGO_NET=host` in the
+environment; or one domain of `gogo-server --star` (chapter 24.10),
+which always has them. (Without it `gogo-sim`'s `tcp` port is the
 simulated network of the tests, chapter 12.) With it, a program gets the
 host's real network: `tcp_listen` listens on every interface of the
 computer, and `tcp` may connect anywhere. Do not export `GOGO_NET=host`
@@ -328,9 +330,9 @@ history in a `gogo/journal` file on `/flash`, and goes out when
 | Limit | Value |
 |---|---|
 | frame (one message, encoded) | 4096 bytes |
-| node links per VM, *L* | 8 on a board, 512 on a host VM; set with the config key `node.max_links` or `gogovm --max-links` (at most 2048 and the open ports, `vm.max_ports`; on a board also what fits a quarter of its memory; about 1380 boards serve well, below) |
+| node links per VM, *L* | 8 on a board, 512 on a host VM; set with the config key `node.max_links` or `gogo-sim --max-links` (at most 2048 and the open ports, `vm.max_ports`; on a board also what fits a quarter of its memory; about 1380 boards serve well, below) |
 | the node agent's memory limit | 256 KB on a board; on a host VM the most of that, `vm.actor_memory` (1 MB) and 64 KB + 320 bytes × *L* |
-| ports per VM | 16 on a board, 1024 on a host VM; `vm.max_ports` or `gogovm --max-ports` (at most 2048) |
+| ports per VM | 16 on a board, 1024 on a host VM; `vm.max_ports` or `gogo-sim --max-ports` (at most 2048) |
 | ports per link | 1 on a host VM (the node port takes the TCP connection over), 2 on a board (TCP and node port) |
 | remote PIDs known at once | 48 + 2*L* (64 on a board; also at most 4096 minus the port cap) |
 | local PIDs given out | 48 + 2*L* (dead ones are reused) |
@@ -353,7 +355,7 @@ stopped near 930 boards). What bounds a server now is its 65536 PID
 slots: each board takes a port, and the remote PIDs (each board's door,
 the actors that call the server) share the 4096 minus the port cap above
 the actors. `make test-dist-scale` measures it: with 1390 ports and 1380
-links (`gogovm --max-ports 1390 --max-links 1380`), 1380 boards join and
+links (`gogo-sim --max-ports 1390 --max-links 1380`), 1380 boards join and
 every one of them looks a name up through the server; the 1381st is
 refused by the link cap, and the server and its boards carry on. With
 more ports there are fewer remote PIDs: at 1410 ports and 1400 links the

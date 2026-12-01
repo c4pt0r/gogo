@@ -101,7 +101,7 @@ type NotifyFailed struct {
 - **`Connected`**: a phone connected. `Peer` is its address as the board
   sees it (phones show a random one that changes), `MTU` the ATT MTU so
   far: on a board always the default 23, since the phone's MTU request
-  comes after the connection (`MTUChanged`); `gogovm`'s test phone may
+  comes after the connection (`MTUChanged`); `gogo-sim`'s test phone may
   say another number.
 - **`Disconnected`**: the phone went away. `Reason` is the Bluetooth
   reason code: 0x13 (19) the phone ended the connection, 0x08 the link
@@ -360,10 +360,10 @@ device) before connecting again, or the app may show the old ones.
 
 ## 23.6 On the host
 
-`gogovm` has the `ble` port too, so programs that use it run and are
+`gogo-sim` has the `ble` port too, so programs that use it run and are
 tested without a radio. The radio is a Unix-domain socket that exists
 while the port is open, at `$GOGO_BLE`, or by default
-`$TMPDIR/gogo-ble-<pid>.sock`, one per gogovm, whose path gogovm prints
+`$TMPDIR/gogo-ble-<pid>.sock`, one per gogo-sim process, whose path it prints
 on stderr when the port opens. A client that connects to it plays the
 phone with a small line protocol, documented at the top of
 [`platform/unix/ble_unix.c`](../../platform/unix/ble_unix.c):
@@ -383,12 +383,12 @@ read 0
 value 0 57
 ```
 
-`ble.Open` on gogovm fails with `errors.BadPath` if the path is longer
+`ble.Open` in gogo-sim fails with `errors.BadPath` if the path is longer
 than a socket's path may be (103 bytes; a long `$TMPDIR` can do it: set
 `$GOGO_BLE`) or `$GOGO_BLE` names a file that is not a socket (the file
-is left alone), `errors.Busy` if another gogovm listens there, and
+is left alone), `errors.Busy` if another gogo-sim listens there, and
 `errors.IO` if the directory does not exist. A socket left behind by a
-gogovm that was killed is replaced.
+gogo-sim that was killed is replaced.
 
 Each example in this chapter has a `phone` script next to it, which
 `tests/ble` plays over the socket (it runs in `make test`); the tests there

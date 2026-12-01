@@ -407,7 +407,7 @@ them) are described in chapters 15 and 16.
 
 The crash report is `gogo: actor <pid N> crashed: <kind>[ in <function>]`,
 on standard error. The reason `main` exits with is also the exit status of
-`gogo run` and `gogovm`: 0 for `Normal` and `Shutdown`, 4 for a VM reason
+`gogo run`, `gogo-server APP.ggb` and `gogo-sim`: 0 for `Normal` and `Shutdown`, 4 for a VM reason
 (1..63) or a negative code, the code itself for 64..255, and 255 above
 that (chapter 12).
 
@@ -466,15 +466,15 @@ taken.
 
 | Limit | Board (ESP32-S3) | Host |
 |---|---|---|
-| memory for all actors | 160 KB (`vm.memory`, at most that) | the computer's (`vm.memory`, `gogovm --memory`) |
-| default memory limit per actor | 16 KB (`vm.actor_memory`) | 1 MB (`vm.actor_memory`, `gogovm --actor-memory`) |
+| memory for all actors | 160 KB (`vm.memory`, at most that) | the computer's (`vm.memory`, `gogo run --memory`) |
+| default memory limit per actor | 16 KB (`vm.actor_memory`) | 1 MB (`vm.actor_memory`, `gogo run --actor-memory`) |
 | largest memory limit per actor | 256 KB | 1 GB |
-| actors at once | 1024 (`vm.max_actors`) | 16384 (`vm.max_actors`, `gogovm --max-actors`; at most 61440, 65520 in libgogo) |
+| actors at once | 1024 (`vm.max_actors`) | 16384 (`vm.max_actors`, `gogo run --max-actors`; at most 61440, 65520 in libgogo) |
 | idle actor | about 150 bytes | about 150 bytes (152 on a 64-bit computer) |
 | reductions per time slice | 1000 | 1000 |
-| open ports | 16 (`vm.max_ports`, up to 2048) | 1024 (`vm.max_ports` or `gogovm --max-ports`, up to 2048) |
+| open ports | 16 (`vm.max_ports`, up to 2048) | 1024 (`vm.max_ports` or `gogo run --max-ports`, up to 2048) |
 | open files | 4 | 4 |
-| off-heap `Bytes` per actor / in the VM | 16 / 64 (`vm.handles`, up to 1024 in the VM) | 256 / 4096 (`vm.handles`, `gogovm --bytes-handles`, up to 65535) |
+| off-heap `Bytes` per actor / in the VM | 16 / 64 (`vm.handles`, up to 1024 in the VM) | 256 / 4096 (`vm.handles`, `gogo run --bytes-handles`, up to 65535) |
 | loaded module code | 64 KB (`code.mem`) | 16 MB (`code.mem`) |
 | `Bytes` shared instead of copied | over 64 bytes, from `Freeze` | same |
 | TCP connections | 4 | (no network; `GOGO_NET=host`: the host's sockets, up to the ports) |
@@ -580,7 +580,7 @@ so a PID of an earlier boot never reaches the new one.
 a tree under one `process` node; a refused frame cuts its connection
 rather than wait.
 
-**compact identity.** The PID form of boards, `gogovm` and the star of
+**compact identity.** The PID form of boards, `gogo-sim` and the star of
 chapter 20: a small slot number, with a table of proxies for remote
 actors. What `gogo build` makes for a board target.
 
