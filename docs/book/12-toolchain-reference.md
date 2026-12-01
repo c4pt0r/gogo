@@ -104,11 +104,15 @@ type-checks. Chapter 3 lists the subset errors.
 ### Packages and the search path
 
 An import that does not start with `gogo/` names a package of your own
-(section 3.1.1). `<dir>` (or the directory of the single file) is the
-*build root*, and the import is looked up, first match wins:
+(section 3.1.1). The program's directory, `<dir>` or the directory of
+the single `.gg` file, is the *build root*, and the import is looked up,
+first match wins:
 
-1. in the build root, when its first element is the root directory's
-   name: `import "app/util"` while building `app/` is `app/util/`;
+1. in the program's directory, when the import's first element is that
+   directory's name: `import "app/util"` while building `app/` (or
+   `app/main.gg`) is `app/util/`. `import "util"` is not looked up
+   there, even if `app/util/` exists; the error then says to write
+   `"app/util"`;
 2. in each directory of the search path, in order: `import "lib/ring"`
    is `<dir>/lib/ring/`.
 
@@ -122,9 +126,14 @@ naming every location; a path found nowhere is an error listing them:
 
 ```text
 main.gg:3:8: gogo: import "app/nope": package not found; searched:
-	app/nope (build root: no such directory)
+	app/nope (the program's directory: no such directory)
 	/home/you/gogo/app/nope (search path: no such directory)
 ```
+
+Two mistakes get the fix first: a gogo library imported by its Go path
+(`import "fmt"`: `use "gogo/fmt"`), and a package of the program's
+directory imported without the directory's name (`import "util"` in
+`app/`: `use "app/util"`).
 
 A package's name must be its directory's name (so a Go identifier), only
 the build root may be `package main`, an import path must match the

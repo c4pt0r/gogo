@@ -40,7 +40,7 @@ where it looked:
 
 ```text
 examples/packages/app/sensors/sensors.gg:7:2: gogo: import "units/stats": package not found; searched:
-	examples/packages/app (build root: serves only imports starting with "app/")
+	examples/packages/app (the program's directory "app": only imports starting with "app/" are looked up here)
 	...
 ```
 

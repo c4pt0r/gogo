@@ -426,7 +426,7 @@ func (l *loader) resolve(path string, at token.Pos) (string, error) {
 		if rest == "" {
 			return "", fmt.Errorf("%sgogo: import %q: that is the program's own directory (package main), which cannot be imported", l.where(at), path)
 		}
-		cands = append(cands, candidate{filepath.Join(l.root, filepath.FromSlash(rest)), "build root", l.root, rest})
+		cands = append(cands, candidate{filepath.Join(l.root, filepath.FromSlash(rest)), "the program's directory", l.root, rest})
 	}
 	for _, d := range l.path {
 		cands = append(cands, candidate{filepath.Join(d, filepath.FromSlash(path)), "search path", d, path})
@@ -469,10 +469,22 @@ func (l *loader) resolve(path string, at token.Pos) (string, error) {
 		l.dirs = append(l.dirs, pkgDir{path, foundInfo[0]})
 		return found[0], nil
 	}
+	// The two common mistakes lead with their fix: a package of the
+	// program's directory named without the directory's name first
+	// (import "util" for app/util/), and a gogo library named by its Go
+	// path (import "fmt" for gogo/fmt).
 	var b strings.Builder
-	fmt.Fprintf(&b, "%sgogo: import %q: package not found; searched:", l.where(at), path)
+	fmt.Fprintf(&b, "%sgogo: import %q: package not found", l.where(at), path)
+	switch {
+	case first != l.rootName && hasSources(filepath.Join(l.root, filepath.FromSlash(path))):
+		fmt.Fprintf(&b, ": use %q (a package in the program's directory %s is imported with that directory's name first)\nsearched:", l.rootName+"/"+path, l.rootName)
+	case l.isLib(libPrefix + path):
+		fmt.Fprintf(&b, ": use %q (gogo's libraries are imported as \"gogo/<name>\"; Go's standard library is not available)\nsearched for a package of your own named %q:", libPrefix+path, path)
+	default:
+		b.WriteString("; searched:")
+	}
 	if first != l.rootName {
-		fmt.Fprintf(&b, "\n\t%s (build root: serves only imports starting with %q)", l.root, l.rootName+"/")
+		fmt.Fprintf(&b, "\n\t%s (the program's directory %q: only imports starting with %q are looked up here)", l.root, l.rootName, l.rootName+"/")
 	}
 	for _, c := range cands {
 		why := "no such directory"
@@ -486,9 +498,6 @@ func (l *loader) resolve(path string, at token.Pos) (string, error) {
 	}
 	if len(l.path) == 0 {
 		b.WriteString("\n\t(the search path is empty)")
-	}
-	if l.isLib(libPrefix + path) {
-		fmt.Fprintf(&b, "\n(did you mean %q?)", libPrefix+path)
 	}
 	return "", errors.New(b.String())
 }
@@ -861,7 +870,7 @@ func (c Config) load(dir string, names []string, goFiles int) (*Program, error) 
 			return nil, err
 		}
 		if f.Name.Name != "main" {
-			return nil, fmt.Errorf("%s: gogo: package %s not supported (want package main)", fset.Position(f.Name.Pos()), f.Name.Name)
+			return nil, fmt.Errorf("%s: gogo: package %s not supported (want package main: a program is package main with a func main; a package of your own goes in a subdirectory the program imports)", fset.Position(f.Name.Pos()), f.Name.Name)
 		}
 		files = append(files, f)
 	}

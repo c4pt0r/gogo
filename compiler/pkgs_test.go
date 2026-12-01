@@ -138,14 +138,18 @@ func TestUserPackageErrors(t *testing.T) {
 		}, []string{"import cycle app/a -> app/a"}},
 		{"missing", map[string]string{
 			"main.gg": "package main\n\nimport \"app/nope\"\n\nfunc main() {}\n",
-		}, []string{"main.gg:3:8: gogo: import \"app/nope\": package not found; searched:", filepath.Join("app", "nope") + " (build root: no such directory)", filepath.Join("gp", "app", "nope") + " (search path: no such directory)"}},
+		}, []string{"main.gg:3:8: gogo: import \"app/nope\": package not found; searched:", filepath.Join("app", "nope") + " (the program's directory: no such directory)", filepath.Join("gp", "app", "nope") + " (search path: no such directory)"}},
 		{"missing other prefix", map[string]string{
 			"main.gg": "package main\n\nimport \"fmt\"\n\nfunc main() {}\n",
-		}, []string{`import "fmt": package not found`, `(build root: serves only imports starting with "app/")`, filepath.Join("gp", "fmt") + " (search path: no such directory)"}},
+		}, []string{`main.gg:3:8: gogo: import "fmt": package not found: use "gogo/fmt" (gogo's libraries are imported as "gogo/<name>"; Go's standard library is not available)`, "searched for a package of your own named \"fmt\":\n", `(the program's directory "app": only imports starting with "app/" are looked up here)`, filepath.Join("gp", "fmt") + " (search path: no such directory)"}},
+		{"own package without the root's name", map[string]string{
+			"main.gg":   "package main\n\nimport \"util\"\n\nfunc main() {}\n",
+			"util/u.gg": "package util\n",
+		}, []string{`main.gg:3:8: gogo: import "util": package not found: use "app/util" (a package in the program's directory app is imported with that directory's name first)`, "searched:\n"}},
 		{"no sources", map[string]string{
 			"main.gg":        "package main\n\nimport \"app/doc\"\n\nfunc main() {}\n",
 			"doc/README.txt": "x",
-		}, []string{"(build root: no .gg files)"}},
+		}, []string{"(the program's directory: no .gg files)"}},
 		{"wrong name", map[string]string{
 			"main.gg":   "package main\n\nimport \"app/util\"\n\nfunc main() {}\n",
 			"util/u.gg": "package utils\n",
@@ -415,7 +419,7 @@ func TestUserPackageMoreErrors(t *testing.T) {
 	}{
 		{"stdlib without prefix", map[string]string{
 			"main.gg": "package main\n\nimport \"strings\"\n\nfunc main() {}\n",
-		}, `(did you mean "gogo/strings"?)`},
+		}, `package not found: use "gogo/strings"`},
 		{"dash in name", map[string]string{
 			"main.gg":     "package main\n\nimport \"app/my-lib\"\n\nfunc main() {}\n",
 			"my-lib/l.gg": "package mylib\n",
