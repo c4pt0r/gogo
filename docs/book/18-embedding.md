@@ -96,7 +96,7 @@ The life of a VM is always the same four steps:
 4. **`gogo_free`** closes its ports and gives back every byte it took.
 
 ```sh
-gogo build examples/many_idle -o many_idle.ggb
+gogo build examples/many_idle -o many_idle.ggb   # its gogo.toml names a board: a compact image
 build/embed-c/main many_idle.ggb
 ```
 

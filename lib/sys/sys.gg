@@ -70,7 +70,7 @@ func Args() []string { panic("gogo only") }
 func Config(key string) (value string, ok bool) { panic("gogo only") }
 
 // WideIdentity reports the image's compile-time identity profile. It is true
-// only for -actor-identity wide, independent of network availability. A direct
+// only for a wide image (target host), independent of network availability. A direct
 // if WideIdentity() (or its negation) compiles only the selected branch; both
 // branches are still type-checked. No runtime configuration can change it.
 //

@@ -392,7 +392,8 @@ Note how the counter works: handlers run in separate, short-lived actors
 and cannot share a variable, so the count lives in a `hits` actor that
 handlers ask with `Call`. That is the actor way to share state.
 
-`examples/netdemo` in the gogo tree is a fuller program for the M5StickS3:
+`examples/netdemo` in the gogo tree is a fuller program for the M5StickS3
+(`gogo run examples/netdemo` installs it, chapter 12):
 a bilingual page showing button presses and uptime, plus a periodic
 `http.Get`.
 

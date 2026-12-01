@@ -14,7 +14,7 @@ board (Cardputer ADV, M5StickS3)
 gogo config set logup.url 'http://<computer-ip>:8080/ingest?board=cardputer'
 gogo config set wifi.ssid <name>
 gogo config set wifi.password -
-gogo flash examples/logup
+gogo run examples/logup          # installs it on the Cardputer (gogo.toml) and shows its output
 ```
 
 The computer's address is its LAN address (`ip -4 addr show` on Linux,

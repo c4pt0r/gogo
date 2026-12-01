@@ -258,7 +258,7 @@ func TestFlashBuildsDirectory(t *testing.T) {
 			return err
 		},
 	}
-	if err := f.flash([]string{"-esptool", "/x/esptool", "-path", "", dir}); err != nil {
+	if err := f.flash([]string{"-esptool", "/x/esptool", "--target", "sticks3", "-path", "", dir}); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(gotData, packImage(img)) {

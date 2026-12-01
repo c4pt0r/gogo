@@ -5,7 +5,8 @@
 #
 # Every examples/*/ and platform/esp32s3/examples/*/ directory with .gg
 # files is built with `gogo build` (board-only examples too: building
-# needs no board). One with an expected.out is then run with `gogo run`
+# needs no board; each for its gogo.toml target). One with an expected.out
+# is then run with `gogo run --target host`
 # on the host VM, with an empty package search path, and its stdout must
 # equal expected.out.
 #
@@ -20,7 +21,8 @@
 #   input         fed to stdin
 #   config        the config store ($GOGO_CONFIG; else a file that does not exist)
 #   fsroot        run with --fs-root on a fresh temp dir (a line "sd" also creates sd/)
-#   mods/<name>/  each built into <fs root>/flash/<name>.ggb (implies an fs root)
+#   mods/<name>/  each built (compact: --target sticks3, as gogo run on host
+#                 runs gogovm) into <fs root>/flash/<name>.ggb (implies an fs root)
 #   expected.err  each non-empty line must appear in stderr
 #   mcu           also run on gogovm_mcu (the MCU VM configuration)
 # Exit 1 if any example fails.
@@ -46,7 +48,7 @@ run() {
         if [ -d "$d/mods" ]; then
             mkdir -p "$root/flash"
             for m in "$d"/mods/*/; do
-                GOGOPATH=$gp "$gogo" build "$m" -o "$root/flash/$(basename "$m").ggb" || return 1
+                GOGOPATH=$gp "$gogo" build --target sticks3 "$m" -o "$root/flash/$(basename "$m").ggb" || return 1
             done
         fi
         args="--fs-root $root"
@@ -56,7 +58,7 @@ run() {
     stdin=/dev/null
     [ -f "$d/input" ] && stdin="$d/input"
     # shellcheck disable=SC2086 # $args is empty or "--fs-root DIR"
-    if ! GOGO_VM="$vm" GOGO_CONFIG="$cfg" GOGOPATH=$gp "$gogo" run $args "$prog" <"$stdin" >"$out" 2>"$err"; then
+    if ! GOGO_VM="$vm" GOGO_CONFIG="$cfg" GOGOPATH=$gp "$gogo" run --target host $args "$prog" <"$stdin" >"$out" 2>"$err"; then
         echo "FAIL $prog ($(basename "$vm")): exit status"; cat "$err"; return 1
     fi
     if ! cmp -s "$out" "$want"; then

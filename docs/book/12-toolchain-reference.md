@@ -8,21 +8,39 @@ firmware and programs, but the serial console commands (`monitor`,
 `config` on a board, and the Wi-Fi and first-program steps of `setup`)
 are not supported.
 
+The commands come in three groups, as `gogo` lists them:
+
 ```text
-gogo build [-path dirs] [-o out.ggb] <dir|file.gg>
-gogo run [--key c=pin]... [--fs-root DIR] [VM parameter flags] [-path dirs] <dir|file.gg|file.ggb>
-gogo env [-path dirs]
-gogo dis <file.ggb>
-gogo info [-path dirs] <file.ggb|dir|file.gg>
-gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
-gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
-gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
-gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
-gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats
-gogo device [-port P] [-yes] [-no-usb-reset] info | scan | stats | format-flash | usb-reset
-gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR] [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run] [-no-usb-reset]
-gogo version
+Develop
+  gogo run [-target T] [-fs-root DIR] [-port P] <dir|file.gg|file.ggb> [args...]
+  gogo build [-target T] [-o out.ggb] <dir|file.gg>
+  gogo info [-target T] <file.ggb|dir|file.gg>
+  gogo env [-target T]
+
+Boards
+  gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-skip-wifi] [-yes]
+  gogo flash [-port P] [-target T] <app.ggb|dir|file.gg>
+  gogo push [-port P] <file.ggb> [/flash/path]
+  gogo monitor [-port P] [-timeout seconds]
+  gogo config [-port P | -local] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys
+  gogo device [-port P] [-yes] info | format-flash
+  gogo firmware (-board sticks3|cardputer | -port P) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
+
+Other
+  gogo version
+  gogo help [command | target]
+  gogo dis <file.ggb>
 ```
+
+Every flag and operation is in one of three tiers. The ones above are
+the everyday ones. The advanced ones (`-path dirs`, `-esptool path`,
+`gogo run`'s VM limits and `-key`, `gogo monitor -reset`, `gogo device
+scan` and `stats`, ...) are in an Advanced section at the end of each
+command's help, and in the command's section below. The maintainer and
+test ones (`-no-usb-reset`, `gogo setup`'s release-testing flags, `gogo
+monitor -until`, ...) are left out of the help and this book; `gogo help
+-all <command>` (or `gogo <command> --help-all`) lists them, and they
+work as they always did.
 
 **Flags** work the same in every command:
 
@@ -34,12 +52,20 @@ gogo version
   `-` is an ordinary argument. `gogo run` is the exception, as `go run`
   is: its flags come before the program, and what follows the program
   belongs to the program (refused for now).
-- The names are the same everywhere: `-port` (the board's serial port),
-  `-board`, `-o` (where the output goes), `-timeout` (seconds),
-  `-esptool`, `-path`, `-yes`, `-no-usb-reset` (below).
-- `-h` (or `-help`) prints the command's usage and exits 0. A mistake
-  (an unknown flag, a missing value or argument) prints what is wrong and
-  the usage, and exits 1.
+- The names are the same everywhere: `-target` (who the program is
+  for, below), `-port` (the board's serial port), `-board`, `-o` (where
+  the output goes), `-timeout` (seconds), `-esptool`, `-path`, `-yes`.
+- `gogo help <command>`, `gogo <command> -h` (or `-help`, `--help`)
+  print the command's help on standard output and exit 0: its usage
+  line, what it does, its flags with their defaults, examples, and an
+  Advanced section. `gogo help target` explains targets.
+  `gogo`, `gogo help` and `gogo -h` print the list of commands, grouped
+  (`gogo` alone exits 1, the others 0). A mistake (an unknown flag, a
+  missing value or argument) prints what is wrong, the usage line and
+  `Run 'gogo help <command>' for details.`, and exits 1. An unknown
+  command says so, suggests a command with a similar name, or `gogo run`
+  for a `.gg` or `.ggb` file or a directory (`gogo hello.gg`), and
+  exits 1.
 
 **A board that stops answering over USB.** The boards' USB serial link
 sometimes goes silent while the program keeps running
@@ -67,26 +93,111 @@ by the first try; if the retry fails too, the firmware refuses the
 half-written program as after any failed flash. Only an
 Espressif USB device (vendor id 0x303a) is reset, never while another
 of your programs has the port open (gogo cannot see programs of root or
-other users; if it cannot tell, it does not reset). `-no-usb-reset` (or `GOGO_NO_USB_RESET=1` in
-the environment) turns this off; `gogo device usb-reset` resets by hand.
+other users; if it cannot tell, it does not reset). `GOGO_NO_USB_RESET=1`
+in the environment turns this off.
 On Linux the reset needs a udev rule (`gogo` prints it; known issues has
 it too); on Windows gogo cannot reset a USB device, so replug the board.
 Where no reset can happen (turned off, or Windows), an esptool failure
 is reported alone, and a board that did not answer gets a line on what
 to do about a silent link.
 
+## Targets
+
+A program is built for a **target**, who it runs on:
+
+| Target | What it is | Identity | `gogo run` |
+|---|---|---|---|
+| `host` (the default) | this computer, and a server | wide | runs the program on this computer |
+| `sticks3` | the M5StickS3 board | compact | builds, installs on the board connected (`gogo flash`), shows its output |
+| `cardputer` | the M5Cardputer board | compact | the same |
+
+Write the target once, in a file `gogo.toml` in the program's directory
+or any directory above it (the search stops at the repository root, a
+directory with `.git`, or at your home directory):
+
+```toml
+# gogo.toml
+target = "sticks3"
+port   = "/dev/cu.usbmodem101"   # optional: the board's serial port
+
+[vm]                             # optional, host only: gogo run's VM limits
+actor_memory = "64K"             # also memory, max_actors, max_ports,
+                                 # max_links, handles (the vm.* key names)
+```
+
+`--target T` on the command line wins over `gogo.toml` for that command;
+with neither, the target is `host`. Nothing guesses it from the program.
+Values are quoted; an unknown key or target is an error naming the file
+and line (`unknown target "stick3" (in .../gogo.toml); did you mean
+"sticks3"?`). `gogo env` prints the target in use and where it came from
+(`target    sticks3 (gogo.toml at /home/you/app/gogo.toml)`, or `(--target)`,
+or `(default)`). A single `.gg` file looks for `gogo.toml` from its own
+directory upwards.
+
+**What the target decides.**
+
+- *The actor identity* (chapter 20, 24): wide on `host`, the identity the
+  server runtime runs; compact on a board.
+- *What the program may use.* A library may name the only targets it
+  supports (`//gogo:targets host` in `gogo/peer` and `gogo/resolve`,
+  whose ports only the server runtime has), and a board has only its own
+  hardware (no keyboard or `/sd` on the StickS3, no infrared receiver on
+  the Cardputer). Using what the target lacks is a compile error, not a
+  failure on the device:
+
+  ```text
+  gogo/peer is not available on target sticks3 (host only)
+  main.gg:9:9: the "kbd" driver is not available on target sticks3 (available on host, cardputer)
+  (target sticks3, from gogo.toml at /home/you/app/gogo.toml; see 'gogo help target')
+  ```
+
+  A package counts when the image uses it, not for an import alone, so
+  `gogo/node` (which imports `gogo/peer` for its wide form) builds for a
+  board. `host` simulates every board's hardware (screen, keys, GPIO,
+  storage with `-fs-root`, ...), so a board program also runs with
+  `gogo run --target host`. A driver of your own firmware component
+  (chapter 22) is not checked here: the firmware checks it when it loads
+  the image.
+- *What `gogo run` does* (the table above, and `gogo run` below).
+
+**Trying a board program without the board.** `gogo run --target host`
+runs it on this computer with the host's limits. To run it by the
+board's own rules, its memory and table limits and only the hardware it
+has, build it for the board and run it in `gogo-sim`, the board
+simulator (built by `make vm`; see `gogovm` below):
+
+```sh
+gogo build --target sticks3 -o app.ggb app
+gogo-sim --board sticks3 app.ggb
+```
+
+**For now (until the host runtime is one program).** `gogo run` on host
+runs the program in `gogovm`, which has the compact identity and not the
+server's ports. So it compiles the program compact, and a program that
+uses `gogo/peer` or `gogo/resolve` gets `... needs the server runtime,
+which 'gogo run' does not use yet: build the program with 'gogo build'
+and run it with gogopeer (book chapter 24)`. An image built with `gogo
+build` for host is for the server runtime: `gogo run app.ggb` refuses it
+with the same pointer; run the source instead. A hot-load module that a
+program loads under `gogo run` is built compact too: `gogo build
+--target sticks3` (chapter 14).
+
 ## gogo build
 
 ```text
-gogo build [-path dirs] [-o out.ggb] <dir|file.gg>
+gogo build [-target T] [-o out.ggb] <dir|file.gg>
 ```
 
 Compiles the `package main` in `<dir>` (all its `.gg` files), the gogo
-libraries and the packages of your own it imports into one image file.
-Without `-o` the image is named after the directory, `<dir>.ggb`, in the
-current directory. Given a `.gg` file instead (or a file starting with
-`#!`), it compiles that file alone as `package main`, into `<name>.ggb`. The image contains bytecode and constants and runs unchanged on
-the host VM and on any board.
+libraries and the packages of your own it imports into one image file,
+for the target (above): for `host` an image for the server runtime
+(`gogopeer`, chapter 24); for a board one that `gogo flash` installs and
+`gogo-sim` runs. Without `-o` the image is named after the directory,
+`<dir>.ggb`, in the current directory. Given a `.gg` file instead (or a
+file starting with `#!`), it compiles that file alone as `package main`,
+into `<name>.ggb`.
+
+Advanced: `-path dirs` is the package search path (below).
 
 Errors are printed as `file:line:col: message` and the exit status is 1
 (every `gogo` command exits 1 on an error; `gogo run` has its own
@@ -104,11 +215,15 @@ type-checks. Chapter 3 lists the subset errors.
 ### Packages and the search path
 
 An import that does not start with `gogo/` names a package of your own
-(section 3.1.1). `<dir>` (or the directory of the single file) is the
-*build root*, and the import is looked up, first match wins:
+(section 3.1.1). The program's directory, `<dir>` or the directory of
+the single `.gg` file, is the *build root*, and the import is looked up,
+first match wins:
 
-1. in the build root, when its first element is the root directory's
-   name: `import "app/util"` while building `app/` is `app/util/`;
+1. in the program's directory, when the import's first element is that
+   directory's name: `import "app/util"` while building `app/` (or
+   `app/main.gg`) is `app/util/`. `import "util"` is not looked up
+   there, even if `app/util/` exists; the error then says to write
+   `"app/util"`;
 2. in each directory of the search path, in order: `import "lib/ring"`
    is `<dir>/lib/ring/`.
 
@@ -122,9 +237,14 @@ naming every location; a path found nowhere is an error listing them:
 
 ```text
 main.gg:3:8: gogo: import "app/nope": package not found; searched:
-	app/nope (build root: no such directory)
+	app/nope (the program's directory: no such directory)
 	/home/you/gogo/app/nope (search path: no such directory)
 ```
+
+Two mistakes get the fix first: a gogo library imported by its Go path
+(`import "fmt"`: `use "gogo/fmt"`), and a package of the program's
+directory imported without the directory's name (`import "util"` in
+`app/`: `use "app/util"`).
 
 A package's name must be its directory's name (so a Go identifier), only
 the build root may be `package main`, an import path must match the
@@ -238,17 +358,40 @@ package http
 ## gogo run
 
 ```text
-gogo run [--key c=pin]... [--fs-root DIR] [--actor-memory SIZE] [--memory SIZE] [--max-actors N]
-         [--max-ports N] [--max-links N] [--bytes-handles N[/M]] [-path dirs] <dir|file.gg|file.ggb> [args...]
+gogo run [-target T] [-fs-root DIR] [-port P] <dir|file.gg|file.ggb> [args...]
+Advanced: [-path dirs] [-key c=pin]... [-actor-memory SIZE] [-memory SIZE] [-max-actors N]
+          [-max-ports N] [-max-links N] [-bytes-handles N[/M]] [-esptool path] [-timeout seconds]
 ```
 
-Runs a program on the host VM. Given a directory it builds it first (to a
+Builds the program for its target (above) and runs it there.
+
+**On a board** (`sticks3`, `cardputer`): builds the program for the
+board, installs it as `gogo flash` does (on `-port`, else `gogo.toml`'s
+`port`, else the only board connected; `-esptool` as for `gogo flash`),
+resets the board and shows its output from boot until the program ends
+(the firmware's `gogo: vm exited` line), `-timeout` seconds pass, or you
+press Ctrl-C. A `.ggb` file is installed as it is, if it was built for a
+board. The host's flags (`-fs-root`, `-key`, the VM limits) and program
+arguments are refused: set a board's limits with `gogo config set
+vm.<key>` (chapter 11).
+
+**On host** (the default): runs the program on this computer, in the
+host VM. Given a directory it builds it first (to a
 temporary image), all of its `.gg` files together; given a `.gg` file, or
 any file starting with `#!`, it builds that file alone, with its directory
 as the build root for packages (an executable script with the first line
 `#!/usr/bin/env -S gogo run` runs this way, chapter 2); given a `.ggb`
 file it runs that image. `-path dirs` is the search path of the build, as
-for `gogo build`.
+for `gogo build`. A file that is neither (no `.gg`, no `#!`, not an
+image) is refused: `gogo run: notes.txt: not a gogo program`. The VM
+limits can also be set in `gogo.toml`'s `[vm]` section; a flag wins.
+`-port`, `-esptool` and `-timeout` are for a board and refused here.
+
+A file is compiled without the `.gg` files next to it. When that makes a
+name undefined, the error adds a note naming those files and saying to
+give the directory instead; when a directory's files declare `func main`
+more than once, a note says to give one file. A name that does not exist
+is `gogo run: <name>: no such file or directory`.
 
 **Program arguments.** Everything after the program is the program's, as
 for `go run`: flags come before the program, and what follows it is passed
@@ -303,18 +446,14 @@ from).
 
 Options:
 
+- `-target T`: the target (above); on a board the rest of this list
+  does not apply.
 - `--fs-root DIR`: back `/flash` with `DIR/flash` (created if missing) and
   `/sd` with `DIR/sd` (only if it exists). Without it there is no storage.
   Programs stay inside those directories: symlinks in them are not
   followed (opening one, or a path through one, is `BadPath`; `ReadDir`
   lists it as a file), and neither are FIFOs or devices. On a host file
   system that ignores case (macOS by default) the media ignore case too.
-  The VM program `build/gogovm` also takes `--fs-quota BYTES` (tests
-  only): each medium may then hold that many bytes of files, counting
-  what is already there; deletes give room back, and `fs.Usage` reports
-  (used, quota). See section 16.5. And it takes `--without NAME,...`
-  (tests only): the named drivers and mounts (`kbd`, `tls`, `/sd`, ...)
-  are left out of the host board, as on a firmware built without them.
   `--host-net` (or `GOGO_NET=host` in the environment, which `gogo run`
   passes on) makes the `tcp` and `tcp_listen` ports use the host's real
   sockets (chapters 10.1 and 20).
@@ -324,9 +463,11 @@ Options:
 - `--actor-memory`, `--memory`, `--max-actors`, `--max-ports`,
   `--max-links`, `--bytes-handles`: the VM's limits, passed to `gogovm`
   as they are (the next section). `gogo run --actor-memory 16K --memory 160K --max-actors 1024 --max-ports 16 --max-links 8 --bytes-handles 64/16 prog` runs `prog` with a
-  board's limits (`tests/golden/board_limits` checks it against the board
-  build, `build/gogovm_mcu`); all six, since the host's tables are sized
-  from them.
+  board's limits; all six, since the host's tables are sized from them.
+  `gogo-sim --board` (above) sets them, and leaves out the hardware the
+  board lacks. The limits can also go in `gogo.toml`'s `[vm]` section
+  (Targets, above): `actor_memory`, `memory`, `max_actors`, `max_ports`,
+  `max_links`, `handles`; a flag wins.
 
 **Standard input** feeds the simulated hardware:
 
@@ -361,7 +502,7 @@ executable, symlinks resolved; `build/gogovm` in the gogo source tree
 around the `gogo` executable or the current directory. If none is found
 it says so and what to do. `gogo env` prints the one it would use.
 
-**Environment.** `GOGO_VM` names the VM to use (above). `GOGOPATH` is the
+**Environment.** `GOGO_VM` names the VM to use (above; maintainers and tests). `GOGOPATH` is the
 package search path of the build. `GOGO_CONFIG` names the configuration file that
 `sys.Config` reads (default `~/.gogo/config`). `GOGO_UNIX_TIME_MS` starts
 the wall clock (`sys.Time`, chapter 10.8) at that Unix time in ms instead of
@@ -370,21 +511,35 @@ unknown, as on a board.
 
 There is no network on the host (chapter 10).
 
-## gogovm
+## gogovm and gogo-sim
 
 The host VM: it runs one image, as `gogo run` does after building it
-(`gogo run` finds it and passes it its flags), and is what a script or a
-server runs directly.
+(`gogo run` finds it and passes it its flags), and is what a script runs
+directly. `gogo-sim` is the same program under the board simulator's
+name (`make vm` builds both): it requires `--board`, and runs a board's
+image (`gogo build --target sticks3`) by that board's rules.
 
 ```text
-gogovm [flags] <file.ggb> [args...]     run an image; args are the program's (sys.Args)
-gogovm [flags] --info                   print the VM's parameters as this run would resolve them
-gogovm -h | --help                      list the flags
-gogovm --sizeof-actor | --sizeof-net | --has-tls    build facts (alone)
+gogovm [flags] <file.ggb> [args...]                     run an image; args are the program's (sys.Args)
+gogo-sim --board sticks3|cardputer [flags] <file.ggb>   run a board's image by the board's rules
+gogovm [flags] --info                                   print the VM's parameters as this run would resolve them
+gogovm -h | -help | --help | help                       the flags
 ```
 
-Flags come before the image; everything after it is the program's. An
-unknown flag is a usage error (exit 1).
+Flags come before the image; everything after it is the program's. A
+flag is spelt `-name` or `--name`. A mistake (an unknown flag, a missing
+value) is one line and `Run 'gogovm -h' for usage.` (exit 1); a file that
+is not an image is `not a gogo image (.ggb)` (exit 2). The help lists the
+everyday flags, then an Advanced section; `--help-all` adds the test
+flags.
+
+**`--board NAME`** (`sticks3` or `cardputer`) models the board: the
+board firmware's defaults for the parameters below (16K, 160K, 1024, 16,
+8, 64/16), and only the hardware the board has (no `kbd` or `/sd` on the
+StickS3, no `ir_rx` on the Cardputer: a program that requires them is
+refused, and `port.Open` of an optional one fails as on that board). It
+does not model the board's speed or its 256K ceiling for an actor's
+memory.
 
 **The VM's parameters.** Each is also a config key (chapter 11.3) and a
 field of an embedding host's `gogo_config` (chapter 18.3); the flag beats
@@ -432,10 +587,12 @@ actor_memory=4M memory=2G max_actors=16384 max_ports=1024 max_links=512 code_mem
 | `--key C=PIN` | in a terminal, the character `C` presses the simulated GPIO input `PIN` (0..63; repeatable) |
 | `--screen ansi\|text\|none` | how the `screen` port shows its grid: ANSI on the terminal, a text dump of every frame, or nothing (default: ansi on a terminal, else text) |
 | `--host-net` | the `tcp` and `tcp_listen` ports use the host's sockets (`GOGO_NET=host` likewise): a real network peer, such as a server node (chapter 20) |
-| `--net-fd N` | file descriptor N (inherited, a socketpair end) is the simulated network link; not with `--host-net` |
-| `--sim-clock` | time moves only when the network simulator says so (needs `--net-fd`) |
-| `--without NAME,...` | tests: leave the named drivers (`kbd`, `tls`, ...) and mounts (`/sd`) out of the board |
-| `--fs-quota BYTES` | tests: each medium may hold BYTES of files (section 16.5) |
+| `--provides` | print the requirement names this VM provides (drivers, mounts, board ports) and exit |
+
+The test flags (`--net-fd`, `--sim-clock`, `--without`, `--fs-quota`,
+`--expect-ports`, `--host-reactor`, `--sizeof-*`, `--has-tls`) and
+environment variables are listed by `gogovm --help-all` and in
+`platform/unix/main.c`.
 
 **Environment.**
 
@@ -445,8 +602,6 @@ actor_memory=4M memory=2G max_actors=16384 max_ports=1024 max_links=512 code_mem
 | `GOGO_NET=host` | as `--host-net` |
 | `GOGO_UNIX_TIME_MS` | start the wall clock at that Unix time in ms (0: unknown, as on a board) |
 | `GOGO_TLS_CA_FILE` | the PEM file of trusted certificates for the `tls` port (default the system bundle; chapter 17.6) |
-| `GOGO_TLS_BUNDLE_FILE` | tests: trust anchors from an ESP-IDF certificate bundle, with the firmware's rule |
-| `GOGO_TLS_STATS` | when set, one `tls-stats ...` line on standard error at exit |
 
 **Exit status** is `gogo run`'s (above): 0 when `main` ends normally, 1
 for a usage error or no memory at boot, 2 for a bad image, 3 for an image
@@ -456,16 +611,22 @@ code from 64.
 ## gogo env
 
 ```text
-gogo env [-path dirs]
+gogo env [-target T]
+Advanced: [-path dirs]
 ```
 
-Prints the version, the package search path (where it comes from:
-`$GOGOPATH`, `$HOME/gogo` when `GOGOPATH` is unset, or `-path`) and the VM
-`gogo run` would use, with where it was found:
+Prints the version, the target in the current directory and where it
+came from (`--target`, a `gogo.toml`, or the default), the board port
+from `gogo.toml` if it names one, what `gogo run` does for the target, the
+package search path (where it comes from: `$GOGOPATH`, `$HOME/gogo` when
+`GOGOPATH` is unset, or `-path`) and the VM `gogo run` would use, with
+where it was found:
 
 ```text
 $ gogo env
 version   v0.4.0 (image format 15.4)
+target    host (default)
+run       on this computer, in gogovm
 GOGOPATH  /home/you/gogo ($HOME/gogo, GOGOPATH is unset)
 search    1. the build root (imports starting with its directory's name)
           2. /home/you/gogo
@@ -502,7 +663,8 @@ which live in a stack frame in the actor's memory.
 ## gogo info
 
 ```text
-gogo info [-path dirs] <file.ggb|dir|file.gg>
+gogo info [-target T] <file.ggb|dir|file.gg>
+Advanced: [-path dirs]
 ```
 
 Says what an image is and what it needs, read from the image file: its
@@ -521,7 +683,8 @@ optional   tls (gogo/http)
 entries    main (boot)
 ```
 
-Given a directory or a `.gg` file, it builds it in memory first (`-path`
+Given a directory or a `.gg` file, it builds it in memory first, for the
+target (examples/netdemo is for the StickS3, in its `gogo.toml`; `-path`
 as for `gogo build`) and adds the `optional` line: the drivers the
 program's packages mark `//gogo:optional` (with the packages that do),
 which the image does not record because a firmware without them runs it
@@ -531,14 +694,18 @@ this `gogo` does not know is an error.
 ## gogo flash
 
 ```text
-gogo flash [-port P] [-esptool path] [-path dirs] [-no-usb-reset] <app.ggb|dir|file.gg>
+gogo flash [-port P] [-target T] <app.ggb|dir|file.gg>
+Advanced: [-esptool path] [-path dirs]
 ```
 
 Writes an image to the board's program partition at 0x210000, with a
-header and a CRC that the firmware checks at boot. Given a directory or a
-`.gg` file it builds it first, as `gogo run` does (to a temporary image;
-`-path` as for `gogo build`), so `gogo flash ./app` is `gogo build` and
-`gogo flash` in one step. Needs the board's gogo firmware to be installed
+header and a CRC that the firmware checks at boot; `gogo run` on a board
+target does this, then shows the board's output. Given a directory or a
+`.gg` file it builds it first for the target, which must be a board
+(`gogo.toml` or `-target sticks3`; on host it says to name the board), so
+`gogo flash ./app` is `gogo build` and `gogo flash` in one step. An image
+built for host is refused. The port is `-port`, else `gogo.toml`'s, else
+the only board connected. Needs the board's gogo firmware to be installed
 already (chapter 2).
 
 - `-port P`: the serial port. Default: the only board port, a
@@ -548,8 +715,6 @@ already (chapter 2).
   has no default: pass `-port COM5`.
 - `-esptool path`: the esptool to run. Default: `esptool` or `esptool.py`
   from `PATH` (`. ~/esp/esp-idf/export.sh` puts it there).
-- `-no-usb-reset`: no automatic USB reset when esptool fails on a
-  silent board (above).
 
 `gogo flash` refuses files that are not gogo images, images of another
 format version (`rebuild it with gogo build`) and images over the 1 MB
@@ -558,7 +723,8 @@ partition.
 ## gogo push
 
 ```text
-gogo push [-port P] [-timeout seconds] [-no-usb-reset] <file.ggb> [/flash/path]
+gogo push [-port P] <file.ggb> [/flash/path]
+Advanced: [-timeout seconds]
 ```
 
 Copies an image (a module, chapter 14) to the board's `/flash`, over the
@@ -586,21 +752,17 @@ close `gogo monitor` first.
 ## gogo monitor
 
 ```text
-gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]
+gogo monitor [-port P] [-timeout seconds]
+Advanced: [-reset]
 ```
 
 Copies the board's console to standard output.
 
 - `-timeout seconds`: stop after this long (default 10; fractions such
-  as `0.5` are fine). `-t` is its old name: it still works in this
-  release, with a note on standard error, and goes away in the next.
-- `-until text`: stop after the first line containing `text`, e.g.
-  `-until "gogo: vm exited"`.
+  as `0.5` are fine).
 - `-reset`: reset the board first, so the capture starts at boot. Without
   it, opening the port never resets the board.
 - `-port P`: as for `gogo flash`.
-- `-no-usb-reset`: when nothing arrived, do not check the USB link and
-  reset it (above).
 
 It is not interactive. Only one program can have the serial port open, so
 stop `gogo monitor` before `gogo flash` or `gogo config`.
@@ -608,7 +770,7 @@ stop `gogo monitor` before `gogo flash` or `gogo config`.
 ## gogo firmware
 
 ```text
-gogo firmware (-board sticks3|cardputer | -port P [-esptool path] [-no-usb-reset]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
+gogo firmware (-board sticks3|cardputer | -port P [-esptool path]) [-o dir] [-build] [-with list] [-without list] [-component dir]... files...
 ```
 
 Chooses which optional parts the firmware needs to contain for a set of
@@ -652,7 +814,6 @@ driver nobody uses. It reads the requirement names each file carries
   `gogo flash`) reads its chip, and an ESP32-S3 with embedded PSRAM is
   the M5StickS3, one without is the Cardputer ADV (as `gogo setup`
   decides). The board resets afterwards and runs its program again.
-  `-no-usb-reset` as for `gogo flash`.
 - `-component dir` (repeatable) builds an ESP-IDF component of your
   own into the firmware: a driver on `gogo.h` that registers itself with
   `GOGO_BOARD_PORT` (chapter 22). The directory has the component's
@@ -726,14 +887,11 @@ value, against that table). `scan` and `stats` are `gogo device scan` and
 
 ```text
 gogo device [-port P] info
-gogo device [-port P] scan
-gogo device [-port P] stats
 gogo device [-port P] [-yes] format-flash
-gogo device [-port P] usb-reset
+Advanced: gogo device [-port P] scan | stats
 ```
 
-Operations on the board itself, over its serial console (`usb-reset`
-excepted):
+Operations on the board itself, over its serial console:
 
 - `info` shows the firmware the board runs: its version (the `git
   describe` it was built from, `dev` without git, `-dirty` for
@@ -771,37 +929,15 @@ excepted):
   (Wi-Fi settings stay), not the program, not the firmware; the chip is
   never erased. It asks you to type `yes` first; `-yes` skips the
   question.
-- `usb-reset` bus-resets the board's USB device, which brings back a
-  USB link that went silent without restarting the chip or its program
-  (the other operations do it on their own when the board does not
-  answer, unless `-no-usb-reset` is given; see the start of this
-  chapter). It finds the device from the serial port, refuses any device
-  that is not Espressif's (vendor id 0x303a) and a port another of your
-  programs has open (programs of root or other users cannot be seen),
-  and waits for the port to come back:
-
-  ```text
-  $ gogo device -port /dev/cu.usbmodem5101 usb-reset
-  reset USB device 303a:1001 at location 0x05100000 (USB bus reset; the chip keeps running)
-  /dev/cu.usbmodem5101 is back
-  ```
-
-  On macOS it re-enumerates the device through IOKit; on Linux it is the
-  `USBDEVFS_RESET` ioctl on `/dev/bus/usb/BBB/DDD`, which needs the udev
-  rule of the known issues; Windows has no `usb-reset` (replug the
-  board).
-
-`-port` as for `gogo flash`. `scan` and `stats` were `gogo config scan`
-and `gogo config stats`, and `format-flash` was `gogo config set
-fs.flash.format yes` and a restart; the old forms still work in this
-release, with a note, and go away in the next.
+`-port` as for `gogo flash`. `format-flash` was `gogo config set
+fs.flash.format yes` and a restart; the old form still works in this
+release, with a note, and goes away in the next.
 
 ## gogo setup
 
 ```text
-gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-release-url URL|DIR]
-           [-esptool path] [-offline] [-skip-wifi] [-new-layout] [-reflash] [-yes] [-dry-run]
-           [-no-usb-reset]
+gogo setup [-port P] [-board sticks3|cardputer] [-version vX.Y.Z] [-skip-wifi] [-yes]
+Advanced: [-esptool path]
 ```
 
 Takes a board from new to running a program, in six steps (chapter 2
@@ -855,13 +991,10 @@ table being written, of the table now on the board, and of the gogo
 partition table (0x9000..0xF000), all three. Setup checks this before it
 runs esptool. If the board's table puts NVS elsewhere than the new one,
 or the partition table sector holds data that is not a readable table
-(blank flash is fine), setup stops unless `-new-layout` is given. The Wi-Fi password is never
+(blank flash is fine), setup stops. The Wi-Fi password is never
 printed, logged or stored on the computer.
 
-**Which release.** `-release-url` (or `$GOGO_RELEASE_URL`) names the files
-of one release: an `http(s)` URL or a local directory, such as one filled
-by `gh release download` or `tools/release.sh`. Otherwise `-version vX.Y.Z`
-picks a GitHub release of `c4pt0r/gogo`; otherwise the release matching
+**Which release.** `-version vX.Y.Z` picks a GitHub release of `c4pt0r/gogo`; otherwise the release matching
 this `gogo` (`gogo version`) if that is a release tag (`vX.Y.Z`, or with
 `-rcN`, `-beta.N`, `-alpha.N`), else the latest, pinned to its tag on the
 first request so every file comes from one release. Drafts are not
@@ -882,48 +1015,87 @@ A release's version is also the C embedding API's: the tag's `X.Y.Z`
 chapter 18), and `tools/release.sh` refuses the tag otherwise. So every
 release bumps them, a firmware-only patch release included.
 
-To try a release layout before publishing it, point setup at the
-directory, or serve it over HTTP:
-
-```sh
-tools/release.sh v0.1.0                 # build/release/v0.1.0/
-gogo setup -release-url build/release/v0.1.0
-python3 -m http.server -d build/release 8765 &
-gogo setup -release-url http://127.0.0.1:8765/v0.1.0
-```
-
-**Local firmware build.** With `-offline`, or when the release cannot be
-downloaded (and you agree), setup builds the board's default firmware
-with `gogo firmware -build` and every feature the board has, into
-`build/setup-<board>` of the gogo source tree. It needs to run inside the
-gogo source tree and ESP-IDF v6.1.1 (`idf.py` on `PATH`, else
-`$IDF_PATH/export.sh` or `~/esp/esp-idf/export.sh`, which it sources).
-
 Options:
 
 - `-port P`, `-esptool path`: as for `gogo flash`.
 - `-board sticks3|cardputer`: skip the board question.
 - `-skip-wifi`: leave the board's Wi-Fi settings as they are.
-- `-new-layout`: flash although the board's partition table keeps NVS
-  elsewhere than the new firmware's, or cannot be read. Neither NVS area
-  is written, but the old settings are then not used, and the new
-  firmware (or a later one) may reuse the space where they were.
-- `-reflash`: flash the firmware even when the board already runs the
-  same version (step 4), without asking the board.
 - `-yes`: take the default answer to every question, without asking;
   the Wi-Fi step is then skipped, and a board esptool cannot tell apart
   needs `-board`.
-- `-dry-run`: run only what reads (esptool's chip check, the download,
-  the board's `info`, the Wi-Fi scan) and print the esptool commands and
-  settings that would be written, or that the firmware would not be
-  reflashed, without writing anything.
-- `-no-usb-reset`: no automatic USB reset when esptool cannot reach the
-  chip or the board does not answer its `info` (start of this chapter;
-  only a device that fails the USB descriptor check is reset, so a new
-  board, whose firmware never answers, is left alone).
+**Local firmware build.** When the release cannot be downloaded (and you
+agree), or with `-offline`, setup builds the board's default firmware
+with `gogo firmware -build` and every feature the board has, into
+`build/setup-<board>` of the gogo source tree. It needs to run inside the
+gogo source tree and ESP-IDF v6.1.1 (`idf.py` on `PATH`, else
+`$IDF_PATH/export.sh` or `~/esp/esp-idf/export.sh`, which it sources).
 
 On failure setup prints the problem and a `fix:` line, and stops; it is
 safe to run again.
+
+## Maintainer and test flags
+
+These are left out of the commands' help (`gogo help -all <command>`
+lists them) because they exist for testing, releases or the odd broken
+USB adapter. They work as described here.
+
+- `-no-usb-reset` (every board command; or `GOGO_NO_USB_RESET=1`): no
+  automatic USB reset (start of this chapter). For `gogo setup`, only a
+  device that fails the USB descriptor check is reset anyway, so a new
+  board, whose firmware never answers, is left alone.
+- `gogo monitor -until text`: stop after the first line containing
+  `text`, e.g. `-until "gogo: vm exited"` (scripts and CI; `gogo run` on
+  a board stops there by itself). `-t` is the old name of `-timeout`.
+- `gogo config scan`, `gogo config stats`: the old names of `gogo device
+  scan` and `stats`, with a note; they go away in the next release.
+- `gogo setup -release-url URL|DIR` (or `$GOGO_RELEASE_URL`): take the
+  files of one release from an `http(s)` URL or a local directory, such
+  as one filled by `gh release download` or `tools/release.sh`.
+  To try a release layout before publishing it, point setup at the
+  directory, or serve it over HTTP:
+  
+  ```sh
+  tools/release.sh v0.1.0                 # build/release/v0.1.0/
+  gogo setup -release-url build/release/v0.1.0
+  python3 -m http.server -d build/release 8765 &
+  gogo setup -release-url http://127.0.0.1:8765/v0.1.0
+  ```
+- `gogo setup -offline`: build the firmware locally (above) instead of
+  downloading it.
+- `gogo setup -new-layout`: flash although the board's partition table
+  keeps NVS elsewhere than the new firmware's, or cannot be read. Neither
+  NVS area is written, but the old settings are then not used, and the
+  new firmware (or a later one) may reuse the space where they were.
+- `gogo setup -reflash`: flash the firmware even when the board already
+  runs the same version (step 4), without asking the board.
+- `gogo setup -dry-run`: run only what reads (esptool's chip check, the download,
+  the board's `info`, the Wi-Fi scan) and print the esptool commands and
+  settings that would be written, or that the firmware would not be
+  reflashed, without writing anything.
+- `gogo device usb-reset` bus-resets the board's USB device, which brings back a
+  USB link that went silent without restarting the chip or its program
+  (the other operations do it on their own when the board does not
+  answer, unless `-no-usb-reset` is given; see the start of this
+  chapter). It finds the device from the serial port, refuses any device
+  that is not Espressif's (vendor id 0x303a) and a port another of your
+  programs has open (programs of root or other users cannot be seen),
+  and waits for the port to come back:
+
+  ```text
+  $ gogo device -port /dev/cu.usbmodem5101 usb-reset
+  reset USB device 303a:1001 at location 0x05100000 (USB bus reset; the chip keeps running)
+  /dev/cu.usbmodem5101 is back
+  ```
+
+  On macOS it re-enumerates the device through IOKit; on Linux it is the
+  `USBDEVFS_RESET` ioctl on `/dev/bus/usb/BBB/DDD`, which needs the udev
+  rule of the known issues; Windows has no `usb-reset` (replug the
+  board).
+- `gogo build -actor-identity compact|wide`: the old way to choose the
+  identity, which the target decides now; kept for one release. `wide`
+  for a board is an error; `compact` for host builds for the host
+  runtimes that run the compact identity today (gogovm, libgogo, the v1
+  star server `gogoserver`), as the Makefile's test images do.
 
 ## gogo version
 
@@ -957,7 +1129,7 @@ gogopeer --init-peer-id /absolute/state-directory
 gogopeer [--limit KEY=VALUE]... --print-limits
 ```
 
-It runs images built with `gogo build -actor-identity wide`, one VM
+It runs images built for target host (plain `gogo build`), one VM
 (domain) per `--domain`, 1 to 32, each running its own `main`.
 `--init-peer-id` creates (or prints) the process's persistent PeerID
 in its state directory. The main options:
@@ -982,7 +1154,8 @@ in its state directory. The main options:
 a time. Exit status: 0 after a clean stop, 1 if a domain or a rebuild
 failed, 2 for a bad option or configuration. Program output is
 prefixed `[domain ID/BOOT] `. `make server` builds `build/gogoserver`,
-the host for chapter 20's star, which runs compact images with the
+the host for chapter 20's star, which runs compact images (for now built
+with `gogo build -actor-identity compact`, above) with the
 options above that do not concern peers. The full reference is
 [docs/peer-runtime.md](../peer-runtime.md); chapter 24 is the guide.
 
@@ -1015,9 +1188,10 @@ tests, it runs:
   file, format a `.go` copy (or use `gofmt` on standard input:
   `gofmt < f.gg > f.tmp && mv f.tmp f.gg`).
 - `make test-examples`: every program in `examples/` and
-  `platform/esp32s3/examples/` must build (the board-only ones too:
+  `platform/esp32s3/examples/` must build, each for the target in its
+  `gogo.toml` (the board-only ones too:
   building needs no board), and the ones with an `expected.out` run with
-  `gogo run` and must print it (`tools/examples.sh`, which reads the
+  `gogo run --target host` and must print it (`tools/examples.sh`, which reads the
   same `input`, `config`, `fsroot`, `mods/` and `expected.err` files as
   the golden tests). A new example without an `expected.out` is still
   built on every run. An example of several packages keeps its program

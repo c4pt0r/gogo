@@ -2,7 +2,8 @@
 // (Gain 0) and prints the RMS and peak of every 500 ms, with the time since
 // the open. Run audiotone on the other board at the same time.
 //
-//	gogo build platform/esp32s3/examples/audiolisten -o listen.ggb && gogo flash listen.ggb
+//	gogo run platform/esp32s3/examples/audiolisten   # on the board (gogo.toml: target = "sticks3")
+//	gogo build --target sticks3 -o listen.ggb platform/esp32s3/examples/audiolisten && gogo-sim --board sticks3 listen.ggb   # simulated
 package main
 
 import (

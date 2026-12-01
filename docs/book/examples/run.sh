@@ -7,7 +7,8 @@
 #   input          fed to stdin (gpio / kbd / power script)
 #   fsroot         present: run with --fs-root on a fresh temp directory
 #                  (a line "sd" also creates the /sd directory)
-#   mods/<name>/   present: each is built as a module into <fs root>/flash/<name>.ggb
+#   mods/<name>/   present: each is built as a module into <fs root>/flash/<name>.ggb,
+#                  compact (--target sticks3), as gogo run on host runs gogovm
 #                  (implies an fs root, like fsroot)
 #   config         used as the config store ($GOGO_CONFIG)
 #   compile-fails  present: the program must NOT compile; the compiler's
@@ -17,8 +18,9 @@
 #   app/           a program of several packages: built and run from app/
 #                  (the build root, so its imports start with app/) when the
 #                  example directory itself has no .gg files
-#   peer           a server program (chapter 24): built with
-#                  -actor-identity wide, then this sh script runs it in
+#   peer           a server program (chapter 24): built with plain
+#                  gogo build for target host (the wide identity), then
+#                  this sh script runs it in
 #                  gogopeer in a fresh directory, with $GOGO_PEER, $IMAGE
 #                  (the built program) and $PEER_LIB (peerlib.sh); the
 #                  script's stdout and stderr are compared as above.
@@ -52,7 +54,7 @@ for name in $names; do
         : >"$out"
     elif [ -f "$d/peer" ]; then
         img="$tmp/$name.ggb"
-        if ! (cd "$src" && "$gogo" build -actor-identity wide . -o "$img") >"$err" 2>&1; then
+        if ! (cd "$src" && "$gogo" build . -o "$img") >"$err" 2>&1; then
             echo "FAIL $name: does not build"; cat "$err"; fail=$((fail+1)); continue
         fi
         if [ ! -x "$gogopeer" ]; then
@@ -73,7 +75,7 @@ for name in $names; do
                 mkdir -p "$root/flash"
                 for m in "$d"/mods/*/; do
                     mn=$(basename "$m")
-                    (cd "$m" && "$gogo" build . -o "$root/flash/$mn.ggb") || { echo "FAIL $name: module $mn"; fail=$((fail+1)); continue 2; }
+                    (cd "$m" && "$gogo" build --target sticks3 . -o "$root/flash/$mn.ggb") || { echo "FAIL $name: module $mn"; fail=$((fail+1)); continue 2; }
                 done
             fi
             args="--fs-root $root"
@@ -82,7 +84,7 @@ for name in $names; do
         [ -f "$d/config" ] && cfg="$d/config"
         stdin=/dev/null
         [ -f "$d/input" ] && stdin="$d/input"
-        (cd "$src" && GOGO_CONFIG="$cfg" GOGOPATH= "$gogo" run $args . <"$stdin" >"$out" 2>"$err")
+        (cd "$src" && GOGO_CONFIG="$cfg" GOGOPATH= "$gogo" run --target host $args . <"$stdin" >"$out" 2>"$err")
         code=$?
         if [ $code -ne 0 ]; then
             echo "FAIL $name: exit status $code"; cat "$err"; fail=$((fail+1)); continue

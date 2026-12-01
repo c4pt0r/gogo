@@ -29,17 +29,15 @@ such a certificate:
 ```sh
 go build -o build/gogo ./cmd/gogo
 mkdir -p /tmp/mods
-build/gogo build examples/hotload/mods/worker_v1 -o /tmp/mods/worker_v1.ggb
-build/gogo build examples/hotload/mods/worker_v2 -o /tmp/mods/worker_v2.ggb
+build/gogo build --target sticks3 examples/hotload/mods/worker_v1 -o /tmp/mods/worker_v1.ggb
+build/gogo build --target sticks3 examples/hotload/mods/worker_v2 -o /tmp/mods/worker_v2.ggb
 (cd /tmp/mods && python3 -m http.server --bind 127.0.0.1 8000)   # in another terminal
 tailscale funnel 8000                                             # in a third; prints the https URL
 
 gogo config set wifi.ssid <name>
 gogo config set wifi.password -                         # reads stdin
 gogo config set demo.modurl https://<machine>.<tailnet>.ts.net   # base URL, no trailing /
-build/gogo build examples/hotload_net -o hotload_net.ggb
-build/gogo flash hotload_net.ggb
-build/gogo monitor -reset -timeout 60 -until "done"
+build/gogo run examples/hotload_net      # gogo.toml: target = "sticks3"; Ctrl-C to stop
 ```
 
 Stop the funnel when you are done: while it runs, anyone can read the

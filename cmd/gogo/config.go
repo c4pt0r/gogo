@@ -41,7 +41,7 @@ import (
 // checking all of them; `export` prints the store as such a file, secrets
 // as comments without their values.
 
-const configUsage = "usage: gogo config [-port P | -local] [-no-usb-reset] set <key> <value|-> | get <key> | list | rm <key> | import [-n] <file|-> | export | keys | scan | stats"
+const configUsage = "usage: gogo config [flags] set <key> <value|-> | get <key> | list | rm <key>\n                         | import <file|-> | export | keys"
 
 const (
 	configMaxKey   = 15

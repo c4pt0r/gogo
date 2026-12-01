@@ -1,0 +1,4 @@
+# This example is for the M5Cardputer: gogo run installs it on the board
+# connected (see gogo help target). To run it on this computer instead:
+# gogo run --target host examples/logup
+target = "cardputer"

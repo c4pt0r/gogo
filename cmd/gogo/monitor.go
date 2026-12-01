@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const monitorUsage = "usage: gogo monitor [-port P] [-timeout seconds] [-until text] [-reset] [-no-usb-reset]"
+const monitorUsage = "usage: gogo monitor [flags]"
 
 type monitorOpts struct {
 	port  string
@@ -158,13 +158,18 @@ func monitorCmd(args []string) error {
 			return err
 		}
 	}
-	return monitorRun(o, monitorEnv{
+	return monitorRun(o, defaultMonitorEnv())
+}
+
+// defaultMonitorEnv is the serial port, the chip reset and the terminal.
+func defaultMonitorEnv() monitorEnv {
+	return monitorEnv{
 		open:   func(p string) (io.ReadWriteCloser, error) { return openSerial(p) },
 		reset:  func(rw io.ReadWriteCloser) error { return resetChip(rw.(*os.File)) },
 		out:    os.Stdout,
 		errOut: os.Stderr,
 		usb:    defaultUSBEnv(),
-	})
+	}
 }
 
 // monitorEnv holds the side effects of gogo monitor, replaced in tests.

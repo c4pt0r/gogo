@@ -39,11 +39,13 @@ path, and packages of your own (section 3.1.1):
 | `gogo/errors` | `New`, `Is`, `Unwrap`, and the error codes every package shares (`errors.NotFound`, ...) |
 
 Go's standard library is not available. Importing `fmt` looks for a
-package of your own called `fmt`, finds none and says where it looked:
+package of your own called `fmt`, finds none, says which gogo library
+you probably meant and where it looked:
 
 ```text
-main.gg:2:8: gogo: import "fmt": package not found; searched:
-	. (build root: serves only imports starting with "app/")
+main.gg:2:8: gogo: import "fmt": package not found: use "gogo/fmt" (gogo's libraries are imported as "gogo/<name>"; Go's standard library is not available)
+searched for a package of your own named "fmt":
+	. (the program's directory "app": only imports starting with "app/" are looked up here)
 	/home/you/gogo/fmt (search path: no such directory)
 ```
 

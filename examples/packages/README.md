@@ -40,7 +40,7 @@ where it looked:
 
 ```text
 examples/packages/app/sensors/sensors.gg:7:2: gogo: import "units/stats": package not found; searched:
-	examples/packages/app (build root: serves only imports starting with "app/")
+	examples/packages/app (the program's directory "app": only imports starting with "app/" are looked up here)
 	...
 ```
 
@@ -64,10 +64,9 @@ $ PATH=$PWD/build:$PATH GOGOPATH=examples/packages/gopath examples/packages/hell
 hello from a script; room 21.5C
 ```
 
-On a board, build the image the same way and flash it
-(`GOGOPATH=examples/packages/gopath build/gogo build examples/packages/app -o app.ggb`,
-then `gogo flash app.ggb`): packages are compiled into the image, so the
-board needs no GOGOPATH.
+On a board, run it for the board
+(`GOGOPATH=examples/packages/gopath build/gogo run --target sticks3 examples/packages/app`):
+packages are compiled into the image, so the board needs no GOGOPATH.
 
 `make test-examples` builds and runs both, with `GOGOPATH` set from the
 file `gogopath` here (a path relative to this directory), and compares

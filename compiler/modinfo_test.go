@@ -205,7 +205,7 @@ func TestOptionalDirectiveErrors(t *testing.T) {
 	}
 	tests := []struct{ name, src, directive, want string }{
 		{"no driver", useLib, "//gogo:optional", `a/a.gg:3:1: gogo: //gogo:optional names no driver`},
-		{"unknown directive", useLib, "//gogo:optinal tls", `a/a.gg:3:1: gogo: unknown directive //gogo:optinal (want //gogo:optional, //gogo:ondemand, //gogo:builtin or //gogo:reserved)`},
+		{"unknown directive", useLib, "//gogo:optinal tls", `a/a.gg:3:1: gogo: unknown directive //gogo:optinal (want //gogo:optional, //gogo:targets, //gogo:ondemand, //gogo:builtin or //gogo:reserved)`},
 		{"glued name", useLib, "//gogo:optionaltls", `unknown directive //gogo:optionaltls`},
 		{"empty in main", "package main\n\n//gogo:optional\n\nfunc main() {}\n", "", `main.gg:3:1: gogo: //gogo:optional names no driver`},
 		{"builtin apart", useLib, "//gogo:builtin", `a/a.gg:3:1: gogo: //gogo:builtin must be the last line of a declaration's doc comment`},
@@ -274,5 +274,59 @@ func Unused() int { return 2 }
 	}
 	if strings.Contains(dis, "a.Unused") {
 		t.Errorf("a.Unused compiled:\n%s", dis)
+	}
+}
+
+// RequirementSources names the package (and the call) each requirement
+// comes from, once per package: a library's own opens under its import
+// path, package main's under "main".
+func TestRequirementSources(t *testing.T) {
+	src := "package main\nimport (\n\t\"gogo/http\"\n\t\"gogo/port\"\n)\nfunc main() {\n\t_, _ = http.Get(\"http://x/\", 0)\n\t_, _ = port.Open(\"kbd\", 1)\n\t_, _ = port.Open(\"kbd\", 2)\n}\n"
+	prog, err := Load(writeProg(t, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := RequirementSources(prog, CompileOptions{})
+	var got []string
+	for _, s := range srcs {
+		got = append(got, s.Pkg+":"+s.Name)
+		if s.Pkg == "main" && (s.Pos.Line != 8 || !strings.HasSuffix(s.Pos.Filename, "main.gg")) {
+			t.Errorf("main's kbd at %v, want main.gg:8", s.Pos)
+		}
+		if s.Name == "tcp" && !strings.HasPrefix(s.Pkg, "gogo/") {
+			t.Errorf("tcp from %q, want a gogo library", s.Pkg)
+		}
+	}
+	if strings.Count(strings.Join(got, " "), "main:kbd") != 1 {
+		t.Errorf("sources %v: want main:kbd once", got)
+	}
+}
+
+// //gogo:targets is recorded on the package: gogo/peer and gogo/resolve
+// are host only; a package without it supports every target.
+func TestTargetsDirective(t *testing.T) {
+	src := "package main\nimport (\n\t\"gogo/peer\"\n\t\"gogo/resolve\"\n\t\"gogo/fmt\"\n)\nfunc main() { _, _ = peer.Door(\"p\", 1, 1); _, _ = resolve.LookupAll(\"x\", 1); fmt.Println() }\n"
+	prog, err := Load(writeProg(t, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, l := range prog.Libs {
+		got[l.Pkg.Path()] = strings.Join(l.Targets, " ")
+	}
+	if got["gogo/peer"] != "host" || got["gogo/resolve"] != "host" || got["gogo/fmt"] != "" {
+		t.Errorf("targets %v", got)
+	}
+	if used := UsedPackages(prog, CompileOptions{}); !used["gogo/peer"] || !used["gogo/resolve"] {
+		t.Errorf("used %v", used)
+	}
+	// gogo/node imports gogo/peer for its wide facade only: a compact
+	// image does not use it, a wide one does.
+	prog, err = Load(writeProg(t, "package main\nimport \"gogo/node\"\nfunc main() { _, _ = node.Whereis(\"n\", \"x\", 1) }\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if UsedPackages(prog, CompileOptions{})["gogo/peer"] || !UsedPackages(prog, CompileOptions{WideIdentity: true})["gogo/peer"] {
+		t.Error("gogo/peer: want unused compact, used wide")
 	}
 }

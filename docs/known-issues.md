@@ -8,6 +8,29 @@ the M5StickS3 and the Cardputer ADV. The design is in
 [design.md](design.md); the book's appendix lists the documented limits
 ([13-appendices.md](book/13-appendices.md)).
 
+## Breaking changes since v0.2.0: targets
+
+A program is now built for a **target**: `host` (the default), `sticks3`
+or `cardputer`, from `--target` or a `gogo.toml` (book chapter 12,
+Targets). What changed for existing commands and scripts:
+
+- **`gogo build` builds target host, the wide identity**, by default (it
+  built compact before). A `.ggb` for a board needs the board's target:
+  `gogo build --target sticks3`, or `target = "sticks3"` in a `gogo.toml`.
+  A host image is for the server runtime (`gogopeer`): `gogo flash` and
+  `gogo run` refuse it with a pointer to the right command.
+- **`gogo flash dir` / `file.gg` needs a board target**; it says so when
+  the target is host. `gogo flash app.ggb` of a board's image is as before.
+- **`gogo run` on a board target** (a `gogo.toml` that names a board)
+  builds, flashes and shows the board's output instead of running on this
+  computer; `gogo run --target host` runs it here. The board examples in
+  `examples/` now carry such a `gogo.toml`.
+- **Using what the target lacks is a compile error**: a driver or mount
+  the board does not have, or `gogo/peer` / `gogo/resolve` (host only) on
+  a board.
+- **`gogo-font` is now `tools/fontgen`** (`go run ./tools/fontgen`), a
+  maintainer tool.
+
 ## Breaking changes since v0.2.0
 
 Embedding hosts written for v0.2.0 (the host-port API was marked
@@ -229,6 +252,16 @@ rebuilt:
   speaks `gogo config` through `runtime/configsvc` over its own `KvHal`.
 
 ## Deprecated, removed in the next release
+
+- `gogo build -actor-identity compact|wide`: the target decides the
+  identity (host wide, a board compact). The flag is hidden and still
+  accepted for one release: `wide` on a board target is an error;
+  `compact` on host builds a compact host image, the only way to make one
+  for the host runtimes that run the compact identity today (`gogovm`
+  used directly, libgogo, the v1 star server `gogoserver`; the
+  Makefile's test images use it). It goes away when the server merge
+  (design 2026-12-01 §8, step 3) and the host runtime (step 4) settle
+  what those images are.
 
 - `gogo monitor -t seconds` is `-timeout seconds`; `-t` still works and
   says so on standard error.
@@ -985,7 +1018,7 @@ rebuilt:
   capability), the new one `PEER_PROFILE` (counted in `profile_rejected`
   when it accepts). There is no compatibility mode or downgrade.
   *Workaround:* upgrade every host of a cluster together, and rebuild
-  compact images with `gogo build -actor-identity wide`. See
+  compact images with `gogo build` (target host builds wide). See
   [PEER_SERVER.md](../runtime/server/PEER_SERVER.md).
 - **`gogopeer` reconnects slowly after repeated failures.** Each peer's dial
   backoff doubles from 250 ms up to a fixed 30 s cap (jittered between half
@@ -1526,6 +1559,25 @@ LE".
 
 ## Tooling
 
+- **`gogo run` on host still runs `gogovm`**, until the host runtime is
+  one program (design 2026-12-01 §8, step 4). gogovm has the compact
+  identity and not the server's ports, so `gogo run` compiles a host
+  program compact, refuses a program that uses `gogo/peer` or
+  `gogo/resolve` ("needs the server runtime, which 'gogo run' does not
+  use yet": build it with `gogo build` and run it in `gogopeer`), and
+  refuses a host image built by `gogo build` (wide). Hot-load modules
+  for a program under `gogo run` are built compact, with a board target
+  (`gogo build --target sticks3`). *Cost:* `gogo build x && gogo run
+  x.ggb` no longer works for host programs; run the source.
+- **`gogo-sim` is `gogovm` under another name**, built by `make vm` but
+  not yet in a release or `install.sh` (design §8, step 5). `--board`
+  models the board firmware's parameter defaults and leaves out the
+  hardware the board lacks; it does not model the board's speed, its
+  256 KB ceiling for an actor's memory, or its screen size.
+- **`gogo.toml` is a small TOML subset**: `key = "value"` lines (values
+  quoted), `#` comments, and a `[vm]` section; no other sections, arrays,
+  inline tables or multi-line strings.
+
 - **`gogo setup` on Windows** needs `-port COMn` (it cannot list serial
   ports there). It flashes the firmware and the first program, but skips
   the Wi-Fi step and does not watch the program print: `gogo` cannot use
@@ -1556,7 +1608,8 @@ LE".
   the VM is idle, so a busy actor delays key events.
 - **Test-only VM flags** (`--without`, `--fs-quota`, `--net-fd`,
   `--sim-clock`) are not passed through by `gogo run`. *Workaround:* run
-  `build/gogovm` directly on an image built with `gogo build`.
+  `build/gogovm` directly on an image built with `gogo build --target
+  sticks3` (gogovm runs the compact identity).
 - **`--fs-quota` is per medium** (`/flash` and `/sd` each), counts the
   files already in the directory, and gives room back on delete and
   truncation; it only sees the VM's own changes, so files the host adds

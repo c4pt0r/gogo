@@ -385,7 +385,7 @@ holders have been audited: lazy net subscriptions retain full incarnations,
 and the worker entry marker belongs to its live Actor instead of a saved
 compact PID. Mic Chunk admission includes the extra wide From words.
 The image/embedding contract is now available experimentally. Compile with
-`gogo build -actor-identity wide` (or `compiler.CompileWithOptions`) to
+`gogo build` for target host (or `compiler.CompileWithOptions`) to
 require `wide_identity` and format 15.9, and include own-struct wire shapes
 without requiring a `gogo/node` import. When imported, `gogo/node` now
 selects its peer service facade in wide images; compact images keep v1 and
@@ -475,7 +475,7 @@ be canonical and fit their 32/64-bit width. Own structs use `0x12`, shape hash
 u32, field count varint, name length/name, then fields. The older unshaped
 `0x11` form is rejected; both modules must have matching shape metadata.
 The compiler emits this metadata for programs importing `gogo/node` and for
-every wide image (`-actor-identity wide`), so programs that use only
+every wide image (target host), so programs that use only
 `gogo/peer` carry it too.
 
 `PeerCodec.max_value_bytes` is supplied after deducting the operation's

@@ -1,7 +1,7 @@
 # Helpers for chapter 24's `peer` scripts (sourced, not run). run.sh runs
 # each script in a fresh directory with:
 #   GOGO_PEER  the gogopeer binary
-#   IMAGE      the example built with -actor-identity wide
+#   IMAGE      the example built with gogo build (target host: wide)
 # These helpers write the same files the chapter shows, with real paths.
 
 # A shared cluster ID and key for every process of the example.

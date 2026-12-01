@@ -23,7 +23,7 @@ T=$B/dice-driver/run
 rm -rf "$T"; mkdir -p "$T"
 fail=0
 
-"$B/gogo" build "$D" -o "$T/dice.ggb" || { echo "FAIL build $D"; exit 1; }
+"$B/gogo" build --target sticks3 "$D" -o "$T/dice.ggb" || { echo "FAIL build $D"; exit 1; }
 
 # No config store: the VM reads vm.max_ports from it.
 GOGO_CONFIG=$T/no-config; export GOGO_CONFIG

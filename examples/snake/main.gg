@@ -19,7 +19,8 @@
 // monitor's DownMsg (reason NoConnection) brings a local autopilot back,
 // and the board rejoins when the server returns. The server is this same
 // program with snake.serve (a port) on a host VM with real sockets:
-// GOGO_NET=host gogo run examples/snake (see README.md).
+// GOGO_NET=host gogo run --target host examples/snake (see README.md).
+// gogo run examples/snake installs it on the Cardputer (gogo.toml).
 //
 // Keys: arrows (Fn+; . , / on the Cardputer), the same keys without Fn, or
 // WASD steer and switch to manual; m toggles auto/manual; p pauses; Enter

@@ -19,8 +19,15 @@ The package is `gogo/code`. Its full reference is in
 same format and are built the same way:
 
 ```sh
-gogo build ./greeter -o greeter.ggb     # a module is a .ggb image like any other
+gogo build --target sticks3 ./greeter -o greeter.ggb     # a module is a .ggb image like any other
 ```
+
+A module is built for the same target as the program that loads it
+(chapter 12, Targets). For now that is a board's even for a program you
+run on this computer: `gogo run` runs host programs in `gogovm`, with a
+board's compact identity, until the host runtime is one program; so
+build modules with `--target sticks3` (or `cardputer`), or put the target
+in a `gogo.toml`.
 
 A module is an ordinary gogo `package main`, and may have packages of its
 own: built from `greeter/`, `import "greeter/words"` is `greeter/words/`,
@@ -113,7 +120,7 @@ copies it over the USB cable, while the board runs, into the board's
 `/flash`:
 
 ```sh
-gogo build ./greeter -o greeter.ggb
+gogo build --target sticks3 ./greeter -o greeter.ggb
 gogo push greeter.ggb                       # to /flash/greeter.ggb
 gogo push worker_v2.ggb /flash/mods/w.ggb   # to another path (the directory must exist)
 ```
