@@ -49,6 +49,7 @@ stop_all() {
 abort() {
 	echo "peer-capacity: $*" >&2
 	stop_all
+	[[ -n ${CAP_DIR:-} ]] || rm -rf "$dir"
 	exit 1
 }
 trap 'stop_all' INT TERM
