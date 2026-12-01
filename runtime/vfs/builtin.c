@@ -29,6 +29,7 @@
 #include "opcodes.h"
 #include "host.h"
 #include "config.h"
+#include "wide.h"
 #include <string.h>
 
 #define CHARGE_WORDS (GOGO_FS_SLOT_BYTES / 4u)
@@ -67,8 +68,10 @@ static const PortDriver file_drv = {
     .close = f_close, .can_event = f_can_event
 };
 
-/* The open file t names if a owns it, else NULL (Closed). */
+/* The open file t names if a owns it, else NULL (Closed). In a wide VM a
+ * File is a boxed PID: its native port PID first (no-op otherwise). */
 static Port *file_of(Vm *vm, const Actor *a, term t) {
+    t = pid_native(vm, a, t);
     if (!port_is(vm, t)) return NULL;
     uint32_t i = term_pid_slot(t) - vm->port_base;
     if (i >= vm->port_n) return NULL;
@@ -339,6 +342,10 @@ static uint32_t fs_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t 
                 vfs_close(st, slot);
                 res = T_ZEROPID;
                 e = vm->open_err;               /* the port layer's reason (port.h) */
+            } else {
+                term native = res;              /* the language's PID (a wide VM boxes it; may GC) */
+                uint32_t why = pid_box(vm, a, native, &res);
+                if (why) { port_close(vm, native); return why; }
             }
         }
         break;
@@ -623,9 +630,9 @@ static bool close_send(VfsAsync *as, VfsFile *f, int slot) {
     STAT_SET(as, running, as->inflight);
     return true;
 }
-/* The owner's reference to f goes to a CLOSE; slot (if any) is CLOSING
- * until it completes. f NULL: just the slot. idle (no request of the
- * caller runs on f): a file that is not open is dropped here, at once. */
+/* The owner's reference to f goes to a CLOSE. f NULL: just the slot.
+ * idle (no request of the caller runs on f): a file that is not open is
+ * dropped here, at once. */
 static void retire(Vm *vm, VfsAsync *as, VfsFile *f, int slot, bool idle) {
     if (slot >= 0) {
         VfsSlot *s = slot_at(vm->vfs, slot);
@@ -637,6 +644,11 @@ static void retire(Vm *vm, VfsAsync *as, VfsFile *f, int slot, bool idle) {
         slot_free(vm->vfs, slot);
         return;
     }
+    /* No request of the caller on f: the slot is free at once, as a
+     * board's Close frees it (Close then Open never sees TooMany); the
+     * descriptor closes on a pool thread. Else the slot stays CLOSING
+     * until the CLOSE completes. */
+    if (idle) { slot_free(vm->vfs, slot); slot = -1; }
     if (as->n_closes || !close_send(as, f, slot)) close_queue(vm, as, f, slot);
 }
 
@@ -766,7 +778,7 @@ static int step_send(Vm *vm, VfsAsync *as, Actor *a, Wait *w, uint32_t rb) {
     const uint8_t *p = NULL;
     uint32_t n = 0, k;
     VfsReq *q = &w->q;
-    q->flags = 0;
+    if (w->op != FS_RENAME) q->flags = 0;   /* RENAME: its owner-decided flags (vfs_q_rename) */
     switch (w->op) {
     case FS_OPEN: q->kind = VFS_Q_OPEN; return send(as, w, NULL, 0, RES_BYTES);
     case FS_READ: q->kind = VFS_Q_READ; return send(as, w, NULL, 0, RES_BYTES + q->n);
@@ -922,6 +934,11 @@ static uint32_t resume(Vm *vm, VfsAsync *as, Actor *a, Wait *w, uint32_t ra, uin
         s->used = VFS_S_USED | VFS_S_ASYNC;
         s->f.p = f;
         w->slot = -1;
+        {
+            term native = res;                  /* the language's PID (a wide VM boxes it; may GC) */
+            uint32_t why = pid_box(vm, a, native, &res);
+            if (why) { port_close(vm, native); wait_free(vm, as, w); return why; }
+        }
         return finish(vm, as, a, w, ra, two, res, GOGO_E_OK);
     }
     case FS_READ: {

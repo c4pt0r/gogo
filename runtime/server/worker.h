@@ -5,6 +5,7 @@
 #include "budget.h"
 #include "blocking.h"
 #include "resolve.h"
+#include "fs.h"
 #include "../include/gogo.h"
 
 typedef struct ServerRuntime ServerRuntime;
@@ -35,6 +36,15 @@ typedef struct ServerRuntimeConfig {
     ServerBlockingConfig blocking;
     int blocking_grace_ms; /* free waits this long for running ops, then detaches */
     const ServerResolveHook *resolve; /* optional "resolve" port resolver; must outlive the pool */
+    /* gogo/fs (fs.h): up to two mounts (/flash, /sd) per domain, by domain
+     * id; copied by new, which opens each directory (the strings are not
+     * kept) after server_fs_root_check. fs_open: files open at once per
+     * domain, 1..SERVER_FS_OPEN_MAX (0: SERVER_FS_OPEN_DEFAULT); a call not
+     * done after fs_timeout_ms (0: never) is Timeout. The requests run on
+     * the blocking pool (op SERVER_FS_OP; new raises its per-task caps to
+     * SERVER_BLOCKING_MAX_IO when any domain has a mount). */
+    const ServerFsMount *fs_mounts;
+    uint32_t fs_mount_count, fs_open, fs_timeout_ms;
     void *ctx;
     /* Called on domain owners, possibly concurrently; must return promptly.
      * Bytes are borrowed for this call. No VM pointer is exposed. */
@@ -82,7 +92,7 @@ void server_domain_defaults(ServerDomainConfig *config);
  * links' remote PIDs, 61440 (book 6.2, as gogovm). */
 uint32_t server_domain_max_actors(const ServerDomainConfig *config);
 /* Copies images and settings; 1..256 explicit domains, unique IDs.
- * vm.grant/fs_root are currently unsupported: no shared filesystem roots.
+ * vm.grant/fs_root are unsupported: a domain's storage is fs_mounts.
  * The wide (peer) build returns SERVER_INVALID for any image that does not
  * declare `wide_identity` (see server_image_wide); compact images stay on v1.
  * new/start/restart/join/free belong to one controller thread. */
@@ -118,6 +128,8 @@ ServerResult server_domain_probe(ServerRuntime *runtime, uint32_t index, uint64_
 ServerResult server_domain_stats(ServerRuntime *runtime, uint32_t index, ServerDomainStats *stats);
 ServerResult server_runtime_io_probe(ServerRuntime *runtime, uint64_t *serial);
 void server_runtime_blocking_stats(ServerRuntime *runtime, ServerBlockingStats *stats);
+/* A domain's gogo/fs counters, summed over its boots (false: no mounts). */
+bool server_domain_fs_stats(ServerRuntime *runtime, uint32_t index, VfsAsyncStats *stats);
 void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
 #if GOGO_WIDE_IDENTITY
 struct ServerPeerNetworkStats;

@@ -1,0 +1,175 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/fs"
+	"gogo/resolve"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+// clockUs is the server's monotonic clock in microseconds (server.clock_us).
+func clockUs() int64 {
+	s, _ := sys.Config("server.clock_us")
+	n := int64(0)
+	for i := 0; i < len(s); i++ {
+		n = n*10 + int64(s[i]-'0')
+	}
+	return n
+}
+
+func echo() {
+	for {
+		m := actor.Receive()
+		if r, ok := m.(actor.Request); ok {
+			actor.Reply(r, r.Body)
+		}
+	}
+}
+
+// callMaxUs is the slowest of n Calls to the echo actor, in microseconds.
+func callMaxUs(to actor.PID, n int) int64 {
+	worst := int64(0)
+	for i := 0; i < n; i++ {
+		t0 := clockUs()
+		if _, err := actor.Call(to, i, 1000); err != nil {
+			println("call failed", err.Error())
+		}
+		if d := clockUs() - t0; d > worst {
+			worst = d
+		}
+		actor.Sleep(5)
+	}
+	return worst
+}
+
+// nonblock: a writer waits on a held medium (the test holds it for the
+// window); meanwhile a 10 ms ticker and an echo Call keep running.
+func nonblock() {
+	root := actor.Self()
+	server := actor.Spawn(echo)
+	println("baseline_call_us", int(callMaxUs(server, 20)))
+	actor.Spawn(func() {
+		println("writing")
+		err := fs.WriteFile("/flash/stuck", "data")
+		println("write", int(err))
+		actor.Send(root, "written")
+	})
+	actor.Sleep(50) // the writer is on the medium by now
+	actor.Spawn(func() {
+		start := actor.Now()
+		ticks := 0
+		for actor.Now()-start < 2000 {
+			actor.Sleep(10)
+			ticks++
+		}
+		actor.Send(root, ticks)
+	})
+	worst := callMaxUs(server, 100)
+	ticks := 0
+	for ticks == 0 {
+		if n, ok := actor.Receive().(int); ok {
+			ticks = n
+		}
+	}
+	println("ticks", ticks, "call_max_us", int(worst))
+	for {
+		if s, ok := actor.Receive().(string); ok && s == "written" {
+			break
+		}
+	}
+	println("nonblock done")
+}
+
+// writer: WriteFile in a loop (the test restarts the domain under it).
+func writer() {
+	boot, _ := sys.Config("domain.boot")
+	for i := 0; ; i++ {
+		err := fs.WriteFile("/flash/w"+boot, "boot "+boot+" n "+strconv.Itoa(i))
+		if i < 3 || err != fs.OK {
+			println("boot", boot, "write", i, int(err))
+		}
+		if err != fs.OK {
+			return
+		}
+		got, err := fs.ReadFile("/flash/w"+boot, 100)
+		if err != fs.OK || got.String() != "boot "+boot+" n "+strconv.Itoa(i) {
+			println("boot", boot, "readback failed", int(err))
+			return
+		}
+		if i == 3 {
+			println("boot", boot, "running")
+		}
+		actor.Sleep(1)
+	}
+}
+
+// timeout: a File whose Write times out is Closed from then on.
+func timeout() {
+	f, err := fs.Open("/flash/t", fs.Write)
+	println("open", int(err))
+	println("ready")
+	actor.Sleep(200) // the test holds the medium meanwhile
+	err = f.Write("x")
+	println("write", int(err))
+	err = f.Write("y")
+	println("again", int(err))
+	f.Close()
+	_, err = fs.Stat("/flash/t")
+	println("stat", int(err))
+}
+
+// stuck: n actors each wait on a held medium (holding the domain's threads).
+func stuck(n int) {
+	for i := 0; i < n; i++ {
+		k := i
+		actor.Spawn(func() {
+			err := fs.WriteFile("/flash/s"+strconv.Itoa(k), "x")
+			println("stuck", k, int(err))
+		})
+	}
+	println("ready")
+	actor.Receive()
+}
+
+// lively: file calls and a host lookup keep working (another domain is stuck).
+func lively() {
+	t0 := clockUs()
+	for i := 0; i < 50; i++ {
+		if err := fs.WriteFile("/flash/l", strconv.Itoa(i)); err != fs.OK {
+			println("lively write", int(err))
+			return
+		}
+		if _, err := fs.Stat("/flash/l"); err != fs.OK {
+			println("lively stat", int(err))
+			return
+		}
+	}
+	_, err := resolve.Lookup("fixture.test", 1000)
+	code := 0
+	if c, ok := err.(errors.Code); ok {
+		code = int(c)
+	} else if err != nil {
+		code = -1
+	}
+	println("lively done", code, int((clockUs()-t0)/1000))
+}
+
+func main() {
+	mode, _ := sys.Config("test.mode")
+	switch mode {
+	case "nonblock":
+		nonblock()
+	case "writer":
+		writer()
+	case "timeout":
+		timeout()
+	case "stuck":
+		stuck(5)
+	case "lively":
+		lively()
+	default:
+		println("unknown mode", mode)
+	}
+}

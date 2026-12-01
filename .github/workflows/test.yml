@@ -118,6 +118,10 @@ jobs:
         run: make test-workers-san
       - name: Fixed domain thread checks
         run: make CC=clang test-workers-tsan
+      - name: Server file system (gogo/fs) memory checks
+        run: make test-vfs-async-san test-server-fs-san
+      - name: Server file system (gogo/fs) thread checks
+        run: make CC=clang test-vfs-async-tsan test-server-fs-tsan
       - name: Static peer worker memory checks
         run: make test-peer-worker-san
       - name: Static peer worker thread checks

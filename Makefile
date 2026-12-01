@@ -1164,9 +1164,9 @@ test-hostnet-tsan:
 
 HOSTNET_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/unix/test/test_hostnet.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(SERVER_REACTOR_SRCS)
 
-SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) $(SERVER_BLOCKING_SRCS) runtime/server/resolve_posix.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
+SERVER_WORKER_SRCS = runtime/server/worker_posix.c $(SERVER_REACTOR_SRCS) $(SERVER_BLOCKING_SRCS) runtime/server/resolve_posix.c runtime/server/fs_posix.c platform/unix/hostnet.c platform/unix/sockopts.c $(DIST_SRCS) $(LIB_SRCS)
 # Sources: hostnet, embed inbox, resolve, and with peers the dispatcher and bridge.
-SERVER_WORKER_FLAGS = -DGOGO_EMBED -DGOGO_MAX_SOURCES=5u -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
+SERVER_WORKER_FLAGS = -DGOGO_EMBED -DGOGO_FS_ASYNC=1 -DGOGO_MAX_SOURCES=6u -Iruntime/server -Iruntime/include -Iruntime/embed -Iruntime/vm -Iruntime/vfs -Iruntime/stream -Iruntime/board -Iruntime/net -Iruntime/dist -Iplatform/unix -pthread
 
 $(BUILD)/gogoserver: platform/unix/server_main.c $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
@@ -1186,6 +1186,27 @@ $(BUILD)/test_server_worker: runtime/server/test/test_worker.c $(SERVER_WORKER_S
 
 test-workers: $(BUILD)/test_server_worker worker-images
 	GOGO_WORKER_IMAGE=$(CURDIR)/$(BUILD)/worker/domain.ggb $(BUILD)/test_server_worker
+
+# gogo/fs on the server runtime (runtime/server/fs.h): domains running
+# runtime/server/test/progs/fs on gated host directories (non-blocking,
+# restart, timeout isolation, configuration refusals), then the Go tests:
+# the golden fs programs on gogoserver and gogopeer with the output gogovm
+# gives, and the --fs / --limit command line.
+.PHONY: test-server-fs test-server-fs-san test-server-fs-tsan server-fs-images
+test: test-server-fs
+server-fs-images: gogo-cmd
+	@mkdir -p $(BUILD)/worker
+	$(BUILD)/gogo build runtime/server/test/progs/fs -o $(BUILD)/worker/fs.ggb
+$(BUILD)/test_server_fs: runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c runtime/vfs/test/async_fixture.h $(SERVER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -Iruntime/vm/test -Iruntime/vfs/test -o $@ runtime/server/test/test_server_fs.c runtime/vfs/test/async_fixture.c $(SERVER_WORKER_SRCS)
+test-server-fs: $(BUILD)/test_server_fs server-fs-images server peer-server
+	GOGO_FS_IMAGE=$(CURDIR)/$(BUILD)/worker/fs.ggb $(BUILD)/test_server_fs
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogoserver GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogopeer go test -count=1 -timeout=180s -run '^TestServerFs' ./tests/dist/
+test-server-fs-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/server-fs-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-fs
+test-server-fs-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/server-fs-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-server-fs
 
 .PHONY: test-server-workers test-workers-san test-workers-tsan
 test-server-workers: server test-workers

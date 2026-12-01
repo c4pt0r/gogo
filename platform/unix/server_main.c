@@ -16,7 +16,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { MAX_DOMAINS = 256, MAX_SETTINGS = 128, MAX_IMAGE = 16 * 1024 * 1024 };
+enum { MAX_DOMAINS = 256, MAX_SETTINGS = 128, MAX_IMAGE = 16 * 1024 * 1024, MAX_MOUNTS = 2 * MAX_DOMAINS };
 typedef struct Entry {
     ServerDomainConfig config;
     ServerSetting settings[MAX_SETTINGS];
@@ -64,10 +64,17 @@ static void usage(FILE *out) {
           "  --memory-mb N            VM memory limit per domain (default 64)\n"
           "  --max-actors N           Live actors per domain (default 16384; at most\n"
           "                           " MAX_ACTORS_TEXT ")\n"
-          "  --blocking-threads N     Host threads for blocking work (resolve port), 1..64 (default 4)\n"
+          "  --blocking-threads N     Host threads for blocking work (resolve port, gogo/fs), 1..64 (default 4)\n"
           "  --blocking-queue N       Blocking tasks waiting for a thread, 1..65536 (default 256)\n"
           "  --blocking-bytes N       Bytes held by blocking tasks (the \"blocking\" budget node; default 1048576)\n"
-          "  --stats-ms N             Report domain and I/O probes every N ms\n", out);
+          "  --stats-ms N             Report domain and I/O probes every N ms\n"
+          "  --fs ID:/flash=DIR[,quota=BYTES][,ro]\n"
+          "                           Serve host directory DIR as /flash (or /sd) of domain ID\n"
+          "                           (gogo/fs; owned by this user, not group/other writable,\n"
+          "                           roots never nested; quota takes k/m/g; ro: writes Refused)\n"
+          "  --limit fs-open=N        Files open at once per domain, 1..4096 (default 64)\n"
+          "  --limit fs-timeout-ms=N  A gogo/fs call not done after N ms is Timeout (default 0: none)\n"
+          "  --print-limits           Print the effective limits and exit\n", out);
 #if GOGO_WIDE_IDENTITY
     fputs("  --peer-diag MODE         With --stats-ms: conflicts (default) or all\n"
           "                           peer candidate/member/pending/decision entries\n"
@@ -77,8 +84,7 @@ static void usage(FILE *out) {
           "                           bridge-tx-bytes channel-items channel-bytes\n"
           "                           net-rx-items net-rx-bytes net-tx-items net-tx-bytes\n"
           "                           connection-tx-bytes tls-connection-bytes\n"
-          "                           max-calls max-watches\n"
-          "  --print-limits           Print the effective limits and exit\n"
+          "                           max-calls max-watches (and fs-open fs-timeout-ms)\n"
           "  --rebuild-on-usr1 ID     SIGUSR1 rebuilds only domain ID (as SIGHUP does each domain)\n", out);
 #endif
     fputs("  --help                   Show this help\n"
@@ -210,12 +216,14 @@ int main(int argc, char **argv) {
     int result = 2;
     uint32_t count = 0;
     uint64_t workers = 0, budget = 32, memory_mb = 64, max_actors = 0, stats_ms = 0, blocking_threads = 0, blocking_queue = 0, blocking_bytes = 0;
+    uint64_t fs_open = SERVER_FS_OPEN_DEFAULT, fs_timeout_ms = 0;
+    ServerFsMount mounts[MAX_MOUNTS]; char *mount_dirs[MAX_MOUNTS]; uint32_t mount_count = 0;
+    bool print_limits = false;
 #if GOGO_WIDE_IDENTITY
     const char *peer_path = NULL;
     bool peer_diag_all = false;
     ServerPeerConfig peer;
     ServerBudgetConfig limits; server_budget_config_defaults(&limits);
-    bool print_limits = false;
     bool rebuild_one = false; uint32_t rebuild_one_id = 0;
     if (argc == 3 && !strcmp(argv[1], "--init-peer-id")) {
         Peer128 id; ServerPeerError error;
@@ -232,11 +240,31 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *option = argv[i];
         if (!strcmp(option, "--help")) { usage(stdout); result = 0; goto cleanup; }
-#if GOGO_WIDE_IDENTITY
         if (!strcmp(option, "--print-limits")) { print_limits = true; continue; }
-#endif
         if (i + 1 == argc) { fprintf(stderr, "gogoserver: missing value for %s\n", option); goto cleanup; }
         const char *value = argv[++i];
+        if (!strcmp(option, "--fs")) {
+            const char *why;
+            if (mount_count == MAX_MOUNTS || !server_fs_mount_parse(value, &mounts[mount_count], &why)) {
+                fprintf(stderr, "gogoserver: invalid --fs %s (%s)\n", value, mount_count == MAX_MOUNTS ? "too many" : why);
+                goto cleanup;
+            }
+            const char *dir = mounts[mount_count].dir;
+            if (!(mount_dirs[mount_count] = strndup(dir, strcspn(dir, ",")))) { result = 1; goto cleanup; }
+            mounts[mount_count].dir = mount_dirs[mount_count];
+            mount_count++;
+            continue;
+        }
+        if (!strcmp(option, "--limit") && (!strncmp(value, "fs-open=", 8) || !strncmp(value, "fs-timeout-ms=", 14))) {
+            bool open = value[3] == 'o';
+            if (!number(value + (open ? 8 : 14), open ? SERVER_FS_OPEN_MAX : SERVER_FS_TIMEOUT_MAX, open ? &fs_open : &fs_timeout_ms) ||
+                (open && !fs_open)) {
+                fprintf(stderr, "gogoserver: invalid --limit %s (fs-open 1..%u, fs-timeout-ms 0..%u)\n", value,
+                        SERVER_FS_OPEN_MAX, SERVER_FS_TIMEOUT_MAX);
+                goto cleanup;
+            }
+            continue;
+        }
 #if GOGO_WIDE_IDENTITY
         if (!strcmp(option, "--peer-config")) {
             if (peer_path) goto bad;
@@ -282,18 +310,36 @@ int main(int argc, char **argv) {
 bad:
         fprintf(stderr, "gogoserver: invalid %s option\n", option); goto cleanup;
     }
-#if GOGO_WIDE_IDENTITY
     if (print_limits) {
+#if GOGO_WIDE_IDENTITY
         const char *field;
         if (server_budget_config_check(&limits, server_peer_bridge_frame_cost(), &field) != SERVER_OK) {
             fprintf(stderr, "gogopeer: invalid --limit %s\n", field); goto cleanup;
         }
         char text[2048]; server_budget_config_format(&limits, text, sizeof text); fputs(text, stdout);
+#endif
+        printf("fs-open=%llu\nfs-timeout-ms=%llu\n", (unsigned long long)fs_open, (unsigned long long)fs_timeout_ms);
         result = 0; goto cleanup;
     }
-#endif
     if (!count || (workers && workers != count)) {
         fputs("gogoserver: worker count must match explicit domains\n", stderr); goto cleanup;
+    }
+    for (uint32_t i = 0; i < mount_count; i++) {
+        if (!find(entries, count, mounts[i].domain)) {
+            fprintf(stderr, "gogoserver: --fs %u:%s names no declared domain\n", mounts[i].domain, mounts[i].prefix); goto cleanup;
+        }
+        for (uint32_t j = 0; j < i; j++) if (mounts[j].domain == mounts[i].domain && !strcmp(mounts[j].prefix, mounts[i].prefix)) {
+            fprintf(stderr, "gogoserver: --fs %u:%s given twice\n", mounts[i].domain, mounts[i].prefix); goto cleanup;
+        }
+    }
+    {
+        const char *why; uint32_t bad;
+        int err = server_fs_root_check(mounts, mount_count, &why, &bad);
+        if (err) {
+            fprintf(stderr, "gogoserver: --fs %u:%s=%s: %s (%s)\n", mounts[bad].domain, mounts[bad].prefix, mounts[bad].dir,
+                    why, strerror(err));
+            goto cleanup;
+        }
     }
 #if GOGO_WIDE_IDENTITY
     uint32_t rebuild_one_index = count;
@@ -379,6 +425,8 @@ invalid:
 #endif
     ServerRuntimeConfig config; server_runtime_defaults(&config);
     config.ctx = &out; config.write = output;
+    config.fs_mounts = mounts; config.fs_mount_count = mount_count;
+    config.fs_open = (uint32_t)fs_open; config.fs_timeout_ms = (uint32_t)fs_timeout_ms;
     if (blocking_threads) config.blocking.threads = (uint32_t)blocking_threads;
     if (blocking_queue) config.blocking.queue_capacity = (uint32_t)blocking_queue;
     if (blocking_bytes) config.blocking.max_bytes = (size_t)blocking_bytes;
@@ -491,6 +539,16 @@ invalid:
                 (unsigned long long)pool.refused_client, (unsigned long long)pool.expired,
                 (unsigned long long)(pool.canceled_queued + pool.canceled_running + pool.canceled_completed),
                 (unsigned long long)pool.late_dropped);
+            for (uint32_t i = 0; i < count; i++) {
+                VfsAsyncStats f;
+                if (!server_domain_fs_stats(runtime, i, &f)) continue;
+                fprintf(stderr, "server fs domain=%u ops=%llu queued=%llu running=%llu queued_total=%llu p50_us=%llu p99_us=%llu bytes_r=%llu bytes_w=%llu timeouts=%llu late_dropped=%llu cancelled=%llu nomem=%llu\n",
+                    entries[i].config.id, (unsigned long long)f.ops, (unsigned long long)f.queued,
+                    (unsigned long long)f.running, (unsigned long long)f.queued_total,
+                    (unsigned long long)vfs_async_percentile(&f, 50), (unsigned long long)vfs_async_percentile(&f, 99),
+                    (unsigned long long)f.bytes_r, (unsigned long long)f.bytes_w, (unsigned long long)f.timeouts,
+                    (unsigned long long)f.late, (unsigned long long)f.cancelled, (unsigned long long)f.nomem);
+            }
 #if GOGO_WIDE_IDENTITY
             ServerPeerNetworkStats peers;
             if (server_runtime_peer_stats(runtime, &peers)) {
@@ -559,6 +617,7 @@ invalid:
         output(&out, entries[i].config.id, 1, (int)s + 1, "\n", 1);
     pthread_mutex_destroy(&out.mu);
 cleanup:
+    for (uint32_t i = 0; i < mount_count; i++) free(mount_dirs[i]);
     for (uint32_t i = 0; i < count; i++) {
         free((void *)entries[i].config.image);
         for (size_t j = 0; j < entries[i].config.setting_count; j++) {

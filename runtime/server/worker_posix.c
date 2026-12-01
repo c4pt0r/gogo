@@ -42,6 +42,14 @@ typedef struct Domain {
     uint64_t drain_deadline; /* runtime.mu, monotonic ms */
     uint64_t probe;
     ServerDomainStats stats;
+    /* gogo/fs: this domain's mounts, and the board that names them (an
+     * image requiring /flash loads only where it is mounted). */
+    struct { char prefix[8]; const VfsBackend *be; void *ctx; const VfsBackendAt *at; bool ro; } fs[2];
+    uint32_t fs_count;
+    VmBoard board;
+    VmMount vm_mounts[2];
+    const VmMount *mount_list[3];
+    VfsAsyncStats fs_stats; /* atomics; summed over boots */
     /* Owner-thread-only, including all gogo calls. */
     gogo_vm *g;
     bool main_failed;
@@ -59,6 +67,9 @@ struct ServerRuntime {
 #endif
     ServerBudget *budget; /* peer runtime process node; NULL for v1 */
     ServerBudget *blocking_budget; /* "blocking" child of budget; NULL for v1 */
+    ServerBudget *fs_budget; /* "fs" child of budget: ReadFile/ReadDir pieces; NULL for v1 */
+    FsDir *fs_dirs[512]; /* opened by new; kept while a detached pool thread may use them */
+    uint32_t fs_dir_count;
     Domain *domains;
     uint32_t count;
     bool started, stopping;
@@ -97,6 +108,9 @@ static void h_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); 
 static void h_wake(void *ctx) { Domain *d = ctx; server_inbox_wake(d->control); }
 static int64_t h_unix(void *ctx) { (void)ctx; return (int64_t)(clock_ns(CLOCK_REALTIME) / 1000000u); }
 static int h_set_unix(void *ctx, int64_t ms) { (void)ctx; (void)ms; return GOGO_EINVAL; }
+static void *fs_alloc(void *ctx, size_t n) { (void)ctx; return malloc(n ? n : 1); }
+static void fs_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static const gogo_host fs_host = { .size = sizeof(gogo_host), .alloc = fs_alloc, .free = fs_free };
 static uint32_t h_random(void *ctx) {
     (void)ctx;
     uint32_t value;
@@ -388,6 +402,7 @@ static void *run_domain(void *ctx) {
     snprintf(thread_name, sizeof thread_name, "gogo-d%u", d->config.id);
     server_thread_name(thread_name);
     bool installed = false, stopped = false, resolving = false;
+    ServerFsClient *fs = NULL;
     struct pollfd *fds = NULL;
     uint64_t cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     pthread_mutex_lock(&r->mu);
@@ -398,14 +413,13 @@ static void *run_domain(void *ctx) {
     if (placement) { error = GOGO_EINVAL; goto end; }
     error = gogo_new(&host, d, &d->config.vm, &d->g);
     if (error) goto end;
-    d->g->vm.board = &board;
+    d->g->vm.board = &d->board;
 #if GOGO_WIDE_IDENTITY
     if (r->peer) {
         gogo_wide_identity identity;
         server_peer_bridge_identity(r->peer, d->index, d->stats.boot, &identity);
         error = gogo_set_wide_identity(d->g, &identity);
         if (error) goto end;
-        d->g->vm.board = &peer_board;
     }
 #endif
     embed_ports_install(&d->g->ports);
@@ -421,6 +435,20 @@ static void *run_domain(void *ctx) {
     if (server_blocking_client_new(r->blocking, d->index, d->stats.boot, h_wake, d, &client) != SERVER_OK ||
         !(resolving = server_resolve_attach(&d->g->vm, client, r->config.blocking.client_tasks))) {
         error = GOGO_ENOMEM; goto end;
+    }
+    /* gogo/fs: the mounts, then B_FS through the pool on a second client
+     * of this incarnation (the same domain id: one thread share). */
+    if (d->fs_count) {
+        ServerBlockingClient *fc;
+        for (uint32_t i = 0; i < d->fs_count; i++)
+            if (!vfs_mount_at(&d->g->vfs, d->fs[i].prefix, d->fs[i].be, d->fs[i].ctx, d->fs[i].at, d->fs[i].ro)) {
+                error = GOGO_ENOMEM; goto end;
+            }
+        if (server_blocking_client_new(r->blocking, d->index, d->stats.boot, h_wake, d, &fc) != SERVER_OK ||
+            !(fs = server_fs_client_new(fc, r->fs_budget)) ||
+            !vfs_async_attach(&d->g->vm, server_fs_executor(fs), r->config.fs_open, r->config.fs_timeout_ms, &d->fs_stats)) {
+            error = GOGO_ENOMEM; goto end;
+        }
     }
 #if GOGO_WIDE_IDENTITY
     if (r->peer) {
@@ -503,12 +531,16 @@ end:
 #if GOGO_WIDE_IDENTITY
         if (r->peer) server_peer_bridge_detach(r->peer, d->index);
 #endif
-        vm_stop(&d->g->vm); /* closes resolve ports: their tasks are cancelled */
+        vm_stop(&d->g->vm); /* closes resolve ports and files: their tasks are cancelled */
         if (resolving) server_resolve_detach(&d->g->vm);
+        /* Calls still waiting are dropped; a request stuck on the medium
+         * closes its file when it returns (fs.h). */
+        vfs_async_detach(&d->g->vm);
         if (installed && !hostnet_uninstall(&d->g->vm)) abort();
         gogo_free(d->g);
         d->g = NULL;
     }
+    server_fs_client_free(fs);
     pthread_mutex_lock(&r->mu);
     d->stats.error = error;
     d->stats.placement_errno = placement;
@@ -553,6 +585,8 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     /* The resolve port needs a whole name in and 8 addresses out: smaller
      * per-task caps would refuse every lookup, so refuse the config. */
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
+        c->fs_open > SERVER_FS_OPEN_MAX || c->fs_timeout_ms > SERVER_FS_TIMEOUT_MAX ||
+        (c->fs_mount_count && !c->fs_mounts) || c->fs_mount_count > 2u * n ||
         c->blocking.max_input < SERVER_RESOLVE_NAME_MAX || c->blocking.max_output < SERVER_RESOLVE_ADDRESSES * 4u ||
         c->blocking.max_bytes < server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u) ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
@@ -580,12 +614,26 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
             for (size_t k = 0; k < j; k++) if (!strcmp(d->settings[k].key, s->key)) return SERVER_INVALID;
         }
     }
+    /* gogo/fs mounts: a declared domain, /flash or /sd once each, a
+     * directory or a backend; then the roots' ownership, mode, nesting. */
+    for (uint32_t i = 0; i < c->fs_mount_count; i++) {
+        const ServerFsMount *m = &c->fs_mounts[i];
+        uint32_t k = 0;
+        while (k < n && configs[k].id != m->domain) k++;
+        if (k == n || (strcmp(m->prefix, "/flash") && strcmp(m->prefix, "/sd")) || (!m->dir && !m->backend))
+            return SERVER_INVALID;
+        for (uint32_t j = 0; j < i; j++)
+            if (c->fs_mounts[j].domain == m->domain && !strcmp(c->fs_mounts[j].prefix, m->prefix)) return SERVER_INVALID;
+    }
+    if (server_fs_root_check(c->fs_mounts, c->fs_mount_count, NULL, NULL)) return SERVER_INVALID;
     ServerRuntime *r = calloc(1, sizeof *r);
     if (!r) return SERVER_NOMEM;
     r->clock_base_ns = clock_ns(CLOCK_MONOTONIC);
     if (pthread_mutex_init(&r->mu, NULL)) { free(r); return SERVER_NOMEM; }
     r->config = *c;
     r->config.reactor.allocator = NULL; /* reactor_new copies allocator */
+    r->config.fs_mounts = NULL; r->config.fs_mount_count = 0; /* opened below, per domain */
+    if (!r->config.fs_open) r->config.fs_open = SERVER_FS_OPEN_DEFAULT;
 #if GOGO_WIDE_IDENTITY
     r->app_drain_ms = c->peer->app_drain_ms ? c->peer->app_drain_ms : 5000;
 #endif
@@ -597,6 +645,30 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         Domain *d = &r->domains[i];
         d->runtime = r; d->config = configs[i]; d->index = i;
         d->stats.id = d->config.id; d->stats.boot = 1;
+#if GOGO_WIDE_IDENTITY
+        d->board = c->peer ? peer_board : board;
+#else
+        d->board = board;
+#endif
+        for (uint32_t j = 0; j < c->fs_mount_count; j++) {
+            const ServerFsMount *m = &c->fs_mounts[j];
+            if (m->domain != d->config.id) continue;
+            uint32_t k = d->fs_count++;
+            memcpy(d->fs[k].prefix, m->prefix, sizeof d->fs[k].prefix);
+            d->fs[k].ro = m->ro;
+            if (m->backend) {
+                d->fs[k].be = m->backend; d->fs[k].ctx = m->backend_ctx; d->fs[k].at = m->backend_at;
+            } else {
+                int err;
+                FsDir *dir = fs_dir_open(&fs_host, NULL, m->dir, m->quota, &err);
+                if (!dir) { result = err == GOGO_ENOMEM ? SERVER_NOMEM : SERVER_INVALID; goto fail; }
+                r->fs_dirs[r->fs_dir_count++] = dir;
+                d->fs[k].be = fs_dir_vfs(dir); d->fs[k].ctx = dir; d->fs[k].at = fs_dir_at();
+            }
+            d->vm_mounts[k] = (VmMount){ .prefix = d->fs[k].prefix };
+            d->mount_list[k] = &d->vm_mounts[k];
+        }
+        d->board.mounts = d->fs_count ? d->mount_list : NULL;
         d->image = malloc(d->config.image_bytes);
         if (!d->image) goto fail;
         memcpy(d->image, d->config.image, d->config.image_bytes);
@@ -629,17 +701,30 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     ServerBlockingConfig blocking = c->blocking;
     memset(blocking.ops, 0, sizeof blocking.ops);
     blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ .fn = server_resolve_op, .ctx = (void *)c->resolve };
+    blocking.ops[SERVER_FS_OP] = (ServerBlockingOp){ .fn = server_fs_op, .release = server_fs_release };
+    if (c->fs_mount_count) {
+        /* A 64 KiB fs piece behind its request header (vfs.h VFS_CHUNK). */
+        blocking.max_input = blocking.max_output = SERVER_BLOCKING_MAX_IO;
+        r->config.blocking.max_input = r->config.blocking.max_output = SERVER_BLOCKING_MAX_IO;
+    }
     if (r->budget) {
         /* The pool's tasks are host buffers of the process: a "blocking"
          * node charged through the pool's hook. Its limits are the pool's
          * own bounds (bytes; every outstanding task), which the pool checks
          * first and attributes to this node; the process cap may refuse. */
         ServerBudgetLimits limits = { .bytes = blocking.max_bytes,
-            .items = (size_t)n * blocking.client_tasks + blocking.threads };
+            .items = (size_t)n * blocking.client_tasks * (c->fs_mount_count ? 2u : 1u) + blocking.threads };
         result = server_budget_new(r->budget, "blocking", &limits, &r->blocking_budget);
         if (result != SERVER_OK) goto fail;
         blocking.budget_ctx = r->blocking_budget;
         blocking.charge = blocking_charge; blocking.uncharge = blocking_uncharge; blocking.refused = blocking_refused;
+        if (c->fs_mount_count) {
+            /* ReadFile and ReadDir results gathered between pieces: host
+             * memory under the process cap only. */
+            ServerBudgetLimits fs = { .bytes = SERVER_BUDGET_UNLIMITED, .items = SERVER_BUDGET_UNLIMITED };
+            result = server_budget_new(r->budget, "fs", &fs, &r->fs_budget);
+            if (result != SERVER_OK) goto fail;
+        }
     }
     /* Pool threads inherit this mask: process signals stay with the caller. */
     sigset_t mask;
@@ -792,6 +877,11 @@ ServerResult server_runtime_io_probe(ServerRuntime *r, uint64_t *serial) {
 void server_runtime_blocking_stats(ServerRuntime *r, ServerBlockingStats *stats) {
     server_blocking_stats(r->blocking, stats);
 }
+bool server_domain_fs_stats(ServerRuntime *r, uint32_t index, VfsAsyncStats *stats) {
+    if (!r || index >= r->count || !stats || !r->domains[index].fs_count) return false;
+    vfs_async_stats_read(&r->domains[index].fs_stats, stats);
+    return true;
+}
 void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) {
 #if GOGO_WIDE_IDENTITY
     if (r->peer) { server_peer_bridge_stats(r->peer, stats); return; }
@@ -862,6 +952,11 @@ void server_runtime_free(ServerRuntime *r) {
      * cancelled, and cannot publish to any domain. */
     (void)server_blocking_free(r->blocking, r->config.blocking_grace_ms);
     server_budget_free(r->blocking_budget); /* settled by the pool's free */
+    server_budget_free(r->fs_budget);
+    /* A pool thread still stuck in a file request (detached) may yet use
+     * its directory: then the directories stay open, as the op contexts
+     * do (blocking.h). */
+    if (!server_blocking_detached()) for (uint32_t i = 0; i < r->fs_dir_count; i++) fs_dir_close(r->fs_dirs[i]);
     server_budget_free(r->budget); /* aborts if any host buffer charge leaked */
     for (uint32_t i = 0; i < r->count; i++) {
         Domain *d = &r->domains[i];
