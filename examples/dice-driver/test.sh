@@ -5,7 +5,7 @@
 #                                 driver.out; --provides lists example.dice
 #   dice-host dice.ggb            the same driver as a host port of a
 #                                 program on libgogo.a: stdout driver.out
-#   gogo run (plain gogovm)       refused: the image requires "example.dice" (exit 3)
+#   gogo run (gogo-server)        refused: the image requires "example.dice" (exit 3)
 #   dice/ uses gogo.h only        no VM header is included
 #   docs/book/22-extending-with-c.md
 #                                 every c block is cut verbatim from a source
@@ -37,10 +37,10 @@ done
 if "$B/dice-driver/gogovm" --provides | grep -qx example.dice; then echo "ok   gogovm --provides lists example.dice"
 else echo "FAIL gogovm --provides"; fail=1; fi
 
-GOGO_VM="$B/gogovm" "$B/gogo" run "$D" > "$T/out" 2> "$T/err"
+GOGO_SERVER="$B/gogo-server" "$B/gogo" run "$D" > "$T/out" 2> "$T/err"
 rc=$?
-if [ $rc = 3 ] && grep -q "requires example.dice" "$T/err"; then echo "ok   plain gogovm refuses it (requires example.dice)"
-else echo "FAIL gogovm: exit $rc"; cat "$T/err"; fail=1; fi
+if [ $rc = 3 ] && grep -q "requires example.dice" "$T/err"; then echo "ok   gogo run (gogo-server, no driver) refuses it (requires example.dice)"
+else echo "FAIL gogo run: exit $rc"; cat "$T/err"; fail=1; fi
 
 # The driver needs gogo.h and nothing else of the tree.
 if grep -h '#include' "$D"/dice/*.c "$D"/dice/*.h | grep -v -e '"gogo.h"' -e '"dice.h"' -e '<' > "$T/includes"; then

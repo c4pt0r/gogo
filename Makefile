@@ -676,7 +676,7 @@ $(BUILD)/dice-driver/dice-host: examples/dice-driver/host.c examples/dice-driver
 		'-DGOGO_EXPERIMENTAL=__attribute__((deprecated("experimental")))' \
 		-o $@ examples/dice-driver/host.c examples/dice-driver/dice/dice.c $(BUILD)/libgogo.a -pthread
 
-example-driver: $(BUILD)/dice-driver/gogovm $(BUILD)/dice-driver/dice-host vm gogo-cmd
+example-driver: $(BUILD)/dice-driver/gogovm $(BUILD)/dice-driver/dice-host vm server gogo-cmd
 	examples/dice-driver/test.sh $(BUILD)
 
 # Console text grid + font lookup (runtime/console), host build.
