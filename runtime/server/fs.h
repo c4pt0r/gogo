@@ -26,6 +26,11 @@
 #define SERVER_FS_OPEN_MAX 4096u
 #define SERVER_FS_TIMEOUT_MAX 3600000u   /* --limit fs-timeout-ms ceiling (one hour) */
 
+/* The pool bytes (header included) of the largest fs request: a 64 KiB
+ * piece with its header in, or out with its result header. A runtime with
+ * mounts refuses a blocking.max_bytes below it. */
+size_t server_fs_request_cost(void);
+
 /* The pool op and its release hook (ctx unused). */
 int server_fs_op(void *ctx, const ServerBlockingWork *work, size_t *output_length);
 void server_fs_release(void *ctx, const void *input, size_t input_length, bool ran);

@@ -430,6 +430,11 @@ invalid:
     if (blocking_threads) config.blocking.threads = (uint32_t)blocking_threads;
     if (blocking_queue) config.blocking.queue_capacity = (uint32_t)blocking_queue;
     if (blocking_bytes) config.blocking.max_bytes = (size_t)blocking_bytes;
+    if (mount_count && config.blocking.max_bytes < server_fs_request_cost()) {
+        fprintf(stderr, "gogoserver: --blocking-bytes must be at least %zu with --fs (one 64 KiB file request)\n",
+                server_fs_request_cost());
+        pthread_sigmask(SIG_SETMASK, &old, NULL); pthread_mutex_destroy(&out.mu); goto cleanup;
+    }
     uint32_t outstanding = config.blocking.queue_capacity + config.blocking.threads;
     if (config.blocking.client_tasks > outstanding) config.blocking.client_tasks = outstanding;
 #if GOGO_WIDE_IDENTITY

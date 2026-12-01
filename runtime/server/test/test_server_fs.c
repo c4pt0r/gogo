@@ -286,6 +286,14 @@ static void refusals(void) {
     CHECK(server_fs_root_check(m, 1, &why, &bad) != 0 && strstr(why, "group"));
     CHECK_EQ(server_runtime_new(&c, d, 1, &r), SERVER_INVALID);
     CHECK_EQ(chmod(root, 0755), 0);
+    /* One 64 KiB piece and its header must fit the pool's byte bound, or
+     * every large call would wait for room forever (review finding 3). */
+    c.blocking.max_bytes = 60u * 1024u;
+    CHECK_EQ(server_runtime_new(&c, d, 1, &r), SERVER_INVALID);
+    c.blocking.max_bytes = server_fs_request_cost();
+    CHECK_EQ(server_runtime_new(&c, d, 1, &r), SERVER_OK);
+    server_runtime_free(r);
+    server_blocking_defaults(&c.blocking);
     c.fs_open = SERVER_FS_OPEN_MAX + 1;
     CHECK_EQ(server_runtime_new(&c, d, 1, &r), SERVER_INVALID);
     c.fs_open = 0;

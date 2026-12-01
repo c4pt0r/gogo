@@ -42,7 +42,8 @@ typedef struct ServerRuntimeConfig {
      * domain, 1..SERVER_FS_OPEN_MAX (0: SERVER_FS_OPEN_DEFAULT); a call not
      * done after fs_timeout_ms (0: never) is Timeout. The requests run on
      * the blocking pool (op SERVER_FS_OP; new raises its per-task caps to
-     * SERVER_BLOCKING_MAX_IO when any domain has a mount). */
+     * SERVER_BLOCKING_MAX_IO when any domain has a mount, and refuses a
+     * blocking.max_bytes below server_fs_request_cost()). */
     const ServerFsMount *fs_mounts;
     uint32_t fs_mount_count, fs_open, fs_timeout_ms;
     void *ctx;

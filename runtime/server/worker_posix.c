@@ -587,6 +587,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     if (!c || !configs || !n || n > 256 || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
         c->fs_open > SERVER_FS_OPEN_MAX || c->fs_timeout_ms > SERVER_FS_TIMEOUT_MAX ||
         (c->fs_mount_count && !c->fs_mounts) || c->fs_mount_count > 2u * n ||
+        (c->fs_mount_count && c->blocking.max_bytes < server_fs_request_cost()) ||
         c->blocking.max_input < SERVER_RESOLVE_NAME_MAX || c->blocking.max_output < SERVER_RESOLVE_ADDRESSES * 4u ||
         c->blocking.max_bytes < server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u) ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;

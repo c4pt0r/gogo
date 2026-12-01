@@ -23,6 +23,12 @@ int server_fs_op(void *ctx, const ServerBlockingWork *w, size_t *output_length) 
     return 0;
 }
 
+size_t server_fs_request_cost(void) {
+    size_t in = server_blocking_task_cost(sizeof(VfsReq) + VFS_CHUNK, sizeof(VfsRes));
+    size_t out = server_blocking_task_cost(sizeof(VfsReq), sizeof(VfsRes) + VFS_CHUNK);
+    return in > out ? in : out;
+}
+
 void server_fs_release(void *ctx, const void *input, size_t input_length, bool ran) {
     (void)ctx;
     if (input_length < sizeof(VfsReq)) return;
