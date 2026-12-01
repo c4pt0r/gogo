@@ -155,6 +155,42 @@ gogo-server --domain 1:app.ggb ...    # 生产：同一个 .ggb，同一个运�
 6. 测试专用参数（gogovm 的 `--without`、`--fs-quota`、`--expect-ports`、`--net-fd`、`--sim-clock`、`--sizeof-*`、`--has-tls`）移到 `--help-all`，普通帮助不显示；参数本身不变。
 7. 报错面向用户：先说怎么改，再说细节（CLI 分支 70affee5 / b527893d 已按此修改了 import、单文件/目录相关的报错）。
 
+### 5.1 三层可见性（用户 2026-12-01："其他类似的问题也找找"）
+
+每个命令、参数、子命令、环境变量归入一层：
+
+| 层 | 出现在哪 | 判据 |
+|---|---|---|
+| 日常 | `gogo` 总览、`gogo help <cmd>` 正文、书的正文 | 普通用户完成常见任务需要它 |
+| 高级 | `gogo help <cmd>` 末尾的 "Advanced" 小节、书第 12 章参考 | 正当的用户需求，但少见（调上限、换搜索路径、定制固件） |
+| 维护/测试 | 不出现在用户帮助（`--help-all` 可见）或移到 `tools/`；只在开发者文档里 | 为测试、CI、发布流程、调试运行时本身而存在 |
+
+审计结果（2026-12-01，main ffc0ba77）：
+
+| 东西 | 现状 | 归类与处理 |
+|---|---|---|
+| `cmd/gogo-font` | 用户程序的位置 | 维护：移到 `tools/fontgen` |
+| `gogo dis` | 顶层命令 | 高级：保留命令，总览里放到 Other 组末尾，说明为"调试编译器输出" |
+| `gogo run` 的 `--actor-memory --memory --max-actors --max-ports --max-links --bytes-handles` | 全部列在 run 的用法行里 | 高级：移入 Advanced 小节；同时可写进 gogo.toml 的 `[vm]` 段（与 `vm.*` 配置键同名），不必每次写在命令行 |
+| `gogo run --key c=pin` | 用法行里 | 高级（本机模拟 GPIO 按键） |
+| `-path dirs`（build/run/env/info/flash） | 每个用法行里 | 高级：一般由 `$GOGOPATH` 或项目目录解决 |
+| `-actor-identity` | build 用法行 | 删除（target 决定），一个版本内隐藏接受 |
+| `-no-usb-reset`（flash/push/monitor/config/device/setup/firmware） | 每个板子命令的用法行里 | 维护：只为绕过个别 USB 适配器问题；隐藏，改为同时接受环境变量 `GOGO_NO_USB_RESET=1` |
+| `gogo device usb-reset`、`device scan`、`device stats` | device 子命令 | `usb-reset` 维护（隐藏）；`scan`/`stats` 高级（板子存储诊断） |
+| `gogo config keys / scan / stats` | config 子命令 | `keys` 日常（列出可设置的键）；`scan`/`stats` 维护（NVS 诊断），隐藏 |
+| `gogo setup -release-url -offline -new-layout -dry-run -reflash` | setup 用法行 | 维护（发布流程测试、分区布局迁移），隐藏；日常只留 `-port -board -version -skip-wifi -yes` |
+| `gogo monitor -until -reset`、`-t`（已弃用别名） | monitor 用法行 | `-until` 维护（脚本/CI），隐藏；`-reset` 高级；`-t` 不再列出 |
+| `-esptool path` | flash/setup/firmware | 高级 |
+| `gogo firmware -with -without -component` | firmware 用法行 | 高级（firmware 本身就是高级命令，留在其帮助正文） |
+| gogovm 的 `--without --fs-quota --expect-ports --net-fd --sim-clock --host-reactor --sizeof-* --has-tls` | gogovm 帮助 | 维护/测试：`--help-all` |
+| gogovm 环境变量 `GOGO_NET GOGO_UNIX_TIME_MS GOGO_TLS_STATS GOGO_TLS_*_FILE` | gogovm 帮助末行 | 维护/测试：只在开发者文档 |
+| 服务器（第 3 期）`--budget`、`--rebuild-on-usr1`、`--workers` | 帮助正文 | 维护/测试：隐藏（`--workers` 兼容接受） |
+| 服务器 `--limit` 的 19 个缓冲区键名 | 帮助正文整段列出 | 高级：帮助只写 "`--limit KEY=VALUE`, see `gogo-server limits` / docs"；键名在参考文档 |
+| 服务器 `--peer-diag`、`--stats-ms` | 帮助正文 | 高级（运维诊断），Operations 小节 |
+| build/ 下 `gogovm_mcu`、`gogovm_nofloat`、`bench_vm`、`console_ppm`… | 仓库构建产物 | 维护：不出现在用户文档 |
+
+规则：隐藏的参数/子命令照常工作（脚本、CI、测试不变），只是不出现在用户帮助与书的正文；测试保证每个参数都有归类（帮助测试遍历 FlagSet，按层检查出现位置）。
+
 ## 6. 文档
 
 - 新增 book 小节"Targets"（第 2 章入门里介绍，第 12 章参考里列全）：target、gogo.toml、`--target`、在电脑上试板子程序（`gogo run --target host`），编译时检查的报错样例；`gogo help target` 同文。
