@@ -1075,8 +1075,9 @@ rebuilt:
   medium, as after a power cut; a timed-out `WriteFile` may leave
   `<name>.tmp` (the next `WriteFile` of that file replaces it).
 - **Server: per-call cost.** Every file call, `Stat` and `Size` included,
-  is a round trip through a pool thread: tens of microseconds more than
-  a direct system call (measured in
+  is a round trip through a pool thread: about 5 µs more than a direct
+  system call on Linux, 22 µs on macOS, and one domain's small calls top
+  out near 330 k/s on Linux (measured in
   [the plan record](plans/2026-12-01-host-async-fs.md)). There is no
   per-domain IOPS or throughput limit.
 - **Server: `WriteFile` holds two slots** of `fs-open` while it runs (its
