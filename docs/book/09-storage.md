@@ -524,8 +524,8 @@ second, use `gogo/journal` (section 9.7).
 
 A durable append costs a `Sync`, and a `Sync` is slow: on a board it
 waits for a flash program or an SD card, on a computer for the disk
-(about 5 ms on a Linux computer's NVMe disk, see *Which one to use* below). Each
-`ringlog.Append` opens, writes, syncs and closes, so ten actors that log
+(5 to 8 ms on a Linux computer's NVMe disk, see *Which one to use*
+below). Each `ringlog.Append` opens, writes, syncs and closes, so ten actors that log
 at once take ten syncs, one after the other. `gogo/journal` is **group
 commit** for one file: the records that many actors append while one
 `Sync` is in progress are written together, with one `Write` and one
@@ -701,11 +701,11 @@ middle of the file ends the journal there as well.
 | size bound | 4096 bytes per value | yes, `maxBytes` | no: rotate it yourself (`Close`, `Rename`, `Open`) | no |
 | torn writes | atomic on `/flash` | at most the last line | the last batch; dropped by framed readers | yours to handle |
 
-On the host, with a real disk sync of about 5 ms, 4000 records of 32
+On a Linux host whose disk sync took about 5 ms, 4000 records of 32
 bytes from 100 actors took 20 s with `ringlog` (one `Sync` per record,
 200 records a second) and 0.2 s with a journal (40 syncs, about 18 000
 records a second); with 1000 actors the journal wrote 93 000 a second
-(docs/plans/2026-12-01-journal.md has the numbers). A single writer gains
+(docs/plans/2026-12-01-journal.md in the repository has all the numbers). A single writer gains
 nothing: with one caller every batch is one record. On a board the same
 holds, and since every storage call stops the whole VM (section 9.4),
 fewer syncs also means fewer stalls for every other actor.
