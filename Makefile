@@ -121,7 +121,12 @@ all: test
 
 test: lint test-c test-c-mcu test-dist-c test-sockopts test-net-c test-tls-c test-tls-threads test-vfs test-input test-stream test-ble test-screen test-fs-host test-configsvc test-prov test-gpio test-fat test-lfs test-console test-embed test-libgogo test-gogoc test-gobind example-embed example-driver test-board-ports check32 globals globals-selftest test-go test-examples test-book site-check test-net-mcu vmsize netsize vfssize screensize floatlibsize distsize
 
-vm: $(BUILD)/gogovm
+vm: $(BUILD)/gogovm $(BUILD)/gogo-sim
+
+# gogo-sim is gogovm under the board simulator's name: run as gogo-sim it
+# requires --board and its help speaks of boards (platform/unix/main.c).
+$(BUILD)/gogo-sim: $(BUILD)/gogovm
+	cp $(BUILD)/gogovm $@
 
 # gofmt on .go and .gg files, go vet, shellcheck on tools/*.sh when installed (tools/lint.sh).
 lint:

@@ -1,4 +1,10 @@
-/* gogovm: runs a gogo image file.
+/* gogovm: runs a gogo image file. Built also as gogo-sim, the board
+ * simulator: the same program, which as gogo-sim requires --board.
+ *
+ *   gogo-sim --board sticks3|cardputer [flags] <file.ggb> [args...]
+ *          runs a board image by the board's rules: the board firmware's
+ *          parameter defaults and only the hardware the board has (as
+ *          --without the rest); gogovm --board does the same.
  *
  *   gogovm [--without NAME,...] [--key c=pin]... [--fs-root DIR] [--fs-quota BYTES]
  *          [--net-fd N [--sim-clock]] [--screen ansi|text|none] <file.ggb>
@@ -139,8 +145,10 @@ static NetState net_state;
 
 enum { EXIT_OK, EXIT_USAGE, EXIT_BAD_IMAGE, EXIT_MISSING, EXIT_CRASHED };
 
+static const char *prog = "gogovm";   /* the program's name: gogovm or gogo-sim (argv[0]) */
+
 static int load_error(const char *path, const char *what) {
-    fprintf(stderr, "gogovm: %s: %s\n", path, what);
+    fprintf(stderr, "%s: %s: %s\n", prog, path, what);
     return EXIT_BAD_IMAGE;
 }
 
@@ -247,7 +255,7 @@ static void host_net_ready(Vm *vm, void *ctx) {
     host_net_failed = !hostnet_install(vm);
     if (!host_net_failed && host_net_reactor) host_net_failed = !hostnet_enable_reactor(vm, NULL);
     if (host_net_failed) {
-        fprintf(stderr, "gogovm: cannot initialize host sockets/reactor (memory or event sources)\n");
+        fprintf(stderr, "%s: cannot initialize host sockets/reactor (memory or event sources)\n", prog);
         (void)hostnet_uninstall(vm);
     }
     else platform_unix_extra_fds = host_net_fds;   /* the single-VM CLI's wait adapter */
@@ -266,7 +274,7 @@ static int run_main(Vm *vm, void *ctx) {
         if (!(vm->table[i] & 1u)) main_pid = ((const Actor *)vm->table[i])->id;
     }
     if (vm->live != 1u) {   /* vm_start makes main only: anything else is a bug here */
-        fprintf(stderr, "gogovm: %u actors at start, want 1\n", (unsigned)vm->live);
+        fprintf(stderr, "%s: %u actors at start, want 1\n", prog, (unsigned)vm->live);
         abort();
     }
     main_vm = vm;
@@ -370,38 +378,107 @@ static int flag_num(const char *s, int size, unsigned long long max, unsigned lo
     return 1;
 }
 
-/* -h / --help (stdout, exit 0) and a usage error (stderr, exit 1). */
-static int usage(FILE *f, int rc) {
-    fputs("usage: gogovm [flags] <file.ggb> [args...]   run an image; args are the program's (sys.Args)\n"
-          "       gogovm [flags] --info                 print the VM's parameters and exit\n"
-          "       gogovm [flags] --provides             print the requirement names this VM provides and exit\n"
-          "       gogovm -h | --help                    this list\n"
-          "flags (before the image):\n"
+/* -h / -help / --help / help (stdout, exit 0), --help-all (the
+ * maintainer and test flags too) and a usage error (stderr, exit 1).
+ * As gogo-sim (argv[0]) it is the board simulator: --board is required. */
+static int usage(FILE *f, int rc, int all) {
+    int sim = strcmp(prog, "gogo-sim") == 0;
+    if (sim)
+        fputs("gogo-sim runs a board program (a .ggb built with 'gogo build --target BOARD') on this\n"
+              "computer, by the board's rules: its memory and table limits, and only the hardware it has.\n\n"
+              "usage: gogo-sim --board sticks3|cardputer [flags] <file.ggb> [args...]\n\n", f);
+    else
+        fputs("gogovm runs a gogo image (.ggb) on this computer; 'gogo run' starts it.\n\n"
+              "usage: gogovm [flags] <file.ggb> [args...]\n\n", f);
+    fputs("Everything after the image is the program's (sys.Args); flags come before it.\n"
+          "Flags are written -name or --name.\n\n"
+          "Flags:\n", f);
+    fputs(sim ? "  --board NAME         the board to simulate: sticks3 or cardputer (required)\n"
+              : "  --board NAME         simulate a board: sticks3 or cardputer (its limits and hardware)\n", f);
+    fputs("  --fs-root DIR        serve DIR/flash as /flash and DIR/sd (if there) as /sd\n"
+          "  --screen MODE        the screen: ansi, text or none (default ansi on a terminal, else text)\n"
+          "  --key C=PIN          key C presses simulated GPIO input pin PIN (0..63; repeatable)\n"
+          "\nExamples:\n", f);
+    fputs(sim ? "  gogo build --target sticks3 -o app.ggb app && gogo-sim --board sticks3 app.ggb\n"
+              : "  gogovm hello.ggb\n  gogovm --fs-root /tmp/fs app.ggb\n", f);
+    fputs("\nAdvanced:\n"
           "  --actor-memory SIZE  an actor's default memory limit (default 1M, at most 1G; key vm.actor_memory)\n"
           "  --memory SIZE        all actors together (default no limit; key vm.memory)\n"
           "  --max-actors N       live actors at once, 1..61440 (default 16384; key vm.max_actors)\n"
           "  --max-ports N        ports open at once, 1..2048 (default 1024; key vm.max_ports)\n"
           "  --max-links N        node links of distributed actors, 1..2048 and at most the ports (default 512; key node.max_links)\n"
           "  --bytes-handles N[/M] off-heap Bytes handles, VM-wide and per actor (default 4096/256; key vm.handles)\n"
-          "  (SIZE: bytes, or with a K, M or G suffix; a flag beats the config key, which beats the default)\n"
-          "  --host-net           tcp and tcp_listen on the host's sockets ($GOGO_NET=host)\n"
-          "  --host-reactor       host sockets; carried node I/O on a separate reactor thread\n"
-          "  --net-fd N           fd N is the simulated network link (a socketpair end)\n"
-          "  --sim-clock          time moves only by the peer simulator (needs --net-fd)\n"
-          "  --fs-root DIR        serve DIR/flash as /flash and DIR/sd (if there) as /sd\n"
-          "  --screen MODE        the screen port: ansi, text or none (default ansi on a terminal, else text)\n"
-          "  --key C=PIN          map key C to simulated gpio pin PIN (0..63; repeatable)\n"
-          "  --without NAME,...   test: leave drivers (kbd, tls, ...) and mounts (/sd) out of the board\n"
-          "  --expect-ports NAME,... test: say at boot each of these board ports that is not registered\n"
-          "  --fs-quota BYTES     test: each medium holds at most BYTES of files\n"
-          "  --sizeof-actor | --sizeof-net | --has-tls   build facts (alone)\n"
-          "environment: GOGO_CONFIG (the config store, default ~/.gogo/config), GOGO_NET, GOGO_UNIX_TIME_MS,\n"
-          "  GOGO_TLS_CA_FILE, GOGO_TLS_BUNDLE_FILE, GOGO_TLS_STATS\n", f);
+          "  (SIZE: bytes, or with a K, M or G suffix; a flag beats the config key, which beats the default;\n"
+          "   with --board the defaults are the board's: 16K, 160K, 1024, 16, 8 and 64/16)\n"
+          "  --host-net           tcp and tcp_listen on the host's sockets\n"
+          "  --info               print the VM's parameters as this run would resolve them, and exit\n"
+          "  --provides           print the requirement names this VM provides, and exit\n"
+          "  environment: GOGO_CONFIG (the config store, default ~/.gogo/config)\n", f);
+    if (all)
+        fputs("\nMaintainer and test (not in the usual help):\n"
+              "  --host-reactor       host sockets; carried node I/O on a separate reactor thread\n"
+              "  --net-fd N           fd N is the simulated network link (a socketpair end)\n"
+              "  --sim-clock          time moves only by the peer simulator (needs --net-fd)\n"
+              "  --without NAME,...   leave drivers (kbd, tls, ...) and mounts (/sd) out of the board\n"
+              "  --expect-ports NAME,... say at boot each of these board ports that is not registered\n"
+              "  --fs-quota BYTES     each medium holds at most BYTES of files\n"
+              "  --sizeof-actor | --sizeof-net | --has-tls   build facts (alone)\n"
+              "  environment: GOGO_NET=host (--host-net), GOGO_UNIX_TIME_MS, GOGO_TLS_CA_FILE,\n"
+              "  GOGO_TLS_BUNDLE_FILE, GOGO_TLS_STATS, GOGO_BLE\n", f);
     return rc;
 }
 
+/* A usage mistake: what is wrong, then where the help is (exit 1). */
+static int usage_error(const char *what, const char *arg) {
+    fprintf(stderr, "%s: %s%s%s\nRun '%s -h' for usage.\n", prog, what, arg ? " " : "", arg ? arg : "", prog);
+    return EXIT_USAGE;
+}
+
+/* The boards gogo-sim models (cmd/gogo/firmware.go fwBoards, board.h):
+ * the hardware each lacks, left out as --without does, and the board
+ * firmware's parameter defaults (config.h's board configuration). */
+static const struct {
+    const char *name;
+    const char *lacks;
+} sim_boards[] = {
+    { "sticks3", "kbd,/sd" },
+    { "cardputer", "ir_rx" },
+};
+
+/* The flags that take no value (all others take one), for -x -> --x. */
+static int flag_is_switch(const char *f) {
+    static const char *const sw[] = { "--help", "--help-all", "--info", "--provides", "--host-net", "--host-reactor",
+                                      "--sim-clock", "--sizeof-actor", "--sizeof-net", "--has-tls" };
+    for (size_t i = 0; i < sizeof sw / sizeof sw[0]; i++)
+        if (strcmp(f, sw[i]) == 0) return 1;
+    return 0;
+}
+
+/* Spells every leading flag --name (as -name is accepted too), up to the
+ * image; the values are left as they are. */
+static void long_flags(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (a[0] != '-' || a[1] == 0) return;   /* the image */
+        if (a[1] != '-' && a[2] != 0) {         /* -name: not -h */
+            size_t n = strlen(a);
+            char *l = malloc(n + 2);
+            if (!l) return;
+            l[0] = '-';
+            memcpy(l + 1, a, n + 1);
+            argv[i] = a = l;
+        }
+        if (strcmp(a, "-h") != 0 && !flag_is_switch(a)) i++;   /* its value */
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) return usage(stdout, EXIT_OK);
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    if (strncmp(base, "gogo-sim", 8) == 0) prog = "gogo-sim";
+    long_flags(argc, argv);
+    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0))
+        return usage(stdout, EXIT_OK, 0);
     if (argc == 2 && strcmp(argv[1], "--sizeof-actor") == 0) {
         printf("%zu\n", sizeof(Actor));
         return 0;
@@ -426,8 +503,10 @@ int main(int argc, char **argv) {
     const char *fs_root = NULL;
     int64_t fs_quota = -1;
     int info = 0;
+    const char *board = NULL;           /* --board: the board simulated */
     while (argc >= 2 && (strncmp(argv[1], "--", 2) == 0 || strcmp(argv[1], "-h") == 0)) {
-        if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) return usage(stdout, EXIT_OK);
+        if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) return usage(stdout, EXIT_OK, 0);
+        if (strcmp(argv[1], "--help-all") == 0) return usage(stdout, EXIT_OK, 1);
         if (strcmp(argv[1], "--provides") == 0) {
             info = 2;
             argv++;
@@ -459,11 +538,13 @@ int main(int argc, char **argv) {
             argc--;
             continue;
         }
-        if (argc < 3) {
-            fprintf(stderr, "gogovm: %s needs a value, or is unknown (gogovm -h lists the flags)\n", argv[1]);
-            return EXIT_USAGE;
-        }
-        if (strcmp(argv[1], "--expect-ports") == 0) {
+        if (argc < 3) return usage_error(argv[1], "needs a value, or is unknown");
+        if (strcmp(argv[1], "--board") == 0) {
+            board = NULL;
+            for (size_t i = 0; i < sizeof sim_boards / sizeof sim_boards[0]; i++)
+                if (strcmp(argv[2], sim_boards[i].name) == 0) board = argv[2];
+            if (!board) return usage_error("--board must be sticks3 or cardputer, not", argv[2]);
+        } else if (strcmp(argv[1], "--expect-ports") == 0) {
             /* --expect-ports <name,...>: test only, as the firmware's
              * CONFIG_GOGO_BOARD_PORT_NAMES: each one not registered is said at boot. */
             expect_ports = argv[2];
@@ -473,12 +554,12 @@ int main(int argc, char **argv) {
             int pin;
             char tail;
             if (sscanf(argv[2], "%c=%d%c", &c, &pin, &tail) != 2 || !input_unix_add_key(c, pin)) {
-                fprintf(stderr, "gogovm: bad --key %s (want <char>=<pin>, pin 0..63)\n", argv[2]);
+                fprintf(stderr, "%s: bad --key %s (want <char>=<pin>, pin 0..63)\n", prog, argv[2]);
                 return EXIT_USAGE;
             }
         } else if (strcmp(argv[1], "--screen") == 0) {
             if (!screen_unix_set_mode(argv[2])) {
-                fprintf(stderr, "gogovm: bad --screen %s (want ansi, text or none)\n", argv[2]);
+                fprintf(stderr, "%s: bad --screen %s (want ansi, text or none)\n", prog, argv[2]);
                 return EXIT_USAGE;
             }
         } else if (strcmp(argv[1], "--without") == 0) {
@@ -493,7 +574,7 @@ int main(int argc, char **argv) {
             char tail;
             long long q;
             if (sscanf(argv[2], "%lld%c", &q, &tail) != 1 || q < 0) {
-                fprintf(stderr, "gogovm: bad --fs-quota %s\n", argv[2]);
+                fprintf(stderr, "%s: bad --fs-quota %s\n", prog, argv[2]);
                 return EXIT_USAGE;
             }
             fs_quota = q;
@@ -501,7 +582,7 @@ int main(int argc, char **argv) {
             char tail;
             unsigned v;
             if (sscanf(argv[2], "%u%c", &v, &tail) != 1 || v < 1 || v > 2048) {
-                fprintf(stderr, "gogovm: bad %s %s (want 1..2048)\n", argv[1], argv[2]);
+                fprintf(stderr, "%s: bad %s %s (want 1..2048)\n", prog, argv[1], argv[2]);
                 return EXIT_USAGE;
             }
             flag_text[argv[1][6] == 'p' ? PARAM_MAX_PORTS : PARAM_MAX_LINKS] = argv[2];
@@ -512,7 +593,7 @@ int main(int argc, char **argv) {
             int mem = argv[1][2] == 'm' && argv[1][3] == 'e';
             /* --memory 0: no limit (it undoes a vm.memory key). */
             if (!flag_num(argv[2], size, size ? 1ull << 48 : 0xFFFFFFFFull, &v) || (v == 0 && !mem)) {
-                fprintf(stderr, "gogovm: bad %s %s (want %s)\n", argv[1], argv[2],
+                fprintf(stderr, "%s: bad %s %s (want %s)\n", prog, argv[1], argv[2],
                         size ? "bytes, with an optional K, M or G" : "a count");
                 return EXIT_USAGE;
             }
@@ -524,30 +605,38 @@ int main(int argc, char **argv) {
             size_t an = slash ? (size_t)(slash - argv[2]) : strlen(argv[2]);
             if (an >= sizeof a || (memcpy(a, argv[2], an), a[an] = 0, !flag_num(a, 0, 0xFFFFu, &n)) || n == 0 ||
                 (slash && (!flag_num(slash + 1, 0, 0xFFFFu, &m) || m == 0))) {
-                fprintf(stderr, "gogovm: bad --bytes-handles %s (want N or N/M, 1..65535)\n", argv[2]);
+                fprintf(stderr, "%s: bad --bytes-handles %s (want N or N/M, 1..65535)\n", prog, argv[2]);
                 return EXIT_USAGE;
             }
             flag_text[PARAM_HANDLES] = argv[2];
         } else if (strcmp(argv[1], "--net-fd") == 0) {
             char tail;
             if (sscanf(argv[2], "%d%c", &net_fd, &tail) != 1 || net_fd < 0) {
-                fprintf(stderr, "gogovm: bad --net-fd %s\n", argv[2]);
+                fprintf(stderr, "%s: bad --net-fd %s\n", prog, argv[2]);
                 return EXIT_USAGE;
             }
         } else {
-            fprintf(stderr, "gogovm: unknown flag %s (gogovm -h lists them)\n", argv[1]);
-            return EXIT_USAGE;
+            return usage_error("unknown flag", argv[1]);
         }
         argv += 2;
         argc -= 2;
     }
+    if (!board && strcmp(prog, "gogo-sim") == 0) return usage_error("--board is required: sticks3 or cardputer", NULL);
+    /* A board leaves out the hardware it lacks, as --without does. */
+    char lacks[128];
+    if (board) {
+        for (size_t i = 0; i < sizeof sim_boards / sizeof sim_boards[0]; i++)
+            if (strcmp(board, sim_boards[i].name) == 0)
+                snprintf(lacks, sizeof lacks, "%s%s%s", sim_boards[i].lacks, without ? "," : "", without ? without : "");
+        without = lacks;
+    }
     if (sim && net_fd < 0) {
-        fprintf(stderr, "gogovm: --sim-clock needs --net-fd\n");
+        fprintf(stderr, "%s: --sim-clock needs --net-fd\n", prog);
         return EXIT_USAGE;
     }
     if (host_net) unix_board.dist_carrier = &hostnet_carrier;
     if (host_net && net_fd >= 0) {
-        fprintf(stderr, "gogovm: --host-net and --net-fd exclude each other\n");
+        fprintf(stderr, "%s: --host-net and --net-fd exclude each other\n", prog);
         return EXIT_USAGE;
     }
     size_t nports = 0, nmounts = 0;
@@ -573,6 +662,16 @@ int main(int argc, char **argv) {
     vm_params_default(&defaults);
     defaults.max_ports = GOGO_HOST_PORTS;
     defaults.max_links = GOGO_HOST_LINKS;
+    if (board) {
+        /* The board firmware's defaults (runtime/vm/config.h, MCU). */
+        defaults.actor_memory = 16u * 1024u;
+        defaults.memory = 160u * 1024u;
+        defaults.max_actors = 1024;
+        defaults.max_ports = 16;
+        defaults.max_links = 8;
+        defaults.bytes_handles = 64;
+        defaults.bytes_per_actor = 16;
+    }
     params = defaults;
     /* What a boot that does not fit falls back to: the defaults with the
      * flags (gogo_board_main drops only the store's keys; a flag that
@@ -596,7 +695,7 @@ int main(int argc, char **argv) {
         printf("%s\n", line);
         return EXIT_OK;
     }
-    if (argc < 2) return usage(stderr, EXIT_USAGE);
+    if (argc < 2) return usage_error("missing the image to run (a .ggb file)", NULL);
     /* A closed link (a net socket, the ble phone's socket) is EOF or a
      * failed write, not death: a phone that leaves while the program
      * notifies must not kill the VM. */
@@ -607,20 +706,20 @@ int main(int argc, char **argv) {
         char dir[1024];
         struct stat st;
         if (snprintf(dir, sizeof dir, "%s/flash", fs_root) >= (int)sizeof dir) {
-            fprintf(stderr, "gogovm: --fs-root too long\n");
+            fprintf(stderr, "%s: --fs-root too long\n", prog);
             return EXIT_USAGE;
         }
         if (mkdir(fs_root, 0777) != 0 && errno != EEXIST) {
-            fprintf(stderr, "gogovm: --fs-root %s: cannot create\n", fs_root);
+            fprintf(stderr, "%s: --fs-root %s: cannot create\n", prog, fs_root);
             return EXIT_USAGE;
         }
         if ((mkdir(dir, 0777) != 0 && errno != EEXIST) || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "gogovm: --fs-root %s: cannot create flash directory\n", fs_root);
+            fprintf(stderr, "%s: --fs-root %s: cannot create flash directory\n", prog, fs_root);
             return EXIT_USAGE;
         }
         fs_flash = fs_dir_open(&unix_host, NULL, dir, fs_quota, NULL);
         if (!fs_flash) {
-            fprintf(stderr, "gogovm: --fs-root %s: cannot open flash directory\n", fs_root);
+            fprintf(stderr, "%s: --fs-root %s: cannot open flash directory\n", prog, fs_root);
             return EXIT_USAGE;
         }
         unix_flash.be = fs_dir_vfs(fs_flash);
@@ -638,10 +737,15 @@ int main(int argc, char **argv) {
     const char *path = argv[1];
     platform_set_args(argc - 2, argv + 2);
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "gogovm: %s: cannot open\n", path); return EXIT_USAGE; }
+    if (!f) { fprintf(stderr, "%s: %s: cannot open\n", prog, path); return EXIT_USAGE; }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return load_error(path, "cannot read"); }
     long size = ftell(f);
     if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return load_error(path, "cannot read"); }
+    uint32_t magic = 0;
+    if (size < 4 || fread(&magic, 4, 1, f) != 1 || magic != IMAGE_MAGIC || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return load_error(path, "not a gogo image (.ggb): build one with 'gogo build', or run the source with 'gogo run'");
+    }
     if (size % 4 != 0) { fclose(f); return load_error(path, "size is not a multiple of 4"); }
     uint32_t *words = malloc(size > 0 ? (size_t)size : 4u);
     if (!words) { fclose(f); return load_error(path, "out of memory"); }
@@ -670,13 +774,13 @@ int main(int argc, char **argv) {
         uint32_t ver = size >= 8 ? words[1] : 0u;
         free(words);
         if (rc == IMG_ERR_VERSION) {
-            fprintf(stderr, "gogovm: %s: unsupported image format %u.%u (this VM runs %u.0 to %u.%u)\n", path,
+            fprintf(stderr, "%s: %s: unsupported image format %u.%u (this VM runs %u.0 to %u.%u)\n", prog, path,
                     (unsigned)(ver >> 16), (unsigned)(ver & 0xFFFFu), IMAGE_MAJOR, IMAGE_MAJOR, IMAGE_MINOR);
             return EXIT_BAD_IMAGE;
         }
         if (rc < 0) return load_error(path, image_err_str(rc));
         if (rc == VM_BOOT_NO_MEMORY) {
-            fprintf(stderr, "gogovm: out of memory\n");
+            fprintf(stderr, "%s: out of memory\n", prog);
             return EXIT_USAGE;
         }
         return EXIT_MISSING;         /* VM_BOOT_REFUSED: the line is written */
