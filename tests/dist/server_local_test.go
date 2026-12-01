@@ -118,6 +118,11 @@ func main() {
 `)
 	root, tmp := t.TempDir(), t.TempDir()
 	t.Setenv("TMPDIR", tmp)
+	// The program's own directory, as gogovm took it: a group-writable
+	// one (umask 002) is not refused, as a server's --fs would be.
+	if err := os.Mkdir(filepath.Join(root, "flash"), 0o755); err != nil || os.Chmod(filepath.Join(root, "flash"), 0o775) != nil {
+		t.Fatal(err)
+	}
 	code, out, errs := runServer(t, server, "-fs-root", root, prog)
 	want := "door true true\nlocalhost true true\nwrite 0\nsd 16\ngpio true\n"
 	if code != 0 || out != want || !strings.Contains(errs, "gpio: pin 5 = 1") {

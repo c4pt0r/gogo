@@ -32,6 +32,7 @@
 #include "input_unix.h"
 #include "screen_unix.h"
 #include "image.h"
+#include "fs_dir.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -442,6 +443,10 @@ static bool local_peer_make(LocalPeer *p, ServerPeerConfig *out) {
     return server_peer_config_parse(text, (size_t)n, out, &error) == SERVER_OK;
 }
 
+static void *local_fs_alloc(void *ctx, size_t n) { (void)ctx; return malloc(n ? n : 1); }
+static void local_fs_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static const gogo_host local_fs_host = { .size = sizeof(gogo_host), .alloc = local_fs_alloc, .free = local_fs_free };
+
 static int local_main(int argc, char **argv, int image_at) {
     const char *fs_root = NULL, *path = argv[image_at];
     int64_t fs_quota = -1;
@@ -530,6 +535,7 @@ static int local_main(int argc, char **argv, int image_at) {
     entry.config.arg_count = (uint32_t)(argc - image_at - 1);
     /* --fs-root DIR: /flash is DIR/flash (made), /sd is DIR/sd when there. */
     ServerFsMount mounts[2]; uint32_t mount_count = 0;
+    FsDir *dirs[2] = { NULL, NULL };
     char flash[PATH_MAX], sd[PATH_MAX];
     int result = EXIT_FAIL;
     LocalPeer lp; memset(&lp, 0, sizeof lp);
@@ -541,12 +547,16 @@ static int local_main(int argc, char **argv, int image_at) {
             stat(flash, &st) || !S_ISDIR(st.st_mode)) {
             fail("--fs-root %s: cannot create the flash directory", fs_root); goto done;
         }
-        mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/flash", .dir = flash, .quota = fs_quota };
-        if (!stat(sd, &st) && S_ISDIR(st.st_mode))
-            mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/sd", .dir = sd, .quota = fs_quota };
-        const char *why; uint32_t bad;
-        int err = server_fs_root_check(mounts, mount_count, &why, &bad);
-        if (err) { fail("--fs-root %s: %s: %s (%s)", fs_root, mounts[bad].dir, why, strerror(err)); goto done; }
+        /* The directories are opened here, as gogovm opens them: the
+         * program's own files, without a server's ownership checks. */
+        if (!(dirs[0] = fs_dir_open(&local_fs_host, NULL, flash, fs_quota, NULL))) {
+            fail("--fs-root %s: cannot open the flash directory", fs_root); goto done;
+        }
+        mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/flash", .quota = -1,
+            .backend = fs_dir_vfs(dirs[0]), .backend_ctx = dirs[0], .backend_at = fs_dir_at() };
+        if (!stat(sd, &st) && S_ISDIR(st.st_mode) && (dirs[1] = fs_dir_open(&local_fs_host, NULL, sd, fs_quota, NULL)))
+            mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/sd", .quota = -1,
+                .backend = fs_dir_vfs(dirs[1]), .backend_ctx = dirs[1], .backend_at = fs_dir_at() };
     }
     ServerPeerConfig peer;
     if (!local_peer_make(&lp, &peer)) { fail("cannot set up the program's peer identity in a temporary directory"); goto done; }
@@ -584,12 +594,14 @@ static int local_main(int argc, char **argv, int image_at) {
     else result = s.main_exited ? local_status(s.main_code) : EXIT_OK;
     if (stopped_by) {
         local_peer_remove(&lp); free((void *)entry.config.image);
+        fs_dir_close(dirs[0]); fs_dir_close(dirs[1]);
         int sig = stopped_by == 2 ? SIGTERM : SIGINT; /* die by it, as gogovm does */
         signal(sig, SIG_DFL); raise(sig);
     }
 done:
     local_peer_remove(&lp);
     free((void *)entry.config.image);
+    fs_dir_close(dirs[0]); fs_dir_close(dirs[1]);
     return result;
 }
 
