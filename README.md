@@ -260,7 +260,7 @@ Done:
 - **Networking:** DHCP, DNS, UDP and TCP; HTTP client and server; HTTPS
   (a TLS 1.2 client, keep-alive client, streaming upload); SNTP and the
   wall clock.
-- **Storage:** `/flash`, `/sd`, `kv`, `ringlog`.
+- **Storage:** `/flash`, `/sd`, `kv`, `ringlog`, `journal` (group commit).
 - **Language and tools:** expression `switch`, labels, `range` over int,
   variadic functions; floating point (`float32`, `float64`, `gogo/math`);
   sized integers (`int8` .. `uint64`); methods, interfaces and `error`,

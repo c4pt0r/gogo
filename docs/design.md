@@ -136,7 +136,7 @@ own were also considered and rejected in favour of Go syntax.
 4. **Libraries**, written in the gogo subset and compiled into every image
    that imports them: `gogo/supervisor`, `gogo/strings`, `gogo/strconv`,
    `gogo/dhcp`, `gogo/dns`, `gogo/http`, `gogo/sntp`, `gogo/kv`,
-   `gogo/ringlog`, `gogo/imulog`, `gogo/wav`, `gogo/sound`,
+   `gogo/ringlog`, `gogo/journal`, `gogo/imulog`, `gogo/wav`, `gogo/sound`,
    `gogo/irproto`, `gogo/node`. All import paths are under `gogo/`, never a Go
    standard library path. `gogo/strings` and `gogo/strconv` work on bytes
    (no rune decoding). Importing a library compiles all of it into the
@@ -1010,6 +1010,23 @@ FatFs).
 - **`gogo/ringlog`**: `Append(dir, maxBytes, line)` and `Read(dir, max)`
   over two files `0.log` and `1.log` that rotate, so the total stays
   within `maxBytes` (plus one line); one writer per directory.
+- **`gogo/journal`**: group commit for appends to one file, in the gogo
+  subset over `gogo/fs` and `gogo/actor` (no VM support). A journal actor
+  queues the records of any number of callers and builds batches; a
+  linked file actor owns the file (`fs.Append`) and does one `Write` and
+  one `Sync` per batch. `Append` answers when its batch is durable, `Post`
+  when queued; a failed batch fails every `Append` in it and leaves the
+  journal failed (sticky: a later `Sync` cannot be trusted). Each call
+  waits through a helper actor that monitors the journal (the caller only
+  `Call`s the helper), so a dead journal answers `errors.Closed`, never a
+  hang. `MaxPending` and `MaxBytes` bound what waits (`errors.Busy`
+  beyond). Batches go to the file actor as strings, not off-heap `Bytes`,
+  since a receiver that mostly waits in `Receive` keeps an off-heap
+  `Bytes` charged until its next collection. Optional framing: a 4-byte
+  little-endian length and the CRC-32 (IEEE, table-driven in 16-bit
+  halves so no value boxes) of length and record; `Scan`/`ReadAll` stop at
+  the first torn or corrupt frame and a framed `Open` cuts it by copying
+  the good prefix to `<path>.tmp` and renaming. Book section 9.7.
 - **Configuration.** `fs.flash.size` (`gogo config set fs.flash.size 3M`;
   bytes with an optional K or M suffix, rounded to 4 KB, at least 64 KB;
   unset = the whole partition): a size larger than the current file

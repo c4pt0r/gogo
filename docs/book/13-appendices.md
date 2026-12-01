@@ -182,7 +182,7 @@ type power.Battery struct{ MilliVolts, Pct, Charging, External int }
 type power.Read struct{}
 ```
 
-### gogo/fs, gogo/kv, gogo/ringlog
+### gogo/fs, gogo/kv, gogo/ringlog, gogo/journal
 
 ```go
 type fs.File actor.PID
@@ -215,6 +215,20 @@ func kv.Keys() ([]string, fs.Err)
 
 func ringlog.Append(dir string, maxBytes int, line any) fs.Err
 func ringlog.Read(dir string, max int) (bytes.Bytes, fs.Err)
+
+type journal.Options struct{ MaxDelayMs, MaxBytes, MaxPending int; NoSync, Framed bool }
+type journal.Info struct{ Records, Batches, Syncs, Bytes, Busy int }
+type journal.ScanResult struct{ Records, Valid, Size int }
+const journal.FrameHeader = 8
+func journal.Open(path string, opt Options) (Journal, error)
+func journal.Append(j Journal, rec any) error // string or bytes.Bytes; returns when durable
+func journal.Post(j Journal, rec any) error   // returns when queued
+func journal.Flush(j Journal) error
+func journal.Close(j Journal) error
+func journal.Stat(j Journal) (Info, error)
+func journal.PID(j Journal) actor.PID
+func journal.Scan(path string, max int, fn func(rec bytes.Bytes) bool) (ScanResult, error)
+func journal.ReadAll(path string, max int) ([]bytes.Bytes, ScanResult, error)
 ```
 
 ### gogo/net, gogo/dhcp, gogo/dns, gogo/http

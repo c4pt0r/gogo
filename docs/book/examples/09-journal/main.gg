@@ -1,0 +1,56 @@
+// gogo/journal: eight sensor actors append to one file. The journal
+// writes their records in batches, one Write and one Sync per batch, and
+// each Append returns once its record is on the medium.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/journal"
+	"gogo/strconv"
+)
+
+const path = "/flash/events.log"
+
+func sensor(j journal.Journal, id int, done actor.PID) {
+	for i := 0; i < 25; i++ {
+		rec := "sensor " + strconv.Itoa(id) + " reading " + strconv.Itoa(i)
+		if err := journal.Append(j, rec); err != nil {
+			println("append failed:", err.Error()) // Busy, NoSpace, Closed, ...
+		}
+	}
+	actor.Send(done, id)
+}
+
+func main() {
+	// Framed: every record carries its length and a CRC, so a reader
+	// can drop a record that a power cut left half-written.
+	j, err := journal.Open(path, journal.Options{Framed: true})
+	if err != nil {
+		println("open failed:", err.Error())
+		return
+	}
+	me := actor.Self()
+	for id := 0; id < 8; id++ {
+		actor.Spawn(func() { sensor(j, id, me) })
+	}
+	for id := 0; id < 8; id++ {
+		actor.Receive()
+	}
+	// Post only queues its record; Close writes it and syncs.
+	journal.Post(j, "all sensors done")
+	info, _ := journal.Stat(j)
+	println("records:", info.Records, "fewer syncs than records:", info.Syncs < info.Records)
+	if err := journal.Close(j); err != nil {
+		println("close failed:", err.Error())
+	}
+
+	// Read it back: whole, intact records only, oldest first.
+	var last bytes.Bytes
+	r, err := journal.Scan(path, 256, func(rec bytes.Bytes) bool {
+		last = rec
+		return true
+	})
+	println("read:", r.Records, "records,", r.Valid, "of", r.Size, "bytes intact, error:", err == nil)
+	println("last:", last.String())
+}

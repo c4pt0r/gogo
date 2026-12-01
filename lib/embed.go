@@ -12,7 +12,7 @@ import "embed"
 // screen/, sys/, math/, maps/ and fmt/ are system packages, whose //gogo:builtin declarations
 // the compiler replaces with VM instructions; the others (errors/,
 // supervisor/, strings/, strconv/, dhcp/, dns/, resolve/, http/, sntp/, kv/,
-// ringlog/, imulog/, wav/, sound/, irproto/, tui/) are libraries written in the
+// ringlog/, journal/, imulog/, wav/, sound/, irproto/, tui/) are libraries written in the
 // gogo subset and compiled into every image that imports them. Libraries
 // may import the system packages and other libraries, without cycles.
 //

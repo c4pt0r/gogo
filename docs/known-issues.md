@@ -1080,6 +1080,33 @@ rebuilt:
   LittleFS version may erase `/flash`.
 - **`ringlog`.** One writer per directory; a `Read` that races a
   rotation may return more than `max` lines.
+- **`gogo/journal`** (book section 9.7):
+  - A failed batch (`NoSpace`, `IO`) leaves the journal failed: every
+    later call returns that error until it is closed and opened again.
+    The file may end in part of that batch; only a framed journal's
+    readers drop it, and only a framed `Open` cuts it.
+  - Cutting a torn tail copies the good records to `<path>.tmp` and
+    renames the copy (`fs` has no truncate), so it needs free space for
+    the copy, reads the whole file at every framed `Open`, and needs
+    `<name>.tmp` to be a valid name (32 bytes at most). A corrupt frame in
+    the middle of the file ends the journal there, and the records after
+    it are cut too.
+  - Each waiting call uses a helper actor, so concurrent callers count
+    twice against the live-actor table (1024 on a board); a full table
+    crashes the caller, as `Spawn` does.
+  - A record is a `string` or a `bytes.Bytes`; a `[]byte` is
+    `errors.BadArg` (*workaround:* `bytes.FromSlice`), because the gogo
+    subset cannot match a `[]byte` in an interface.
+  - No size bound and no rotation: rotate yourself (`Close`, `Rename`,
+    `Open`).
+  - Under `NoSync` an `Append` that returned nil is written, not synced:
+    a power cut can still lose it (and on a board, until `Flush`).
+  - On the host VM (`gogovm`) every file call stops all actors, as on a
+    board, so the file actor cannot overlap with the journal's actor;
+    the overlap (the next batch filling while one is synced) helps on a
+    runtime whose file calls do not stop the other actors.
+  - On macOS, `fsync` does not flush the disk's cache (`F_FULLFSYNC`
+    would), so host numbers there overstate what a sync costs.
 - **After an I/O error** the read position of an open file may have
   moved.
 - **The SD card has no detect pin.** The card is mounted on first access

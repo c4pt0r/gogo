@@ -121,7 +121,7 @@ The chapters build on each other:
 | 6. Memory Model | Per-actor heaps and limits, message copying, Bytes and Buffer |
 | 7. Ports and Peripherals | GPIO, events, owners, Handoff |
 | 8. Keyboard and Power | The `kbd` and `power` ports |
-| 9. Storage | Files on `/flash` and `/sd`, `kv`, `ringlog` |
+| 9. Storage | Files on `/flash` and `/sd`, `kv`, `ringlog`, `journal` |
 | 10. Networking | DHCP, DNS, UDP, TCP, HTTP client and server, the date (SNTP) |
 | 11. Configuration and Devices | `gogo config`, Wi-Fi, the two boards |
 | 12. Toolchain Reference | Every `gogo` command |

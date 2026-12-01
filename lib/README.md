@@ -53,7 +53,7 @@ A file of a library can carry the directive line `//gogo:ondemand`
 (no methods) are compiled into an image only when the program uses them,
 directly or through another such function. Everything else in a library
 is compiled in whole. The libraries keep every function that calls
-`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`, `gogo/resolve`,
+`actor.Call` or `actor.Register` in such files (all of `gogo/node`, `gogo/peer`, `gogo/resolve`, `gogo/journal`,
 `gogo/dns`, `gogo/dhcp` and `gogo/sntp`; `http/client.gg`,
 `supervisor/module.gg`, `sound/record.gg`, `tui/open.gg`): those need
 image format 15.7, so a program that does not reach them keeps an older
@@ -124,6 +124,7 @@ declares `peer` (absence is returned by the API as Unsupported). Book chapter
 | `gogo/sntp` | library | actor, bytes, dns, net, port, sys | `udp` |
 | `gogo/kv` | library | bytes, fs | none |
 | `gogo/ringlog` | library | bytes, fs | none |
+| `gogo/journal` | library | actor, bytes, errors, fs | none (group commit for appends to one file: a journal actor and a file actor, a helper actor per call; functions compiled on demand) |
 | `gogo/imulog` | library | actor, bytes, fs, imu, port | `imu` |
 | `gogo/wav` | library | bytes, fs | none |
 | `gogo/sound` | library | actor, audio, errors, fs, port, wav | none (opens `mic` for Record and `speaker` for Play without requiring them: `//gogo:optional mic speaker`) |
