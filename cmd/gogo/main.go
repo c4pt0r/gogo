@@ -129,7 +129,7 @@ func runCmd(args []string) (int, error) {
 		return exitUsage, usageError("run", "missing program (a directory, a "+sourceExt+" file or a "+imageExt+" image)", runUsage)
 	}
 	target, progArgs := args[0], args[1:]
-	fi, err := os.Stat(target)
+	fi, err := statProgram("run", target)
 	if err != nil {
 		return exitUsage, err
 	}
@@ -372,6 +372,9 @@ func build(args []string) error {
 	if *identity != "compact" && *identity != "wide" {
 		return usageError("build", "actor-identity must be compact or wide", buildUsage)
 	}
+	if _, err := statProgram("build", pos[0]); err != nil {
+		return err
+	}
 	_, err = buildImageWithOptions(pos[0], *out, path().path(), compiler.CompileOptions{WideIdentity: *identity == "wide"})
 	return err
 }
@@ -447,6 +450,16 @@ func isSourceFile(target string) bool {
 	return string(head[:n]) == "#!"
 }
 
+// statProgram is os.Stat of the program target of `gogo cmd`, with a
+// plain error for a name that does not exist.
+func statProgram(cmd, target string) (os.FileInfo, error) {
+	fi, err := os.Stat(target)
+	if os.IsNotExist(err) {
+		return nil, fmt.Errorf("gogo %s: %s: no such file or directory (want a %s file, a directory of %s files or a %s image)", cmd, target, sourceExt, sourceExt, imageExt)
+	}
+	return fi, err
+}
+
 // loadSource loads the program at target, a directory (the build root) or
 // one source file, with search path path, and prints the warnings about
 // packages found in more than one place.
@@ -454,18 +467,66 @@ func loadSource(target string, path []string) (*compiler.Program, error) {
 	cfg := compiler.Config{Path: path}
 	var prog *compiler.Program
 	var err error
-	if isSourceFile(target) {
+	single := isSourceFile(target)
+	if single {
 		prog, err = cfg.LoadFile(target)
 	} else {
 		prog, err = cfg.Load(target)
 	}
 	if err != nil {
-		return nil, err
+		return nil, explainLoadError(target, single, err)
 	}
 	for _, w := range prog.Warnings {
 		fmt.Fprintln(os.Stderr, "gogo: warning:", w)
 	}
 	return prog, nil
+}
+
+// explainLoadError adds a note to the error of loading target when it
+// comes from the difference between building one file and a directory:
+// a single file is compiled alone, so a name declared in another .gg file
+// next to it is undefined; a directory is one program, so two files with
+// their own func main collide.
+func explainLoadError(target string, single bool, err error) error {
+	msg := err.Error()
+	if single {
+		if !strings.Contains(msg, ": undefined: ") {
+			return err
+		}
+		dir := filepath.Dir(target)
+		var others []string
+		names, _ := filepath.Glob(filepath.Join(dir, "*"+sourceExt))
+		for _, n := range names {
+			if fi, e := os.Stat(n); e == nil && !fi.IsDir() && !sameFile(n, target) {
+				others = append(others, filepath.Base(n))
+			}
+		}
+		if len(others) == 0 {
+			return err
+		}
+		if len(others) > 3 {
+			others = append(others[:3], "...")
+		}
+		return fmt.Errorf("%w\ngogo: note: %s is compiled alone; the other %s files in %s (%s) are not part of it. To compile them together, give the directory instead: %s", err, target, sourceExt, dirName(dir), strings.Join(others, ", "), dirName(dir))
+	}
+	if strings.Contains(msg, "main redeclared") {
+		return fmt.Errorf("%w\ngogo: note: all the %s files in %s are compiled together as one program, so only one may have func main. To run a single file, give the file instead: %s", err, sourceExt, dirName(target), filepath.Join(target, "<file>"+sourceExt))
+	}
+	return err
+}
+
+// dirName is dir as a user types it: "." for the current directory.
+func dirName(dir string) string {
+	if dir == "" {
+		return "."
+	}
+	return dir
+}
+
+func sameFile(a, b string) bool {
+	fa, err1 := os.Stat(a)
+	fb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
 }
 
 // envCmd implements `gogo env`: the version, the package search path and

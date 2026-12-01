@@ -257,7 +257,14 @@ any file starting with `#!`, it builds that file alone, with its directory
 as the build root for packages (an executable script with the first line
 `#!/usr/bin/env -S gogo run` runs this way, chapter 2); given a `.ggb`
 file it runs that image. `-path dirs` is the search path of the build, as
-for `gogo build`.
+for `gogo build`. Any other file is taken for an image, and the VM
+refuses it if it is not one (exit status 2).
+
+A file is compiled without the `.gg` files next to it. When that makes a
+name undefined, the error adds a note naming those files and saying to
+give the directory instead; when a directory's files declare `func main`
+more than once, a note says to give one file. A name that does not exist
+is `gogo run: <name>: no such file or directory`.
 
 **Program arguments.** Everything after the program is the program's, as
 for `go run`: flags come before the program, and what follows it is passed

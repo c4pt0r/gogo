@@ -27,7 +27,7 @@ func infoCmd(args []string, out io.Writer) error {
 		return usageError("info", "want one image, directory or "+sourceExt+" file", infoUsage)
 	}
 	target := pos[0]
-	fi, err := os.Stat(target)
+	fi, err := statProgram("info", target)
 	if err != nil {
 		return err
 	}

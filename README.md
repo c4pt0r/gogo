@@ -15,7 +15,7 @@ Peripherals such as GPIO, the keyboard, files, sockets, the IMU, infrared,
 audio and Bluetooth LE are **ports**, which are actors that take commands and send
 typed events.
 
-The `gogo` tool compiles a program (a directory of `.gg` source files) to a
+The `gogo` tool compiles a program (one `.gg` source file, or a directory of them) to a
 compact bytecode image (a `.ggb` file). The same
 image runs on the board and on the host VM (macOS and Linux), so you can
 develop and test on your computer first. The VM is plain C99 with no
@@ -150,11 +150,14 @@ go run ./cmd/gogo run hello.ggb
 ```
 
 A program can be one file, or a script: `gogo run hello.gg` builds and
-runs a single file, and a file starting with `#!/usr/bin/env -S gogo run`
-runs by itself after `chmod +x`. A larger program is a directory with
+runs a single file (alone: other `.gg` files next to it are not compiled
+in), and a file starting with `#!/usr/bin/env -S gogo run`
+runs by itself after `chmod +x`. A larger program is a directory, all of
+whose `.gg` files make one `package main` (`gogo run app`), with
 packages of its own (`import "app/util"` is `app/util/`); packages shared
 between programs go in `$GOGOPATH` (default `~/gogo`), and `gogo env`
-prints the search path and the VM `gogo run` uses.
+prints the search path and the VM `gogo run` uses. gogo's libraries are
+imported as `gogo/<name>` (`"gogo/fmt"`, not `"fmt"`).
 
 Without building from source, put `gogovm-<os>-<arch>` from the release
 next to `gogo`, named `gogovm`, and `gogo run` works too (macOS and

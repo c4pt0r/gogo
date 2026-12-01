@@ -343,8 +343,10 @@ if you like.
 
 ## 2.3 Your first program
 
-A gogo program is a directory holding one `package main` (in one or more
-`.gg` files: gogo source, Go syntax) with a `func main()`:
+A gogo program is `package main` (gogo source, Go syntax, in `.gg`
+files) with a `func main()`. It is either a single `.gg` file or a
+directory holding one or more `.gg` files that together make the
+program:
 
 ```go
 // The smallest gogo program: package main, func main, println.
@@ -355,7 +357,7 @@ func main() {
 }
 ```
 
-Run it with `gogo run` and the directory:
+Run it with `gogo run` and the directory (or the file):
 
 ```text
 $ gogo run docs/book/examples/02-hello
@@ -366,9 +368,12 @@ hello, gogo 42 true
 ```
 
 `gogo run` compiles the directory to a temporary image and runs it on the
-host VM. `println` is the only printing function: it prints its arguments
-separated by spaces, followed by a newline, on standard output. (There is no
-`fmt` package.)
+host VM. `println` prints its arguments separated by spaces, followed by a
+newline, on standard output. For Go's `Printf` and friends, import
+`gogo/fmt` (section 3.7): gogo's libraries are all imported as
+`gogo/<name>`, and Go's standard library, `fmt` included, is not
+available, so `import "fmt"` is an error that says to write
+`"gogo/fmt"`.
 
 When the program has nothing left to do (no actor can run, no timer is
 pending, no input can arrive) the VM exits. The exit status says how
@@ -408,11 +413,24 @@ The name need not end in `.gg`: `gogo run` reads any file starting with
 `#!` as source. Arguments after the script are the program's: it reads
 them with `sys.Args()` (chapter 12).
 
-A single file and a directory differ: `gogo run dir` compiles every `.gg`
-file in `dir` as one `package main`, so a directory of scripts, each with
-its own `func main`, only runs file by file. A script can still import
-packages from its directory (`import "scripts/calc"` for `scripts/calc/`
-next to a script in `scripts/`) and from the search path, as below.
+A single file and a directory differ:
+
+| You give | What is compiled | Packages of your own are imported as |
+|---|---|---|
+| `gogo run hello.gg` | that file alone, as `package main`; other `.gg` files next to it are not part of it | `"<its directory's name>/pkg"` |
+| `gogo run app` (or `app/`, or `.` inside it) | every `.gg` file in `app/`, together, as one `package main` | `"app/pkg"` |
+
+So a directory of scripts, each with its own `func main`, runs file by
+file (`gogo run scripts` fails with `main redeclared`, and a note that
+says to give one file), and a file that calls a function from a file
+next to it builds only as the directory (the `undefined:` error then
+says so). A script can still import packages from its directory
+(`import "scripts/calc"` for `scripts/calc/` next to a script in
+`scripts/`) and from the search path, as below. The import starts with
+the directory's name even when you run the file from inside that
+directory: `cd scripts && gogo run tool.gg` still imports
+`"scripts/calc"` (writing `"calc"` is an error that says to write
+`"scripts/calc"`).
 
 ### Packages and GOGOPATH
 
