@@ -317,4 +317,16 @@ func TestTargetsDirective(t *testing.T) {
 	if got["gogo/peer"] != "host" || got["gogo/resolve"] != "host" || got["gogo/fmt"] != "" {
 		t.Errorf("targets %v", got)
 	}
+	if used := UsedPackages(prog, CompileOptions{}); !used["gogo/peer"] || !used["gogo/resolve"] {
+		t.Errorf("used %v", used)
+	}
+	// gogo/node imports gogo/peer for its wide facade only: a compact
+	// image does not use it, a wide one does.
+	prog, err = Load(writeProg(t, "package main\nimport \"gogo/node\"\nfunc main() { _, _ = node.Whereis(\"n\", \"x\", 1) }\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if UsedPackages(prog, CompileOptions{})["gogo/peer"] || !UsedPackages(prog, CompileOptions{WideIdentity: true})["gogo/peer"] {
+		t.Error("gogo/peer: want unused compact, used wide")
+	}
 }

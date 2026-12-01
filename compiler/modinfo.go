@@ -155,3 +155,23 @@ func constString(p *Program, e ast.Expr) (string, bool) {
 	}
 	return constant.StringVal(tv.Value), true
 }
+
+// UsedPackages lists the compiled packages whose code goes into the image
+// in this profile: a package with a file that is not //gogo:ondemand is
+// compiled whole; an on-demand one only when the program calls one of its
+// functions (onDemandUsed). A package imported only for a branch the
+// profile prunes (gogo/node's peer facade in a compact image) is not used.
+func UsedPackages(p *Program, options CompileOptions) map[string]bool {
+	used := map[string]bool{}
+	for fn := range onDemandUsed(p, options.WideIdentity) {
+		used[fn.Pkg().Path()] = true
+	}
+	for _, pkg := range p.Libs {
+		for _, f := range pkg.Files {
+			if !isOnDemand(f) {
+				used[pkg.Pkg.Path()] = true
+			}
+		}
+	}
+	return used
+}

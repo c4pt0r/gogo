@@ -302,10 +302,12 @@ func checkTarget(prog *compiler.Program, t targetConf, wide, onGogovm bool) erro
 	var msgs []string
 	seen := map[string]bool{}
 	// A package that names its targets (//gogo:targets) is refused
-	// elsewhere, imported or not used; 'gogo run' on host refuses the
-	// host-only ones (the transition).
+	// elsewhere when the image uses it (compiler.UsedPackages: not for an
+	// import alone, nor a branch the identity prunes); 'gogo run' on host
+	// refuses the host-only ones (the transition).
+	used := compiler.UsedPackages(prog, compiler.CompileOptions{WideIdentity: wide})
 	for _, pkg := range prog.Libs {
-		if pkg.Targets == nil {
+		if pkg.Targets == nil || !used[pkg.Pkg.Path()] {
 			continue
 		}
 		path := pkg.Pkg.Path()
