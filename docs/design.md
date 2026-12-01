@@ -47,7 +47,10 @@ features.
 - Full Go compatibility: channels, generics, reflection, `unsafe`,
   `recover` (and `defer` beyond its static form) and shared memory
   between goroutines are out.
-- Distribution, multi-core scheduling, JIT.
+- Running the actors of one VM on several threads (a shared heap with
+  work stealing), JIT. Distribution came later as its own layer
+  (§5.13), and servers use many cores by running several VMs, one per
+  thread (§5.14).
 - Go standard library compatibility; gogo has a small library of its own.
 
 **Anti-goals (failures even if achieved)**
@@ -151,7 +154,9 @@ own were also considered and rejected in favour of Go syntax.
 `vm/` (interpreter and actors), `net/` (the network stack; `net/tls/` is
 the TLS client port on top of it), `vfs/`, `stream/`, `input/`,
 `console/` (the screen console and fonts), `dist/` (the `node` port of
-distributed actors, §5.13), `embed/` (the embedding API's
+distributed actors, §5.13; `dist/peer/`, the server peer protocol),
+`server/` (the host-only server runtime: fixed VM workers, the I/O
+owner, budgets, the blocking pool, §5.14), `embed/` (the embedding API's
 implementation) and `include/` (`gogo.h`, the one public header). `platform/` holds only
 board-specific code (`unix/`, `esp32s3/`). `compiler/` and `cmd/gogo/`
 are the Go toolchain (Go module `gogotools`, the repository root). `lib/`
@@ -3204,6 +3209,70 @@ the node is gone), and exact per-pair order across a switch from relay
 to direct would need a FENCE frame (a new frame type, announced by the
 protocol version in the handshake).
 
+### 5.14 Server runtime: fixed shards and peers
+
+A server runs gogo on many cores and talks to other servers directly
+(book chapter 24, reference [peer-runtime.md](peer-runtime.md), guide
+[runtime/server/PEER_SERVER.md](../runtime/server/PEER_SERVER.md)). It
+is experimental and host-only: nothing in `runtime/server/` or
+`runtime/dist/peer/` is linked into the firmware; the VM core gained
+only the wide-identity hooks (`runtime/vm/wide.c`, +360 bytes in the
+firmware's VM core).
+
+**Fixed shards.** A server process runs 1..32 *domains*. A domain is one
+ordinary VM owned by one OS thread (`gogo-dN`): only that thread
+touches its actors, heaps, mailboxes, timers, ports and codec. Actors
+never migrate and `actor.Spawn` creates in the caller's domain; another
+domain is reached only by messages, which the sender's thread encodes
+into a host buffer and the receiver's thread decodes (the dist codec's
+value rules, frames of at most 4096 bytes), with no socket between
+domains of one process. One I/O thread (`gogo-io`) owns every socket,
+TLS or HMAC, framing and wire credit; a bounded pool (`gogo-blocking`)
+runs host calls that block (`getaddrinfo` for `gogo/resolve`).
+Background threads never touch a VM heap: cross-thread work is bounded
+host buffers tagged with full incarnation/generation tokens, checked by
+the owner before delivery.
+
+The alternative, one VM whose actors run on several threads, was
+rejected: the allocator, per-actor GC, the off-heap `Bytes` table,
+modules, timers, ports and PID reuse are single-owner structures, and
+making them concurrent would cost locks or atomics in every build,
+boards included. Fixed shards keep the VM unchanged, at the price of
+explicit placement (factories, `peer.Create`) and encoded messages
+between domains; one actor never runs faster than one core.
+
+**Identity.** Server images are built with `gogo build -actor-identity
+wide` (requirement `wide_identity`, image format 15.9). A wide PID is a
+heap value naming PeerID (persistent, 128 bits) and PeerBoot (random per
+process start), DomainID and DomainBoot (incremented on every domain
+restart), and ActorID (`incarnation << 16 | slot`, 48-bit incarnations
+that retire instead of wrapping). There are no proxy or origin tables,
+so a PID of an earlier boot or incarnation can never reach a later one.
+The compact identity of boards and the v1 star stays as it is; the two
+profiles never share a session (`PEER_PROFILE`).
+
+**Transport (peer v2).** One authenticated TCP connection per pair of
+processes carries all their domains (lower PeerID dials; HMAC with a
+shared key, or mutual TLS 1.3 with the PeerID in the certificate). A
+domain is announced with DOMAIN_UP/DOWN; data needs wire credit
+reserved in the receiving domain's inbox, so kernel buffers hold at most
+the outstanding credit. Delivery is at most once and in order per pair,
+never replayed. Sends never block: a queue that cannot take a frame
+fences that connection or local domain pair (fail-close), and its Calls
+and watches fail with `NoConnection`. Every host buffer is charged to a
+budget tree (`--limit`) before allocation.
+
+**Lifecycle.** Stop and rebuild run a cooperative application drain
+(stages, one deadline), then tear the VM down without running actor
+code; a rebuilt domain is a new DomainBoot with empty names and
+readiness, and nothing is replayed into it.
+
+The design and its measurements are recorded in
+[plans/2026-11-29-peer-runtime-design.md](plans/2026-11-29-peer-runtime-design.md)
+and the `plans/2026-11-29-peer-*` and `plans/2026-11-30-peer-*` records.
+`gogoserver` (the same workers with compact images and v1 networking,
+no cross-domain PIDs) hosts the star of §5.13.
+
 ## 6. Status and roadmap
 
 **Done:** actors and the VM (links, monitors, timers, `Call`, names,
@@ -3226,16 +3295,19 @@ sized integers (`int8` .. `uint64`, `strconv.FormatUint` / `ParseUint` /
 `error`, `==` on structs, arrays and interfaces, and the library's Go
 signatures (image format 15.4); pointers and pointer receivers, closures
 that share what they capture, read-only package-level variables, maps
-and `gogo/fmt`, which complete the language plan (image format 15.6).
+and `gogo/fmt`, which complete the language plan (image format 15.6);
+distributed actors for boards (`gogo/node`, the star of §5.13); an
+experimental server runtime of fixed VM shards that connect as peers
+(§5.14).
 
 **Next, in order:**
 1. **API v0.2:** shared error codes, a versioned C ABI (`size`-first
    structs, a poster handle), CLI exit codes and commands, and a platform
    layer (driver instances with hardware hooks, portable LittleFS/FAT)
    that makes new boards cheap.
-2. **Distributed actors:** remote PIDs and a `gogo/node` library; boards
-   connect to a server node that also relays board-to-board messages,
-   with direct LAN links as a later step.
+2. **Distributed actors:** direct LAN links between boards (the star
+   and `gogo/node` are done, §5.13); hardening the server peer runtime
+   (§5.14) from experimental.
 3. **Hardware:** a `usb` port (the serial stream and connect events), the
    Arduino Nano ESP32, RP2040 boards, the BLE central role (the
    peripheral, `gogo/ble`, is done).

@@ -219,6 +219,11 @@ platform, not by VM threads:
   link, stdin script, wake pipe) with one `poll`; an embedded VM is driven
   from whatever thread its host program uses.
 
+A server is different: `gogopeer` runs several VMs in one process, each
+still single-threaded on a thread of its own, plus one I/O thread for
+all sockets and a small pool for host calls that block (name lookups);
+see the next question.
+
 Some operations still run synchronously on the scheduler thread and pause
 all actors while they last: file reads and writes (a flash write can take
 milliseconds), I2C reads of the keyboard and IMU, and the unsliced step of
@@ -680,6 +685,22 @@ structs (matched by qualified name, field count and field kinds), up to
 snake example runs its autopilot on the server.
 Direct links between boards on the same network, with the server as
 directory and fallback relay, are the next step.
+
+### Can gogo use many cores, or several servers?
+Yes, on a server, with the experimental `gogopeer` (book chapter 24).
+One process runs up to 32 VMs, its *domains*, each on its own thread;
+an actor lives in one domain and never moves, and domains talk only by
+messages, encoded as if they crossed the network. Server processes
+connect to each other directly, one authenticated connection (shared key
+or mutual TLS) per pair, with static peers or discovery from seeds.
+Programs are built with `gogo build -actor-identity wide`, which makes a
+PID name the exact process, domain and actor instance, so an address
+from before a restart never reaches the new instance. Work that stays in
+its domain scales with the cores; traffic between domains is serialized
+by one lock and network traffic by one I/O thread. One VM never runs its
+actors on several threads: that would cost locks in every build,
+boards included. See also the
+[peer runtime reference](peer-runtime.md).
 
 ### How many boards can one server serve?
 A server on a host VM serves 512 boards with the defaults, and the tests
