@@ -111,7 +111,7 @@ static void init_instance(DispatchFixture *f, ValueImage image, unsigned n, uint
     memset(f, 0, sizeof *f); value_vm(&f->value, image); f->domain = value_domain(n); f->domain.generation = boot;
     uint8_t domain[44]; CHECK(peer_domain_write(&f->domain, domain, sizeof domain) == PEER_OK);
     Vm *vm = &f->value.g->vm; CHECK(wide_vm_init(vm, domain) == GOGO_OK);
-    PeerDispatchConfig c = {routes, 8, {f, transport_ready, reserve, publish, cancel, transport_fail}, 32};
+    PeerDispatchConfig c = {routes, 8, {f, transport_ready, reserve, publish, cancel, transport_fail}, 32, false};
     CHECK(peer_dispatch_install(vm, &c, &f->dispatch) == PEER_OK);
     for (unsigned i = 0; i < 3; i++) { f->value.actor[i] = actor_new(vm, 8192); CHECK(f->value.actor[i]); }
     CHECK(wide_bind_door(vm, f->value.actor[0]) == GOGO_OK);
@@ -316,7 +316,7 @@ static size_t install_bytes(ValueImage image, uint32_t routes, uint32_t calls, u
     DispatchFixture f; memset(&f, 0, sizeof f); value_vm(&f.value, image);
     PeerDomain d = value_domain(9); uint8_t domain[44]; CHECK(peer_domain_write(&d, domain, sizeof domain) == PEER_OK);
     Vm *vm = &f.value.g->vm; CHECK(wide_vm_init(vm, domain) == GOGO_OK);
-    PeerDispatchConfig c = {routes, calls, {&f, transport_ready, reserve, publish, cancel, transport_fail}, watches};
+    PeerDispatchConfig c = {routes, calls, {&f, transport_ready, reserve, publish, cancel, transport_fail}, watches, false};
     size_t before = va_used_bytes(vm);
     CHECK(peer_dispatch_install(vm, &c, &f.dispatch) == PEER_OK);
     size_t bytes = va_used_bytes(vm) - before;

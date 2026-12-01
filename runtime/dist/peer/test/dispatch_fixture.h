@@ -64,7 +64,7 @@ static inline void init(DispatchFixture *f, ValueImage image, unsigned n, uint32
     memset(f, 0, sizeof *f); value_vm(&f->value, image); f->domain = value_domain(n);
     uint8_t domain[44]; CHECK(peer_domain_write(&f->domain, domain, sizeof domain) == PEER_OK);
     Vm *vm = &f->value.g->vm; CHECK(wide_vm_init(vm, domain) == GOGO_OK);
-    PeerDispatchConfig c = {4, max_calls, {f, transport_ready, reserve, publish, cancel, transport_fail}, 32};
+    PeerDispatchConfig c = {4, max_calls, {f, transport_ready, reserve, publish, cancel, transport_fail}, 32, false};
     size_t used = va_used_bytes(vm); va_set_limit(vm, used);
     CHECK(peer_dispatch_install(vm, &c, &f->dispatch) == PEER_NOMEM && !wide_state(vm)->dispatch);
     va_set_limit(vm, 0);

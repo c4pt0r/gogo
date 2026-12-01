@@ -134,14 +134,15 @@ lint:
 
 # Every examples/*/ and platform/esp32s3/examples/*/ program builds; the ones
 # with an expected.out run with gogo run and print it (tools/examples.sh).
-test-examples: vm $(BUILD)/gogovm_mcu gogo-cmd
+test-examples: vm server $(BUILD)/gogovm_mcu gogo-cmd
 	tools/examples.sh $(BUILD)
 
 # Every example in the book runs and prints what the book shows
-# (docs/book/examples/run.sh, with this build's gogo and gogovm, and
-# gogo-server for chapter 24's server programs).
+# (docs/book/examples/run.sh, with this build's gogo, gogo-server, which
+# gogo run uses and chapter 24's server programs run in, and gogo-sim for
+# the board programs).
 test-book: vm gogo-cmd server
-	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server docs/book/examples/run.sh
+	GOGO_CMD=$(CURDIR)/$(BUILD)/gogo GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_SIM=$(CURDIR)/$(BUILD)/gogo-sim docs/book/examples/run.sh
 
 # The website, plain files with relative links: the landing page
 # (site/index.html) as $(BUILD)/site/index.html and the book built by
@@ -717,8 +718,8 @@ bytecode-doc:
 float-corpus:
 	go run ./tools/floatcorpus
 
-test-go: vm $(BUILD)/gogovm_mcu $(BUILD)/gogovm_nofloat
-	GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/$(BUILD)/gogovm_nofloat go test ./...
+test-go: vm server $(BUILD)/gogovm_mcu $(BUILD)/gogovm_nofloat
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/$(BUILD)/gogovm_nofloat go test ./...
 
 # gogovm without floating point (-DGOGO_FLOAT=0): the goldens marked
 # `nofloat` run on it (an image that uses floats is refused at load).
@@ -1219,7 +1220,7 @@ test-server-fs-tsan:
 
 .PHONY: test-server-workers test-workers-san test-workers-tsan
 test-server-workers: server test-workers
-	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server go test -count=1 -run '^TestServer(Worker|Alias|Mode)' ./tests/dist/
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server go test -count=1 -run '^TestServer(Worker|Alias|Mode|Local)' ./tests/dist/
 
 test-workers-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-server-workers
@@ -1368,9 +1369,14 @@ SERVER_TLS_STAMP = $(BUILD)/.server-tls
 $(SERVER_TLS_STAMP): FORCE
 	@mkdir -p $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != '$(PEER_TLS)' ]; then echo '$(PEER_TLS)' > $@; fi
-$(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP)
+# Local mode (gogo-server APP.ggb, 'gogo run' on host) adds the board ports a
+# computer can emulate (platform/unix/server_local.c): the screen, GPIO and
+# the input simulations, and one more event source per domain for them.
+SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c $(INPUT_SRCS) $(SCREEN_SRCS)
+SERVER_LOCAL_FLAGS = $(filter-out -DGOGO_MAX_SOURCES=%,$(SERVER_WORKER_FLAGS)) -DGOGO_MAX_SOURCES=8u -Iruntime/input -Iruntime/gpio -Iruntime/screen -Iruntime/console
+$(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(SERVER_TLS_FLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_TLS_SRCS) $(SERVER_TLS_LIBS)
+	$(CC) $(CFLAGS) $(SERVER_TLS_FLAGS) $(SERVER_LOCAL_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_TLS_SRCS) $(SERVER_TLS_LIBS)
 
 # The old targets: gogo-server and its alias links.
 .PHONY: peer-server peer-server-tls

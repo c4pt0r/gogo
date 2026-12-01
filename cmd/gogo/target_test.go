@@ -110,6 +110,7 @@ func TestTargetChecks(t *testing.T) {
 		"kbd/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() {\n\t_, _ = port.Open(\"kbd\", 1)\n}\n",
 		"sd/main.gg":   "package main\n\nimport \"gogo/fs\"\n\nfunc main() { _, _ = fs.ReadFile(\"/sd/a\", 1) }\n",
 		"own/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"acme.dice\", 1) }\n",
+		"udp/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"udp\", 1) }\n",
 	})
 	out := filepath.Join(t.TempDir(), "a.ggb")
 	cases := []struct {
@@ -123,6 +124,9 @@ func TestTargetChecks(t *testing.T) {
 		{"kbd", "host", ""},
 		{"sd", "sticks3", "main.gg:5:22: /sd is not available on target sticks3 (available on host, cardputer)"},
 		{"own", "sticks3", ""}, // a driver component's port: checked by the firmware at load
+		// A board's network stack is not the host's: gogo-sim runs it here.
+		{"udp", "host", "the \"udp\" driver is not available on target host (available on sticks3, cardputer; on this computer, build it for a board and run it in gogo-sim)"},
+		{"udp", "sticks3", ""},
 	}
 	for _, c := range cases {
 		err := build([]string{"-o", out, "--target", c.target, filepath.Join(dir, c.prog)})
@@ -136,18 +140,23 @@ func TestTargetChecks(t *testing.T) {
 			t.Errorf("%s on %s: %v\nwant %s", c.prog, c.target, err, c.want)
 		}
 	}
-	// gogo run on host runs gogovm (the transition): a server-only
-	// package says to use the server runtime; nothing is started.
-	t.Setenv("GOGO_VM", "/nonexistent/gogovm")
-	if code, err := runCmd([]string{filepath.Join(dir, "peer")}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "gogo/peer needs the server runtime, which 'gogo run' does not use yet") {
+	// gogo run on host runs gogo-server: a program using gogo/peer builds
+	// and is started (here a runtime that does not exist).
+	t.Setenv("GOGO_SERVER", "/nonexistent/gogo-server")
+	if code, err := runCmd([]string{filepath.Join(dir, "peer")}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "gogo: running /nonexistent/gogo-server") {
 		t.Errorf("gogo run peer: %d %v", code, err)
 	}
-	// A host image (wide) is not for gogovm, nor for a board.
-	if err := build([]string{"-o", out, filepath.Join(dir, "kbd")}); err != nil {
+	// A board image (compact) is not for the host runtime.
+	board := filepath.Join(dir, "board.ggb")
+	if err := build([]string{"--target", "cardputer", "-o", board, filepath.Join(dir, "kbd")}); err != nil {
 		t.Fatal(err)
 	}
-	if code, err := runCmd([]string{out}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "is built for target host's server runtime") {
-		t.Errorf("gogo run host.ggb: %d %v", code, err)
+	if code, err := runCmd([]string{board}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "is built for a board (the compact identity)") || !strings.Contains(err.Error(), "gogo-sim --board BOARD") {
+		t.Errorf("gogo run board.ggb: %d %v", code, err)
+	}
+	// A host image (wide) is not for a board.
+	if err := build([]string{"-o", out, filepath.Join(dir, "kbd")}); err != nil {
+		t.Fatal(err)
 	}
 	f := flasher{glob: globOf("/dev/cu.usbmodem9"), run: func(string, []string) error { t.Error("esptool ran"); return nil }}
 	if err := f.flash([]string{"-esptool", "x", out}); err == nil || !strings.Contains(err.Error(), "is built for target host (a server), not for a board") {
@@ -249,7 +258,7 @@ func TestRunTomlVM(t *testing.T) {
 		"fakevm":        "#!/bin/sh\necho \"$@\" > " + argsFile + "\n",
 	})
 	os.Chmod(vm, 0o755)
-	t.Setenv("GOGO_VM", vm)
+	t.Setenv("GOGO_SERVER", vm)
 	run := func(args ...string) string {
 		t.Helper()
 		if code, err := runCmd(append(args, filepath.Join(dir, "app"))); code != 0 || err != nil {
@@ -259,9 +268,9 @@ func TestRunTomlVM(t *testing.T) {
 		return string(b)
 	}
 	if got := run(); !strings.HasPrefix(got, "--actor-memory 64K --max-actors 3 ") {
-		t.Errorf("gogovm args from gogo.toml: %q", got)
+		t.Errorf("gogo-server args from gogo.toml: %q", got)
 	}
 	if got := run("-max-actors", "100"); !strings.HasPrefix(got, "--actor-memory 64K --max-actors 100 ") {
-		t.Errorf("gogovm args with -max-actors 100: %q", got)
+		t.Errorf("gogo-server args with -max-actors 100: %q", got)
 	}
 }

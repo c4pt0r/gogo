@@ -2,8 +2,10 @@
 
 Everything is done with one command, `gogo`: prebuilt in each release
 (`gogo-<os>-<arch>`, chapter 2), or built with `go build -o build/gogo
-./cmd/gogo`. `gogo run` also needs the host VM, `gogovm` (released as
-`gogovm-<os>-<arch>` for macOS and Linux, or built with `make vm`). It runs on macOS and Linux; on Windows, `setup` flashes the
+./cmd/gogo`. `gogo run` also needs the host runtime, `gogo-server`
+(released as `gogo-server-<os>-<arch>` for macOS and Linux, or built with
+`make server`), and the board simulator `gogo-sim` runs board programs
+on this computer (`gogo-sim-<os>-<arch>`, or `make vm`). It runs on macOS and Linux; on Windows, `setup` flashes the
 firmware and programs, but the serial console commands (`monitor`,
 `config` on a board, and the Wi-Fi and first-program steps of `setup`)
 are not supported.
@@ -137,12 +139,17 @@ directory upwards.
 **What the target decides.**
 
 - *The actor identity* (chapter 20, 24): wide on `host`, the identity the
-  server runtime runs; compact on a board.
+  host runtime (`gogo-server`) runs; compact on a board.
 - *What the program may use.* A library may name the only targets it
   supports (`//gogo:targets host` in `gogo/peer` and `gogo/resolve`,
-  whose ports only the server runtime has), and a board has only its own
+  whose ports only the host runtime has), and a board has only its own
   hardware (no keyboard or `/sd` on the StickS3, no infrared receiver on
-  the Cardputer). Using what the target lacks is a compile error, not a
+  the Cardputer). The host has what this computer can emulate of a
+  board (the screen, keys, GPIO, battery, motion sensor, infrared, audio,
+  `/flash` and `/sd` with `-fs-root`), its own TCP sockets (`tcp`,
+  `tcp_listen`) and the server's ports; not a board's network stack
+  (`netif`, `udp`, and so DHCP, DNS, SNTP, HTTP, TLS and `gogo/node`) or
+  Bluetooth. Using what the target lacks is a compile error, not a
   failure on the device:
 
   ```text
@@ -153,34 +160,33 @@ directory upwards.
 
   A package counts when the image uses it, not for an import alone, so
   `gogo/node` (which imports `gogo/peer` for its wide form) builds for a
-  board. `host` simulates every board's hardware (screen, keys, GPIO,
-  storage with `-fs-root`, ...), so a board program also runs with
-  `gogo run --target host`. A driver of your own firmware component
+  board. A board program that uses only what the host emulates also
+  runs with `gogo run --target host`. A driver of your own firmware component
   (chapter 22) is not checked here: the firmware checks it when it loads
   the image.
 - *What `gogo run` does* (the table above, and `gogo run` below).
 
 **Trying a board program without the board.** `gogo run --target host`
-runs it on this computer with the host's limits. To run it by the
-board's own rules, its memory and table limits and only the hardware it
-has, build it for the board and run it in `gogo-sim`, the board
-simulator (built by `make vm`; see `gogovm` below):
+runs it on this computer with the host's limits, when it uses only what
+the host has. To run it by the board's own rules, its memory and table
+limits and only the hardware it has, and with its network stack (no
+network) and Bluetooth, build it for the board and run it in `gogo-sim`,
+the board simulator (built by `make vm`; see below):
 
 ```sh
 gogo build --target sticks3 -o app.ggb app
 gogo-sim --board sticks3 app.ggb
 ```
 
-**For now (until the host runtime is one program).** `gogo run` on host
-runs the program in `gogovm`, which has the compact identity and not the
-server's ports. So it compiles the program compact, and a program that
-uses `gogo/peer` or `gogo/resolve` gets `... needs the server runtime,
-which 'gogo run' does not use yet: build the program with 'gogo build'
-and run it with gogopeer (book chapter 24)`. An image built with `gogo
-build` for host is for the server runtime: `gogo run app.ggb` refuses it
-with the same pointer; run the source instead. A hot-load module that a
-program loads under `gogo run` is built compact too: `gogo build
---target sticks3` (chapter 14).
+**`gogo run` and `gogo-server` are one runtime.** On host, `gogo run`
+runs the program in `gogo-server`'s local mode, `gogo-server APP.ggb`
+(below): one domain, the program's own output, with the screen, keys and
+GPIO emulated. A server runs the same `.ggb` with `gogo-server
+--peer-config FILE --domain 1:APP.ggb` (chapter 24). So `gogo build app
+&& gogo run app.ggb` works, a program that uses `gogo/peer` or
+`gogo/resolve` runs under `gogo run`, and a hot-load module is built
+with plain `gogo build` too (chapter 14). An image built for a board is
+refused, with the `gogo-sim` command that runs it.
 
 ## gogo build
 
@@ -381,7 +387,8 @@ arguments are refused: set a board's limits with `gogo config set
 vm.<key>` (chapter 11).
 
 **On host** (the default): runs the program on this computer, in the
-host VM. Given a directory it builds it first (to a
+host runtime, `gogo-server`'s local mode (`gogo-server [flags] APP.ggb
+[args...]`, the same runtime a server runs; below). Given a directory it builds it first (to a
 temporary image), all of its `.gg` files together; given a `.gg` file, or
 any file starting with `#!`, it builds that file alone, with its directory
 as the build root for packages (an executable script with the first line
@@ -406,23 +413,23 @@ them with `sys.Args()`, a `[]string` of the arguments only: unlike Go's
 `os.Args` there is no element 0 for the program's own name, so with no
 arguments the slice is empty (and not `nil`). A `#!` script gets the
 arguments of its own command line the same way (`./tool.gg -v` runs
-`gogo run ./tool.gg -v`). `gogovm` takes them after the image,
-`gogovm [flags] prog.ggb [args...]`. Every call to
+`gogo run ./tool.gg -v`). `gogo-server` and `gogo-sim` take them after
+the image, `gogo-server [flags] prog.ggb [args...]`. Every call to
 `sys.Args()` copies the arguments into the actor's heap, so call it once
 and keep the result; a very large command line (hundreds of KB) can run
 the actor out of memory (a crash, `oom`, not an empty slice). On a board
 nothing starts a program with arguments, so `sys.Args()` is empty there; a host
 that embeds the VM can provide them (chapter 18).
 
-**Exit status.** `gogo run` exits with the VM's status, which says how the
-`main` actor ended:
+**Exit status.** `gogo run` exits with the runtime's status, which says
+how the `main` actor ended:
 
 | Status | Meaning |
 |---|---|
 | 0 | `main` exited `Normal` (or `Shutdown`) |
-| 1 | a usage, toolchain or build error, or the VM was not found |
-| 2 | the image could not be loaded: not an image, damaged, or a format this VM does not run |
-| 3 | the image requires a driver or mount the VM lacks (for example `tls` in a VM built without mbedTLS) |
+| 1 | a usage, toolchain or build error, or `gogo-server` was not found |
+| 2 | the image could not be loaded: not an image, damaged, a format this runtime does not run, or built for a board |
+| 3 | the image requires a driver or mount the runtime lacks (for example a driver component's port) |
 | 4 | `main` crashed: a VM reason such as `divzero`, `oom` or `killed` (appendix B), or a code below 64 or negative given to `actor.Exit` |
 | 64..99 | `main` exited with a library failure, `actor.Failed` plus a shared code (appendix B), as it is: `http.ListenFailed` is 69 |
 | 100..255 | `main` exited with your code, `actor.Exit(code)` with `code` from 100; a code above 255 is 255 |
@@ -442,12 +449,11 @@ When a linked actor's exit takes `main` down, `main` exits with that
 actor's own reason: 4 if it crashed, but 150 if it called
 `actor.Exit(150)`, 69 for a library failure.
 
-If the VM itself is killed by a signal, `gogo run` exits 128 plus the
-signal's number, as a shell does (130 for Ctrl-C, 137 for `kill -9`).
+If the runtime itself is killed by a signal, `gogo run` exits 128 plus
+the signal's number, as a shell does (130 for Ctrl-C, 137 for `kill -9`).
 Those statuses overlap the user range 100..255, so a script that must
-tell them apart should keep its own codes below 128. The host VM
-`build/gogovm` exits with the same statuses (it is where they come
-from).
+tell them apart should keep its own codes below 128. `gogo-server
+APP.ggb` and `gogo-sim` exit with the same statuses.
 
 Options:
 
@@ -459,15 +465,15 @@ Options:
   followed (opening one, or a path through one, is `BadPath`; `ReadDir`
   lists it as a file), and neither are FIFOs or devices. On a host file
   system that ignores case (macOS by default) the media ignore case too.
-  `--host-net` (or `GOGO_NET=host` in the environment, which `gogo run`
-  passes on) makes the `tcp` and `tcp_listen` ports use the host's real
-  sockets (chapters 10.1 and 20).
+  A file call stops the program's actors until it is done, as on a board
+  (a server's domains run them on host threads instead, chapter 9.8).
 - `--key c=pin`: in a terminal, pressing the character `c` presses the
   simulated GPIO input `pin` (the level goes to 0, then back to 1). Up to
   16 keys.
 - `--actor-memory`, `--memory`, `--max-actors`, `--max-ports`,
-  `--max-links`, `--bytes-handles`: the VM's limits, passed to `gogovm`
-  as they are (the next section). `gogo run --actor-memory 16K --memory 160K --max-actors 1024 --max-ports 16 --max-links 8 --bytes-handles 64/16 prog` runs `prog` with a
+  `--max-links`, `--bytes-handles`: the VM's limits, passed to
+  `gogo-server` as they are (the parameters are in the `gogo-sim`
+  section below). `gogo run --actor-memory 16K --memory 160K --max-actors 1024 --max-ports 16 --max-links 8 --bytes-handles 64/16 prog` runs `prog` with a
   board's limits; all six, since the host's tables are sized from them.
   `gogo-sim --board` (above) sets them, and leaves out the hardware the
   board lacks. The limits can also go in `gogo.toml`'s `[vm]` section
@@ -501,39 +507,52 @@ Options:
 **Output.** `println` writes to standard output. Crash reports and the
 simulated GPIO outputs (`gpio: pin 5 = 1`) go to standard error.
 
-**The VM.** `gogo run` uses the first of: `$GOGO_VM`; `gogovm` (or the
-release asset name `gogovm-<os>-<arch>`) in the directory of the `gogo`
-executable, symlinks resolved; `build/gogovm` in the gogo source tree
-around the `gogo` executable or the current directory. If none is found
-it says so and what to do. `gogo env` prints the one it would use.
+**What the host runtime has.** The emulated board ports above (screen,
+keys, GPIO, battery, motion sensor, infrared, audio, `/flash` and
+`/sd`), the computer's real TCP sockets (`tcp`, `tcp_listen`: a program
+dials and accepts connections, numeric addresses), host name lookups
+(`gogo/resolve`) and `gogo/peer`: the program is one domain of a server
+process of its own, with a peer identity made for the run (in a
+temporary directory, removed at the end) and no other peers, so
+`peer.Door` finds its own domain. A board's network stack (Wi-Fi, UDP,
+DHCP, DNS, TLS, `gogo/node`) and Bluetooth are board-only (Targets,
+above): run such a program in `gogo-sim`. The program ends when its
+actors can make no more progress, as on a board; only `main`'s exit sets
+the status.
 
-**Environment.** `GOGO_VM` names the VM to use (above; maintainers and tests). `GOGOPATH` is the
+**The runtime.** `gogo run` uses the first of: `$GOGO_SERVER`;
+`gogo-server` (or the release asset name `gogo-server-<os>-<arch>`) in
+the directory of the `gogo` executable, symlinks resolved;
+`build/gogo-server` in the gogo source tree around the `gogo` executable
+or the current directory (`make server`). If none is found it says so
+and what to do. `gogo env` prints the one it would use. Windows has no
+`gogo-server`: there `gogo run` works only for a board target.
+
+**Environment.** `GOGO_SERVER` names the runtime to use (above; maintainers and tests). `GOGOPATH` is the
 package search path of the build. `GOGO_CONFIG` names the configuration file that
 `sys.Config` reads (default `~/.gogo/config`). `GOGO_UNIX_TIME_MS` starts
 the wall clock (`sys.Time`, chapter 10.8) at that Unix time in ms instead of
-the computer's clock; `0`, or a time earlier than the VM's build, starts it
+the computer's clock, in `gogo-sim`; `0`, or a time earlier than the VM's build, starts it
 unknown, as on a board.
 
-There is no network on the host (chapter 10).
+## gogo-sim
 
-## gogovm and gogo-sim
-
-The host VM: it runs one image, as `gogo run` does after building it
-(`gogo run` finds it and passes it its flags), and is what a script runs
-directly. `gogo-sim` is the same program under the board simulator's
-name (`make vm` builds both): it requires `--board`, and runs a board's
-image (`gogo build --target sticks3`) by that board's rules.
+The board simulator: it runs a board's image (`gogo build --target
+sticks3`) on this computer by that board's rules, with the board's
+simulated hardware, its network stack (with no network) and Bluetooth
+(over a local socket, chapter 23). `make vm` builds it (and `gogovm`,
+the same program, which the tests run without `--board`); releases have
+it as `gogo-sim-<os>-<arch>`.
 
 ```text
-gogovm [flags] <file.ggb> [args...]                     run an image; args are the program's (sys.Args)
-gogo-sim --board sticks3|cardputer [flags] <file.ggb>   run a board's image by the board's rules
-gogovm [flags] --info                                   print the VM's parameters as this run would resolve them
-gogovm -h | -help | --help | help                       the flags
+gogo-sim --board sticks3|cardputer [flags] <file.ggb> [args...]   run a board's image; args are the program's (sys.Args)
+gogo-sim --board B [flags] --info                                 print the VM's parameters as this run would resolve them
+gogo-sim -h | -help | --help | help                               the flags
 ```
 
 Flags come before the image; everything after it is the program's. A
 flag is spelt `-name` or `--name`. A mistake (an unknown flag, a missing
-value) is one line and `Run 'gogovm -h' for usage.` (exit 1); a file that
+value) is one line and `Run 'gogo-sim -h' for usage.` (exit 1); a file that
 is not an image is `not a gogo image (.ggb)` (exit 2). The help lists the
 everyday flags, then an Advanced section; `--help-all` adds the test
 flags.
@@ -553,7 +572,7 @@ value past the most is cut to it with one line on standard error (`gogo:
 vm.actor_memory 2G is over this VM's 1G; using 1G`); a flag that is not
 a number, or has no value, is a usage error. SIZE is bytes, with an
 optional `K`, `M` or `G`; `--memory 0` is no limit (it undoes a
-`vm.memory` key). gogovm answers its parameter flags in its config store,
+`vm.memory` key). gogo-sim answers its parameter flags in its config store,
 as typed: a program's `sys.Config("vm.actor_memory")` sees what was asked
 (`8G`), not what the VM clamped it to (`1G`; `actor.Limit` tells that).
 Ports and actors share the 65536 PID slots: ports past what the actors
@@ -572,17 +591,19 @@ cannot fit is an error (exit 1).
 | `--bytes-handles N[/M]` | `vm.handles` | 4096/256 (64/16) | 65535 (1024) | off-heap `Bytes`, in the VM and (M) per actor |
 | | `code.mem` | 16M (64K) | 4G - 1 | loaded module code (chapter 14) |
 
-`gogovm --info` prints them as the run would have them, one line of
-`name=value` fields, the format of `gogo device info`'s `limits` line:
+The defaults are the host's (`gogo run`, `gogo-server`); `gogo-sim
+--board` uses the board's, in parentheses. `gogo-sim --info` prints them
+as the run would have them, one line of `name=value` fields, the format
+of `gogo device info`'s `limits` line:
 
 ```sh
-$ gogovm --info
-actor_memory=1M memory=unlimited max_actors=16384 max_ports=1024 max_links=512 code_mem=16M bytes_handles=4096/256
-$ GOGO_CONFIG=my.cfg gogovm --actor-memory 4M --info
-actor_memory=4M memory=2G max_actors=16384 max_ports=1024 max_links=512 code_mem=16M bytes_handles=4096/256
+$ gogo-sim --board sticks3 --info
+actor_memory=16K memory=160K max_actors=1024 max_ports=16 max_links=8 code_mem=16M bytes_handles=64/16
+$ GOGO_CONFIG=my.cfg gogo-sim --board sticks3 --actor-memory 32K --info
+actor_memory=32K memory=128K max_actors=1024 max_ports=16 max_links=8 code_mem=16M bytes_handles=64/16
 ```
 
-(the second with `vm.memory=2G` in `my.cfg`).
+(the second with `vm.memory=128K` in `my.cfg`).
 
 **Other flags.**
 
@@ -596,7 +617,7 @@ actor_memory=4M memory=2G max_actors=16384 max_ports=1024 max_links=512 code_mem
 
 The test flags (`--net-fd`, `--sim-clock`, `--without`, `--fs-quota`,
 `--expect-ports`, `--host-reactor`, `--sizeof-*`, `--has-tls`) and
-environment variables are listed by `gogovm --help-all` and in
+environment variables are listed by `gogo-sim --help-all` and in
 `platform/unix/main.c`.
 
 **Environment.**
@@ -610,8 +631,8 @@ environment variables are listed by `gogovm --help-all` and in
 
 **Exit status** is `gogo run`'s (above): 0 when `main` ends normally, 1
 for a usage error or no memory at boot, 2 for a bad image, 3 for an image
-that requires what this VM lacks, 4 when `main` crashes, and `main`'s own
-code from 64.
+that requires what the simulated board lacks, 4 when `main` crashes, and
+`main`'s own code from 64.
 
 ## gogo env
 
@@ -624,21 +645,21 @@ Prints the version, the target in the current directory and where it
 came from (`--target`, a `gogo.toml`, or the default), the board port
 from `gogo.toml` if it names one, what `gogo run` does for the target, the
 package search path (where it comes from: `$GOGOPATH`, `$HOME/gogo` when
-`GOGOPATH` is unset, or `-path`) and the VM `gogo run` would use, with
-where it was found:
+`GOGOPATH` is unset, or `-path`) and the runtime `gogo run` would use on
+host, with where it was found:
 
 ```text
 $ gogo env
 version   v0.4.0 (image format 15.4)
 target    host (default)
-run       on this computer, in gogovm
+run       on this computer, in gogo-server
 GOGOPATH  /home/you/gogo ($HOME/gogo, GOGOPATH is unset)
 search    1. the build root (imports starting with its directory's name)
           2. /home/you/gogo
-gogovm    /usr/local/bin/gogovm (next to gogo)
+runtime   /usr/local/bin/gogo-server (next to gogo)
 ```
 
-A VM that cannot be found is reported on the `gogovm` line, and the exit
+A runtime that cannot be found is reported on the `runtime` line, and the exit
 status is still 0.
 
 ## gogo dis
@@ -1179,7 +1200,10 @@ defaults: `gogoserver` is `gogo-server --star`; `gogopeer-tls` refuses
 to start in a build without TLS. Each says on standard error, once, that
 its name is deprecated. `--init-peer-id DIR` and `--print-limits` are
 the old spellings of `init-id` and `limits`, and the Makefile targets
-`peer-server` and `peer-server-tls` build `gogo-server`. All of these go
+`peer-server` and `peer-server-tls` build `gogo-server`. Releases still
+carry the board simulator under its old name too, `gogovm-<os>-<arch>`
+(the same file as `gogo-sim-<os>-<arch>`), for a `gogo` older than
+`gogo-server` that looks for it. All of these go
 in the next release (see the [known issues](../known-issues.md#deprecated-removed-in-the-next-release)).
 
 ## Running the book's examples

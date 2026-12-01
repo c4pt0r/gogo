@@ -1,14 +1,14 @@
 #!/bin/sh
 # make test-examples: every example program builds, and the ones with an
 # expected output run and print it.
-#   tools/examples.sh BUILD_DIR    (BUILD_DIR holds gogo, gogovm and gogovm_mcu)
+#   tools/examples.sh BUILD_DIR    (BUILD_DIR holds gogo, gogo-server, gogo-sim and gogovm_mcu)
 #
 # Every examples/*/ and platform/esp32s3/examples/*/ directory with .gg
 # files is built with `gogo build` (board-only examples too: building
 # needs no board; each for its gogo.toml target). One with an expected.out
 # is then run with `gogo run --target host`
-# on the host VM, with an empty package search path, and its stdout must
-# equal expected.out.
+# in the host runtime (gogo-server), with an empty package search path, and
+# its stdout must equal expected.out.
 #
 # An example of several packages keeps its program in app/ (the build
 # root, so its own imports start with app/), with app/expected.out; each
@@ -21,10 +21,14 @@
 #   input         fed to stdin
 #   config        the config store ($GOGO_CONFIG; else a file that does not exist)
 #   fsroot        run with --fs-root on a fresh temp dir (a line "sd" also creates sd/)
-#   mods/<name>/  each built (compact: --target sticks3, as gogo run on host
-#                 runs gogovm) into <fs root>/flash/<name>.ggb (implies an fs root)
+#   mods/<name>/  each built for the program's target into
+#                 <fs root>/flash/<name>.ggb (implies an fs root)
 #   expected.err  each non-empty line must appear in stderr
-#   mcu           also run on gogovm_mcu (the MCU VM configuration)
+#   sim           a board program (the board's network stack): built for the
+#                 board the file names and run in gogo-sim --board <board>
+#                 instead of gogo run
+#   mcu           also built for sticks3 and run on gogovm_mcu (the MCU VM
+#                 configuration: a board's memory, compact identity)
 # Exit 1 if any example fails.
 set -u
 [ $# -eq 1 ] || { echo "usage: tools/examples.sh BUILD_DIR" >&2; exit 2; }
@@ -36,10 +40,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 built=0; ran=0; fail=0
 
-# run DIR PROG WANT VM: run PROG (DIR, DIR/app or a script) of the example
-# in DIR on VM and compare its stdout with WANT; 0 if it matches
+# run DIR PROG WANT [VM]: run PROG (DIR, DIR/app or a script) of the
+# example in DIR with gogo run (no VM), or built for sticks3 on VM, and
+# compare its stdout with WANT; 0 if it matches
 run() {
-    d=$1; prog=$2; want=$3; vm=$4; name=$(basename "$d")
+    d=$1; prog=$2; want=$3; vm=${4:-}; name=$(basename "$d")
+    target=host; [ -n "$vm" ] && target=sticks3
+    board=""; [ -z "$vm" ] && [ -f "$d/sim" ] && board=$(cat "$d/sim") && target=$board
     out="$tmp/$name.out"; err="$tmp/$name.err"
     args=""
     if [ -f "$d/fsroot" ] || [ -d "$d/mods" ]; then
@@ -48,7 +55,7 @@ run() {
         if [ -d "$d/mods" ]; then
             mkdir -p "$root/flash"
             for m in "$d"/mods/*/; do
-                GOGOPATH=$gp "$gogo" build --target sticks3 "$m" -o "$root/flash/$(basename "$m").ggb" || return 1
+                GOGOPATH=$gp "$gogo" build --target "$target" "$m" -o "$root/flash/$(basename "$m").ggb" || return 1
             done
         fi
         args="--fs-root $root"
@@ -57,25 +64,40 @@ run() {
     [ -f "$d/config" ] && cfg="$PWD/$d/config"
     stdin=/dev/null
     [ -f "$d/input" ] && stdin="$d/input"
-    # shellcheck disable=SC2086 # $args is empty or "--fs-root DIR"
-    if ! GOGO_VM="$vm" GOGO_CONFIG="$cfg" GOGOPATH=$gp "$gogo" run --target host $args "$prog" <"$stdin" >"$out" 2>"$err"; then
-        echo "FAIL $prog ($(basename "$vm")): exit status"; cat "$err"; return 1
+    on="gogo-server"
+    if [ -n "$board" ]; then
+        on="gogo-sim --board $board"
+        GOGOPATH=$gp "$gogo" build --target "$board" "$prog" -o "$tmp/$name-sim.ggb" || return 1
+        # shellcheck disable=SC2086 # $args is empty or "--fs-root DIR"
+        GOGO_CONFIG="$cfg" "$build/gogo-sim" --board "$board" $args "$tmp/$name-sim.ggb" <"$stdin" >"$out" 2>"$err"
+    elif [ -n "$vm" ]; then
+        on=$(basename "$vm")
+        GOGOPATH=$gp "$gogo" build --target sticks3 "$prog" -o "$tmp/$name-mcu.ggb" || return 1
+        # shellcheck disable=SC2086 # $args is empty or "--fs-root DIR"
+        GOGO_CONFIG="$cfg" "$vm" $args "$tmp/$name-mcu.ggb" <"$stdin" >"$out" 2>"$err"
+    else
+        # shellcheck disable=SC2086 # $args is empty or "--fs-root DIR"
+        GOGO_SERVER="$build/gogo-server" GOGO_CONFIG="$cfg" GOGOPATH=$gp "$gogo" run --target host $args "$prog" <"$stdin" >"$out" 2>"$err"
+    fi
+    # shellcheck disable=SC2181 # the status of the branch above
+    if [ $? -ne 0 ]; then
+        echo "FAIL $prog ($on): exit status"; cat "$err"; return 1
     fi
     if ! cmp -s "$out" "$want"; then
-        echo "FAIL $prog ($(basename "$vm")): stdout differs from $want"
+        echo "FAIL $prog ($on): stdout differs from $want"
         diff "$want" "$out" | head -20; return 1
     fi
     if [ -f "$d/expected.err" ]; then
         while IFS= read -r line; do
             [ -z "$line" ] && continue
-            grep -qF -- "$line" "$err" || { echo "FAIL $prog ($(basename "$vm")): stderr lacks: $line"; return 1; }
+            grep -qF -- "$line" "$err" || { echo "FAIL $prog ($on): stderr lacks: $line"; return 1; }
         done < "$d/expected.err"
     fi
     return 0
 }
 
-# check DIR PROG WANT: build PROG; if WANT exists, run it on gogovm (and
-# gogovm_mcu when DIR has mcu)
+# check DIR PROG WANT: build PROG; if WANT exists, run it with gogo run (and
+# on gogovm_mcu when DIR has mcu)
 check() {
     d=$1; prog=$2; want=$3
     if ! GOGOPATH=$gp "$gogo" build "$prog" -o "$tmp/image.ggb" >"$tmp/build.log" 2>&1; then
@@ -83,7 +105,7 @@ check() {
     fi
     built=$((built + 1))
     [ -f "$want" ] || return
-    run "$d" "$prog" "$want" "$build/gogovm" || { fail=$((fail + 1)); return; }
+    run "$d" "$prog" "$want" || { fail=$((fail + 1)); return; }
     if [ -f "$d/mcu" ]; then
         run "$d" "$prog" "$want" "$build/gogovm_mcu" || { fail=$((fail + 1)); return; }
     fi

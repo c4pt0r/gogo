@@ -31,21 +31,29 @@ The firmware connects to Wi-Fi by itself, reconnects when the link drops,
 and shows `gogo: wifi connected (...)` and later `gogo: ip <address>` on the
 screen. Only 2.4 GHz networks work.
 
-**On your computer, `gogo run` has no network.** The network ports refuse
-to open, `net.Subscribe` returns false, and `dhcp.Start` fails at
-once. The examples in this chapter check for that and say `no network`,
-which is what you see when you run them on the host. gogo's own tests run
-network programs against a simulated network (`tests/net`); the HTTP
-server, UDP echo and TCP echo examples below were checked that way too,
-and the results are shown with them.
+**These are board programs.** The board's network stack (`netif`,
+`udp`, and so DHCP, DNS, SNTP, HTTP and TLS) is the board's: target host
+does not have it, and `gogo run --target host` refuses such a program
+when it compiles (`gogo/dhcp is not available on target host`). To try one
+on your computer, build it for the board and run it in `gogo-sim`, the
+board simulator, which has the board's network ports but no network:
 
-> **Note.** With `GOGO_NET=host` in the environment (or `gogovm
-> --host-net`), the host VM's `tcp` and `tcp_listen` ports use your
-> computer's real sockets instead: a program can dial and accept TCP
-> connections (numeric addresses; `netif`, `udp` and so DHCP and DNS stay
-> unavailable). That is how a server node of distributed actors runs
-> (chapter 20). The simulator in `tests/net` is driven from Go test code,
-> not from `gogo run`.
+```sh
+gogo build --target cardputer -o app.ggb . && gogo-sim --board cardputer app.ggb
+```
+
+The network ports refuse to open there, `net.Subscribe` returns false,
+and `dhcp.Start` fails at once. The examples in this chapter check for
+that and say `no network`, which is what `gogo-sim` shows. gogo's own
+tests run network programs against a simulated network (`tests/net`);
+the HTTP server, UDP echo and TCP echo examples below were checked that
+way too, and the results are shown with them.
+
+> **Note.** A host program (target host, `gogo run`) has your computer's
+> real sockets instead: its `tcp` and `tcp_listen` ports dial and accept
+> TCP connections (numeric addresses), and `gogo/resolve` looks names
+> up, as on a server (chapter 24). The simulator in `tests/net` is driven
+> from Go test code, not from `gogo run`.
 
 ## 10.2 Getting an address: gogo/dhcp
 
@@ -131,7 +139,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 192.168.1.42 10.0.0.1
@@ -234,7 +242,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network
@@ -276,7 +284,7 @@ listener cannot listen (the port is taken), it exits with code 69,
 exit codes 64..99, appendix B); trap exits to see that.
 
 Since the handler is an ordinary function, you can call it directly to
-test it, which is what this example does on the host:
+test it, which is what this example does in `gogo-sim`:
 
 ```go
 // A small web server: GET / shows a hit counter kept by its own actor;
@@ -363,7 +371,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network: testing the handler directly
@@ -440,7 +448,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network
@@ -570,7 +578,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network

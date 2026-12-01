@@ -1,4 +1,5 @@
 # This example is for the M5StickS3: gogo run installs it on the board
-# connected (see gogo help target). To run it on this computer instead:
-# gogo run --target host examples/nodehello
+# connected (see gogo help target). It uses the board's network or
+# Bluetooth, so to try it on this computer, run it in the board simulator:
+# gogo build --target sticks3 -o app.ggb examples/nodehello && gogo-sim --board sticks3 app.ggb
 target = "sticks3"

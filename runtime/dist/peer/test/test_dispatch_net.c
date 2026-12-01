@@ -120,7 +120,7 @@ static void node_init(Node *n, ValueImage image, unsigned id, ServerPollBackend 
     identity.domain_id = n->domain.domain; identity.domain_boot = n->domain.generation;
     CHECK(gogo_set_wide_identity(n->value.g, &identity) == GOGO_OK);
     CHECK(gogo_load(n->value.g, image.data, image.size, GOGO_LOAD_COPY) == GOGO_OK);
-    PeerDispatchConfig dc = {4, 16, {n, transport_ready, reserve, publish, cancel, transport_fail}, 64};
+    PeerDispatchConfig dc = {4, 16, {n, transport_ready, reserve, publish, cancel, transport_fail}, 64, false};
     CHECK(peer_dispatch_install(&n->value.g->vm, &dc, &n->dispatch) == PEER_OK);
     CHECK(gogo_start(n->value.g) == GOGO_OK); n->door = n->value.g->vm.runq_head;
     CHECK(wide_bind_door(&n->value.g->vm, n->door) == GOGO_OK);

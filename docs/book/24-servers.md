@@ -1,6 +1,6 @@
 # 24. Servers: Domains and Peers
 
-Everything so far ran one VM: on a board, in `gogovm`, or inside another
+Everything so far ran one VM: on a board, in `gogo run`, or inside another
 program. One VM runs its actors on one thread, which suits a board and
 is the reason an actor costs so little. A server has many cores, and
 servers talk to each other. This chapter is about the runtime for that:
@@ -118,7 +118,7 @@ whatever lives there now. Sending to such a PID drops the message, a
 with `actor.NoConnection`, exactly as for a lost board (20.5). After a
 restart, look the door up again.
 
-This full address is the **wide identity**. A board, `gogovm` and the
+This full address is the **wide identity**. A board, `gogo-sim` and the
 star of chapter 20 use the **compact identity**: a PID is a small slot
 number, and a remote PID is a slot in a table of proxies that its node
 fills (20.9). Compact PIDs keep a board's memory small; wide PIDs need
@@ -135,10 +135,11 @@ gogo build --target sticks3 . -o app.ggb    # a board: compact
 
 `gogo-server` refuses a compact image (`domain 1 image does not require
 wide_identity`), and a wide image does not run on a board. `gogo run`
-does not run a server program yet: it runs host programs in `gogovm`,
-which has the compact identity, and says so (`gogo/peer needs the server
-runtime, which 'gogo run' does not use yet`); start such a program with
-`gogo-server`, as below. Using `gogo/peer` or `gogo/resolve` in a program for
+runs a host program in this same runtime, `gogo-server`'s local mode
+(`gogo-server app.ggb`, chapter 12): one domain of a process of its own,
+with no other peers, so a program that uses `gogo/peer` or
+`gogo/resolve` runs there too; to run several domains or join other
+servers, start `gogo-server` itself, as below. Using `gogo/peer` or `gogo/resolve` in a program for
 a board is a compile error (`gogo/peer is not available on target
 sticks3 (host only)`). The two kinds of process do not
 talk to each other either: a board joins the star of chapter 20; servers
@@ -301,9 +302,9 @@ server domain=2 boot=1 state=done error=0 placement_errno=0 steps=12 cpu_ns=3090
 server drain_done=1 drain_timeout=0 unflushed_frames=0 unflushed_wire_bytes=0 leave_sent=0 leave_received=0 leave_tombstones=0 leave_unrecorded=0 app_drain=1 app_drain_timeout=0 app_drain_pending=0
 ```
 
-A domain ends as `gogovm` ends a program: when its actors are done. When
+A domain ends as `gogo run` ends a program: when its actors are done. When
 every domain has ended, the process exits, with status 0, or 1 if a
-domain failed (2 for a bad option or configuration). A real server
+domain failed or an option or the configuration is wrong. A real server
 keeps its main actors alive and is stopped with a signal (24.6).
 
 The two domains never shared a heap: the `Add` values and the totals

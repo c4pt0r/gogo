@@ -42,7 +42,7 @@ func TestRunForwardsSIGTERM(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	cmd := exec.Command(gogo, "run", prog)
-	cmd.Env = append(os.Environ(), "GOGO_VM="+vm, "TMPDIR="+tmp)
+	cmd.Env = append(os.Environ(), "GOGO_SERVER="+vm, "TMPDIR="+tmp)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

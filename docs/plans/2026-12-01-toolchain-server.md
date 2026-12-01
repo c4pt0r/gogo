@@ -101,3 +101,103 @@ argv[0] is the symlink's name; the release (phase 5) ships one binary.
 ### Sizes
 
 `make vmsize`: 34423 B (unchanged; no VM core source changed).
+
+## Phase 4: one host runtime
+
+### What was built
+
+- `gogo-server [flags] APP.ggb [args...]` is the local mode: one domain
+  of a peer runtime of its own (an identity, an HMAC key and a listener
+  on 127.0.0.1, ephemeral port, made in `$TMPDIR/gogo-server-*` and
+  removed at the end), with the board ports a computer can emulate
+  (`platform/unix/server_local.c`: the screen, GPIO, and the keyboard,
+  battery, IMU, infrared, microphone and speaker simulations of
+  `input_unix.c`, as gogovm has them), `--fs-root` (`/flash`, `/sd`),
+  `--screen`, `--key` and the VM limit flags of `gogo run`. Its output is
+  the program's (no domain prefix, no `server` lines), `sys.Config` reads
+  `$GOGO_CONFIG` as gogovm does, `sys.Args` are the arguments after the
+  image, and the exit status is gogovm's (main's status; 2 bad or board
+  image; 3 missing requirement). SIGINT/SIGTERM stop the domain, clean
+  up, and the process then dies by the signal.
+- `runtime/server/worker_posix.c`: `ServerRuntimeConfig.local`
+  (`ServerLocalPorts`: drivers added to the domain's board, attach/detach
+  of their event source, an idle hook that feeds one input line, a
+  poll fd, a config fallback), `ServerDomainConfig.args` (`"\0args"`),
+  `ServerDomainStats.main_exited/main_code`. A local domain closes its
+  posts, keeps running when main exits, and lists `/flash` and `/sd`
+  even unmounted.
+- `runtime/dist/peer/dispatch.c`: `PeerDispatchConfig.passive` (and
+  `server_peer_bridge_passive`): a local domain does not stay alive for
+  peers, so it ends when its actors can make no progress.
+- `runtime/server/peer_bridge_posix.c`: after LEAVE with nothing left to
+  flush the I/O loop no longer waits its 50 ms tick before ending (every
+  peer-mode stop with no connection was 50 ms slower than needed).
+- `gogo run` on host builds wide and runs `gogo-server`, found as the
+  VM was ($GOGO_SERVER, next to gogo as `gogo-server` or
+  `gogo-server-<os>-<arch>`, the repository's `build/gogo-server`);
+  `gogo env` prints it as `runtime`. A board's `.ggb` is refused with the
+  `gogo-sim` command. Target host provides exactly what the host runtime
+  has (`hostProvides`); a requirement it lacks that a board has says
+  "on this computer, build it for a board and run it in gogo-sim".
+- `gogovm` is the board simulator: `gogo-sim --board B` for users;
+  `gogovm` (the same binary) stays for the golden, dist, net and BLE
+  tests, which test board semantics. Book and `examples/` programs that
+  use the board's network stack carry a `sim` file (`run.sh`,
+  `tools/examples.sh`) and run in `gogo-sim`.
+
+### Rulings
+
+Ruling: the host runtime has the board ports a computer can emulate:
+screen, GPIO, keyboard, battery, IMU, infrared, microphone, speaker,
+`/flash`, `/sd` (all of gogovm's stdin-scripted simulations), plus the
+computer's TCP sockets, `gogo/resolve` and `gogo/peer`; not a board's
+network stack (`netif`, `udp`, DHCP, DNS, SNTP, HTTP, TLS, `node`) nor
+BLE. — The design lists "terminal screen, keys, GPIO emulation,
+--fs-root, host tcp"; the other input simulations share one stdin reader
+with keys and GPIO, so leaving them out would only break the book's
+chapters 8, 15 and 16. The board's network stack cannot share the `tcp`
+name with host sockets, and its programs are board programs; they run in
+`gogo-sim` (11 book examples, 2 in `examples/`, marked `sim`). — Cost
+if wrong: moving a port between the lists is one line of
+`hostProvides` and one of `server_local.c`.
+
+Ruling: local mode is a peer runtime with a generated identity, not a
+runtime without the bridge. — `gogo/peer` needs the bridge, and wide
+images need an installed identity, which only the bridge provides; a
+bridge without a listener would change the peer network code. The cost
+is measured (below) and the listener is loopback-only, HMAC with a
+random key. — Cost if wrong: a few ms per run; the temporary directory
+is left behind by `kill -9`.
+
+Ruling: local mode's file calls are synchronous (no blocking pool), as
+under gogovm and on a board. — With the pool, script input lines were
+consumed while a file call was outstanding, which changed the order of
+input and file I/O (book 16-record, 21-pipeline). — Cost if wrong: a
+slow disk stops the program's actors during a call, as gogovm did.
+
+Ruling: local mode enables `gogo/code` (`GOGO_CONFIG_CODE_LOAD`), as
+gogovm and the boards do; server domains keep it off as before.
+
+Ruling: `gogo run` on host on Windows is an error naming the board
+target. — The design keeps gogovm there, but no release has a Windows
+gogovm (the release builds it for macOS and Linux only), so there was
+nothing to keep. — Cost if wrong: a Windows gogovm build and a fallback
+path in `runCmd`.
+
+Ruling: the book's `06-memory-limit` output changes (main starts at 232
+bytes, was 168): wide PIDs. The chapter shows 232 and says a board's is
+168.
+
+### Startup time (`gogo run`, hello world, macOS M-series, median of 30)
+
+| | before (gogovm) | after (gogo-server) |
+|---|---|---|
+| runtime alone on a `.ggb` | 1.9 ms (`gogovm`) | 5.5 ms (`gogo-server app.ggb`) |
+| `gogo run hello.gg` (build + run) | 6.9 ms | 10.8 ms |
+| `gogo run hello.ggb` | refused (wide image) | 9.8 ms |
+
+Of the 3.6 ms: loading OpenSSL ~0.9 ms, the identity, key and listener
+~1 ms, the bridge and pool threads and the domain thread the rest. The
+first version took 60 ms: the controller polled every 5 ms (now 1 ms)
+and the bridge's stop waited its 50 ms tick (fixed above).
+

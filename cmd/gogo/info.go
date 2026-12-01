@@ -43,7 +43,7 @@ func infoCmd(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if err := checkTarget(prog, tc, tc.wide(), false); err != nil {
+		if err := checkTarget(prog, tc, tc.wide()); err != nil {
 			return err
 		}
 		if img, err = compiler.CompileWithOptions(prog, compiler.CompileOptions{WideIdentity: tc.wide()}); err != nil {

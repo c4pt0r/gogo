@@ -10,7 +10,30 @@
 
 typedef struct ServerRuntime ServerRuntime;
 struct ServerPeerConfig;
+struct PortDriver;
+struct Vm;
 typedef struct ServerSetting { const char *key, *value; } ServerSetting;
+/* Local mode (gogo-server APP.ggb, what 'gogo run' starts on host): one
+ * domain that is a program on this computer rather than a service. Its
+ * board also has these ports (the screen, GPIO and the input simulations,
+ * platform/unix/server_local.h); its output is the program's own; it ends
+ * when its actors are done, as under gogovm (posts are closed, even in a
+ * peer runtime), and main's exit does not stop it: main's exit code is
+ * kept (ServerDomainStats.main_code). Hooks run on the domain's thread. */
+typedef struct ServerLocalPorts {
+    const struct PortDriver *const *ports; /* NULL-terminated, beside the domain's own */
+    /* After the VM is made, before the image loads: install the ports'
+     * event sources. wake(ctx) wakes the domain, from any thread. */
+    bool (*attach)(struct Vm *vm, void (*wake)(void *ctx), void *ctx);
+    void (*detach)(struct Vm *vm); /* after the VM stopped */
+    /* Before the domain waits: true when it took input (step again first). */
+    bool (*idle)(void);
+    /* A descriptor the wait includes (-1: none), and its handler when readable. */
+    int (*poll_fd)(void);
+    void (*readable)(void);
+    /* sys.Config for a key no setting has: its value's length (-1: none). */
+    int32_t (*config_get)(const uint8_t *key, uint32_t len, uint8_t *out, uint32_t cap);
+} ServerLocalPorts;
 typedef struct ServerDomainConfig {
     uint32_t id;
     const void *image;
@@ -20,6 +43,10 @@ typedef struct ServerDomainConfig {
     gogo_config vm;
     uint32_t step_budget, cpu_percent; /* 1..4096 passes; 1..100% of one core */
     int cpu, numa_node; /* -1: OS placement; explicit binding supported on Linux */
+    /* The program's arguments (sys.Args; the key "\0args"): borrowed,
+     * they must outlive the runtime. */
+    const char *const *args;
+    uint32_t arg_count;
 } ServerDomainConfig;
 typedef struct ServerRuntimeConfig {
     ServerReactorConfig reactor; /* v1 transport; the peer runtime takes TX limits from budget */
@@ -46,6 +73,10 @@ typedef struct ServerRuntimeConfig {
      * blocking.max_bytes below server_fs_request_cost()). */
     const ServerFsMount *fs_mounts;
     uint32_t fs_mount_count, fs_open, fs_timeout_ms;
+    /* Local mode (above): exactly one domain. NULL: a service runtime. The
+     * local board lists /flash and /sd even without a mount (calls there
+     * are NotMounted), as gogovm's does. */
+    const ServerLocalPorts *local;
     void *ctx;
     /* Called on domain owners, possibly concurrently; must return promptly.
      * Bytes are borrowed for this call. No VM pointer is exposed. */
@@ -77,6 +108,11 @@ typedef struct ServerDomainStats {
     bool drain_timed_out;     /* the application drain reached its deadline */
     uint32_t drain_pending;   /* participants not acknowledged when it ended */
     uint64_t drain_deadline_ms; /* monotonic; zero before a drain */
+    /* Local mode: main's exit code once it crashed or exited with one
+     * (1 for a crash, else exit(N)'s N); main_exited false: it ended Normal
+     * or has not ended. */
+    bool main_exited;
+    int32_t main_code;
 } ServerDomainStats;
 
 void server_runtime_defaults(ServerRuntimeConfig *config);

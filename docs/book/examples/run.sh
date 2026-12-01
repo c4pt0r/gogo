@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs every book example on the host VM and compares its output with the
+# Runs every book example on this computer (gogo run, or gogo-sim for a board
+# program) and compares its output with the
 # files next to it:
 #
 #   expected.out   stdout, byte for byte
@@ -7,10 +8,14 @@
 #   input          fed to stdin (gpio / kbd / power script)
 #   fsroot         present: run with --fs-root on a fresh temp directory
 #                  (a line "sd" also creates the /sd directory)
-#   mods/<name>/   present: each is built as a module into <fs root>/flash/<name>.ggb,
-#                  compact (--target sticks3), as gogo run on host runs gogovm
-#                  (implies an fs root, like fsroot)
+#   mods/<name>/   present: each is built as a module into <fs root>/flash/<name>.ggb
+#                  for target host, as the program (implies an fs root, like fsroot)
 #   config         used as the config store ($GOGO_CONFIG)
+#   sim            a board program (one that uses the board's network stack,
+#                  which the host does not have): built for the board the
+#                  file names (then gogo-sim flags, if any) and run in
+#                  gogo-sim --board <board> ($GOGO_SIM,
+#                  build/gogo-sim), as the chapter shows, instead of gogo run
 #   compile-fails  present: the program must NOT compile; the compiler's
 #                  message is compared with expected.err
 #   phone          present: a BLE example, whose phone side is a script that
@@ -27,15 +32,16 @@
 #                  Built only when there is no gogo-server.
 #
 # Usage: docs/book/examples/run.sh [name...]   (from anywhere in the repo)
-# Needs build/gogo and build/gogovm (make vm; go build -o build/gogo ./cmd/gogo),
-# or the gogo named by $GOGO_CMD (make test-book passes its build's), and
-# for chapter 24 build/gogo-server (make server) or $GOGO_SERVER.
+# Needs build/gogo, build/gogo-server and build/gogo-sim (make vm server;
+# go build -o build/gogo ./cmd/gogo), or the gogo named by $GOGO_CMD and
+# the others by $GOGO_SERVER and $GOGO_SIM (make test-book passes its build's).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 gogo="${GOGO_CMD:-$repo/build/gogo}"
 [ -x "$gogo" ] || { echo "$gogo missing: go build -o build/gogo ./cmd/gogo" >&2; exit 2; }
 server="${GOGO_SERVER:-$repo/build/gogo-server}"
+sim="${GOGO_SIM:-$repo/build/gogo-sim}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
@@ -75,7 +81,7 @@ for name in $names; do
                 mkdir -p "$root/flash"
                 for m in "$d"/mods/*/; do
                     mn=$(basename "$m")
-                    (cd "$m" && "$gogo" build --target sticks3 . -o "$root/flash/$mn.ggb") || { echo "FAIL $name: module $mn"; fail=$((fail+1)); continue 2; }
+                    (cd "$m" && "$gogo" build . -o "$root/flash/$mn.ggb") || { echo "FAIL $name: module $mn"; fail=$((fail+1)); continue 2; }
                 done
             fi
             args="--fs-root $root"
@@ -84,7 +90,15 @@ for name in $names; do
         [ -f "$d/config" ] && cfg="$d/config"
         stdin=/dev/null
         [ -f "$d/input" ] && stdin="$d/input"
-        (cd "$src" && GOGO_CONFIG="$cfg" GOGOPATH= "$gogo" run --target host $args . <"$stdin" >"$out" 2>"$err")
+        if [ -f "$d/sim" ]; then
+            simargs=$(cat "$d/sim"); board=${simargs%% *}; simflags=${simargs#"$board"}
+            if ! (cd "$src" && GOGOPATH= "$gogo" build --target "$board" . -o "$tmp/$name.ggb") >"$err" 2>&1; then
+                echo "FAIL $name: does not build for $board"; cat "$err"; fail=$((fail+1)); continue
+            fi
+            (cd "$src" && GOGO_CONFIG="$cfg" "$sim" --board "$board" $simflags $args "$tmp/$name.ggb" <"$stdin" >"$out" 2>"$err")
+        else
+            (cd "$src" && GOGO_CONFIG="$cfg" GOGOPATH= "$gogo" run --target host $args . <"$stdin" >"$out" 2>"$err")
+        fi
         code=$?
         if [ $code -ne 0 ]; then
             echo "FAIL $name: exit status $code"; cat "$err"; fail=$((fail+1)); continue

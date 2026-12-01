@@ -143,7 +143,7 @@ own were also considered and rejected in favour of Go syntax.
    image (no dead-function elimination). Libraries may import system
    packages and other libraries, without cycles. The package table, with each
    package's kind and requirements, is [lib/README.md](../lib/README.md).
-5. **Platform layers** (`platform/`): `unix` (the host VM `gogovm`, with
+5. **Platform layers** (`platform/`): `unix` (the board simulator `gogo-sim`, also built as `gogo-sim` for the tests, and `gogo-server`'s entry, with
    simulated peripherals) and `esp32s3` (one ESP-IDF firmware for both
    boards). RP2040 is planned.
 6. **The embed layer** (`runtime/embed/`, public header
@@ -930,7 +930,7 @@ text grid while it is open.
   arguments survive; no arguments is an unset key), and a split loop at
   the NULs. Where the host's `config_get` does not know the key (the
   boards, an embedder that did not add it) the result is an empty slice;
-  an image that uses `sys.Args` runs on any VM of format 15. `gogovm prog.ggb
+  an image that uses `sys.Args` runs on any VM of format 15. `gogo-sim prog.ggb
   a b` serves the key from `argv` after the image
   (`platform_set_args`, `platform_unix.c`); `gogo run prog a b` passes
   everything after the program to it. The key is also visible to
@@ -1626,7 +1626,7 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   never touches the VM: it appends records to a fixed 2 KB queue in the
   `BleBoard` under the HAL's lock and wakes the VM; the driver's event
   source (registered while the port is open, one more slot:
-  `GOGO_MAX_SOURCES` 5 on the boards and in `gogovm`) delivers them in
+  `GOGO_MAX_SOURCES` 5 on the boards and in `gogo-sim`) delivers them in
   order. A record the owner has no room for stays queued and is retried
   every 5 ms, never dropped; a write with a response that finds the queue
   full is answered with an ATT error so the phone retries, and 128 bytes
@@ -1892,8 +1892,8 @@ Rules that go with it:
   a quarter of the arena: `DIST_TABLE_BYTES`, cut with a line), module code (`code.mem`: 64 KB / 16 MB) and
   off-heap `Bytes` handles (`vm.handles`: 64/16 / 4096/256, at most 1024 /
   65535). One helper outside the VM core (`runtime/board/params.c`,
-  linked by gogovm, the board firmware and libgogo) resolves them before
-  `vm_init`, from one table of the keys: a gogovm flag or a
+  linked by gogo-sim, the board firmware and libgogo) resolves them before
+  `vm_init`, from one table of the keys: a gogo-sim flag or a
   `gogo_config` field beats the config key (the platform answers it
   first in its `config_get`, `params_overlay`, so the resolver reads keys
   only), the key beats the default, and a value past the ceiling is
@@ -1909,8 +1909,8 @@ Rules that go with it:
   stack are sized for the most a VM may have (`GOGO_BYTES_HANDLES_MAX`):
   132 bytes on a board, 8 KB on the host. Each actor takes `actor_words` as its
   `max_words` when made; the VM core keeps only those fields and their
-  enforcement, never the keys or the parsing. `gogovm --info` and `gogo
-  device info` print them, and gogovm's config store answers the node
+  enforcement, never the keys or the parsing. `gogo-sim --info` and `gogo
+  device info` print them, and gogo-sim's config store answers the node
   agent's derived limit as `node.agent_memory`. Fixed by the image format or the term encoding, not parameters:
   8 module slots, 2048 ports, 16 nesting levels and 4 KB per message
   across nodes, 65535 words per message.
@@ -2230,7 +2230,7 @@ together with `mbox_words` through `actor_charged_words`).
   header word 1 is `major << 16 | minor`. A VM runs the images of its own
   major whose minor is at most its own (one unsigned compare); any other
   is refused (`IMG_ERR_VERSION`: `GOGO_EVERSION` in the embedding API,
-  `code.BadVersion` from `code.Load`, and gogovm, the firmware and the
+  `code.BadVersion` from `code.Load`, and gogo-sim, the firmware and the
   embed layer name both formats, `unsupported image format 15.4 (this VM
   runs 15.0 to 15.3)`). The compiler stamps each image with the lowest
   minor its program needs: the highest minor among the opcodes, builtins
@@ -2448,12 +2448,13 @@ or, for host, all of them plus the server-only `peer` and `resolve`; a
 requirement the target lacks, or a package whose `//gogo:targets` leaves
 the target out (`gogo/peer`, `gogo/resolve`: host only), is a compile
 error, checked only for the packages the image uses
-(`compiler.UsedPackages`). Until the host runtime is one program, `gogo
-run` on host runs gogovm and so compiles compact and refuses the
-server-only packages (docs/plans/2026-12-01-toolchain.md).
+(`compiler.UsedPackages`). Target host provides what the host runtime
+has: the board ports a computer emulates, its TCP sockets, `peer` and
+`resolve` (docs/plans/2026-12-01-toolchain-server.md).
 
 `gogo` with no arguments prints its commands. `gogo run` on host builds a directory
-to a temporary image, runs `$GOGO_VM` or `<repo>/build/gogovm` and exits
+to a temporary image, runs it in `gogo-server`'s local mode (`$GOGO_SERVER`,
+next to gogo, or `<repo>/build/gogo-server`) and exits
 with its status: 0 when `main` exited Normal, 1 for a usage, toolchain or
 build error, 2 for a bad image or version, 3 for a missing requirement, 4
 when `main` crashed, 64..99 for a library failure of `main` and 100..255
@@ -2603,7 +2604,7 @@ value is typed. `gogo config keys` prints it.
   measures the core built without floating point (`GOGO_FLOAT=0`), never
   recorded, and `make netsize`, `vfssize`, `screensize` and `floatlibsize`
   measure the other libraries the same linked way.
-- Floats: goldens (`tests/golden/float_*`, one on a gogovm built with
+- Floats: goldens (`tests/golden/float_*`, one on a gogo-sim built with
   `GOGO_FLOAT=0` to check the refusal), and the C tests compare
   `println` and `strconv.FormatFloat` with Go's output over the corpus
   `runtime/vm/test/float_corpus.h` (`tools/floatcorpus`, `make
@@ -2817,7 +2818,7 @@ can serve two devices, and the table can be a board's `static const`).
   `BlockDev` before calling it and refuses a file system bigger than the
   device in every mount mode, so a corrupt superblock cannot reach past
   the device (raw flash, on a board without partitions); the read and
-  program sizes come from the `BlockDev`. Neither backend is in gogovm or
+  program sizes come from the `BlockDev`. Neither backend is in gogo-sim or
   libgogo: `make test-fat` runs FatFs over a RAM disk (the vendored
   FatFs, built for the host with the Cardputer's options) and `make
   test-lfs` LittleFS over a RAM block device (the copy a firmware build
@@ -2865,7 +2866,7 @@ can serve two devices, and the table can be a board's `static const`).
   table it posts through. libgogo's `gogo_vm` begins with one; a board
   makes one too (`runtime/board/board_ports.c`), so a driver written
   against `gogo.h`'s `gogo_port_driver` runs unchanged in an embedding
-  host (`gogo_register_port`), in `gogovm` and in the firmware. A board
+  host (`gogo_register_port`), in `gogo-sim` and in the firmware. A board
   driver registers itself with `GOGO_BOARD_PORT(name, &driver, ctx)`: a
   constant pointer in a linker section (Mach-O `__DATA,gogo_bport`, ELF
   `gogo_board_port` with `__start_`/`__stop_`, ESP-IDF `.gogo_board_port`
@@ -2904,14 +2905,14 @@ can serve two devices, and the table can be a board's `static const`).
   posts allocate from a host table any task may use (`BoardRun.ports_host`:
   the ESP's internal heap, not the VM arena), within a byte budget
   (`ports.postbytes`: 16 KB on the ESP, whose internal heap Wi-Fi and
-  TLS share, 1 MB in `gogovm`, at least 1 KB; a post with no room left is
+  TLS share, 1 MB in `gogo-sim`, at least 1 KB; a post with no room left is
   `GOGO_EFULL`, one larger than the whole budget `GOGO_E2BIG`; libgogo's
   inbox has none, its host's memory is its own), and wake through the board's
   latched wake; an ISR does not post (a post allocates). A board's inbox
   keeps the VM alive only while a post is queued (libgogo's also while a
   name is registered), so a board program ends as before. The layer is a
   build option on the ESP32-S3 (`CONFIG_GOGO_BOARD_PORTS`, about 3.5 KB of
-  flash, a fifth event source for the inbox) and always in `gogovm`
+  flash, a fifth event source for the inbox) and always in `gogo-sim`
   (`make vm DRIVERS=...`). A `GOGO_BOARD_PORT` linked into a build
   without it fails to link (`gogo_board_ports_enabled`). A component not
   linked whole loses its entry without a link error, so two checks fail
@@ -3018,7 +3019,7 @@ no runtime copies):
 ### 5.13 Distributed actors (`gogo/node`, the `node` port)
 
 **Topology (step one): a star.** Boards connect over TCP to one server
-node, a host VM with real sockets (`gogovm --host-net`, or `GOGO_NET=host`:
+node, a host VM with real sockets (`gogo-sim --host-net`, or `GOGO_NET=host`:
 `platform/unix/hostnet.c` gives the `tcp` and `tcp_listen` ports on POSIX
 sockets, with the MCU stack's messages; listening binds every interface,
 connections go anywhere, each with the kernel's keepalive at the MCU
@@ -3042,7 +3043,7 @@ the full table needs a slot (the least recently used entry that no link
 or monitor names; doors too, made again on demand). A local PID that comes
 back is the local term again. `println` shows `<pid N@node>`. A VM that
 opens a node link keeps its actor table below 0xF000: `vm.max_actors`
-stops at 61440 on gogovm and boards (the open would fail otherwise; the
+stops at 61440 on gogo-sim and boards (the open would fail otherwise; the
 embed API's `max_actors` bound, 65520, is unchanged: libgogo has no node
 port).
 
@@ -3074,7 +3075,7 @@ door, made on demand); `NodeDown` when the server reports a node gone
 codec, the proxy table, the export table, the remote links and monitors
 ("watches"), the Calls in flight, the relay and the frame reassembly.
 The tables are sized by the VM's link cap *L* (`vm->max_links`: config
-`node.max_links`, `gogovm --max-links`, `gogo_config.max_links`; 8 on a
+`node.max_links`, `gogo-sim --max-links`, `gogo_config.max_links`; 8 on a
 board, 512 on a host): 48 + 2*L* proxies (and at most `port_base -
 DIST_SLOT_BASE`, the slots between 0xF000 and the port PIDs), 48 + 2*L*
 exports, 16 + 2*L* watches, 8 + *L* Calls, about 96 bytes per unit of *L*
@@ -3088,7 +3089,7 @@ changes the victim).
 
 **Ports and the carrier.** The port table grows in chunks of 16 that
 never move, up to the VM's cap (`vm_set_max_ports`, before the first
-open: config `vm.max_ports`, `gogovm --max-ports`,
+open: config `vm.max_ports`, `gogo-sim --max-ports`,
 `gogo_config.max_ports`; 16 on a board, 1024 on a host, at most
 `PORT_MAX_CEILING` 2048). Port PIDs take the top slots (`port_base =
 0x10000 - cap`), remote PIDs the slots from 0xF000 below them, actors
@@ -3223,7 +3224,7 @@ once that went out (or after 500 ms; past as many again it closes at
 once), and a handshake ends after 5 s. The board's `Connect` returns
 `errors.Busy` for busy or a close before the challenge, so a caller can
 tell it from a rejected token (`Refused`) and retry with backoff. The
-library learns *L* from the platform's config key `"\x00links"` (gogovm:
+library learns *L* from the platform's config key `"\x00links"` (gogo-sim:
 the resolved `vm->max_links`; like `"\x00args"`, not settable), else
 `node.max_links`, else 8. SHA-256
 is written in the subset (`lib/node/sha.gg`) for the handshake and in C

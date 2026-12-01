@@ -20,7 +20,7 @@ touches is a live demo.
 
 The high score follows the score live and is stored with `gogo/kv` in
 `/flash/kv/snake.hi` at game over and on Esc. Without
-a flash file system (`gogo run` without `--fs-root`) it lasts for the run.
+a flash file system (`gogo-sim` without `--fs-root`) it lasts for the run.
 
 ## Packages
 
@@ -83,7 +83,7 @@ the game stays on the board: the same image plays both parts, chosen by
 configuration keys.
 
 - The **server** is a host VM with real sockets (`GOGO_NET=host`, or
-  `gogovm --host-net`) and `snake.serve` set to a TCP port. It joins no
+  `gogo-sim --host-net`) and `snake.serve` set to a TCP port. It joins no
   game: it registers an autopilot as `autopilot` on the node
   `snake-server`, restarts it when it dies, and serves every board.
 - The **board** has `snake.server` set to the server's `a.b.c.d:port`. A
@@ -109,7 +109,8 @@ PID does nothing).
 
 ```sh
 printf 'snake.serve=4370\nnode.token=<a long random string>\n' > /tmp/snake-server.cfg
-GOGO_NET=host GOGO_CONFIG=/tmp/snake-server.cfg build/gogo run --target host examples/snake
+build/gogo build examples/snake -o snake.ggb            # for the Cardputer (gogo.toml)
+GOGO_NET=host GOGO_CONFIG=/tmp/snake-server.cfg build/gogo-sim --board cardputer snake.ggb
 
 build/gogo config set snake.server 192.168.1.10:4370    # the host's address
 build/gogo config set node.token '<the same string>'
@@ -141,8 +142,9 @@ GOGO_CONFIG=/tmp/snake.cfg build/gogo-sim --board cardputer snake.ggb    # about
 
 ```sh
 go build -o build/gogo ./cmd/gogo
-build/gogo run --target host examples/snake                     # in a terminal on the host
-build/gogo run --target host --fs-root /tmp/snake examples/snake  # keeps the high score
+build/gogo build examples/snake -o snake.ggb      # for the Cardputer (gogo.toml)
+build/gogo-sim --board cardputer snake.ggb                     # in a terminal on the host
+build/gogo-sim --board cardputer --fs-root /tmp/snake snake.ggb  # keeps the high score
 
 build/gogo run examples/snake          # on the Cardputer ADV (gogo.toml: target = "cardputer")
 ```

@@ -68,7 +68,7 @@ messages waiting in its mailbox.
 Every actor has a **memory limit**: its heap, its stack and its mailbox
 together. The limits are the VM's parameters, with a default per platform:
 
-| Limit | ESP32-S3 boards | host VM (`gogo run`, gogovm, libgogo) | Config key | gogovm flag |
+| Limit | ESP32-S3 boards | host (`gogo run`, gogo-server, libgogo) | Config key | `gogo run` flag |
 |---|---|---|---|---|
 | memory per actor (default) | 16 KB, at most 256 KB | 1 MB, at most 1 GB | `vm.actor_memory` | `--actor-memory` |
 | memory for all actors | 160 KB (the arena; its ceiling) | no limit | `vm.memory` | `--memory` |
@@ -79,7 +79,7 @@ together. The limits are the VM's parameters, with a default per platform:
 | off-heap `Bytes`, VM-wide / per actor | 64 / 16, at most 1024 | 4096 / 256, at most 65535 | `vm.handles` | `--bytes-handles` |
 
 **Raising a limit.** The VM reads them once, when it starts, in this
-order: a gogovm flag (or, in an embedding host, a field of its
+order: a `gogo run` flag (or, in an embedding host, a field of its
 `gogo_config`, section 18.3) beats the config key, and the key beats the
 platform default. On a board, set the key and restart it:
 
@@ -91,9 +91,9 @@ gogo device info                        # limits    actor_memory=24K memory=160K
 On your computer, a flag for one run or the key for every run:
 
 ```sh
-gogo run --actor-memory 4M myprog       # or: gogovm --actor-memory 4M myprog.ggb
+gogo run --actor-memory 4M myprog       # or: gogo-server --actor-memory 4M myprog.ggb
 gogo config -local set vm.actor_memory 4M
-gogovm --info                           # actor_memory=4M memory=unlimited ...
+gogo-sim --board sticks3 --info         # a board's: actor_memory=16K memory=160K ...
 ```
 
 Sizes take a `K`, `M` or `G` suffix. A value past the platform's ceiling is
@@ -156,7 +156,7 @@ func main() {
 ```
 
 ```text
-main uses 168 bytes
+main uses 232 bytes
   holding 1000 ints, memory true
   holding 2000 ints, memory true
 grower exited, OutOfMemory: true
@@ -168,6 +168,10 @@ Standard error:
 ```text
 gogo: actor <pid 1> crashed: oom in grow
 ```
+
+(On a board main starts smaller, at 168 bytes: a host program's PIDs
+are wide values, which name the server process and domain too, chapter
+24.)
 
 A limit smaller than the actor's starting block is raised to fit it, and a
 huge one is cut to the platform's ceiling (256 KB on a board, 1 GB on the

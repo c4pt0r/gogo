@@ -14,7 +14,7 @@ func TestEnv(t *testing.T) {
 	work := t.TempDir()
 	a, b := filepath.Join(work, "a"), filepath.Join(work, "b")
 	sep := string(os.PathListSeparator)
-	t.Setenv("GOGO_VM", "/opt/vm/gogovm")
+	t.Setenv("GOGO_SERVER", "/opt/vm/gogo-server")
 
 	t.Setenv("GOGOPATH", a+sep+b)
 	var out bytes.Buffer
@@ -27,7 +27,7 @@ func TestEnv(t *testing.T) {
 		"search    1. the build root",
 		"          2. " + a + "\n",
 		"          3. " + b + "\n",
-		"gogovm    /opt/vm/gogovm ($GOGO_VM)\n",
+		"runtime   /opt/vm/gogo-server ($GOGO_SERVER)\n",
 	}
 	for _, w := range want {
 		if !strings.Contains(out.String(), w) {
@@ -57,9 +57,9 @@ func TestEnv(t *testing.T) {
 	}
 }
 
-// lookVM: gogovm (or its release asset name) next to gogo, else the
-// repository's build/gogovm, else an error that says what to do.
-func TestLookVM(t *testing.T) {
+// lookServer: gogo-server (or its release asset name) next to gogo, else
+// the repository's build/gogo-server, else an error that says what to do.
+func TestLookServer(t *testing.T) {
 	work := t.TempDir()
 	touch := func(p string) {
 		t.Helper()
@@ -79,31 +79,31 @@ func TestLookVM(t *testing.T) {
 	os.MkdirAll(bin, 0o755)
 
 	// Nothing next to gogo, outside the repository: an error.
-	if _, _, err := lookVM(bin, work); err == nil || !strings.Contains(err.Error(), "cannot find the VM") || !strings.Contains(err.Error(), vmAsset) {
+	if _, _, err := lookServer(bin, work); err == nil || !strings.Contains(err.Error(), "cannot find gogo-server") || !strings.Contains(err.Error(), serverAsset) {
 		t.Errorf("err = %v", err)
 	}
-	// Inside the repository without build/gogovm: says make vm.
-	if _, _, err := lookVM(bin, sub); err == nil || !strings.Contains(err.Error(), "make vm") {
+	// Inside the repository without build/gogo-server: says make server.
+	if _, _, err := lookServer(bin, sub); err == nil || !strings.Contains(err.Error(), "make server") {
 		t.Errorf("err = %v", err)
 	}
-	touch(filepath.Join(repo, "build", vmName))
-	if vm, from, err := lookVM(bin, sub); err != nil || vm != filepath.Join(repo, "build", vmName) || from != "the gogo repository" {
+	touch(filepath.Join(repo, "build", serverName))
+	if vm, from, err := lookServer(bin, sub); err != nil || vm != filepath.Join(repo, "build", serverName) || from != "the gogo repository" {
 		t.Errorf("repo: %q %q %v", vm, from, err)
 	}
 	// The release asset name next to gogo comes before the repository.
-	touch(filepath.Join(bin, vmAsset))
-	if vm, from, err := lookVM(bin, sub); err != nil || vm != filepath.Join(bin, vmAsset) || from != "next to gogo" {
+	touch(filepath.Join(bin, serverAsset))
+	if vm, from, err := lookServer(bin, sub); err != nil || vm != filepath.Join(bin, serverAsset) || from != "next to gogo" {
 		t.Errorf("asset: %q %q %v", vm, from, err)
 	}
-	// gogovm next to gogo comes first.
-	touch(filepath.Join(bin, vmName))
-	if vm, _, err := lookVM(bin, sub); err != nil || vm != filepath.Join(bin, vmName) {
+	// gogo-server next to gogo comes first.
+	touch(filepath.Join(bin, serverName))
+	if vm, _, err := lookServer(bin, sub); err != nil || vm != filepath.Join(bin, serverName) {
 		t.Errorf("next to gogo: %q %v", vm, err)
 	}
-	// $GOGO_VM comes before everything.
-	t.Setenv("GOGO_VM", "/x/vm")
-	if vm, from, err := findVM(); err != nil || vm != "/x/vm" || from != "$GOGO_VM" {
-		t.Errorf("GOGO_VM: %q %q %v", vm, from, err)
+	// $GOGO_SERVER comes before everything.
+	t.Setenv("GOGO_SERVER", "/x/vm")
+	if vm, from, err := findServer(); err != nil || vm != "/x/vm" || from != "$GOGO_SERVER" {
+		t.Errorf("GOGO_SERVER: %q %q %v", vm, from, err)
 	}
 }
 
@@ -117,16 +117,16 @@ func buildGogo(t *testing.T, dir string) string {
 	return gogo
 }
 
-// realVM returns the host VM ($GOGO_VM, else the repository's
-// build/gogovm), or skips the test.
-func realVM(t *testing.T) string {
+// realServer returns the host runtime ($GOGO_SERVER, else the
+// repository's build/gogo-server), or skips the test.
+func realServer(t *testing.T) string {
 	t.Helper()
-	vm := os.Getenv("GOGO_VM")
+	vm := os.Getenv("GOGO_SERVER")
 	if vm == "" {
-		vm, _ = filepath.Abs(filepath.Join("..", "..", "build", "gogovm"))
+		vm, _ = filepath.Abs(filepath.Join("..", "..", "build", "gogo-server"))
 	}
 	if _, err := os.Stat(vm); err != nil {
-		t.Skip("no host VM (make vm)")
+		t.Skip("no host runtime (make server)")
 	}
 	return vm
 }
@@ -148,7 +148,7 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 // alone, its directory being the build root for user packages; -path is
 // the search path.
 func TestRunSources(t *testing.T) {
-	vm := realVM(t)
+	vm := realServer(t)
 	work := t.TempDir()
 	gogo := buildGogo(t, work)
 	writeFiles(t, work, map[string]string{
@@ -167,7 +167,7 @@ func TestRunSources(t *testing.T) {
 	})
 	run := func(env []string, args ...string) (string, string, error) {
 		cmd := exec.Command(gogo, append([]string{"run"}, args...)...)
-		cmd.Env = append(os.Environ(), append([]string{"GOGO_VM=" + vm, "GOGO_CONFIG=" + filepath.Join(work, "no-config")}, env...)...)
+		cmd.Env = append(os.Environ(), append([]string{"GOGO_SERVER=" + vm, "GOGO_CONFIG=" + filepath.Join(work, "no-config")}, env...)...)
 		var out, errb bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errb
 		err := cmd.Run()

@@ -6,11 +6,14 @@
 // `gogo build` compiles a directory (the build root) or one .gg file. Imports
 // outside gogo/ are user packages, found in the build root and then in the
 // search path: the directories of -path, else of $GOGOPATH, else $HOME/gogo
-// (compiler.Config). `gogo env` prints the search path, the VM and the version.
+// (compiler.Config). `gogo env` prints the search path, the runtime and the
+// version.
 //
-// `gogo run` builds a directory or a .gg file (one starting with #!, an
-// executable script, counts as one too) to a temporary image first, then
-// runs the VM and exits with its status. The VM is found by findVM.
+// `gogo run` on host builds a directory or a .gg file (one starting with
+// #!, an executable script, counts as one too) to a temporary image first,
+// then runs it in the host runtime, gogo-server's local mode
+// (`gogo-server APP.ggb`), and exits with its status. The runtime is found
+// by findServer.
 //
 // `gogo push` copies an image to the board's /flash (see push.go).
 //
@@ -76,7 +79,7 @@ func main() {
 const runUsage = "usage: gogo run [flags] <file" + sourceExt + "|dir|file" + imageExt + "> [args...]"
 
 // runVMFlags are the VM's parameters (runtime/board/params.h) gogo run
-// forwards to gogovm as they are; gogovm checks them.
+// forwards to gogo-server as they are; gogo-server checks them.
 var runVMFlags = []string{"actor-memory", "memory", "max-actors", "max-ports", "max-links", "bytes-handles"}
 
 // runCmd implements `gogo run` and returns the process exit status: the
@@ -87,7 +90,7 @@ var runVMFlags = []string{"actor-memory", "memory", "max-actors", "max-ports", "
 func runCmd(args []string) (int, error) {
 	// -key c=pin (unix tty mode), -fs-root DIR (host directory behind
 	// /flash and /sd) and the VM's parameters (runVMFlags, or gogo.toml's
-	// [vm]) are forwarded to gogovm; -path dirs is the package search
+	// [vm]) are forwarded to gogo-server; -path dirs is the package search
 	// path of the build; -port, -esptool, -timeout and -no-usb-reset are
 	// for a board.
 	fs := newFlags("run")
@@ -175,19 +178,20 @@ func runCmd(args []string) (int, error) {
 		}
 		defer os.RemoveAll(tmp)
 		image = filepath.Join(tmp, "main"+imageExt)
-		// The transition: gogovm runs host programs, with the compact
-		// identity and without the server ports (target.go).
-		if err := buildFor(target, image, path.path(), tc, false, true); err != nil {
+		if err := buildFor(target, image, path.path(), tc, true); err != nil {
 			return exitUsage, err
 		}
 	} else if path.set {
 		return exitUsage, usageError("run", "-path is for building a directory or "+sourceExt+" file, not for an image", runUsage)
 	} else if !strings.HasSuffix(target, imageExt) && !isImageFile(target) {
 		return exitUsage, fmt.Errorf("gogo run: %s: not a gogo program: want a %s file, a directory of %s files or a %s image (a file of source without %s must start with #!)", target, sourceExt, sourceExt, imageExt, sourceExt)
-	} else if img, err := os.ReadFile(target); err == nil && imageIsWide(img) {
-		return exitUsage, fmt.Errorf("gogo run: %s is built for target host's server runtime (the wide identity), which 'gogo run' does not use yet: run the program's source instead (gogo run <dir|file.gg>), or run the image with gogopeer (book chapter 24)", target)
+	} else if img, err := os.ReadFile(target); err == nil && imageIsCompact(img) {
+		return exitUsage, fmt.Errorf("gogo run: %s is built for a board (the compact identity): run it on the board with 'gogo flash %s', or on this computer by the board's rules with 'gogo-sim --board BOARD %s'; to run it here as a host program, build it for target host (gogo build)", target, target, target)
 	}
-	vm, _, err := findVM()
+	if runtime.GOOS == "windows" {
+		return exitUsage, fmt.Errorf("gogo run: target host needs gogo-server, which runs on Linux and macOS; on Windows, build the program for a board (--target sticks3) and run it there")
+	}
+	vm, _, err := findServer()
 	if err != nil {
 		return exitUsage, err
 	}
@@ -230,11 +234,11 @@ func runCmd(args []string) (int, error) {
 	return 0, nil
 }
 
-// vmName is the VM's file name, and vmAsset the name of the release asset
-// that holds it for this OS and CPU (tools/release.sh).
+// serverName is the host runtime's file name, and serverAsset the name of
+// the release asset that holds it for this OS and CPU (tools/release.sh).
 var (
-	vmName  = "gogovm" + exeSuffix(runtime.GOOS)
-	vmAsset = "gogovm-" + runtime.GOOS + "-" + runtime.GOARCH + exeSuffix(runtime.GOOS)
+	serverName  = "gogo-server" + exeSuffix(runtime.GOOS)
+	serverAsset = "gogo-server-" + runtime.GOOS + "-" + runtime.GOARCH + exeSuffix(runtime.GOOS)
 )
 
 func exeSuffix(goos string) string {
@@ -244,15 +248,16 @@ func exeSuffix(goos string) string {
 	return ""
 }
 
-// findVM returns the VM `gogo run` starts and where it was found: $GOGO_VM
-// if set; else gogovm (or the release asset name gogovm-<os>-<arch>) in
-// the directory of the gogo executable, as a release installs them; else
-// build/gogovm in the gogo repository (built by `make vm`), the first
-// directory containing a go.mod declaring `module gogotools`, searched
-// upwards from the gogo executable and then from the current directory.
-func findVM() (vm, from string, err error) {
-	if vm := os.Getenv("GOGO_VM"); vm != "" {
-		return vm, "$GOGO_VM", nil
+// findServer returns the host runtime `gogo run` starts and where it was
+// found: $GOGO_SERVER if set; else gogo-server (or the release asset name
+// gogo-server-<os>-<arch>) in the directory of the gogo executable, as a
+// release installs them; else build/gogo-server in the gogo repository
+// (built by `make server`), the first directory containing a go.mod
+// declaring `module gogotools`, searched upwards from the gogo executable
+// and then from the current directory.
+func findServer() (vm, from string, err error) {
+	if vm := os.Getenv("GOGO_SERVER"); vm != "" {
+		return vm, "$GOGO_SERVER", nil
 	}
 	var exeDir string
 	if exe, err := os.Executable(); err == nil {
@@ -262,15 +267,15 @@ func findVM() (vm, from string, err error) {
 		exeDir = filepath.Dir(exe)
 	}
 	wd, _ := os.Getwd()
-	return lookVM(exeDir, wd)
+	return lookServer(exeDir, wd)
 }
 
-// lookVM is findVM without $GOGO_VM: exeDir is the gogo executable's
-// directory, wd the current directory ("" for unknown).
-func lookVM(exeDir, wd string) (string, string, error) {
+// lookServer is findServer without $GOGO_SERVER: exeDir is the gogo
+// executable's directory, wd the current directory ("" for unknown).
+func lookServer(exeDir, wd string) (string, string, error) {
 	var starts []string
 	if exeDir != "" {
-		for _, name := range []string{vmName, vmAsset} {
+		for _, name := range []string{serverName, serverAsset} {
 			vm := filepath.Join(exeDir, name)
 			if fi, err := os.Stat(vm); err == nil && !fi.IsDir() {
 				return vm, "next to gogo", nil
@@ -283,9 +288,9 @@ func lookVM(exeDir, wd string) (string, string, error) {
 	}
 	for _, dir := range starts {
 		if repo, ok := findRepo(dir); ok {
-			vm := filepath.Join(repo, "build", vmName)
+			vm := filepath.Join(repo, "build", serverName)
 			if _, err := os.Stat(vm); err != nil {
-				return "", "", fmt.Errorf("gogo: VM not found at %s (run `make vm` in %s, or set GOGO_VM)", vm, repo)
+				return "", "", fmt.Errorf("gogo: gogo-server not found at %s (run `make server` in %s, or set GOGO_SERVER)", vm, repo)
 			}
 			return vm, "the gogo repository", nil
 		}
@@ -294,11 +299,11 @@ func lookVM(exeDir, wd string) (string, string, error) {
 	if exeDir != "" {
 		where = "in " + exeDir
 	}
-	fix := "download " + vmAsset + " from a release into the directory of gogo (under that name, or renamed " + vmName + "), or set GOGO_VM"
+	fix := "download " + serverAsset + " from a release into the directory of gogo (under that name, or renamed " + serverName + "), or set GOGO_SERVER"
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		fix = "releases have gogovm for macOS and Linux only: build it (make vm) and set GOGO_VM"
+		fix = "releases have gogo-server for macOS and Linux only"
 	}
-	return "", "", fmt.Errorf("gogo: cannot find the VM: no $GOGO_VM, no %s or %s %s, and not inside the gogo repository; %s", vmName, vmAsset, where, fix)
+	return "", "", fmt.Errorf("gogo: cannot find gogo-server, the host runtime: no $GOGO_SERVER, no %s or %s %s, and not inside the gogo repository; %s", serverName, serverAsset, where, fix)
 }
 
 // findRepo walks up from dir to the directory whose go.mod says `module gogotools`.
@@ -435,7 +440,7 @@ func build(args []string) error {
 		}
 		*out = strings.TrimSuffix(filepath.Base(abs), sourceExt) + imageExt
 	}
-	return buildFor(pos[0], *out, path().path(), tc, wide, false)
+	return buildFor(pos[0], *out, path().path(), tc, wide)
 }
 
 // checkIdentityFlag checks -actor-identity: the target decides the
@@ -459,10 +464,9 @@ func checkIdentityFlag(identity string, tc targetConf) error {
 
 // buildFor compiles src (a directory or a source file) with search path
 // path for target tc, with the wide identity or not, to the image file
-// out. onGogovm checks the program for 'gogo run' on host, which runs
-// gogovm (target.go). Warnings go to standard error.
-func buildFor(src, out string, path []string, tc targetConf, wide, onGogovm bool) error {
-	img, err := compileFor(src, path, tc, wide, onGogovm)
+// out. Warnings go to standard error.
+func buildFor(src, out string, path []string, tc targetConf, wide bool) error {
+	img, err := compileFor(src, path, tc, wide)
 	if err != nil {
 		return err
 	}
@@ -470,12 +474,12 @@ func buildFor(src, out string, path []string, tc targetConf, wide, onGogovm bool
 }
 
 // compileFor is buildFor without the file.
-func compileFor(src string, path []string, tc targetConf, wide, onGogovm bool) ([]byte, error) {
+func compileFor(src string, path []string, tc targetConf, wide bool) ([]byte, error) {
 	prog, err := loadSource(src, path)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkTarget(prog, tc, wide, onGogovm); err != nil {
+	if err := checkTarget(prog, tc, wide); err != nil {
 		return nil, err
 	}
 	options := compiler.CompileOptions{WideIdentity: wide}
@@ -655,7 +659,7 @@ func envCmd(args []string, out io.Writer) error {
 	if tc.board() {
 		fmt.Fprintf(out, "run       build, flash and show the output of the %s connected\n", tc.name)
 	} else {
-		fmt.Fprintf(out, "run       on this computer, in gogovm\n")
+		fmt.Fprintf(out, "run       on this computer, in gogo-server\n")
 	}
 	dirs := path.path()
 	fmt.Fprintf(out, "GOGOPATH  %s (%s)\n", strings.Join(dirs, string(os.PathListSeparator)), from)
@@ -663,10 +667,10 @@ func envCmd(args []string, out io.Writer) error {
 	for i, d := range dirs {
 		fmt.Fprintf(out, "          %d. %s\n", i+2, d)
 	}
-	if vm, vmFrom, err := findVM(); err != nil {
-		fmt.Fprintf(out, "gogovm    not found: %v\n", err)
+	if vm, vmFrom, err := findServer(); err != nil {
+		fmt.Fprintf(out, "runtime   not found: %v\n", err)
 	} else {
-		fmt.Fprintf(out, "gogovm    %s (%s)\n", vm, vmFrom)
+		fmt.Fprintf(out, "runtime   %s (%s)\n", vm, vmFrom)
 	}
 	return nil
 }

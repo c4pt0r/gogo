@@ -99,10 +99,11 @@ var commands = []cmdHelp{
 		summary: "Build and run the program on its target (see 'gogo help target')",
 		usage:   runUsage,
 		text: `Builds a program for its target and runs it there (see 'gogo help target'):
-on host (the default), runs it on this computer; on a board (sticks3,
-cardputer), installs it on the board connected and shows the board's
-output until the program ends or you press Ctrl-C. Given a .ggb image
-(from 'gogo build'), runs it as it is.
+on host (the default), runs it on this computer, in the host runtime
+(gogo-server, as a server runs it); on a board (sticks3, cardputer),
+installs it on the board connected and shows the board's output until
+the program ends or you press Ctrl-C. Given a .ggb image (from 'gogo
+build'), runs it as it is.
 
 ` + programHelp + `
 
@@ -187,14 +188,14 @@ requires from a firmware, and its entry points. Given a directory or a
 		text: `Prints gogo's version, the target in this directory and where it came
 from (--target, a gogo.toml, or the default), what 'gogo run' does for
 it, the search path for packages of your own (from -path, $GOGOPATH, or
-$HOME/gogo when GOGOPATH is unset) and the VM (gogovm) that 'gogo run'
-uses, with where it was found.
+$HOME/gogo when GOGOPATH is unset) and the runtime (gogo-server) that
+'gogo run' uses on host, with where it was found.
 
 Environment: GOGOPATH (package search path), GOGO_CONFIG (the local
 configuration file, default ~/.gogo/config).`,
 		flags:      []flagHelp{targetFlagHelp, pathFlagHelp},
 		examples:   []string{"gogo env", "gogo env --target sticks3", "GOGOPATH=$HOME/gogo:$HOME/libs gogo env"},
-		hiddenText: "Environment: GOGO_VM (the VM 'gogo run' starts).",
+		hiddenText: "Environment: GOGO_SERVER (the runtime 'gogo run' starts on host).",
 	},
 	{
 		name:    "setup",

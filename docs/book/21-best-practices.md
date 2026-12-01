@@ -89,9 +89,10 @@ gogo: actor <pid 1> crashed: oom in table
 
 The first line is the trap: with the default limit the job passes on the
 host, and on a board it would fail like the second. `make test-go` also
-builds `build/gogovm_mcu`, a host VM with the board's limits (16 KB per
-actor, 160 KB in all, 1024 actors); `GOGO_VM=build/gogovm_mcu gogo run .`
-runs a program with them, and there the first line says `OutOfMemory`
+builds `build/gogovm_mcu`, a simulator built with the board's limits (16 KB per
+actor, 160 KB in all, 1024 actors); `build/gogovm_mcu app.ggb` runs a
+program built with `--target sticks3` with them (as `gogo-sim --board
+sticks3` does, less exactly), and there the first line says `OutOfMemory`
 too. The third run, with a limit chosen from `actor.Info`, works on both.
 
 Habits that follow:
@@ -1058,7 +1059,7 @@ func serveConn(conn actor.PID) {
 }
 ```
 
-`gogo run` has no network (section 10.1), so on the host the example's
+`gogo-sim` has no network (section 10.1), so there the example's
 `main` plays one connection itself: a stand-in actor sends the handler
 the messages a `"tcp"` port would (`Chunk`s splitting the lines in odd
 places: `"pi"`, `"ng\nhello wor"`, `"ld\nping\n"`, `"bye"`, then
@@ -1196,7 +1197,7 @@ func uploadWithRetry(url, path, token string, attempts, waitMs int) (int, errors
 }
 ```
 
-On the host there is no network, so every real attempt fails with
+In `gogo-sim` there is no network, so every real attempt fails with
 `errors.IO` (8), and the missing file fails at once with
 `errors.NotFound` (1) without a retry (the `dns:` line is the resolver
 saying there is no network):

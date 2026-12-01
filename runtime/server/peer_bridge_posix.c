@@ -99,6 +99,7 @@ typedef struct Endpoint {
     ServiceEntry *services; /* VM-charged, VM-owner-only fixed table, allocated on first registration */
 } Endpoint;
 struct ServerPeerBridge {
+    bool passive; /* set before any attach (server_peer_bridge_passive) */
     pthread_mutex_t mu;
     pthread_cond_t started_cv;
     ServerPeerHost *host;
@@ -683,7 +684,9 @@ static void *run_io(void *ctx) {
             ServerInboxStats queued; server_inbox_stats(b->commands, &queued);
             if (!queued.used_items) { server_peer_mux_leave(b->mux); leaving = true; }
         }
-        int wait = 50;
+        /* Nothing left to flush after LEAVE (no peers, or all sent): one
+         * pass without waiting, then the check below ends the loop. */
+        int wait = leaving && server_peer_mux_drained(b->mux) ? 0 : 50;
         if (draining) { uint64_t now = now_ms(); if (now >= deadline) continue;
             if (deadline-now < (uint64_t)wait) wait = (int)(deadline-now); }
         rc = server_peer_mux_step(b->mux, wait);
@@ -806,6 +809,7 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
 failed:
     server_peer_bridge_free(b); return rc;
 }
+void server_peer_bridge_passive(ServerPeerBridge *b) { b->passive = true; }
 ServerResult server_peer_bridge_start(ServerPeerBridge *b) {
     if (b->started) return SERVER_BUSY;
     if (server_thread_create(&b->thread, run_io, b)) return SERVER_IO;
@@ -964,7 +968,7 @@ int server_peer_bridge_attach(ServerPeerBridge *b, uint32_t index, Vm *vm, uint6
     memset(e->routes, 0, b->capacity*sizeof *e->routes);
     PeerDispatchConfig c = {.max_routes = b->network_capacity+b->count-1,
         .max_calls = (uint32_t)b->budget.max_calls, .max_watches = (uint32_t)b->budget.max_watches,
-        .transport = {e, ready, reserve, publish, cancel, fail}};
+        .transport = {e, ready, reserve, publish, cancel, fail}, .passive = b->passive};
     if (peer_dispatch_install(vm, &c, &e->dispatch) != PEER_OK || !port_add_source(vm, &bridge_source, e)) return GOGO_ENOMEM;
     pthread_mutex_lock(&b->mu); e->boot = boot; e->attached = true; e->business_ready = false;
     e->app_draining = false; e->app_deadline = 0; memset(e->participants, 0, sizeof e->participants);

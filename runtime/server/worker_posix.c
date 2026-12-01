@@ -49,6 +49,7 @@ typedef struct Domain {
     VmBoard board;
     VmMount vm_mounts[2];
     const VmMount *mount_list[3];
+    const PortDriver *local_ports[32]; /* local mode: the domain's drivers, then the local ones */
     VfsAsyncStats fs_stats; /* atomics; summed over boots */
     /* Owner-thread-only, including all gogo calls. */
     gogo_vm *g;
@@ -122,9 +123,21 @@ static int32_t config_value(const char *value, uint8_t *out, uint32_t cap) {
     if (out && cap) memcpy(out, value, n < cap ? n : cap);
     return (int32_t)n;
 }
+/* sys.Args: every argument followed by a 0 byte (platform_unix.c's form). */
+static int32_t args_value(const Domain *d, uint8_t *out, uint32_t cap) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < d->config.arg_count; i++) {
+        size_t len = strlen(d->config.args[i]) + 1;
+        if (n + len > INT32_MAX) return -1;
+        if (out && n < cap) memcpy(out + n, d->config.args[i], len < cap - n ? len : cap - n);
+        n += (uint32_t)len;
+    }
+    return (int32_t)n;
+}
 static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *out, uint32_t cap) {
     Domain *d = ctx;
     char value[32];
+    if (len == 5 && !memcmp(key, "\0args", 5)) return args_value(d, out, cap);
 #if GOGO_WIDE_IDENTITY
     if (d->runtime->peer && ((len == 7 && !memcmp(key, "peer.id", len)) || (len == 9 && !memcmp(key, "peer.boot", len)))) {
         gogo_wide_identity identity;
@@ -161,7 +174,8 @@ static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *ou
         if (strlen(d->settings[i].key) == len && !memcmp(key, d->settings[i].key, len))
             return config_value(d->settings[i].value, out, cap);
     }
-    return -1;
+    const ServerLocalPorts *local = d->runtime->config.local;
+    return local && local->config_get ? local->config_get(key, len, out, cap) : -1;
 }
 
 static void error_line(Domain *d) {
@@ -174,7 +188,16 @@ static void error_line(Domain *d) {
     uintptr_t entry = d->g->vm.table[slot];
     /* The marker belongs to the live entry Actor, not a saved compact PID:
      * main may return while its children keep recycling its old slot. */
-    if (!(entry & 1u) && entry && (((const Actor *)entry)->flags & AF_HOST_ENTRY)) d->main_failed = true;
+    if (!(!(entry & 1u) && entry && (((const Actor *)entry)->flags & AF_HOST_ENTRY))) return;
+    if (!d->runtime->config.local) { d->main_failed = true; return; }
+    /* Local mode: the program goes on; main's code is its exit status
+     * (a VM reason is a crash: 1; "exit(N)": N), as gogovm keeps it. */
+    const char *kind = end + sizeof mid - 1;
+    int32_t code = 1;
+    if (!strncmp(kind, "exit(", 5)) code = (int32_t)strtol(kind + 5, NULL, 10);
+    pthread_mutex_lock(&d->runtime->mu);
+    d->stats.main_exited = true; d->stats.main_code = code;
+    pthread_mutex_unlock(&d->runtime->mu);
 }
 static void h_write(void *ctx, int stream, const char *data, size_t n) {
     Domain *d = ctx;
@@ -403,6 +426,8 @@ static void *run_domain(void *ctx) {
     snprintf(thread_name, sizeof thread_name, "gogo-d%u", d->config.id);
     server_thread_name(thread_name);
     bool installed = false, stopped = false, resolving = false;
+    const ServerLocalPorts *local = r->config.local;
+    bool local_attached = false;
     ServerFsClient *fs = NULL;
     struct pollfd *fds = NULL;
     uint64_t cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
@@ -415,6 +440,10 @@ static void *run_domain(void *ctx) {
     error = gogo_new(&host, d, &d->config.vm, &d->g);
     if (error) goto end;
     d->g->vm.board = &d->board;
+    if (local) {
+        if (!local->attach(&d->g->vm, h_wake, d)) { error = GOGO_ENOMEM; goto end; }
+        local_attached = true;
+    }
 #if GOGO_WIDE_IDENTITY
     if (r->peer) {
         gogo_wide_identity identity;
@@ -445,9 +474,12 @@ static void *run_domain(void *ctx) {
             if (!vfs_mount_at(&d->g->vfs, d->fs[i].prefix, d->fs[i].be, d->fs[i].ctx, d->fs[i].at, d->fs[i].ro)) {
                 error = GOGO_ENOMEM; goto end;
             }
-        if (server_blocking_client_new(r->blocking, d->index, d->stats.boot, h_wake, d, &fc) != SERVER_OK ||
+        /* Local mode: a program's file calls stop the VM until done, as
+         * under gogovm and on a board (so input scripts and file I/O keep
+         * their order); a service's run on the pool. */
+        if (!local && (server_blocking_client_new(r->blocking, d->index, d->stats.boot, h_wake, d, &fc) != SERVER_OK ||
             !(fs = server_fs_client_new(fc, r->fs_budget)) ||
-            !vfs_async_attach(&d->g->vm, server_fs_executor(fs), r->config.fs_open, r->config.fs_timeout_ms, &d->fs_stats)) {
+            !vfs_async_attach(&d->g->vm, server_fs_executor(fs), r->config.fs_open, r->config.fs_timeout_ms, &d->fs_stats))) {
             error = GOGO_ENOMEM; goto end;
         }
     }
@@ -468,7 +500,7 @@ static void *run_domain(void *ctx) {
      * when its actors are, as under gogovm and on a board. Peer domains keep
      * the embedding rule: their registered services wait for peer calls. */
 #if GOGO_WIDE_IDENTITY
-    if (!r->peer)
+    if (!r->peer || local)
 #endif
         gogo_close_posts(d->g);
 #if GOGO_WIDE_IDENTITY
@@ -513,8 +545,10 @@ static void *run_domain(void *ctx) {
         if (result < 0 || d->main_failed) { error = result < 0 ? result : GOGO_ESTATE; break; }
         if (result == GOGO_DONE) break;
         if (result != GOGO_IDLE) continue;
+        if (local && local->idle()) continue; /* took a line of input: step first */
         fds[0] = (struct pollfd){ .fd = server_inbox_fd(d->control), .events = POLLIN };
-        int base = 1;
+        int base = 1, local_fd = local ? local->poll_fd() : -1, local_at = -1;
+        if (local_fd >= 0) { local_at = base; fds[base++] = (struct pollfd){ .fd = local_fd, .events = POLLIN }; }
 #if GOGO_WIDE_IDENTITY
         if (r->peer) fds[base++] = (struct pollfd){ .fd = server_peer_bridge_fd(r->peer, d->index), .events = POLLIN };
 #endif
@@ -525,6 +559,7 @@ static void *run_domain(void *ctx) {
         int wait = deadline == GOGO_NEVER ? -1 : delay > INT_MAX ? INT_MAX : (int)delay;
         if (drain_wait >= 0 && (wait < 0 || drain_wait < wait)) wait = drain_wait;
         if (poll(fds, (nfds_t)(count + base), wait) < 0 && errno != EINTR) { error = -GOGO_E_IO; break; }
+        if (local_at >= 0 && fds[local_at].revents) local->readable();
     }
 end:
     free(fds);
@@ -538,6 +573,7 @@ end:
          * closes its file when it returns (fs.h). */
         vfs_async_detach(&d->g->vm);
         if (installed && !hostnet_uninstall(&d->g->vm)) abort();
+        if (local_attached) local->detach(&d->g->vm);
         gogo_free(d->g);
         d->g = NULL;
     }
@@ -583,7 +619,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
 #endif
     /* The resolve port needs a whole name in and 8 addresses out: smaller
      * per-task caps would refuse every lookup, so refuse the config. */
-    if (!c || !configs || !n || n > 256 || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
+    if (!c || !configs || !n || n > 256 || (c->local && n != 1) || !c->max_image_bytes || c->blocking_grace_ms < -1 ||
         c->fs_open > SERVER_FS_OPEN_MAX || c->fs_timeout_ms > SERVER_FS_TIMEOUT_MAX ||
         (c->fs_mount_count && !c->fs_mounts) || c->fs_mount_count > 2u * n ||
         (c->fs_mount_count && c->blocking.max_bytes < server_fs_request_cost()) ||
@@ -600,7 +636,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
             !d->step_budget || d->step_budget > 4096 || !d->cpu_percent || d->cpu_percent > 100 ||
             d->cpu < -1 || d->numa_node < -1 || d->vm.grant || d->vm.fs_root ||
             d->vm.max_actors > server_domain_max_actors_for(d, c->peer != NULL) ||
-            d->setting_count > 128 || (d->setting_count && !d->settings)) return SERVER_INVALID;
+            d->setting_count > 128 || (d->setting_count && !d->settings) || (d->arg_count && !d->args)) return SERVER_INVALID;
         bytes += d->image_bytes;
 #if GOGO_WIDE_IDENTITY
         /* Peer domains run wide images only; the v1 star (no peer) compact ones. */
@@ -670,6 +706,24 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
             d->mount_list[k] = &d->vm_mounts[k];
         }
         d->board.mounts = d->fs_count ? d->mount_list : NULL;
+        if (c->local) {
+            /* /flash and /sd always, mounted or not; the local ports beside the domain's. */
+            static const VmMount unmounted[2] = { { .prefix = "/flash" }, { .prefix = "/sd" } };
+            uint32_t k = d->fs_count;
+            for (uint32_t m = 0; m < 2; m++) {
+                bool have = false;
+                for (uint32_t j = 0; j < d->fs_count; j++) have |= !strcmp(d->fs[j].prefix, unmounted[m].prefix);
+                if (!have) d->mount_list[k++] = &unmounted[m];
+            }
+            d->mount_list[k] = NULL;
+            d->board.mounts = d->mount_list;
+            uint32_t p = 0;
+            for (const PortDriver *const *q = d->board.ports; *q; q++) d->local_ports[p++] = *q;
+            for (const PortDriver *const *q = c->local->ports; *q && p + 1 < sizeof d->local_ports / sizeof *d->local_ports; q++)
+                d->local_ports[p++] = *q;
+            d->local_ports[p] = NULL;
+            d->board.ports = d->local_ports;
+        }
         d->image = malloc(d->config.image_bytes);
         if (!d->image) goto fail;
         memcpy(d->image, d->config.image, d->config.image_bytes);
@@ -695,6 +749,7 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         ServerBudgetLimits process = server_budget_config_process(&c->budget);
         result = server_budget_new(NULL, "process", &process, &r->budget);
         if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n, &r->peer);
+        if (result == SERVER_OK && c->local) server_peer_bridge_passive(r->peer);
     } else
 #endif
     result = server_reactor_new(&c->reactor, &r->reactor);

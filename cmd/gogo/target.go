@@ -7,19 +7,15 @@ package main
 // root or $HOME), else it is host. Nothing infers it.
 //
 // The target decides:
-//   - the actor identity: wide on host (what the server runtime runs),
-//     compact on a board;
+//   - the actor identity: wide on host (what the host runtime,
+//     gogo-server, runs), compact on a board;
 //   - what the program may require: a board's drivers and mounts, or
-//     host's (everything a board has, simulated, plus the server-only
-//     peer and resolve). A requirement another target has and this one
-//     lacks is a compile error naming the package (checkTarget);
-//   - what 'gogo run' does: run on this computer, or build, flash and
-//     show the board's output.
-//
-// Transition (docs/plans/2026-12-01-toolchain.md): 'gogo run' on host
-// still runs gogovm, which has the compact identity and no server ports,
-// so it compiles compact and refuses the server-only packages with a
-// pointer to the server runtime.
+//     host's (hostProvides: the board hardware this computer emulates,
+//     its own TCP sockets, and the server-only peer and resolve). A
+//     requirement another target has and this one lacks is a compile
+//     error naming the package (checkTarget);
+//   - what 'gogo run' does: run on this computer in gogo-server, or build,
+//     flash and show the board's output.
 
 import (
 	"bufio"
@@ -273,13 +269,27 @@ func knownRequirements() map[string]bool {
 	return m
 }
 
-// targetProvides is what target t provides of knownRequirements: host
-// simulates every board's hardware and has the server-only ports.
+// hostProvides is what the host runtime has (gogo-server's local mode,
+// platform/unix/server_local.c, and its server ports): the board hardware
+// a computer can emulate (the screen, GPIO, the keyboard, battery, motion
+// sensor, infrared and audio simulated from standard input, /flash and
+// /sd), float, the computer's own TCP sockets, and the server-only peer
+// and resolve. A board's network stack (netif, udp, and so DHCP, DNS, TLS
+// and the v1 node port) and Bluetooth are not: a program that uses them
+// is a board program, which gogo-sim runs on this computer.
+var hostProvides = []string{"gpio", "/flash", "/sd", "kbd", "power", "imu", "ir_tx", "ir_rx", "mic", "speaker",
+	"screen", "float", "tcp", "tcp_listen", "peer", "resolve"}
+
+// targetProvides is what target t provides of knownRequirements.
 func targetProvides(t string) map[string]bool {
 	if isBoard(t) {
 		return boardProvides(t)
 	}
-	return knownRequirements()
+	m := map[string]bool{}
+	for _, n := range hostProvides {
+		m[n] = true
+	}
+	return m
 }
 
 // targetsWith lists the targets that provide requirement name.
@@ -294,17 +304,15 @@ func targetsWith(name string) []string {
 }
 
 // checkTarget reports, as one error, every requirement of prog that
-// target t lacks; onGogovm is 'gogo run' on host, which runs gogovm and
-// so lacks the server-only ports too (the transition).
-func checkTarget(prog *compiler.Program, t targetConf, wide, onGogovm bool) error {
+// target t lacks.
+func checkTarget(prog *compiler.Program, t targetConf, wide bool) error {
 	srcs, _ := compiler.RequirementSources(prog, compiler.CompileOptions{WideIdentity: wide})
 	known, has := knownRequirements(), targetProvides(t.name)
 	var msgs []string
 	seen := map[string]bool{}
 	// A package that names its targets (//gogo:targets) is refused
 	// elsewhere when the image uses it (compiler.UsedPackages: not for an
-	// import alone, nor a branch the identity prunes); 'gogo run' on host
-	// refuses the host-only ones (the transition).
+	// import alone, nor a branch the identity prunes).
 	used := compiler.UsedPackages(prog, compiler.CompileOptions{WideIdentity: wide})
 	for _, pkg := range prog.Libs {
 		if pkg.Targets == nil || !used[pkg.Pkg.Path()] {
@@ -315,15 +323,12 @@ func checkTarget(prog *compiler.Program, t targetConf, wide, onGogovm bool) erro
 		for _, n := range pkg.Targets {
 			ok = ok || n == t.name
 		}
-		switch {
-		case !ok:
+		if !ok {
 			where := "available on " + strings.Join(pkg.Targets, ", ")
 			if len(pkg.Targets) == 1 {
 				where = pkg.Targets[0] + " only"
 			}
 			msgs = append(msgs, fmt.Sprintf("%s is not available on target %s (%s)", path, t.name, where))
-		case onGogovm && len(pkg.Targets) == 1 && pkg.Targets[0] == hostTarget:
-			msgs = append(msgs, fmt.Sprintf("%s needs the server runtime, which 'gogo run' does not use yet: build the program with 'gogo build' and run it with gogopeer (book chapter 24)", path))
 		}
 		seen[path] = true
 	}
@@ -342,17 +347,15 @@ func checkTarget(prog *compiler.Program, t targetConf, wide, onGogovm bool) erro
 		if seen[what] || seen[s.Pkg] {
 			continue
 		}
-		switch {
-		case !has[s.Name]:
+		if !has[s.Name] {
 			seen[what] = true
 			where := "available on " + strings.Join(targetsWith(s.Name), ", ")
 			if hostOnly[s.Name] {
 				where = "host only"
+			} else if t.name == hostTarget {
+				where += "; on this computer, build it for a board and run it in gogo-sim"
 			}
 			msgs = append(msgs, fmt.Sprintf("%s is not available on target %s (%s)", what, t.name, where))
-		case onGogovm && hostOnly[s.Name]:
-			seen[what] = true
-			msgs = append(msgs, fmt.Sprintf("%s needs the server runtime, which 'gogo run' does not use yet: build the program with 'gogo build' and run it with gogopeer (book chapter 24)", what))
 		}
 	}
 	if len(msgs) == 0 {
@@ -374,6 +377,13 @@ func imageIsWide(img []byte) bool {
 		}
 	}
 	return false
+}
+
+// imageIsCompact reports whether img is a well-formed image built with
+// the compact identity (for a board, the v1 star or libgogo).
+func imageIsCompact(img []byte) bool {
+	_, err := compiler.ImageRequires(img)
+	return err == nil && !imageIsWide(img)
 }
 
 // targetHelp is 'gogo help target'.
@@ -410,14 +420,14 @@ Using what the target does not have is a compile error, for example:
   main.gg:9:9: the "kbd" driver is not available on target sticks3
   (available on host, cardputer)
 
-The host simulates a board's screen, keys, GPIO and storage
-(-fs-root), so a board program also runs with 'gogo run --target host'.
-To try it by the board's own rules (its memory and its hardware) without
-the board, build it for the board and run it in gogo-sim:
+On host, 'gogo run' runs the program in gogo-server, the same runtime a
+server runs (book chapter 24): it has this computer's TCP sockets,
+gogo/peer and gogo/resolve, and emulates a board's screen, keys, GPIO,
+battery, motion sensor, infrared, audio and storage (-fs-root), so a
+board program that uses only those also runs with 'gogo run --target host'.
+A board's network stack (Wi-Fi, UDP, DHCP, DNS, TLS, gogo/node) and
+Bluetooth are board-only. To try a board program by the board's own rules
+(its memory and its hardware) without the board, build it for the board
+and run it in gogo-sim:
 
-  gogo build --target sticks3 -o app.ggb app && gogo-sim --board sticks3 app.ggb
-
-Until the host runtime is one program, 'gogo run' on host runs gogovm:
-it compiles the compact identity and has no server ports, so a program
-that uses gogo/peer or gogo/resolve is built with 'gogo build' and run
-with the server runtime (gogopeer; book chapter 24).`
+  gogo build --target sticks3 -o app.ggb app && gogo-sim --board sticks3 app.ggb`

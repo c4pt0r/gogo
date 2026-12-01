@@ -30,6 +30,17 @@ Targets). What changed for existing commands and scripts:
   a board.
 - **`gogo-font` is now `tools/fontgen`** (`go run ./tools/fontgen`), a
   maintainer tool.
+- **`gogo run` on host runs `gogo-server`** (its local mode), not
+  `gogovm`: it compiles the wide identity, so `gogo build x && gogo run
+  x.ggb` works, programs using `gogo/peer` and `gogo/resolve` run, and
+  hot-load modules for it are built with plain `gogo build`. The host
+  emulates a board's screen, keys, GPIO, battery, motion sensor,
+  infrared, audio and storage, but not its network stack or Bluetooth:
+  such a program no longer builds for target host; run it in `gogo-sim
+  --board B` (built for the board). A board's `.ggb` given to `gogo run`
+  is refused with that command. `gogo run` finds `gogo-server` through
+  `$GOGO_SERVER` (was `$GOGO_VM`); `GOGO_NET=host` no longer applies to
+  it (the host always has its own sockets).
 - **One server program, `gogo-server`**, replaces `gogoserver`,
   `gogopeer` and `gogopeer-tls` (book chapter 12, gogo-server). Its mode
   is explicit: `--peer-config FILE` for peer mode, `--star` for the v1
@@ -241,10 +252,10 @@ rebuilt:
   a `set` could silently miss the board. Both cases are now errors (no
   board found / several boards found, with the ports); pass `-local` or
   set `$GOGO_CONFIG` to mean the local file (book chapter 11).
-- **Exit statuses** of `gogo run` and `gogovm` (book chapter 12): a
+- **Exit statuses** of `gogo run` and `gogo-sim` (book chapter 12): a
   crash of `main` exits 4 and `actor.Exit(code)` in `main` exits with
   the code (0 before). A missing driver or mount exits 3 (was 1), a bad
-  image still 2, and a `gogovm` usage error 1 (was 2).
+  image still 2, and a `gogo-sim` usage error 1 (was 2).
 - **Board code** (C, `platform/`; boards outside this repository must be
   edited): a generic driver is now an instance over the board's hardware
   layer (`PortDriver.hw`, design §5.11.1). `PortDriver` gained a last
@@ -269,8 +280,11 @@ rebuilt:
   standard error that the name is deprecated. Likewise `--init-peer-id
   DIR` (now `gogo-server init-id DIR`), `--print-limits` (now `gogo-server
   limits`) and the Makefile targets `peer-server` and `peer-server-tls`
-  (now `server`). Scripts should switch to `gogo-server` now: the names
-  go in the next release.
+  (now `server`). Releases also carry `gogovm-<os>-<arch>`, the board
+  simulator `gogo-sim-<os>-<arch>` under its old name, for a `gogo` older
+  than `gogo-server` (which looks for gogovm next to itself). Scripts
+  should switch to `gogo-server` and `gogo-sim` now: the names go in the
+  next release.
 
 - `gogo monitor -t seconds` is `-timeout seconds`; `-t` still works and
   says so on standard error.
@@ -283,13 +297,13 @@ rebuilt:
 
 ## VM
 
-- **A forged crash report can set gogovm's exit status.** gogovm reads
+- **A forged crash report can set the exit status** of `gogo-sim` and `gogo run` (`gogo-server`'s local mode). They read
   main's status from the crash report on standard error, and the report
   prints a function's name as the image has it. A hand-made image whose
   function name holds a newline followed by a report line for `main`
   sets the status, even if `main` then exits normally. The compiler
   never makes such a name; escaping it would cost VM core bytes.
-- **Only `main` sets the exit status.** `gogovm` and `gogo run` exit
+- **Only `main` sets the exit status.** `gogo-sim` and `gogo run` exit
   with the main actor's status (book chapter 12); a crash of another
   actor, while `main` ends normally, still exits 0. *Workaround:* link
   the actors whose failure must fail the run to `main` (or have `main`
@@ -355,8 +369,9 @@ rebuilt:
   *Workaround:* run with all of the board's limits, `gogo run --actor-memory 16K --memory 160K --max-actors 1024 --max-ports 16 --max-links 8 --bytes-handles 64/16 prog`
   (the host's tables are sized from them: with only the first two, the
   16384-actor table alone takes most of 160 KB), or test with
-  `build/gogovm_mcu` (built by `make test-go`), the board build and the
-  exact model: `GOGO_VM=build/gogovm_mcu gogo run ...`.
+  `gogo-sim --board sticks3` (board defaults), or `build/gogovm_mcu`
+  (built by `make test-go`), the board build and the exact model, on an
+  image built with `--target sticks3`.
 - **An actor holds at most 256 KB on a board** (65535 words: its word
   counts are 16-bit there, which keeps its record at 48 bytes); a larger
   `vm.actor_memory` or `MaxMemory` is cut to that. On the host the
@@ -787,9 +802,12 @@ rebuilt:
 
 ## Networking, TLS and HTTP
 
-- **No network on the host.** `gogo run` has no network; the
-  simulator in `tests/net` is reachable only from Go tests. Network
-  programs must be tried on a board or through a Go test.
+- **A board's network stack is board-only.** A program that uses
+  `netif`, `udp` (and so DHCP, DNS, SNTP, HTTP, TLS or `gogo/node`) does
+  not build for target host; `gogo-sim` runs it on this computer with no
+  network. The simulator in `tests/net` is reachable only from Go tests.
+  Network programs must be tried on a board or through a Go test. A host
+  program has the computer's TCP sockets and `gogo/resolve` instead.
 - **TCP allows few writes in flight.** The window is one segment; a
   connection takes one `Out` in flight and one queued (an `Out` whose
   `Done` is still owed counts). A third `Out` before a `Done` arrives is
@@ -921,14 +939,14 @@ rebuilt:
 - **A star only.** Boards reach each other through the server; there are
   no direct board-to-board links yet, and a lost server cuts every board
   off (monitors and links fire with `NoConnection`).
-- **The server node is a host VM** (`gogovm --host-net` / `GOGO_NET=host`):
+- **The server node is a host VM** (`gogo-sim --host-net` / `GOGO_NET=host`):
   an embedding program cannot be one yet. Under `GOGO_NET=host` the host
   VM has `tcp` and `tcp_listen` only (no `udp`, DNS, DHCP or `tls`: the
   `tls` port still runs on the simulated stack), so addresses are
   numeric; `tcp_listen` binds every interface of the computer and `tcp`
   connects anywhere.
 - **Boards per server: about 1380 at most.** A host VM serves 512 boards
-  by default (`node.max_links`, `vm.max_ports`, or `gogovm --max-links` /
+  by default (`node.max_links`, `vm.max_ports`, or `gogo-sim --max-links` /
   `--max-ports`, each at most 2048); a board link costs the server one
   port and one file descriptor. The server's node agent has a memory
   limit that follows the link cap (and `vm.actor_memory`), so it no longer
@@ -1177,7 +1195,7 @@ rebuilt:
     `Open`).
   - Under `NoSync` an `Append` that returned nil is written, not synced:
     a power cut can still lose it (and on a board, until `Flush`).
-  - On the host VM (`gogovm`) every file call stops all actors, as on a
+  - On the host VM (`gogo-sim`) every file call stops all actors, as on a
     board, so the file actor cannot overlap with the journal's actor;
     the overlap (the next batch filling while one is synced) helps on a
     runtime whose file calls do not stop the other actors.
@@ -1285,7 +1303,8 @@ rebuilt:
   printable ASCII only (`NewEdit` turns other bytes into '?').
 - **Terminal mode.** In a terminal, `println` output is drawn over the
   grid (the console and the grid are kept apart only on the boards).
-  `gogo run` has no `--screen` option; `build/gogovm --screen` has.
+  `gogo run` has no `--screen` option; `gogo-server --screen` and
+  `gogo-sim --screen` have.
 
 ## Bluetooth LE (`ble` port, `gogo/ble`)
 
@@ -1343,7 +1362,7 @@ rebuilt:
   included; a USB bus reset brought it back with its program still
   running: it was the USB link going silent (below, "ESP32-S3 boards"),
   not Bluetooth. It happened again with the integrated firmware.
-- **The host simulation is functional, not timed.** `gogovm`'s socket
+- **The host simulation is functional, not timed.** `gogo-sim`'s socket
   phone has no radio timing and no MTU of its own (the client says the
   MTU); its only buffer limit is the socket's: a phone that stops reading
   makes notifications wait (`BLE_AGAIN`), as a board's full stack does.
@@ -1427,10 +1446,10 @@ rebuilt:
   detector does not see into the C library). Use a `Poster` from other
   goroutines.
 - **No leak checking of the net and TLS C code.** `make test-tls-asan`
-  turns LeakSanitizer off, because the C suites' fixtures and gogovm's
+  turns LeakSanitizer off, because the C suites' fixtures and gogo-sim's
   exit do not free their VM, so a leak in the net stack or the TLS port
   (an mbedTLS context not freed on close, say) would go unseen; macOS's
-  ASan has no leak checking at all. *Planned:* free the VM at gogovm's
+  ASan has no leak checking at all. *Planned:* free the VM at gogo-sim's
   exit (under `GOGO_DEBUG`) and in the fixtures' teardown, then turn
   `detect_leaks` back on.
 
@@ -1450,7 +1469,7 @@ rebuilt:
   a post allocates, so an ISR hands its data to a task first. The event
   ring stays the runtime's drivers'.
 - **Board posts have a byte budget.** A board queues at most
-  `ports.postbytes` of posts (16 KB on the ESP32-S3, 1 MB in `gogovm`):
+  `ports.postbytes` of posts (16 KB on the ESP32-S3, 1 MB in `gogo-sim`):
   a fast driver task meets `GOGO_EFULL` and must wait for room, and a
   single post larger than the budget never fits (`GOGO_E2BIG`).
 - **An open board port keeps the VM alive.** A `gogo.h` driver cannot
@@ -1476,7 +1495,7 @@ rebuilt:
 - **The ELF registry has not run on Linux yet.** The `gogo_board_port`
   section with `__start_`/`__stop_` was checked with GNU ld (the ESP-IDF
   RISC-V toolchain, with `--gc-sections`) and runs on macOS and the
-  ESP32-S3; the Linux `gogovm` with drivers is first run by the test
+  ESP32-S3; the Linux `gogo-sim` with drivers is first run by the test
   workflow.
 
 ## Wi-Fi setup from a phone (`bleprov`)
@@ -1600,21 +1619,22 @@ LE".
 
 ## Tooling
 
-- **`gogo run` on host still runs `gogovm`**, until the host runtime is
-  one program (design 2026-12-01 §8, step 4). gogovm has the compact
-  identity and not the server's ports, so `gogo run` compiles a host
-  program compact, refuses a program that uses `gogo/peer` or
-  `gogo/resolve` ("needs the server runtime, which 'gogo run' does not
-  use yet": build it with `gogo build` and run it in `gogo-server`), and
-  refuses a host image built by `gogo build` (wide). Hot-load modules
-  for a program under `gogo run` are built compact, with a board target
-  (`gogo build --target sticks3`). *Cost:* `gogo build x && gogo run
-  x.ggb` no longer works for host programs; run the source.
-- **`gogo-sim` is `gogovm` under another name**, built by `make vm` but
-  not yet in a release or `install.sh` (design §8, step 5). `--board`
-  models the board firmware's parameter defaults and leaves out the
-  hardware the board lacks; it does not model the board's speed, its
-  256 KB ceiling for an actor's memory, or its screen size.
+- **`gogo run` on host starts a small server.** It runs the program in
+  `gogo-server`'s local mode, a peer runtime of one domain: each run makes
+  a peer identity and key in a temporary directory (removed at the end)
+  and listens on an ephemeral port of 127.0.0.1 (HMAC with a random key,
+  no peers). A run costs about 4 ms more than it did in gogovm (about
+  5.5 ms for a hello world on an M-series Mac, `gogo run hello.gg` about
+  11 ms with the build). A run killed with `kill -9` leaves its
+  temporary directory behind (`$TMPDIR/gogo-server-*`).
+- **The host runtime emulates a board's ports, not its rules.** A
+  program's limits are the host's (1 MB per actor, ...), its PIDs wide
+  (an actor's starting memory is 232 bytes, 168 on a board), and only
+  `gogo-sim --board` models a board's memory and hardware; it does not
+  model the board's speed, its 256 KB ceiling for an actor's memory, or
+  its screen size.
+- **No `gogo run` on host on Windows.** `gogo-server` is built for Linux
+  and macOS only; on Windows `gogo run` works for a board target.
 - **`gogo.toml` is a small TOML subset**: `key = "value"` lines (values
   quoted), `#` comments, and a `[vm]` section; no other sections, arrays,
   inline tables or multi-line strings.
@@ -1624,10 +1644,11 @@ LE".
   the Wi-Fi step and does not watch the program print: `gogo` cannot use
   the serial console on Windows (nor can `gogo monitor` and `gogo config`
   on a board). Not tested on Windows hardware.
-- **The release `gogovm` has no `tls` port**, and the Linux VMs are
-  tested only by the release workflow (linux-arm64 under qemu). A VM that
-  fails to build there is left out of the release, which says so in its
-  summary. *Workaround:* build gogovm from source (`make vm`).
+- **The release `gogo-sim` has no `tls` port**, and the Linux builds are
+  tested only by the release workflow (linux-arm64 under qemu). A
+  `gogo-sim` or `gogo-server` that fails to build there is left out of
+  the release, which says so in its summary. *Workaround:* build them
+  from source (`make vm server`).
 - **`#!/usr/bin/env -S gogo run` needs an `env` with `-S`** (macOS, GNU
   coreutils 8.30+), not BusyBox's. *Workaround:* `#!/usr/local/bin/gogo
   run`, the absolute path of gogo.
@@ -1647,10 +1668,10 @@ LE".
   SIGHUP too (convention: 143 and 129).
 - **The tty key mode** (`gogo run --key`) reads the terminal only when
   the VM is idle, so a busy actor delays key events.
-- **Test-only VM flags** (`--without`, `--fs-quota`, `--net-fd`,
-  `--sim-clock`) are not passed through by `gogo run`. *Workaround:* run
-  `build/gogovm` directly on an image built with `gogo build --target
-  sticks3` (gogovm runs the compact identity).
+- **Test-only VM flags** (`--without`, `--net-fd`, `--sim-clock`) are
+  not passed through by `gogo run`, and the host runtime has none of
+  them. *Workaround:* run `gogo-sim` (or `build/gogovm`, the same
+  program) on an image built with `gogo build --target sticks3`.
 - **`--fs-quota` is per medium** (`/flash` and `/sd` each), counts the
   files already in the directory, and gives room back on delete and
   truncation; it only sees the VM's own changes, so files the host adds

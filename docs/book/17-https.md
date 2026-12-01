@@ -81,7 +81,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network
@@ -171,7 +171,7 @@ func main() {
 }
 ```
 
-On the host:
+In `gogo-sim`:
 
 ```text
 no network
@@ -307,7 +307,9 @@ func main() {
 }
 ```
 
-On the host (the example's `config` file sets `upload.url` and a dummy
+In `gogo-sim` (`gogo-sim --board cardputer --actor-memory 32K`: the
+10 KB buffer is over a board's default 16 KB per actor; the example's
+`config` file sets `upload.url` and a dummy
 `upload.token`; the `dns:` line is the resolver saying there is no
 network):
 
@@ -356,9 +358,9 @@ what you read (a length, a terminator): a close at a record boundary looks
 normal, so "read until the close" cannot tell a whole stream from a cut
 one. The full contract is in the `DialTLS` comment in `lib/net/net.gg`.
 
-## 17.6 On the host, and requirements
+## 17.6 On your computer, and requirements
 
-`gogovm` built with mbedTLS (the Makefile does it when it finds the
+`gogo-sim` built with mbedTLS (the Makefile does it when it finds the
 ESP-IDF source) has the `"tls"` port. It trusts the host's CA bundle, or
 the certificates in the file named by `$GOGO_TLS_CA_FILE`. The tests in
 `tests/net` use that to run `gogo/http` against real Go TLS servers with a

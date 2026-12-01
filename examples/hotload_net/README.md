@@ -29,7 +29,7 @@ such a certificate:
 ```sh
 go build -o build/gogo ./cmd/gogo
 mkdir -p /tmp/mods
-build/gogo build --target sticks3 examples/hotload/mods/worker_v1 -o /tmp/mods/worker_v1.ggb
+build/gogo build --target sticks3 examples/hotload/mods/worker_v1 -o /tmp/mods/worker_v1.ggb   # for the board
 build/gogo build --target sticks3 examples/hotload/mods/worker_v2 -o /tmp/mods/worker_v2.ggb
 (cd /tmp/mods && python3 -m http.server --bind 127.0.0.1 8000)   # in another terminal
 tailscale funnel 8000                                             # in a third; prints the https URL

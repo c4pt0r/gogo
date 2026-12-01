@@ -32,7 +32,7 @@ struct PeerDispatch {
     uint32_t nroutes, ncalls, pending, nwatches, watching, watch_head;
     uint64_t next_link;
     uint64_t late_replies; /* Replies dropped because their Call had completed */
-    bool accepting;
+    bool accepting, passive;
     Route *routes;
     Pending *calls;
     Watch *watches;
@@ -416,7 +416,10 @@ abort:
 }
 static bool source_pending(const Vm *vm, void *ctx) { (void)vm; (void)ctx; return false; }
 static void source_drain(Vm *vm, void *ctx, uint64_t now) { (void)vm; (void)ctx; (void)now; }
-static bool source_live(const Vm *vm, void *ctx) { return vm->live && ((PeerDispatch *)ctx)->accepting; }
+static bool source_live(const Vm *vm, void *ctx) {
+    const PeerDispatch *d = ctx;
+    return vm->live && d->accepting && !d->passive;
+}
 static const PortSource source = {.pending = source_pending, .drain = source_drain, .any_live = source_live};
 uint64_t peer_dispatch_table_bytes(uint32_t calls, uint32_t watches) {
     return (uint64_t)calls*sizeof(Pending) + (uint64_t)watches*sizeof(Watch);
@@ -441,7 +444,7 @@ PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *c, PeerDispat
     d->watches = (Watch *)(d->calls+d->ncalls);
     d->exports = (uint64_t *)(d->watches+d->nwatches);
     if (!port_add_source(vm, &source, d)) { va_free(vm, d, (size_t)bytes); return PEER_FULL; }
-    d->accepting = true;
+    d->accepting = true; d->passive = c->passive;
     w->dispatch = &d->hooks; *out = d; return PEER_OK;
 }
 PeerResult peer_dispatch_route_up(PeerDispatch *d, const PeerRouteSpec *s, PeerRouteToken *out) {

@@ -19,15 +19,15 @@ The package is `gogo/code`. Its full reference is in
 same format and are built the same way:
 
 ```sh
-gogo build --target sticks3 ./greeter -o greeter.ggb     # a module is a .ggb image like any other
+gogo build ./greeter -o greeter.ggb     # a module is a .ggb image like any other
 ```
 
 A module is built for the same target as the program that loads it
-(chapter 12, Targets). For now that is a board's even for a program you
-run on this computer: `gogo run` runs host programs in `gogovm`, with a
-board's compact identity, until the host runtime is one program; so
-build modules with `--target sticks3` (or `cardputer`), or put the target
-in a `gogo.toml`.
+(chapter 12, Targets): plain `gogo build` (target host) for a program you
+run on this computer with `gogo run`, `--target sticks3` (or `cardputer`,
+or the target in a `gogo.toml`) for one on a board. A host module does
+not load on a board: `code.Load` returns `Unsupported`, and `code.Missing`
+names `wide_identity`.
 
 A module is an ordinary gogo `package main`, and may have packages of its
 own: built from `greeter/`, `import "greeter/words"` is `greeter/words/`,

@@ -441,7 +441,7 @@ until the last inbox reference, so detached buffers that outlive
 `server_inbox_free` stay accounted. `rejected_budget` counts ancestor
 refusals. A reactor with `budget_name` creates a node from its TX limits and
 control headroom: `reserve_data` charges DATA, the other writes CONTROL.
-Without a name nothing changes; v1 `gogo-server --star` and `gogovm` pass none.
+Without a name nothing changes; v1 `gogo-server --star` and `gogo-sim` pass none.
 `budget_control_bytes/items` give an inbox node its own control headroom,
 and `server_message_reserve_class` overrides the class per message. A
 reactor with `rx_data` reads the first body byte before reserving each RX
@@ -475,7 +475,7 @@ the same tests locally and in CI.
 
 ```sh
 make vm
-build/gogovm --host-reactor application.ggb
+build/gogo-sim --board sticks3 --host-reactor application.ggb
 make test-dist-reactor
 ```
 
@@ -543,7 +543,7 @@ and [Apple kqueue](https://developer.apple.com/library/archive/documentation/Sys
 `worker.h` / `worker_posix.c` provide a controller and one owner thread per
 explicit VM domain. `make server` builds `build/gogo-server`, whose `--star`
 mode is this entry point. It uses one shared v1 carrier reactor and an independent receive
-inbox per VM. The existing `gogovm` and MCU startup paths remain available.
+inbox per VM. The existing `gogo-sim` and MCU startup paths remain available.
 
 For a runnable example with the test bytecode:
 
@@ -579,7 +579,7 @@ Actors by default; `--max-actors N` sets it for every domain (the VM's
 `vm.max_actors`; the config key itself is not read, since the server sets
 the field). Actor and port PIDs share 65536 slots and each domain has 1024
 ports, so `gogo-server` accepts 1..64512; `gogo-server --star` stops at 61440, below the
-v1 node links' remote PIDs, as `gogovm` does (book 6.2). The runtime refuses
+v1 node links' remote PIDs, as `gogo-sim` does (book 6.2). The runtime refuses
 a larger `vm.max_actors` (`server_domain_max_actors`). A Spawn past the
 table ends the spawning Actor (`OutOfMemory` in a compact domain,
 `SystemLimit` in a wide one). The table costs 8 bytes per slot of VM memory,
@@ -622,12 +622,12 @@ Runtime lifecycle and observability:
   failed and leaves other owners running. A normal main return permits its
   remaining Actors to finish. The CLI reports each terminal domain and exits
   nonzero if any domain failed, once all domains stop.
-- A `gogo-server --star` domain is done exactly when `gogovm` would end: no Actor
+- A `gogo-server --star` domain is done exactly when `gogo-sim` would end: no Actor
   can run again (no runnable Actor, no pending timer, no port that can still
   produce an event). The server never posts to a domain, so it closes posts
   (`gogo_close_posts`) after start: a registered name does not keep a
   domain alive, as it does in a libgogo host with open posts. A v1 board
-  domain whose node link ended therefore finishes, as under `gogovm`.
+  domain whose node link ended therefore finishes, as under `gogo-sim`.
   `gogo-server` domains keep the embedding rule (registered services wait for
   peer calls).
   The entry marker lives on that Actor and is not inherited by Spawn;
@@ -648,7 +648,7 @@ Runtime lifecycle and observability:
 A v1 program runs unchanged as the one domain of `gogo-server --star`
 (`--star --domain 1:IMAGE --config 1:FILE`; the node config keys as in
 `GOGO_CONFIG`). `make test-dist-server1` runs the whole `tests/dist` v1
-suite that way: every node `gogovm --host-net` would run (no VM flags, no
+suite that way: every node `gogo-sim --host-net` would run (no VM flags, no
 program arguments) runs as a `gogo-server --star` domain, the line prefix
 `[domain 1/1] ` aside; boards on `gogovm_mcu` stay as they are. Peer mode
 runs only wide images and refuses a v1 image at startup with
@@ -656,7 +656,7 @@ runs only wide images and refuses a v1 image at startup with
 
 `make test-dist-compat` checks the v1 star wire protocol across releases:
 nodes of `COMPAT_REV` (default `e3c625a6`, before the peer runtime; its
-gogovm, gogovm_mcu and CLI) and of the current tree in one star, each side
+gogo-sim, gogovm_mcu and CLI) and of the current tree in one star, each side
 as the server. See
 [the compatibility record](../../docs/plans/2026-11-30-peer-compat.md).
 
@@ -851,7 +851,7 @@ gogo-server --star --domain 1:app.ggb \
   Both modes accept these keys; `gogo-server limits` prints them.
 - Path rules, `Read`'s 4096-byte limit, Busy, owner-only, Handoff and
   every error code are the board's (`lib/fs/fs.gg`), so a program behaves
-  the same on a board, `gogovm` and a server domain: the golden fs
+  the same on a board, `gogo-sim` and a server domain: the golden fs
   programs print the same on all three (`make test-server-fs`).
 
 How a call runs. B_FS decides on the owner thread everything that reads
@@ -943,7 +943,7 @@ fires (at least 150 times) and its Call latency stays put; a domain
 stopped and restarted under a stuck request; fs-timeout-ms isolating a
 stuck domain from another domain's file calls and lookups; configuration
 refusals; and the golden fs programs on `gogo-server`, in the star and peer mode,
-compared with `gogovm`'s output. Performance:
+compared with `gogo-sim`'s output. Performance:
 [plan record](../../docs/plans/2026-12-01-host-async-fs.md).
 
 ## Runtime baselines
@@ -1009,3 +1009,24 @@ for setup, the `gogo/peer.Door` API, budgets, shutdown and remaining limits.
 `server_runtime_stop` on a peer runtime first runs the application drain
 (`server_domain_drain` does it for one domain before `server_runtime_restart`);
 see [Application lifecycle](PEER_SERVER.md#application-lifecycle).
+
+## Local mode: one program on this computer (implemented)
+
+`gogo-server [flags] APP.ggb [args...]` (what `gogo run` starts for
+target host) runs one wide image as the single domain of a peer runtime
+of its own: `platform/unix/server_main.c` makes a peer identity, an HMAC
+key and a loopback listener (ephemeral port) in `$TMPDIR/gogo-server-*`
+for the run and removes them at the end; `server_peer_bridge_passive`
+keeps the domain from staying alive for peers, so it ends when its actors
+can make no progress. `ServerRuntimeConfig.local` (`ServerLocalPorts`,
+`worker.h`) adds the board ports a computer can emulate
+(`platform/unix/server_local.c`: screen, GPIO, keyboard, battery, IMU,
+infrared, microphone, speaker, fed from standard input as in gogo-sim),
+lists `/flash` and `/sd` even unmounted, runs file calls synchronously
+(no blocking pool), answers `sys.Args` (`ServerDomainConfig.args`) and
+falls back to `$GOGO_CONFIG` for `sys.Config`. main's exit does not stop
+the domain; its code is kept (`ServerDomainStats.main_code`) and becomes
+the process's exit status, gogo-sim's table (book chapter 12, gogo run).
+The ports' state is the process's, so there is one local domain per
+process. Tests: `tests/dist/server_local_test.go` (`make
+test-server-workers`), `make test-book`, `make test-examples`.

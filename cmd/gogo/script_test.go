@@ -14,7 +14,7 @@ func TestShebangScript(t *testing.T) {
 	if err := exec.Command("/usr/bin/env", "-S", "true").Run(); err != nil {
 		t.Skip("/usr/bin/env -S is not available")
 	}
-	vm := realVM(t)
+	vm := realServer(t)
 	work := t.TempDir()
 	bin := filepath.Join(work, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
@@ -32,7 +32,7 @@ func TestShebangScript(t *testing.T) {
 		}
 		cmd := exec.Command(script)
 		cmd.Dir = work
-		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_VM="+vm, "GOGO_CONFIG="+filepath.Join(work, "no-config"))
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_SERVER="+vm, "GOGO_CONFIG="+filepath.Join(work, "no-config"))
 		out, err := cmd.CombinedOutput()
 		if err != nil || string(out) != "script 3\n" {
 			t.Errorf("%s: %v, output %q", name, err, out)
@@ -47,7 +47,7 @@ func TestShebangScript(t *testing.T) {
 	}
 	cmd := exec.Command(argScript, "a", "-v", "b c", "", "--key")
 	cmd.Dir = work
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_VM="+vm, "GOGO_CONFIG="+filepath.Join(work, "no-config"))
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_SERVER="+vm, "GOGO_CONFIG="+filepath.Join(work, "no-config"))
 	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "[a]\n[-v]\n[b c]\n[]\n[--key]\n" {
 		t.Errorf("args script: %v, output %q", err, out)
 	}
@@ -57,7 +57,7 @@ func TestShebangScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd = exec.Command(bad)
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_VM="+vm)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GOGO_SERVER="+vm)
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "bad.gg:4:15: undefined: nope") {
 		t.Errorf("bad.gg: %v, output %q", err, out)

@@ -219,7 +219,7 @@ func boardImage(cmd string, tc targetConf, file string, source bool, path []stri
 		if !tc.board() {
 			return nil, fmt.Errorf("gogo %s: the target is host (from %s): say which board the program is for, with --target sticks3 (or cardputer), or target = \"sticks3\" in a gogo.toml next to it (see 'gogo help target')", cmd, tc.from)
 		}
-		return compileFor(file, path, tc, false, false)
+		return compileFor(file, path, tc, false)
 	}
 	img, err := os.ReadFile(file)
 	if err != nil {

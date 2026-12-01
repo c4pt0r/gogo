@@ -49,6 +49,11 @@ typedef struct PeerDispatchConfig {
     uint32_t max_routes, max_calls;
     PeerTransport transport;
     uint32_t max_watches; /* both monitor directions and link edges; zero disables new watches */
+    /* The domain does not stay alive for peers: it ends when its own
+     * actors can make no progress, as a program does (gogo-server's local
+     * mode, which has no peers). Otherwise a live actor keeps it running
+     * while the dispatcher accepts, since a peer may message it. */
+    bool passive;
 } PeerDispatchConfig;
 
 /* Install once on a wide VM before actors/start. VM-owned bounded storage;

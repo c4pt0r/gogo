@@ -18,6 +18,8 @@
  * refuses security=mutual-tls at startup. Does not reuse the single-board
  * CLI globals. */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE   /* getentropy, realpath */
+#define _DARWIN_C_SOURCE
 #include "../../runtime/server/worker.h"
 #if !GOGO_WIDE_IDENTITY
 #error "gogo-server is built with GOGO_WIDE_IDENTITY=1 (the star mode simply installs no identity)"
@@ -26,7 +28,18 @@
 #include "../../runtime/server/peer_host.h"
 #include "../../runtime/server/peer_network.h"
 #include "../../runtime/server/peer_bridge.h"
+#include "server_local.h"
+#include "input_unix.h"
+#include "screen_unix.h"
+#include "image.h"
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -56,7 +69,7 @@ static volatile sig_atomic_t interrupted, rebuild_requested, rebuild_one_request
 static void on_signal(int signal) {
     if (signal == SIGHUP) rebuild_requested = 1;
     else if (signal == SIGUSR1) rebuild_one_requested = 1;
-    else interrupted = 1;
+    else interrupted = signal == SIGTERM ? 2 : 1;
 }
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -78,6 +91,7 @@ static void usage(FILE *f, bool all) {
           "  gogo-server --star --domain ID:APP.ggb [flags]               the v1 star boards connect to\n"
           "  gogo-server init-id DIR                  create (or print) this server's identity in DIR\n"
           "  gogo-server limits [--limit KEY=VALUE]   print the effective limits\n"
+          "  gogo-server [flags] APP.ggb [args...]    run one program on this computer (as 'gogo run')\n"
           "  gogo-server help                         this help (--help-all adds maintainer flags)\n\n"
           "ID is a number you choose for the domain (1, 2, ...). Flags are written -name or --name.\n\n"
           "Start:\n"
@@ -106,6 +120,12 @@ static void usage(FILE *f, bool all) {
           "  --blocking-bytes N      bytes the blocking tasks may hold (default 1048576)\n"
           "  --limit KEY=VALUE       one host buffer or file limit (repeatable; k/m/g suffixes); the keys\n"
           "                          and their values: 'gogo-server limits', docs/peer-runtime.md\n\n"
+          "On this computer (gogo-server APP.ggb; the program's own output, gogovm's exit statuses):\n"
+          "  --fs-root DIR           serve DIR/flash as /flash and DIR/sd (if there) as /sd\n"
+          "  --screen MODE           the screen: ansi, text or none (default ansi on a terminal, else text)\n"
+          "  --key C=PIN             key C presses simulated GPIO input pin PIN (0..63; repeatable)\n"
+          "  --actor-memory SIZE, --memory SIZE, --max-actors N, --max-ports N, --bytes-handles N[/M]\n"
+          "                          the VM's limits, as for 'gogo run' ('gogo help run')\n\n"
           "Placement (Linux):\n"
           "  --cpu ID:CPU            run domain ID on that CPU\n"
           "  --numa ID:NODE          run domain ID on the CPUs of NUMA node NODE (memory first-touch)\n\n"
@@ -117,11 +137,13 @@ static void usage(FILE *f, bool all) {
           "  stop, 1 for a usage or configuration error or a failed domain.\n\n"
           "Examples:\n"
           "  gogo build -o app.ggb app\n"
+          "  gogo-server app.ggb                     # what 'gogo run app' does\n"
           "  gogo-server init-id /var/lib/gogo/state\n"
           "  gogo-server --peer-config /etc/gogo/peer.conf --domain 1:app.ggb --domain 2:app.ggb\n"
           "  gogo-server --star --domain 1:hub.ggb --config 1:hub.conf\n", f);
     if (all)
         fputs("\nMaintainer and test (not in the usual help):\n"
+              "  --fs-quota BYTES        with --fs-root: each medium holds at most BYTES of files\n"
               "  --budget N              scheduler passes per control check, 1..4096 (default 32)\n"
               "  --rebuild-on-usr1 ID    SIGUSR1 rebuilds only domain ID (as SIGHUP does each domain)\n"
               "  --workers N             accepted when it equals the number of domains (older releases\n"
@@ -314,9 +336,286 @@ static bool flag_known(const char *f) {
     return false;
 }
 
+/* ---- local mode: gogo-server [flags] APP.ggb [args...] ----
+ *
+ * One program on this computer, which is what 'gogo run' starts for target
+ * host: one domain with the board ports a computer can emulate
+ * (server_local.h), the program's own output (no domain prefix, no server
+ * report lines), and gogovm's exit statuses (cmd/gogo/exitcodes.go):
+ *   0        main exited Normal
+ *   1        usage error, --fs-root error, setup failure
+ *   2        the image cannot be read, is not a gogo image, or is built for
+ *            a board (the compact identity)
+ *   3        the image requires a driver or mount this runtime lacks
+ *   4        main crashed, or exited with a code below 64
+ *   64..255  main exited with that code (above 255: 255)
+ * The domain is a peer domain of a process of its own: gogo/peer and
+ * gogo/resolve work as on a server. Its peer identity, key and listening
+ * socket (127.0.0.1, an ephemeral port, HMAC with a random key) are made
+ * for the run in a temporary directory and removed at the end. */
+
+enum { LOCAL_BAD_IMAGE = 2, LOCAL_MISSING = 3, LOCAL_CRASHED = 4 };
+
+static int local_status(int32_t code) {
+    if (code >= 64 && code <= 99) return code;
+    if (code >= 100) return code > 255 ? 255 : code;
+    return LOCAL_CRASHED;
+}
+static void local_output(void *ctx, uint32_t id, uint64_t boot, int stream, const char *data, size_t n) {
+    (void)ctx; (void)id; (void)boot;
+    if (stream == 2) { fflush(stdout); fwrite(data, 1, n, stderr); }
+    else fwrite(data, 1, n, stdout);
+}
+/* A size flag (K, M or G suffix when size) at most max, into *v. */
+static bool local_num(const char *s, bool size, uint64_t max, uint64_t *v) {
+    char *end;
+    if (*s < '0' || *s > '9') return false;
+    errno = 0;
+    unsigned long long x = strtoull(s, &end, 10);
+    unsigned sh = 0;
+    if (errno) return false;
+    if (size && *end) {
+        sh = *end == 'K' || *end == 'k' ? 10u : *end == 'M' || *end == 'm' ? 20u : *end == 'G' || *end == 'g' ? 30u : 99u;
+        if (sh == 99u || end[1] || x > max >> sh) return false;
+        end++;
+    }
+    if (*end || (x << sh) > max) return false;
+    *v = x << sh;
+    return true;
+}
+/* The run's peer state: a temporary directory with the identity and key. */
+typedef struct LocalPeer { char dir[256], state[288], psk[288], lock[320], id[320]; bool made, state_made; } LocalPeer;
+static void local_peer_remove(LocalPeer *p) {
+    if (p->state_made) { unlink(p->id); unlink(p->lock); rmdir(p->state); }
+    if (p->made) { unlink(p->psk); rmdir(p->dir); }
+}
+static uint16_t local_free_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    socklen_t n = sizeof a;
+    uint16_t port = 0;
+    if (!bind(fd, (struct sockaddr *)&a, sizeof a) && !getsockname(fd, (struct sockaddr *)&a, &n)) port = ntohs(a.sin_port);
+    close(fd);
+    return port;
+}
+static bool local_peer_make(LocalPeer *p, ServerPeerConfig *out) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || tmp[0] != '/') tmp = "/tmp";
+    size_t tl = strlen(tmp);
+    while (tl > 1 && tmp[tl - 1] == '/') tl--;
+    if (snprintf(p->dir, sizeof p->dir, "%.*s/gogo-server-XXXXXX", (int)tl, tmp) >= (int)sizeof p->dir) return false;
+    if (!mkdtemp(p->dir)) return false;
+    p->made = true;
+    /* mkdtemp may resolve to a path with symlinks (macOS /var): use the real one. */
+    char real[PATH_MAX];
+    if (!realpath(p->dir, real) || strlen(real) >= sizeof p->dir) return false;
+    strcpy(p->dir, real);
+    snprintf(p->state, sizeof p->state, "%s/state", p->dir);
+    snprintf(p->psk, sizeof p->psk, "%s/key", p->dir);
+    snprintf(p->lock, sizeof p->lock, "%s/peer.lock", p->state);
+    snprintf(p->id, sizeof p->id, "%s/peer.id", p->state);
+    if (mkdir(p->state, 0700)) return false;
+    p->state_made = true;
+    uint8_t key[32], cluster[16];
+    if (getentropy(key, sizeof key) || getentropy(cluster, sizeof cluster)) return false;
+    int fd = open(p->psk, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    char hex[65];
+    for (unsigned i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", key[i]);
+    hex[64] = '\n';
+    bool ok = write(fd, hex, 65) == 65;
+    close(fd);
+    if (!ok) return false;
+    Peer128 id; ServerPeerError error;
+    if (server_peer_identity_init(p->state, &id, &error) != SERVER_OK) return false;
+    uint16_t port = local_free_port();
+    if (!port) return false;
+    char text[2048], cl[33];
+    for (unsigned i = 0; i < 16; i++) snprintf(cl + 2 * i, 3, "%02x", cluster[i] | (i == 0 ? 1 : 0));
+    int n = snprintf(text, sizeof text,
+        "cluster=%s\nstate-dir=%s\nlisten=127.0.0.1:%u\nadvertise=127.0.0.1:%u\nsecurity=experimental-hmac\n"
+        "psk-file=%s\ndrain-ms=100\napp-drain-ms=200\n",
+        cl, p->state, (unsigned)port, (unsigned)port, p->psk);
+    if (n < 0 || n >= (int)sizeof text) return false;
+    return server_peer_config_parse(text, (size_t)n, out, &error) == SERVER_OK;
+}
+
+static int local_main(int argc, char **argv, int image_at) {
+    const char *fs_root = NULL, *path = argv[image_at];
+    int64_t fs_quota = -1;
+    uint64_t actor_memory = 0, memory = 0, max_actors = 0, max_ports = 0, max_links = 0, handles = 0, per_actor = 0;
+    bool memory_set = false;
+    for (int i = 1; i < image_at; i++) {
+        const char *option = argv[i];
+        if (!strcmp(option, "-h") || !strcmp(option, "--help")) { usage(stdout, false); return EXIT_OK; }
+        if (!strcmp(option, "--help-all")) { usage(stdout, true); return EXIT_OK; }
+        bool local = !strcmp(option, "--fs-root") || !strcmp(option, "--fs-quota") || !strcmp(option, "--screen") ||
+            !strcmp(option, "--key") || !strcmp(option, "--actor-memory") || !strcmp(option, "--memory") ||
+            !strcmp(option, "--max-actors") || !strcmp(option, "--max-ports") || !strcmp(option, "--max-links") ||
+            !strcmp(option, "--bytes-handles");
+        if (!local && (flag_is_switch(option) || flag_known(option)))
+            return usage_error("%s is for a server (--star or --peer-config, with --domain); '%s APP.ggb' runs one "
+                               "program on this computer", option, prog);
+        if (!local) return usage_error("unknown flag %s", option);
+        if (i + 1 == image_at) return usage_error("%s needs a value", option);
+        const char *value = argv[++i];
+        uint64_t v;
+        if (!strcmp(option, "--fs-root")) fs_root = value;
+        else if (!strcmp(option, "--fs-quota")) {
+            if (!local_num(value, true, (uint64_t)INT64_MAX, &v)) return usage_error("bad --fs-quota %s", value);
+            fs_quota = (int64_t)v;
+        } else if (!strcmp(option, "--screen")) {
+            if (!screen_unix_set_mode(value)) return usage_error("bad --screen %s (want ansi, text or none)", value);
+        } else if (!strcmp(option, "--key")) {
+            char c, tail; int pin;
+            if (sscanf(value, "%c=%d%c", &c, &pin, &tail) != 2 || !input_unix_add_key(c, pin))
+                return usage_error("bad --key %s (want <char>=<pin>, pin 0..63)", value);
+        } else if (!strcmp(option, "--actor-memory")) {
+            if (!local_num(value, true, 1ull << 30, &actor_memory) || !actor_memory)
+                return usage_error("bad --actor-memory %s (want bytes, with an optional K, M or G)", value);
+        } else if (!strcmp(option, "--memory")) {
+            if (!local_num(value, true, 1ull << 48, &memory))
+                return usage_error("bad --memory %s (want bytes, with an optional K, M or G)", value);
+            memory_set = true;
+        } else if (!strcmp(option, "--max-actors")) {
+            if (!local_num(value, false, 0xFFFFFFFFull, &max_actors) || !max_actors)
+                return usage_error("bad --max-actors %s (want a count)", value);
+        } else if (!strcmp(option, "--max-ports") || !strcmp(option, "--max-links")) {
+            uint64_t *to = option[6] == 'p' ? &max_ports : &max_links;
+            if (!local_num(value, false, 2048, to) || !*to) return usage_error("bad %s %s (want 1..2048)", option, value);
+        } else if (!strcmp(option, "--bytes-handles")) {
+            char a[24]; const char *slash = strchr(value, '/');
+            size_t an = slash ? (size_t)(slash - value) : strlen(value);
+            if (an >= sizeof a || (memcpy(a, value, an), a[an] = 0, !local_num(a, false, 0xFFFF, &handles)) || !handles ||
+                (slash && (!local_num(slash + 1, false, 0xFFFF, &per_actor) || !per_actor)))
+                return usage_error("bad --bytes-handles %s (want N or N/M, 1..65535)", value);
+        } else return usage_error("unknown flag %s", option);
+    }
+    /* The image: a wide one (target host). */
+    Entry entry; memset(&entry, 0, sizeof entry);
+    server_domain_defaults(&entry.config);
+    entry.config.id = 1; entry.config.settings = entry.settings; entry.path = path;
+    {
+        FILE *f = fopen(path, "rb");
+        if (!f && !strchr(path, '/') && !strchr(path, '.'))   /* a mistyped command, most likely */
+            return usage_error("unknown command %s (init-id, limits, help), and no program image of that name", path);
+        if (!f) { fail("%s: cannot open", path); return EXIT_FAIL; }
+        uint32_t magic = 0;
+        bool image = fread(&magic, 4, 1, f) == 1 && magic == IMAGE_MAGIC;
+        fclose(f);
+        if (!image) {
+            fail("%s: not a gogo image (.ggb): build one with 'gogo build', or run the source with 'gogo run'", path);
+            return LOCAL_BAD_IMAGE;
+        }
+    }
+    if (!read_image(&entry)) { fail("%s: cannot read the image", path); return LOCAL_BAD_IMAGE; }
+    if (!server_image_wide(entry.config.image, entry.config.image_bytes)) {
+        fail("%s is built for a board (the compact identity): run it on the board (gogo flash), or here with "
+             "gogo-sim --board BOARD %s; for this computer, build it for target host", path, path);
+        free((void *)entry.config.image);
+        return LOCAL_BAD_IMAGE;
+    }
+    /* The VM's limits: a flag beats the config key (vm.*), which beats the default. */
+    entry.config.vm.mem_limit = memory_set ? (memory ? memory : (uint64_t)1 << 48) : 0;
+    entry.config.vm.max_actors = (uint32_t)max_actors;
+    entry.config.vm.max_ports = (uint32_t)max_ports;
+    entry.config.vm.max_links = (uint32_t)max_links;
+    entry.config.vm.actor_memory = (uint32_t)(actor_memory > UINT32_MAX ? UINT32_MAX : actor_memory);
+    entry.config.vm.bytes_handles = (uint32_t)handles;
+    entry.config.vm.bytes_per_actor = (uint32_t)per_actor;
+    entry.config.vm.flags |= GOGO_CONFIG_CODE_LOAD; /* gogo/code, as on gogovm and a board */
+    entry.config.args = (const char *const *)argv + image_at + 1;
+    entry.config.arg_count = (uint32_t)(argc - image_at - 1);
+    /* --fs-root DIR: /flash is DIR/flash (made), /sd is DIR/sd when there. */
+    ServerFsMount mounts[2]; uint32_t mount_count = 0;
+    char flash[PATH_MAX], sd[PATH_MAX];
+    int result = EXIT_FAIL;
+    LocalPeer lp; memset(&lp, 0, sizeof lp);
+    if (fs_root) {
+        struct stat st;
+        if (snprintf(flash, sizeof flash, "%s/flash", fs_root) >= (int)sizeof flash ||
+            snprintf(sd, sizeof sd, "%s/sd", fs_root) >= (int)sizeof sd) { fail("--fs-root too long"); goto done; }
+        if ((mkdir(fs_root, 0755) && errno != EEXIST) || (mkdir(flash, 0755) && errno != EEXIST) ||
+            stat(flash, &st) || !S_ISDIR(st.st_mode)) {
+            fail("--fs-root %s: cannot create the flash directory", fs_root); goto done;
+        }
+        mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/flash", .dir = flash, .quota = fs_quota };
+        if (!stat(sd, &st) && S_ISDIR(st.st_mode))
+            mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/sd", .dir = sd, .quota = fs_quota };
+        const char *why; uint32_t bad;
+        int err = server_fs_root_check(mounts, mount_count, &why, &bad);
+        if (err) { fail("--fs-root %s: %s: %s (%s)", fs_root, mounts[bad].dir, why, strerror(err)); goto done; }
+    }
+    ServerPeerConfig peer;
+    if (!local_peer_make(&lp, &peer)) { fail("cannot set up the program's peer identity in a temporary directory"); goto done; }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGPIPE, SIG_IGN); /* a closed socket or pipe is an error, not death */
+    sigset_t signals, old;
+    sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &signals, &old)) goto done;
+    struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
+    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    config.write = local_output; config.local = &server_local_ports; config.peer = &peer;
+    config.fs_mounts = mounts; config.fs_mount_count = mount_count;
+    config.fs_open = 4; /* a board's (and gogovm's) open files */
+    ServerRuntime *runtime = NULL;
+    ServerResult rc = server_runtime_new(&config, &entry.config, 1, &runtime);
+    if (rc == SERVER_OK) rc = server_runtime_start(runtime);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != SERVER_OK) { fail("runtime setup failed (%d)", rc); server_runtime_free(runtime); goto done; }
+    int stopped_by = 0;
+    ServerDomainStats s;
+    for (;;) {
+        if (interrupted && !stopped_by) { stopped_by = interrupted; server_runtime_stop(runtime); }
+        server_domain_stats(runtime, 0, &s);
+        if (server_domain_terminal(s.state)) break;
+        struct timespec delay = { .tv_nsec = 1000000 }; nanosleep(&delay, NULL);
+    }
+    server_runtime_stop(runtime); server_runtime_join(runtime);
+    server_domain_stats(runtime, 0, &s);
+    server_runtime_free(runtime);
+    fflush(stdout);
+    if (s.state == SERVER_DOMAIN_FAILED && s.error)
+        result = s.error == GOGO_EREQUIRES ? LOCAL_MISSING : s.error == GOGO_EIMAGE || s.error == GOGO_EVERSION ? LOCAL_BAD_IMAGE : EXIT_FAIL;
+    else result = s.main_exited ? local_status(s.main_code) : EXIT_OK;
+    if (stopped_by) {
+        local_peer_remove(&lp); free((void *)entry.config.image);
+        int sig = stopped_by == 2 ? SIGTERM : SIGINT; /* die by it, as gogovm does */
+        signal(sig, SIG_DFL); raise(sig);
+    }
+done:
+    local_peer_remove(&lp);
+    free((void *)entry.config.image);
+    return result;
+}
+
+/* A flag's name without its dashes is a switch (no value). */
+static bool switch_name(const char *a) {
+    while (*a == '-') a++;
+    return !strcmp(a, "h") || !strcmp(a, "help") || !strcmp(a, "help-all") || !strcmp(a, "star") || !strcmp(a, "print-limits");
+}
+/* Where the program image is (local mode: the first argument that is not
+ * a flag, a flag's value or a command), or 0. Arguments after it are the
+ * program's. */
+static int image_index(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1]) { if (!switch_name(a)) i++; continue; }
+        if (i == 1 && (!strcmp(a, "help") || !strcmp(a, "init-id") || !strcmp(a, "limits"))) return 0;
+        return i;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     set_prog(argv[0]);
-    if (!long_flags(argc, argv)) return EXIT_FAIL;
+    int image_at = image_index(argc, argv);
+    if (!long_flags(image_at ? image_at : argc, argv)) return EXIT_FAIL;
+    if (image_at) return local_main(argc, argv, image_at);
     if (argc < 2) return usage_error("missing a mode: --peer-config FILE or --star, with --domain ID:APP.ggb");
     if (argc > 1024) return usage_error("too many arguments (at most 1023)");
     const char *first = argv[1];
