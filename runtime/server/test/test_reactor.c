@@ -611,7 +611,9 @@ static void sparse_slots(void) {
     until = now_ms() + 3000;
     while (rstats(&f).active != 2) { CHECK(now_ms() < until); pause_short(); }
     echo_check(&f, c[1], fd[1][1], 'x'); echo_check(&f, c[2], fd[2][1], 'y');
-    CHECK(rstats(&f).tx_held_bytes == 0);
+    /* The peer can read the echo before the I/O thread releases its TX charge. */
+    until = now_ms() + 3000;
+    while (rstats(&f).tx_held_bytes != 0) { CHECK(now_ms() < until); pause_short(); }
     finish(&f);
     for (uint32_t i = 0; i < 4; i++) close(fd[i][1]);
     close(extra[0]); close(extra[1]);
