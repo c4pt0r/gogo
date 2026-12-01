@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define NREGS 8u
 #define MIB (1024u * 1024u)
@@ -270,8 +271,8 @@ TEST(async_ordering) {
     CHECK_EQ(gate_open_files(gate), 0);
 }
 
-/* Killed while its Write waits: the slot stays taken (CLOSING, gone for
- * the program) until the write returns, then the file closes; the late
+/* Killed while its Write waits: the slot stays taken (CLOSING) and the
+ * path Busy until the write returns, then the file closes; the late
  * result is counted; nothing leaks. */
 TEST(async_kill_while_waiting) {
     setup(true, -1, false, 8, 0);
@@ -287,8 +288,12 @@ TEST(async_kill_while_waiting) {
     CHECK_EQ(visible(), 0);
     CHECK_EQ(table_used(), 1);                          /* CLOSING: the descriptor is busy */
     CHECK_EQ(gate_open_files(gate), 1);
-    /* Gone for the program: another actor opens the path for Write. */
+    /* Its write still runs: the path is Busy for another writer until it
+     * returns, then free. */
+    CHECK_EQ(fs(b, FS_OPEN, "si", "/flash/k", VFS_APPEND), R_NORMAL);
+    CHECK_EQ(ERR2(b), GOGO_E_BUSY);
     gate_hold(gate, false);
+    afx_settle(&vm);
     CHECK_EQ(fs(b, FS_OPEN, "si", "/flash/k", VFS_APPEND), R_NORMAL);
     CHECK_EQ(ERR2(b), GOGO_E_OK);
     afx_settle(&vm);
@@ -646,6 +651,132 @@ TEST(async_kill_mid_writefile) {
     free(h);
     CHECK_EQ(gate_open_files(gate), 0);
     CHECK_EQ(table_used(), 0);
+    free(p);
+}
+
+/* PIDs are reused (lowest free slot, 12-bit generation): an Actor that
+ * gets the PID of one that died while its call waits must not find that
+ * call (a crash, or another Actor's result). Review finding 1. */
+TEST(async_pid_reuse) {
+    setup(true, -1, false, 8, 0);
+    Actor *a = actor();
+    CHECK_EQ(fs(a, FS_WRITEFILE, "ss", "/flash/secret", "1234567"), R_NORMAL);
+    term old = a->id;
+    gate_hold(gate, true);
+    int e0 = gate_entered(gate);
+    CHECK_EQ(fs_start(a, FS_STAT, "s", "/flash/secret"), VM_BUILTIN_PARK);
+    CHECK(gate_wait_entered(gate, e0 + 1, 2000));
+    actor_exit(&vm, a, R_KILLED, T_EMPTYSTR);
+    Actor *b = NULL;
+    for (int spins = 0; spins < 20000 && !b; spins++) {
+        b = actor();
+        if (b->id != old) { actor_exit(&vm, b, R_NORMAL, T_EMPTYSTR); b = NULL; }
+    }
+    CHECK(b != NULL);                                   /* the same PID again */
+    CHECK_EQ(fs_start(b, FS_MKDIR, "s", "/flash/newdir"), VM_BUILTIN_PARK);   /* its own call, not a crash */
+    gate_hold(gate, false);
+    CHECK_EQ(fs_finish(b, "s"), R_NORMAL);
+    CHECK_EQ(ERR1(b), GOGO_E_OK);
+    CHECK_EQ(fs(b, FS_STAT, "s", "/flash/none"), R_NORMAL);
+    CHECK_EQ(ERR2(b), GOGO_E_NOTFOUND);                 /* not the dead Actor's Stat of /flash/secret */
+    const uint32_t *o = obj_of(&vm, b, R(b)[0]);
+    CHECK(o && o[2] == term_from_int(0));
+    afx_settle(&vm);
+    VfsAsyncStats st;
+    vfs_async_stats_read(afx_stats(), &st);
+    CHECK_EQ(st.late, 1u);
+    actor_exit(&vm, b, R_NORMAL, T_EMPTYSTR);
+    afx_settle(&vm);
+    CHECK_EQ(gate_open_files(gate), 0);
+}
+
+/* A WriteFile timed out with a 64 KiB piece stuck in write(): until that
+ * request returns, its temporary and its claim on the target stay, so a
+ * second WriteFile of the path is Busy, not admitted to be overwritten.
+ * Review finding 2. */
+static const VfsBackend *inner_be;
+static void *inner_ctx;
+static pthread_mutex_t bmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bcv = PTHREAD_COND_INITIALIZER;
+static int block_big, big_inside;
+static int s_write(void *c, void *f, const uint8_t *b, uint32_t n) {
+    (void)c;
+    if (n == 65536u) {
+        pthread_mutex_lock(&bmu);
+        big_inside++;
+        pthread_cond_broadcast(&bcv);
+        while (block_big) pthread_cond_wait(&bcv, &bmu);
+        pthread_mutex_unlock(&bmu);
+    }
+    return inner_be->write(inner_ctx, f, b, n);
+}
+static int s_open(void *c, void *f, const char *r, int m) { (void)c; return inner_be->open(inner_ctx, f, r, m); }
+static int s_read(void *c, void *f, uint8_t *b, uint32_t n, uint32_t *g) { (void)c; return inner_be->read(inner_ctx, f, b, n, g); }
+static int s_sync(void *c, void *f) { (void)c; return inner_be->sync(inner_ctx, f); }
+static int s_size(void *c, void *f, int32_t *o) { (void)c; return inner_be->size(inner_ctx, f, o); }
+static int s_close(void *c, void *f) { (void)c; return inner_be->close(inner_ctx, f); }
+static int s_stat(void *c, const char *r, int32_t *s, bool *d) { (void)c; return inner_be->stat(inner_ctx, r, s, d); }
+static int s_readdir(void *c, const char *r, VfsDirCb cb, void *x) { (void)c; return inner_be->readdir(inner_ctx, r, cb, x); }
+static int s_mkdir(void *c, const char *r) { (void)c; return inner_be->mkdir(inner_ctx, r); }
+static int s_remove(void *c, const char *r) { (void)c; return inner_be->remove(inner_ctx, r); }
+static int s_rename(void *c, const char *a, const char *b, bool x) { (void)c; return inner_be->rename(inner_ctx, a, b, x); }
+static int s_usage(void *c, int32_t *u, int32_t *t) { (void)c; return inner_be->usage(inner_ctx, u, t); }
+static int s_write_at(void *c, void *f, uint32_t o, const uint8_t *b, uint32_t n) { (void)c; return inner_be->write_at(inner_ctx, f, o, b, n); }
+static VfsBackend slow_be;
+
+TEST(async_timeout_keeps_claims) {
+    setup(true, -1, false, 8, 0);   /* for root and dir */
+    afx_detach(&vm);
+    va_reset(&vm);
+    vfs_reset(&vs);
+    inner_be = fs_dir_vfs(dir); inner_ctx = dir;
+    slow_be = (VfsBackend){ inner_be->case_insensitive, s_open, s_read, s_write, s_sync, s_size, s_close, s_stat,
+                            s_readdir, s_mkdir, s_remove, s_rename, s_usage, s_write_at };
+    CHECK(vfs_mount_at(&vs, "/flash", &slow_be, NULL, NULL, false));
+    CHECK_EQ(test_vm_init(&vm, &img, 64), 0);
+    vfs_init(&vm, &vs);
+    afx_attach(&vm, 8, 200);
+    Actor *a = actor(), *b = actor(), *c = actor();
+    uint8_t *p = pattern(MIB, 9);
+    pthread_mutex_lock(&bmu); block_big = 1; big_inside = 0; pthread_mutex_unlock(&bmu);
+    CHECK_EQ(fs_start(a, FS_WRITEFILE, "sD", "/flash/t", p, MIB), VM_BUILTIN_PARK);
+    CHECK_EQ(fs_finish(a, "sD"), R_NORMAL);
+    CHECK_EQ(ERR1(a), GOGO_E_TIMEOUT);
+    pthread_mutex_lock(&bmu); CHECK_EQ(big_inside, 1); pthread_mutex_unlock(&bmu);
+    CHECK_EQ(fs(b, FS_WRITEFILE, "ss", "/flash/t", "new"), R_NORMAL);
+    CHECK_EQ(ERR1(b), GOGO_E_BUSY);                     /* the stuck request still owns t */
+    CHECK_EQ(fs(c, FS_OPEN, "si", "/flash/t", VFS_WRITE), R_NORMAL);
+    CHECK_EQ(ERR2(c), GOGO_E_BUSY);
+    pthread_mutex_lock(&bmu); block_big = 0; pthread_cond_broadcast(&bcv); pthread_mutex_unlock(&bmu);
+    afx_settle(&vm);
+    CHECK_EQ(table_used(), 0);
+    CHECK_EQ(fs(b, FS_WRITEFILE, "ss", "/flash/t", "new"), R_NORMAL);
+    CHECK_EQ(ERR1(b), GOGO_E_OK);
+    afx_settle(&vm);
+    uint32_t n;
+    uint8_t *h = host_read("t", &n);
+    CHECK(h && n == 3 && !memcmp(h, "new", 3));
+    free(h);
+    /* A timed-out File: Busy rules hold until its request returns, also
+     * after the program closed it. */
+    pthread_mutex_lock(&bmu); block_big = 1; pthread_mutex_unlock(&bmu);
+    CHECK_EQ(fs(a, FS_OPEN, "si", "/flash/u", VFS_WRITE), R_NORMAL);
+    term f = R(a)[0];
+    CHECK_EQ(fs(a, FS_WRITE, "tD", f, p, 65536u), R_NORMAL);
+    CHECK_EQ(ERR1(a), GOGO_E_TIMEOUT);
+    port_close(&vm, f);
+    CHECK_EQ(fs(c, FS_OPEN, "si", "/flash/u", VFS_WRITE), R_NORMAL);
+    CHECK_EQ(ERR2(c), GOGO_E_BUSY);
+    pthread_mutex_lock(&bmu); block_big = 0; pthread_cond_broadcast(&bcv); pthread_mutex_unlock(&bmu);
+    afx_settle(&vm);
+    CHECK_EQ(table_used(), 0);
+    CHECK_EQ(fs(c, FS_OPEN, "si", "/flash/u", VFS_WRITE), R_NORMAL);
+    CHECK_EQ(ERR2(c), GOGO_E_OK);
+    actor_exit(&vm, a, R_NORMAL, T_EMPTYSTR);
+    actor_exit(&vm, b, R_NORMAL, T_EMPTYSTR);
+    actor_exit(&vm, c, R_NORMAL, T_EMPTYSTR);
+    afx_settle(&vm);
+    afx_detach(&vm);
     free(p);
 }
 

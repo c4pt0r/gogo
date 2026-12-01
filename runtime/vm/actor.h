@@ -43,7 +43,8 @@ typedef struct Actor {
     gogo_words_t mbox_words, max_words;
     uint8_t mod;              /* module slot whose code it runs (module.h); counted in its live */
     uint8_t pad8;
-    uint16_t pad16;           /* keeps 48 B on 32-bit */
+    uint16_t pad16;           /* keeps 48 B on 32-bit; server builds (GOGO_FS_ASYNC): the
+                               * tag of the actor's waiting gogo/fs call (vfs/builtin.c), 0 none */
 } Actor;
 
 enum { A_RUNNABLE = 1, A_WAITING = 2, A_EXITED = 3 };

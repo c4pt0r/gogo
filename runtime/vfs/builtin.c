@@ -463,6 +463,8 @@ typedef struct Wait {
     term pid;
     uint8_t op, step, st;
     bool timed_out, in_fifo, woken;
+    bool orphan;                     /* its caller is gone (died, or got Timeout): out of the table */
+    uint16_t tag;                    /* the caller's incarnation mark (Actor.pad16) */
     int slot, slot2;                 /* its slots (-1: none) */
     uint64_t ticket, deadline, t0;   /* deadline: vm_now ms, 0 none; t0: now_us at the start */
     uint32_t pos, total, sent;       /* progress of a piecewise call; bytes in the request out */
@@ -489,6 +491,7 @@ struct VfsAsync {
     uint32_t n_closes, cap_closes;
     uint32_t inflight;               /* requests sent and not taken, CLOSEs included */
     uint64_t retry_at, sweep_at;
+    uint16_t next_tag;
     VfsAsyncStats *stats, own;
 };
 
@@ -715,7 +718,7 @@ static void wait_free(Vm *vm, VfsAsync *as, Wait *w) {
     woken_del(as, w);
     if (w->dprev) w->dprev->dnext = w->dnext; else as->dl = w->dnext;
     if (w->dnext) w->dnext->dprev = w->dprev; else as->dl_tail = w->dprev;
-    wdelete(as, w);
+    if (!w->orphan) wdelete(as, w);
     vm_chunk_free(vm, w, sizeof *w);
 }
 /* Releases what w holds for its call: its slots and its own file. idle:
@@ -763,13 +766,32 @@ static void cleanup(Vm *vm, VfsAsync *as, Wait *w, bool timeout, bool idle) {
     buf_free(as, w);
 }
 static void abandon(Vm *vm, VfsAsync *as, Wait *w) {
-    STAT_ADD(as, cancelled, 1);
+    if (!w->timed_out) STAT_ADD(as, cancelled, 1);
     done_release(as, w);
-    cleanup(vm, as, w, false, true);
+    cleanup(vm, as, w, w->timed_out, true);   /* timed out: a File it used stays DEAD */
     wait_free(vm, as, w);
 }
 
-static Actor *live(Vm *vm, term pid) { return actor_lookup_live(vm, pid); }
+/* w's caller, if it still waits for w: alive, the same incarnation (PIDs
+ * are reused: a new Actor with the same PID has another tag), not
+ * orphaned. */
+static Actor *live(Vm *vm, const Wait *w) {
+    if (w->orphan) return NULL;
+    Actor *a = actor_lookup_live(vm, w->pid);
+    return a && a->pad16 == w->tag ? a : NULL;
+}
+
+/* w leaves the PID table: its caller no longer waits for it; a request
+ * still running keeps it (and its slots, so the path rules hold) until
+ * it returns. */
+static void orphan(VfsAsync *as, Wait *w) {
+    if (w->orphan) return;
+    wdelete(as, w);
+    w->orphan = true;
+    w->deadline = 0;
+    fifo_del(as, w);
+    woken_del(as, w);
+}
 
 /* Sends w's request (data: n bytes after the header) with cap result
  * bytes; the request takes a reference to the call's file. */
@@ -859,6 +881,7 @@ static uint32_t finish(Vm *vm, VfsAsync *as, Actor *a, Wait *w, uint32_t ra, boo
     STAT_ADD(as, ops, 1);
     STAT_ADD(as, lat[b], 1);
     if (e == GOGO_E_NOMEMORY) STAT_ADD(as, nomem, 1);
+    if (a->pad16 == w->tag) a->pad16 = 0;
     wait_free(vm, as, w);
     if (res == T_NIL && two) return R_OUT_OF_MEMORY;   /* a 4-word result did not fit */
     term *R = (term *)a->mem + a->fp;
@@ -1111,6 +1134,15 @@ static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op,
     VfsState *st = vm->vfs;
     VfsAsync *as = st->as;
     Wait *w = wfind(as, a->id);
+    if (w && (!a->pad16 || w->tag != a->pad16)) {
+        /* A call of an earlier Actor with this PID (it died while its call
+         * waited): never this Actor's. */
+        bool running = w->st == W_RUN;
+        orphan(as, w);
+        STAT_ADD(as, late, running ? 0 : 1);
+        if (!running) abandon(vm, as, w);
+        w = NULL;
+    }
     if (w) {
         if (w->op != (uint8_t)op) return R_BAD_CODE;   /* cannot happen: pc stayed on the call */
         if (w->st == W_RUN || w->st == W_FIFO) return VM_BUILTIN_PARK;   /* woken by something else */
@@ -1245,6 +1277,8 @@ static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op,
     if ((w = vm_chunk_alloc(vm, sizeof *w))) {
         *w = tmp;
         w->pid = a->id;
+        if (!++as->next_tag) as->next_tag = 1;
+        w->tag = as->next_tag;
         if (!winsert(vm, as, w)) { vm_chunk_free(vm, w, sizeof *w); w = NULL; }
     }
     if (!w) {                                      /* no VM memory for the Wait: nothing was sent */
@@ -1258,6 +1292,7 @@ static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op,
         return R_NORMAL;
     }
     w->op = (uint8_t)op;
+    a->pad16 = w->tag;
     w->t0 = as->ex->now_us();
     w->deadline = as->timeout_ms ? vm_now(vm) + as->timeout_ms : 0;
     w->dprev = as->dl_tail;
@@ -1278,18 +1313,50 @@ static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op,
 
 /* ---- the event source: completions, deadlines, the FIFO ---- */
 
+/* A call past its deadline: its caller gets Timeout now. A request still
+ * running (or queued) is not cancelled: the call is orphaned and keeps
+ * its slots, its WriteFile claim and its File's BUSY mark, so the path
+ * rules hold, until the request returns (a queued one on a File returns
+ * at once: the handle is marked dropped); its completion then releases
+ * them, a File it used turning DEAD (Closed). The caller's answer is a new
+ * Wait. Without VM memory for that, the request is cancelled instead. */
 static void time_out(Vm *vm, VfsAsync *as, Wait *w) {
+    Actor *a = live(vm, w);
+    STAT_ADD(as, timeouts, 1);
+    w->timed_out = true;
+    if (w->st == W_RUN && a) {
+        Wait *r = vm_chunk_alloc(vm, sizeof *r);
+        if (r) {
+            memset(r, 0, sizeof *r);
+            r->pid = w->pid; r->tag = w->tag; r->op = w->op; r->t0 = w->t0;
+            r->slot = r->slot2 = -1;
+            r->timed_out = true;
+            r->st = W_DONE;
+            orphan(as, w);
+            if (w->q.file) __atomic_store_n(&w->q.file->dropped, 1, __ATOMIC_RELEASE);
+            if (!winsert(vm, as, r)) { vm_chunk_free(vm, r, sizeof *r); r = NULL; }
+            else {
+                r->dprev = as->dl_tail;
+                if (as->dl_tail) as->dl_tail->dnext = r; else as->dl = r;
+                as->dl_tail = r;
+                woken_add(as, r);
+                wake(vm, r->pid);
+                return;
+            }
+            /* No room in the table: fall through with w orphaned; the
+             * caller finds no Wait and runs its call again from the start
+             * (never: winsert after a delete has room). */
+        }
+    }
     if (w->st == W_RUN) {
         as->ex->cancel(as->ex->ctx, w->ticket);
         as->inflight--;
         STAT_SET(as, running, as->inflight);
     }
     fifo_del(as, w);
-    STAT_ADD(as, timeouts, 1);
-    cleanup(vm, as, w, true, false);
-    w->timed_out = true;
+    cleanup(vm, as, w, true, w->st != W_RUN);
     w->st = W_DONE;
-    if (!live(vm, w->pid)) { abandon(vm, as, w); return; }
+    if (w->orphan || !a) { abandon(vm, as, w); return; }
     woken_add(as, w);
     wake(vm, w->pid);
 }
@@ -1297,7 +1364,7 @@ static void time_out(Vm *vm, VfsAsync *as, Wait *w) {
 static uint64_t first_deadline(const VfsAsync *as) {
     if (!as->timeout_ms) return 0;
     for (const Wait *w = as->dl; w; w = w->dnext)
-        if (w->deadline && w->st != W_DONE) return w->deadline;
+        if (w->deadline && w->st != W_DONE && !w->orphan) return w->deadline;
     return 0;
 }
 
@@ -1352,21 +1419,23 @@ static void src_drain(Vm *vm, void *ctx, uint64_t now_unused) {
             w->rdata = out + RES_BYTES;
         }
         w->st = W_DONE;
-        if (!live(vm, w->pid)) { STAT_ADD(as, late, 1); abandon(vm, as, w); continue; }
+        if (!live(vm, w)) { STAT_ADD(as, late, 1); abandon(vm, as, w); continue; }
         woken_add(as, w);
         wake(vm, w->pid);
     }
     STAT_SET(as, running, as->inflight);
-    /* Calls past their deadline (oldest first). */
-    for (Wait *w = as->dl, *next; w && w->deadline && w->deadline <= now; w = next) {
+    /* Calls past their deadline (oldest first; orphans have none). */
+    for (Wait *w = as->dl, *next; w; w = next) {
         next = w->dnext;
-        if (w->st != W_DONE) time_out(vm, as, w);
+        if (!w->deadline || w->st == W_DONE || w->orphan) continue;
+        if (w->deadline > now) break;
+        time_out(vm, as, w);
     }
     /* Woken calls whose actor died before it ran again. */
     if (as->woken && (taken || as->sweep_at <= now)) {
         for (Wait *w = as->woken, *next; w; w = next) {
             next = w->wnext;
-            if (!live(vm, w->pid)) abandon(vm, as, w);
+            if (!live(vm, w)) abandon(vm, as, w);
         }
         as->sweep_at = now + SWEEP_MS;
     }
@@ -1379,7 +1448,7 @@ static void src_drain(Vm *vm, void *ctx, uint64_t now_unused) {
             Wait *w = as->fifo;
             fifo_del(as, w);
             w->st = W_TURN;
-            if (!live(vm, w->pid)) { abandon(vm, as, w); continue; }
+            if (!live(vm, w)) { abandon(vm, as, w); continue; }
             woken_add(as, w);
             wake(vm, w->pid);
         }

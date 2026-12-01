@@ -82,7 +82,7 @@ int vfs_open(VfsState *st, const char *p, uint32_t len, int mode, int *slot) {
 }
 
 static Slot *get(VfsState *st, int s) {
-    return (s >= 0 && s < (int)VFS_NSLOTS(st) && VFS_LIVE(&VFS_SLOTS(st)[s])) ? &VFS_SLOTS(st)[s] : 0;
+    return (s >= 0 && s < (int)VFS_NSLOTS(st) && VFS_OPEN(&VFS_SLOTS(st)[s])) ? &VFS_SLOTS(st)[s] : 0;
 }
 
 /* The mount slot s is open on. */

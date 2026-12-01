@@ -41,7 +41,11 @@ enum {
     VFS_S_DEAD = 16,                 /* a request timed out: every file op is Closed */
     VFS_S_PSEUDO = 32                /* a WriteFile's claim on its target: no file */
 };
-#define VFS_LIVE(s) ((s)->used && !((s)->used & VFS_S_CLOSING))
+/* Live for the path rules: in use and not closed, or closed while a
+ * request still runs on it (its file may still be written). */
+#define VFS_LIVE(s) ((s)->used && (!((s)->used & VFS_S_CLOSING) || ((s)->used & VFS_S_BUSY)))
+/* Open for the program (vfs_slot_mode, the synchronous calls): not closed. */
+#define VFS_OPEN(s) ((s)->used && !((s)->used & VFS_S_CLOSING))
 
 /* A backend file handle shared by the owner and the requests that use it:
  * the last reference closes it (if open) and frees it, on whatever thread
@@ -64,6 +68,7 @@ struct VfsState {
 #define VFS_SLOTS(st) ((st)->slots)
 #define VFS_NSLOTS(st) GOGO_FS_MAX_OPEN
 #define VFS_LIVE(s) ((s)->used)
+#define VFS_OPEN(s) ((s)->used)
 #endif
 #define VFS_STATE_BYTES (sizeof(VfsState))
 typedef char vfs_plen_fits[VFS_PATH_MAX <= 255u ? 1 : -1];
