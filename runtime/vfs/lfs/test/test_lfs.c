@@ -118,6 +118,18 @@ TEST(lfs_first_boot_files_and_lock) {
     CHECK_EQ(size, 5);
     CHECK_EQ(vfs_usage(&vs, S("/flash"), &used, &total), GOGO_E_OK);
     CHECK_EQ(total, 32 * BLOCK);
+    /* Positioned reads (an asynchronous mount's Read): any offset, any order. */
+    int slot;
+    uint32_t got = 0;
+    CHECK_EQ(vfs_open(&vs, S("/flash/d/x"), VFS_READ, &slot), GOGO_E_OK);
+    void *f = &VFS_SLOTS(&vs)[slot].f;
+    CHECK_EQ(lfs_be_at.read_at(&vol, f, 3, (uint8_t *)b, 10, &got), GOGO_E_OK);
+    CHECK_EQ(got, 2u);
+    CHECK(!memcmp(b, "lo", 2));
+    CHECK_EQ(lfs_be_at.read_at(&vol, f, 0, (uint8_t *)b, 2, &got), GOGO_E_OK);
+    CHECK_EQ(got, 2u);
+    CHECK(!memcmp(b, "he", 2));
+    vfs_close(&vs, slot);
     CHECK(takes > 10);
     CHECK_EQ(depth, 0);                                       /* every take given back */
     CHECK_EQ(outside, 0);

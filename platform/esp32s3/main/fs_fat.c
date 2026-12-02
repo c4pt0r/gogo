@@ -133,7 +133,13 @@ static int c_check(void *ctx) { (void)ctx; return sdmmc_get_status(&F.card) == E
 
 static DSTATUS d_init(BYTE pdrv) { (void)pdrv; return 0; }
 static DSTATUS d_status(BYTE pdrv) { (void)pdrv; return fat_be_disk_status(&sd_vol); }
-static DRESULT d_read(BYTE pdrv, BYTE *buf, uint32_t sector, UINT n) { (void)pdrv; return fat_be_disk_read(&sd_vol, buf, sector, n); }
+static DRESULT d_read(BYTE pdrv, BYTE *buf, uint32_t sector, UINT n) {
+    (void)pdrv;
+#if CONFIG_GOGO_IO_HELPER
+    iohelper_esp_maybe_yield();   /* a long scan (the first exFAT Usage) lets CPU0's idle run */
+#endif
+    return fat_be_disk_read(&sd_vol, buf, sector, n);
+}
 static DRESULT d_write(BYTE pdrv, const BYTE *buf, uint32_t sector, UINT n) { (void)pdrv; return fat_be_disk_write(&sd_vol, buf, sector, n); }
 static DRESULT d_ioctl(BYTE pdrv, BYTE cmd, void *buf) { (void)pdrv; return fat_be_disk_ioctl(&sd_vol, cmd, buf); }
 static const ff_diskio_impl_t disk = { d_init, d_status, d_read, d_write, d_ioctl };
@@ -194,6 +200,14 @@ static const DiskHal sd_hal = {
 };
 
 /* The board's /sd (platform_esp.c lists it; vfs_init mounts it). */
+#if CONFIG_GOGO_IO_HELPER
+/* Asynchronous: its calls run on the I/O helper (iohelper_esp.c), the
+ * caller waits, the other actors run; the helper is then FatFs's only
+ * caller (the no-op locks above stay right). */
+const VmMount esp_sd_mount = { .prefix = "/sd", .be = &fat_be_backend, .ctx = &sd_vol, .at = &fat_be_at,
+                               .flags = VM_MOUNT_ASYNC };
+#else
 const VmMount esp_sd_mount = { .prefix = "/sd", .be = &fat_be_backend, .ctx = &sd_vol };
+#endif
 
 void fs_fat_init(void) { fat_be_init(&sd_vol, &sd_hal, "/sd", platform_esp_say); }

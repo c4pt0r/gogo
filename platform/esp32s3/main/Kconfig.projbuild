@@ -186,6 +186,31 @@ menu "gogo"
             tested without pressing it. Not after the session's own
             restart.
 
+    config GOGO_IO_HELPER
+        bool "I/O helper task: /sd, the TLS key exchange and BLE start/stop off the VM task"
+        default n
+        help
+            Run the slow work of /sd calls (FatFs), the TLS ClientKeyExchange
+            step (ECDHE) and the BLE radio's start and stop on one helper
+            task (core 0), so only the actor that asked waits and the other
+            actors keep running (docs/plans/2026-12-02-board-async-design.md).
+            The task (about 6 KB of internal RAM) starts with the first tls
+            or ble open or /sd call. Off until the plan's board tests pass:
+            every such call then stops all actors, as before. A developer
+            switch (A/B measurements), not a `gogo firmware` feature.
+
+    config GOGO_FLASH_ASYNC
+        bool "/flash on the I/O helper (the auto-suspend experiment only)"
+        depends on GOGO_IO_HELPER
+        default n
+        help
+            Run /flash (LittleFS) calls on the I/O helper too. Useful only
+            with CONFIG_SPI_FLASH_AUTO_SUSPEND (sdkconfig.flash-suspend):
+            without it an erase stops the flash cache of both cores, and
+            the VM with it, whatever task asks. For the experiment of
+            docs/plans/2026-12-02-board-async-design.md section 9; never
+            in a release until it says so.
+
     config GOGO_BOARD_PORTS
         bool "Board ports (drivers of other components, gogo.h)"
         default n

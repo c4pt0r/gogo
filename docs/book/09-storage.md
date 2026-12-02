@@ -335,7 +335,10 @@ free space, so it works on a full card; on `/flash` it needs a free block.
   runs. Erasing flash takes tens of milliseconds, and an SD card
   occasionally hundreds. Write in large pieces, and keep storage out of
   actors that must react quickly. (On a server only the calling actor
-  waits, section 9.8.)
+  waits, section 9.8. A board firmware built with the I/O helper,
+  `CONFIG_GOGO_IO_HELPER`, does the same for `/sd`, with the server's
+  rules; it is off by default until tested on the boards: see the
+  known issues.)
 
 Copying between media takes a read and a write, since `Rename` cannot
 cross them:

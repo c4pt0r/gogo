@@ -1,0 +1,12 @@
+# The /flash auto-suspend experiment only (docs/plans/2026-12-02-board-async-design.md
+# section 9): never in a release, never on a board whose flash ID is not in
+# ESP-IDF v6.1.1's suspend list (GD 0xC84016/17/18, 0xC84319, Winbond
+# 0xEF4017, XMC-D, FM): on another chip `init_flash` asserts and the board
+# boot-loops. Read the ID first (`esptool flash_id`). Added last to
+# SDKCONFIG_DEFAULTS; flash the app only, to the app partition
+# (`esptool --chip esp32s3 write-flash 0x10000 <build>/gogo.bin`), never
+# `gogo setup` or an erase. Recovery: the same, with the baseline app.
+# Success at boot is a boot without the line "Suspend and resume may not
+# supported for this flash model yet" (the "Flash suspend feature is
+# enabled" line comes before that check and proves nothing).
+CONFIG_SPI_FLASH_AUTO_SUSPEND=y

@@ -135,7 +135,14 @@ static bool format_requested(void) {
 /* ---- mount ---- */
 
 /* The board's /flash (platform_esp.c lists it; vfs_init mounts it). */
+#if CONFIG_GOGO_FLASH_ASYNC
+/* The auto-suspend experiment only (Kconfig GOGO_FLASH_ASYNC): /flash on
+ * the I/O helper; the volume's lock already serves two callers. */
+const VmMount esp_flash_mount = { .prefix = "/flash", .be = &lfs_be_backend, .ctx = &flash_vol, .at = &lfs_be_at,
+                                  .flags = VM_MOUNT_ASYNC };
+#else
 const VmMount esp_flash_mount = { .prefix = "/flash", .be = &lfs_be_backend, .ctx = &flash_vol };
+#endif
 
 int fs_lfs_mount(void) {
     lock = xSemaphoreCreateMutexStatic(&lock_buf);

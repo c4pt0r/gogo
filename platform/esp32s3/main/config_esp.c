@@ -257,6 +257,21 @@ static void cmd_stats(ConfigSvc *s) {
     n = snprintf(line, sizeof line, "subs=%u/%u", (unsigned)net_subs_used(&esp_net_state), (unsigned)GOGO_NET_MAX_SUBS);
     reply("kv", line, (size_t)n);
 #endif
+#if CONFIG_GOGO_IO_HELPER
+    /* the I/O helper: jobs run, the longest (us), its stack's least free
+     * bytes (0 until it started) */
+    {
+        uint32_t jobs, longest, stack_free;
+        bool running;
+        iohelper_esp_stats(&jobs, &longest, &stack_free, &running);
+        n = snprintf(line, sizeof line, "io_jobs=%u", (unsigned)jobs);
+        reply("kv", line, (size_t)n);
+        n = snprintf(line, sizeof line, "io_max_us=%u", (unsigned)longest);
+        reply("kv", line, (size_t)n);
+        n = snprintf(line, sizeof line, "io_stack_free=%u", (unsigned)stack_free);
+        reply("kv", line, (size_t)n);
+    }
+#endif
 #if CONFIG_GOGO_BLE
     /* ble events lost because the driver's queue was full (a stalled owner) */
     n = snprintf(line, sizeof line, "ble_lost=%u", (unsigned)ble_esp_lost());

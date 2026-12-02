@@ -718,6 +718,17 @@ the fixed state is in `.bss`).
 Firmware build switches (Kconfig, `main/Kconfig.projbuild`; `idf.py menuconfig`
 under "gogo", or `CONFIG_...=n` lines in an `SDKCONFIG_DEFAULTS` overlay):
 
+- `GOGO_IO_HELPER` (default **n** until it has run on the boards): the I/O
+  helper (`iohelper_esp.c`, `docs/plans/2026-12-02-board-async-design.md`):
+  one task `gogo_io` on core 0, priority 2, 6 KB stack, created by the
+  first `tls` or `ble` open or `/sd` call, runs the `/sd` calls (FatFs; the
+  Cardputer's firmware then builds the non-blocking `B_FS`,
+  `GOGO_FS_ASYNC=1`, with 4 KB pieces and one 4.4 KB request block), the
+  TLS ClientKeyExchange step and the BLE radio's start and stop, so only
+  the actor that asked waits. `gogo device stats` gains `io_jobs`,
+  `io_max_us` and `io_stack_free`. A developer switch for A/B
+  measurements (not a `gogo firmware` feature): add
+  `CONFIG_GOGO_IO_HELPER=y` in an `SDKCONFIG_DEFAULTS` overlay.
 - `GOGO_KBD` (default y): the Cardputer's TCA8418 keyboard. Off: `port.Open("kbd")`
   fails with `errors.NotFound`, `input_esp.c` has no keyboard code, and `i2c_bus.c` is not
   built on the Cardputer, so the IDF I2C master driver drops out of the link.

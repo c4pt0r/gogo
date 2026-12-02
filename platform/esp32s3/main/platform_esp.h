@@ -76,6 +76,14 @@ void console_esp_start(void);
  * side could not queue since boot (gogo device stats ble_lost). */
 extern const struct PortDriver esp_ble_driver;
 uint32_t ble_esp_lost(void);
+
+/* The I/O helper (iohelper_esp.c, CONFIG_GOGO_IO_HELPER): the board's
+ * VmBoard.io; its counters for `gogo device stats`; the SD disk reads'
+ * yield on a long job. */
+struct IoHelper;
+extern const struct IoHelper esp_io_helper;
+void iohelper_esp_stats(uint32_t *jobs, uint32_t *longest_us, uint32_t *stack_free, bool *running);
+void iohelper_esp_maybe_yield(void);
 /* The "screen" port (GOGO_SCREEN; console_task.c draws its grid). */
 extern const struct PortDriver esp_screen_driver;
 /* GOGO_CONSOLE_VERBOSE builds: logs the time the VM spent in console writes. */

@@ -494,6 +494,12 @@ static const VmMount *const esp_mounts[] = {
     NULL
 };
 
+/* The TLS key exchange on the I/O helper uses PSA from a second task,
+ * beside Wi-Fi's: mbedTLS's threading layer must be in. */
+#if CONFIG_GOGO_IO_HELPER && CONFIG_GOGO_TLS && !CONFIG_MBEDTLS_THREADING_C
+#error "CONFIG_GOGO_IO_HELPER with the tls port needs CONFIG_MBEDTLS_THREADING_C"
+#endif
+
 const VmBoard esp_board = {
     .ports = esp_ports,
 #if CONFIG_GOGO_NET
@@ -503,4 +509,7 @@ const VmBoard esp_board = {
     .tls = &esp_tls_hw,
 #endif
     .mounts = esp_mounts,
+#if CONFIG_GOGO_IO_HELPER
+    .io = &esp_io_helper,
+#endif
 };

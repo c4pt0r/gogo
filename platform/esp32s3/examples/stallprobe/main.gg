@@ -1,0 +1,121 @@
+// Stall probe (docs/plans/2026-12-02-board-async-design.md, sections 9
+// and 14): how long the VM stops while another actor works on storage.
+// A probe actor sleeps 1 ms in a loop and records the gaps between its
+// wakes; a worker writes files, chosen by the config key stall.work:
+//
+//	flash   32 KB WriteFiles to /flash (LittleFS erases blocks)
+//	sd      the same on /sd
+//	none    no worker: the baseline
+//
+// Every 10 s it prints the largest gap, the 99th percentile (from a
+// histogram of 1 ms buckets up to 100 ms) and the worker's calls and
+// bytes per second. Compare firmwares built with and without
+// CONFIG_GOGO_IO_HELPER (and, for /flash, CONFIG_SPI_FLASH_AUTO_SUSPEND).
+//
+//	gogo config set stall.work sd
+//	gogo run platform/esp32s3/examples/stallprobe
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/fs"
+	"gogo/sys"
+)
+
+const window = 10000 // ms per report
+const buckets = 101  // 0..99 ms, and >= 100
+
+type report struct {
+	max int
+	p99 int
+	n   int
+}
+
+type tally struct {
+	calls int
+	bytes int
+}
+
+func probe(main actor.PID) {
+	for {
+		var hist [buckets]int
+		maxGap, n := 0, 0
+		start := actor.Now()
+		last := start
+		for actor.Now()-start < window {
+			actor.Sleep(1)
+			now := actor.Now()
+			gap := int(now - last)
+			last = now
+			if gap > maxGap {
+				maxGap = gap
+			}
+			b := gap
+			if b >= buckets {
+				b = buckets - 1
+			}
+			hist[b]++
+			n++
+		}
+		want, seen, p99 := (n*99+99)/100, 0, 0
+		for i := 0; i < buckets; i++ {
+			seen += hist[i]
+			if seen >= want {
+				p99 = i
+				break
+			}
+		}
+		actor.Send(main, report{max: maxGap, p99: p99, n: n})
+	}
+}
+
+func work(main actor.PID, dir string) {
+	buf := bytes.NewBuffer(32768)
+	for i := 0; i < 32768; i++ {
+		buf.WriteByte(byte(i * 7))
+	}
+	data := buf.Freeze()
+	path := dir + "/stall.bin"
+	calls, t0 := 0, actor.Now()
+	for {
+		e := fs.WriteFile(path, data)
+		if e != fs.OK {
+			println("stallprobe: WriteFile", path, "failed:", int(e))
+			actor.Sleep(1000)
+			continue
+		}
+		fs.Remove(path)
+		calls++
+		if actor.Now()-t0 >= 1000 { // one tally a second, not one a call
+			actor.Send(main, tally{calls: calls, bytes: calls * 32768})
+			calls, t0 = 0, actor.Now()
+		}
+	}
+}
+
+func main() {
+	what, _ := sys.Config("stall.work")
+	if what == "" {
+		what = "none"
+	}
+	println("stallprobe: work", what)
+	me := actor.Self()
+	actor.SpawnLink(func() { probe(me) })
+	if what == "flash" || what == "sd" {
+		// the buffer and the 32 KB Bytes are charged to the worker: more than the default limit
+		actor.SpawnOpt(func() { work(me, "/"+what) }, actor.Options{MaxMemory: 96 * 1024})
+	}
+	calls, bytesW := 0, 0
+	for {
+		switch m := actor.Receive().(type) {
+		case tally:
+			calls += m.calls
+			bytesW += m.bytes
+		case report:
+			println("stallprobe: max gap", m.max, "ms, p99", m.p99, "ms, wakes", m.n,
+				"| work", calls, "calls,", bytesW/(window/1000), "B/s")
+			calls, bytesW = 0, 0
+		}
+	}
+}

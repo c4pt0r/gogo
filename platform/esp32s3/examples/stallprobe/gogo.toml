@@ -1,0 +1,4 @@
+# The stall probe of docs/plans/2026-12-02-board-async-design.md (both
+# boards; the sd work needs the Cardputer ADV): gogo run installs it on the
+# board connected. On this computer: gogo run --target host with --fs-root.
+target = "cardputer"

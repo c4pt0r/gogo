@@ -74,6 +74,22 @@ endif()
 if(CONFIG_GOGO_BOARD_PORTS)
     math(EXPR GOGO_SOURCES "${GOGO_SOURCES} + 1")
 endif()
+# The I/O helper (GOGO_IO_HELPER, iohelper_esp.c): with /sd on it, the
+# non-blocking B_FS (runtime/vfs, GOGO_FS_ASYNC; its completions are a
+# source) at the board's sizes: 4 KB pieces, one request block
+# (runtime/vfs/exec_io.c), an 8 KB ReadDir gather.
+set(GOGO_IO_SRCS "")
+set(GOGO_FS_ASYNC_DEFS GOGO_FS_ASYNC=0)
+if(CONFIG_GOGO_IO_HELPER)
+    set(GOGO_IO_SRCS iohelper_esp.c)
+    # /sd (the Cardputer), or /flash for the auto-suspend experiment
+    # (GOGO_FLASH_ASYNC): an asynchronous mount needs the non-blocking B_FS.
+    if((GOGO_BOARD STREQUAL "cardputer" AND CONFIG_GOGO_SD) OR CONFIG_GOGO_FLASH_ASYNC)
+        set(GOGO_FS_ASYNC_DEFS GOGO_FS_ASYNC=1 VFS_CHUNK=4096u RF_FIRST=4096u DIR_PIECE=4096u
+            VFS_IO_BLOCKS=1u VFS_IO_GATHER_MAX=8192u)
+        math(EXPR GOGO_SOURCES "${GOGO_SOURCES} + 1")
+    endif()
+endif()
 
 # runtime/screen (GOGO_SCREEN): the "screen" port's grid, driver and LCD
 # rendering (pure C99); console_task.c draws it.
@@ -197,7 +213,7 @@ endif()
 
 idf_component_register(
     SRCS main.c platform_esp.c gpio_esp.c image_part.c console_task.c lcd_st7789.c
-         ${GOGO_WIFI_SRCS} config_esp.c fs_lfs.c input_esp.c ${GOGO_I2C_SRCS} ${GOGO_BOARD_SRCS}
+         ${GOGO_WIFI_SRCS} ${GOGO_IO_SRCS} config_esp.c fs_lfs.c input_esp.c ${GOGO_I2C_SRCS} ${GOGO_BOARD_SRCS}
          ${GOGO_IMU_SRCS} ${GOGO_IR_SRCS} ${GOGO_AUDIO_SRCS} ${GOGO_BLE_SRCS} ${GOGO_BLE_CORE_SRCS} ${GOGO_PROV_SRCS} ${GOGO_PROVMSG_SRCS}
          ${GOGO_VM_SRCS} ${GOGO_FLOATLIB_SRCS} ${GOGO_NET_SRCS} ${GOGO_TLS_SRCS} ${GOGO_DIST_SRCS} ${GOGO_GPIO_SRCS} ${GOGO_SERVICE_SRCS} ${GOGO_VFS_SRCS} ${GOGO_FSBE_SRCS} ${GOGO_INPUT_SRCS} ${GOGO_STREAM_SRCS} ${GOGO_SCREEN_SRCS} ${GOGO_COMMON_SRCS} ${GOGO_BOARD_PORTS_SRCS}
     PRIV_INCLUDE_DIRS "." "${GOGO_ROOT}/runtime/include" "${GOGO_ROOT}/runtime/embed" "${GOGO_ROOT}/runtime/vm" "${GOGO_ROOT}/runtime/net" "${GOGO_ROOT}/runtime/net/tls" "${GOGO_ROOT}/runtime/dist" "${GOGO_ROOT}/runtime/vfs" "${GOGO_ROOT}/runtime/vfs/lfs" "${GOGO_ROOT}/runtime/vfs/fat" "${GOGO_ROOT}/runtime/gpio" "${GOGO_ROOT}/runtime/configsvc" "${GOGO_ROOT}/runtime/board" "${GOGO_ROOT}/runtime/input" "${GOGO_ROOT}/runtime/stream" "${GOGO_ROOT}/runtime/ble" "${GOGO_ROOT}/runtime/screen" "${GOGO_ROOT}/runtime/console" "${GOGO_ROOT}/runtime/prov"
@@ -269,6 +285,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     ${GOGO_FLOAT_DEF}
     ${GOGO_BOARD_PORTS_DEFS}
     GOGO_MAX_SOURCES=${GOGO_SOURCES}u
+    ${GOGO_FS_ASYNC_DEFS}
     # IDF's esp_stdio exports a global console_write (stdio_vfs.c); rename
     # ours at link level for this component only.
     console_write=gogo_console_write

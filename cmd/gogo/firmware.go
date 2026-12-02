@@ -95,8 +95,11 @@ var fwFeatures = []fwFeature{
 
 // fwTestKconf lists the Kconfig switches for test builds only, which
 // gogo firmware always writes as n (main/Kconfig.projbuild), and a reused
-// build directory that has one on is rebuilt from scratch.
-var fwTestKconf = []string{"CONFIG_GOGO_PROV_DRYRUN", "CONFIG_GOGO_PROV_TEST_ENTER"}
+// build directory that has one on is rebuilt from scratch. The I/O helper
+// and its /flash experiment are developer switches until the boards have
+// run them (docs/plans/2026-12-02-board-async-design.md, owner's ruling 4).
+var fwTestKconf = []string{"CONFIG_GOGO_PROV_DRYRUN", "CONFIG_GOGO_PROV_TEST_ENTER", "CONFIG_GOGO_IO_HELPER",
+	"CONFIG_GOGO_FLASH_ASYNC"}
 
 // fwBase lists the requirement names every firmware provides, whatever
 // its features (platform/esp32s3/main/platform_esp.c esp_ports, esp_mounts).

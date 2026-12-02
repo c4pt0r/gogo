@@ -88,6 +88,39 @@ Tests:
 | golden `fs_sd_nonblocking` | a WriteFile and a ReadFile on `/sd` with a 200 ms helper delay per request: a 10 ms ticker actor keeps running (`--io-helper off`: it does not) |
 | `make test-fat` | `fat_be_at` reads at any offset |
 
-## Records of the later phases
+## Phase 2: `/sd` on the helper in the Cardputer firmware (built, not run)
 
-(appended per phase)
+What was built:
+
+- `platform/esp32s3/main/iohelper_esp.c`: the task `gogo_io` (core 0,
+  priority 2, 6144-byte stack), created by `start`, an intrusive FIFO under
+  a spinlock, the task notification, `platform_notify` after each job;
+  `iohelper_esp_maybe_yield` (a job running 200 ms without blocking gives
+  CPU0's idle a tick) called from `fs_fat.c`'s disk read;
+  `iohelper_esp_stats` for `gogo device stats` (`io_jobs`, `io_max_us`,
+  `io_stack_free`).
+- `CONFIG_GOGO_IO_HELPER` (Kconfig, default **n**): `esp_board.io`; on the
+  Cardputer with `/sd`, `GOGO_FS_ASYNC=1` with 4 KB pieces, one request
+  block, an 8 KB ReadDir gather, one more event source; `esp_sd_mount`
+  flagged `VM_MOUNT_ASYNC` with `fat_be_at`. `/flash` stays synchronous.
+- For phase 5 (the `/flash` experiment, design section 9), ready to run
+  on a board: `platform/esp32s3/examples/stallprobe` (a 1 ms probe actor's
+  largest gap and p99 every 10 s beside a `/flash` or `/sd` writer;
+  checked on gogo-sim: 2–6 ms gaps with `--io-helper thread`, half a
+  second without), `platform/esp32s3/sdkconfig.flash-suspend`
+  (`CONFIG_SPI_FLASH_AUTO_SUSPEND=y`, with the app-only flashing and the
+  success criterion in its comment) and `CONFIG_GOGO_FLASH_ASYNC` (`/flash`
+  on the helper, experiment only).
+- `test_lfs`: `lfs_be_at` reads at any offset.
+- Docs: known issues (the preemption entry's plan, storage),
+  book 9 (storage), platform README (the switch).
+
+Rulings:
+
+- **Ruling: the switch defaults to n** (owner's ruling 4): releases keep
+  today's firmware until the board tests below pass; the simulator and
+  CI run every asynchronous path.
+- **Ruling: the yield lives in the SD disk read**, the one place a long
+  CPU-bound job (the first exFAT `Usage`'s bitmap scan) passes through
+  often; other jobs block on DMA or semaphores.
+
