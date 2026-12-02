@@ -195,6 +195,9 @@ func (w *Writer) Raw(text string) {
 // elements written by Value in turn. Any other type is errors.BadArg (a
 // slice cannot be held in an any: wrap it in an Array).
 func (w *Writer) Value(v any) {
+	if w.err != errors.OK { // stop at the first misuse (a value nested too deeply, say)
+		return
+	}
 	switch x := v.(type) {
 	case nil:
 		w.Null()

@@ -4,16 +4,21 @@
 //
 // Reading. Parse (a bytes.Bytes, such as an HTTP response body) or
 // ParseString checks a whole document once, without building a tree: a
-// Value is a view into the source, a kind and a span. Navigating it (Key,
-// Index, Get with a path of keys and indexes, Members, Elems) scans the
-// text again and allocates nothing; only Str (a decoded string) and Raw
-// (the text of a value) make strings, and a string without escapes taken
+// Value is a view into the source, a kind and a span. Navigating it scans
+// the text again: Get (a path of member names and indexes), Index, Elems
+// and Len allocate nothing, nor does Key unless a member name in the text
+// has escapes (it is decoded to compare). Members makes each name a
+// string; Str (a decoded string), Raw (the text of a value) and Int and
+// Int64 (which read Raw) make strings, and a string without escapes taken
 // from a string source shares it. So a 16 KB response can be read in an
 // actor not much bigger than the response itself:
 //
 //	v, err := json.Parse(resp.Body)
 //	content, err := v.Get("choices", 0, "message", "content")
 //	text, err := content.Str()
+//
+// An object with a member name twice is accepted, and Key and Get find
+// the first (Go's encoding/json keeps the last).
 //
 // Nesting is bounded by MaxDepth; anything else that is not JSON
 // (trailing bytes, a control byte in a string, a bad escape, a leading
@@ -550,13 +555,17 @@ func (v Value) Bool() (bool, error) {
 }
 
 // Int returns the integer v holds: errors.BadFormat if v is not a number
-// or has a fraction or exponent, errors.Overflow if it does not fit in an
-// int (32 bits).
+// or has a fraction or exponent, errors.Overflow (and 0) if it does not
+// fit in an int (32 bits).
 func (v Value) Int() (int, error) {
 	if v.kind != KindNumber {
 		return 0, errors.BadFormat
 	}
-	return strconv.Atoi(v.Raw())
+	n, err := strconv.Atoi(v.Raw())
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // Int64 is Int for an int64.
@@ -579,7 +588,8 @@ func (v Value) Int64() (int64, error) {
 
 // Key returns the value of the member called name in the object v
 // (errors.BadFormat if v is not an object, errors.NotFound if it has no
-// such member). With duplicate names the first one counts.
+// such member). With duplicate names the first one counts (Go's
+// encoding/json takes the last).
 func (v Value) Key(name string) (Value, error) {
 	if v.kind != KindObject {
 		return Value{}, errors.BadFormat
@@ -662,11 +672,21 @@ func (v Value) Get(path ...any) (Value, error) {
 // Len returns the number of elements of an array or members of an object,
 // else 0.
 func (v Value) Len() int {
+	if v.kind != KindArray && v.kind != KindObject {
+		return 0
+	}
+	d := v.d
 	n := 0
-	if v.kind == KindArray {
-		v.Elems(func(_ int, _ Value) bool { n++; return true })
-	} else if v.kind == KindObject {
-		v.Members(func(_ string, _ Value) bool { n++; return true })
+	i := ws(d, v.start+1)
+	for d.at(i) != ']' && d.at(i) != '}' {
+		n++
+		if v.kind == KindObject { // skip the name and the colon
+			i = ws(d, ws(d, strEnd(d, i))+1)
+		}
+		i = ws(d, skip(d, i))
+		if d.at(i) == ',' {
+			i = ws(d, i+1)
+		}
 	}
 	return n
 }

@@ -1960,10 +1960,13 @@ and returns a `json.Value`, a view into it: its kind and where it is.
 `Get` follows a path of member names (strings) and array indexes (ints);
 `Key`, `Index`, `Elems` and `Members` take one step at a time; `Str`,
 `Int`, `Int64` and `Bool` read a scalar, and `Raw` returns a value's text
-(a number for `strconv.ParseFloat`, say). Navigating allocates nothing,
-so an actor needs room for the text itself and for the strings it takes
-out of it (`Str` makes a decoded string; it needs that much room twice
-while it does). `\uXXXX` escapes become UTF-8, a surrogate pair one code
+(a number for `strconv.ParseFloat`, say). `Get`, `Index`, `Elems` and
+`Len` allocate nothing, nor does `Key` unless a member name in the text
+has escapes; `Members` makes each name a string, and `Str`, `Raw`, `Int`
+and `Int64` make strings. So an actor needs room for the text itself and
+for the strings it takes out of it (`Str` needs the decoded string's
+size twice while it makes it). A member name that appears twice is
+found first where it is first (Go's `encoding/json` keeps the last). `\uXXXX` escapes become UTF-8, a surrogate pair one code
 point, a lone surrogate U+FFFD.
 
 **Writing** goes through a `json.Writer` (`BeginObject`, `Key`, `Str`,

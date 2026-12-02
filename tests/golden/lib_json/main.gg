@@ -82,6 +82,8 @@ func parsing() {
 		println("index of object", code(err))
 		_, err = v.Get(true)
 		println("bad path", code(err))
+		f2, _ := v.Key("flags")
+		println("len", f2.Len())
 		e, _ := v.Key("empty")
 		ea, _ := v.Key("none")
 		println("empty", e.Len(), e.Raw(), ea.Len(), ea.Raw())
@@ -118,6 +120,9 @@ func malformed() {
 		}
 	}
 	println("malformed", len(bad))
+	dup, _ := json.ParseString(`{"a": 1, "a": 2}`)
+	first, _ := dup.Key("a")
+	println("duplicate", first.Raw(), dup.Len())
 	good := []string{`0`, `-0`, `1.5e-7`, `1E+2`, ` true `, `"\u00e9"`, `[[]]`, `{"":""}`, `[1,{"a":[2,{"b":null}]}]`}
 	for _, s := range good {
 		v, err := json.ParseString(s)
@@ -142,6 +147,14 @@ func depth() {
 	}
 	_, err = w.Bytes()
 	println("writer depth", code(err))
+	// Value stops at the first misuse: a 1000-deep Array is Overflow, not
+	// a stack overflow.
+	deepArr := json.Arr()
+	for i := 0; i < 1000; i++ {
+		deepArr = json.Arr(deepArr)
+	}
+	_, err = json.Encode(deepArr)
+	println("encode depth", code(err))
 }
 
 func writing() {

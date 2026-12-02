@@ -184,7 +184,7 @@ func (v Value) Len() int
 func (v Value) Kind() Kind
 func (v Value) IsNull() bool
 func (v Value) Str() (string, error)               // unescaped
-func (v Value) Int() (int, error)                  // errors.Overflow past 32 bits
+func (v Value) Int() (int, error)                  // 0, errors.Overflow past 32 bits
 func (v Value) Int64() (int64, error)
 func (v Value) Bool() (bool, error)
 func (v Value) Raw() string                        // the value's JSON text
@@ -204,7 +204,7 @@ func (w *Writer) Key(name string)
 func (w *Writer) Str(s string) / Int(n int) / Int64(n int64) / Bool(b bool) / Null() / Raw(text string)
 func (w *Writer) Value(v any)
 func (w *Writer) Len() int
-func (w *Writer) Bytes() (bytes.Bytes, error)      // errors.BadArg on misuse, BadFormat if incomplete
+func (w *Writer) Bytes() (bytes.Bytes, error)      // BadArg on misuse, Overflow past MaxDepth, BadFormat if incomplete
 ```
 
 ### gogo/kbd and gogo/power
