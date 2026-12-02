@@ -14,7 +14,10 @@ static ServerPeerBridge *fake(void) {
     b->budget.bridge_tx_items = 64; b->budget.bridge_tx_bytes = 1u << 20;
     b->count = DOMAINS; b->network_capacity = NETWORK; b->capacity = NETWORK+DOMAINS*(DOMAINS-1);
     b->routes = calloc(b->capacity, sizeof *b->routes); b->endpoints = calloc(DOMAINS, sizeof *b->endpoints);
-    CHECK(b->routes && b->endpoints);
+    b->terminal_work = calloc(NETWORK, sizeof *b->terminal_work); b->io_scratch = calloc(DOMAINS*FLOW_SLOTS, sizeof *b->io_scratch);
+    CHECK(b->routes && b->endpoints && b->terminal_work && b->io_scratch);
+    CHECK(list_init(&b->active, b->capacity) && list_init(&b->retiring, b->capacity) && list_init(&b->failing, NETWORK) &&
+        list_init(&b->egress_used, FLOW_SLOTS) && list_init(&b->ingress_used, DOMAINS*FLOW_SLOTS));
     b->routes[NETWORK] = (SharedRoute){.local=true, .owner=0, .target=1, .reverse=NETWORK+1};
     b->routes[NETWORK+1] = (SharedRoute){.local=true, .owner=1, .target=0, .reverse=NETWORK};
     ServerInboxLimits limits = {.generation = 1, .max_items = 64, .max_bytes = 1u << 20,
@@ -25,8 +28,9 @@ static ServerPeerBridge *fake(void) {
         Endpoint *e = &b->endpoints[i]; e->bridge = b; e->id = i+1; e->index = i;
         e->online = e->attached = true; e->boot = 100+i;
         e->cleaned = calloc(b->capacity, sizeof *e->cleaned); e->pending = calloc(b->capacity, sizeof *e->pending);
-        e->routes = calloc(b->capacity, sizeof *e->routes);
-        CHECK(e->cleaned && e->pending && e->routes);
+        e->routes = calloc(b->capacity, sizeof *e->routes); e->ingress = calloc(FLOW_SLOTS, sizeof *e->ingress);
+        e->sync_scratch = calloc(b->capacity, sizeof *e->sync_scratch);
+        CHECK(e->cleaned && e->pending && e->routes && e->ingress && e->sync_scratch && list_init(&e->installed, b->capacity));
         limits.max_producers = 1;
         CHECK(server_inbox_new(&limits, NULL, &e->rx) == SERVER_OK);
         CHECK(server_producer_new(e->rx, 1, &e->rx_producer) == SERVER_OK);
@@ -38,8 +42,10 @@ static void fake_free(ServerPeerBridge *b) {
     for (uint32_t i = 0; i < DOMAINS; ++i) {
         Endpoint *e = &b->endpoints[i];
         server_producer_free(e->rx_producer); server_producer_free(e->tx_producer); server_inbox_free(e->rx);
-        free(e->cleaned); free(e->pending); free(e->routes);
+        free(e->cleaned); free(e->pending); free(e->routes); free(e->ingress); free(e->sync_scratch); list_free(&e->installed);
     }
+    list_free(&b->active); list_free(&b->retiring); list_free(&b->failing); list_free(&b->egress_used); list_free(&b->ingress_used);
+    free(b->terminal_work); free(b->io_scratch);
     server_inbox_free(b->commands); free(b->routes); free(b->endpoints);
     pthread_mutex_destroy(&b->mu); free(b);
 }
@@ -52,7 +58,7 @@ static ServerPeerRoute remote_route(uint32_t slot, uint64_t generation, uint8_t 
     return r;
 }
 static void route_install(ServerPeerBridge *b, const ServerPeerRoute *value) {
-    b->routes[value->token.slot] = (SharedRoute){.value = *value, .active = true};
+    b->routes[value->token.slot] = (SharedRoute){.value = *value}; set_active(b, &b->routes[value->token.slot], true);
 }
 static void local_pair_up(ServerPeerBridge *b, uint64_t generation) {
     for (uint32_t i = NETWORK; i < NETWORK+2; ++i) {
@@ -61,7 +67,7 @@ static void local_pair_up(ServerPeerBridge *b, uint64_t generation) {
         r->value.connection.token = (ServerPeerToken){UINT32_MAX, generation, session};
         r->value.connection.negotiated.max_frame = PEER_FRAME_MAX;
         r->value.remote = (PeerDomain){id128(1), id128(2), b->endpoints[r->target].id, b->endpoints[r->target].boot};
-        r->active = true; r->fenced = false; r->source_boot = b->endpoints[r->owner].boot;
+        set_active(b, r, true); r->fenced = false; r->source_boot = b->endpoints[r->owner].boot;
     }
 }
 
@@ -116,8 +122,52 @@ static void local_token_test(void) {
     fake_free(b);
 }
 
+/* 1.3: every list holds exactly the slots whose flag is set. */
+static void lists_match(ServerPeerBridge *b) {
+    for (uint32_t i = 0; i < b->capacity; ++i) {
+        SharedRoute *s = &b->routes[i];
+        CHECK(s->active == (b->active.pos[i] != 0) && s->retiring == (b->retiring.pos[i] != 0));
+        if (i < b->network_capacity) CHECK(s->fail_requested == (b->failing.pos[i] != 0));
+    }
+    for (uint32_t k = 0; k < b->active.count; ++k) CHECK(b->active.pos[b->active.at[k]] == k+1);
+    for (uint32_t i = 0; i < FLOW_SLOTS; ++i) CHECK(b->egress[i].used == (b->egress_used.pos[i] != 0));
+    for (uint32_t d = 0; d < b->count; ++d) {
+        Endpoint *e = &b->endpoints[d];
+        for (uint32_t i = 0; i < FLOW_SLOTS; ++i) CHECK(e->ingress[i].used == (b->ingress_used.pos[d*FLOW_SLOTS+i] != 0));
+        for (uint32_t i = 0; i < b->capacity; ++i) CHECK(e->routes[i].active == (e->installed.pos[i] != 0));
+    }
+}
+static void lists_test(void) {
+    ServerPeerBridge *b = fake(); Endpoint *e = &b->endpoints[0];
+    ServerPeerRoute r3 = remote_route(3, 1, 0x21, 1), r5 = remote_route(5, 1, 0x21, 2);
+    CHECK(mux_up(b, NULL, &r3) == PEER_OK && mux_up(b, NULL, &r5) == PEER_OK); lists_match(b);
+    CHECK(b->active.count == 2);
+    /* A worker fails the connection: one slot is queued for terminals(), all
+     * routes of the connection are fenced. */
+    PeerRouteSpec spec = route_spec(&r3); fail(e, &spec, PEER_CLOSED); lists_match(b);
+    CHECK(b->failing.count == 1 && b->routes[3].fenced && b->routes[5].fenced);
+    terminals(b); lists_match(b); /* no mux here: the request is taken once */
+    CHECK(!b->failing.count && !b->routes[3].fail_requested);
+    mux_down(b, NULL, &r3, PEER_CLOSED); mux_down(b, NULL, &r5, PEER_CLOSED); lists_match(b);
+    CHECK(!b->active.count && b->retiring.count == 2);
+    /* Flows: created ones are listed, dead ones are cleaned and unlisted. */
+    Ingress *in = ingress(e, &r3.token, e->boot, true); Egress *out = egress(b, e, &r5.token, e->boot, true);
+    CHECK(in && out && b->ingress_used.count == 1 && b->egress_used.count == 1); lists_match(b);
+    flows_clean(b); lists_match(b); CHECK(!b->ingress_used.count && !b->egress_used.count);
+    /* Many flows freed in one pass, from the middle of the list. */
+    ServerPeerRoute live = remote_route(6, 1, 0x22, 3); CHECK(mux_up(b, NULL, &live) == PEER_OK);
+    for (uint32_t i = 0; i < 8; ++i) {
+        ServerPeerRouteToken t = {i < 4 ? 6 : 3, i < 4 ? 1 : 1, id128(i < 4 ? 0x22 : 0x21)};
+        Ingress *f = ingress(&b->endpoints[i%2], &t, b->endpoints[i%2].boot, true); CHECK(f);
+        f->token.generation = i < 4 ? 1 : 100+i; /* the dead ones never match a route */
+    }
+    lists_match(b); CHECK(b->ingress_used.count == 6); /* one live flow per endpoint */
+    flows_clean(b); lists_match(b); CHECK(b->ingress_used.count == 2);
+    fake_free(b);
+}
 int main(void) {
     stale_token_test(); puts("peer bridge: stale or reused route slot tokens refused PASS");
     local_token_test(); puts("peer bridge: local pair tokens bound to owner and incarnation PASS");
+    lists_test(); puts("peer bridge: active, retiring, failing and flow lists follow their flags PASS");
     return 0;
 }

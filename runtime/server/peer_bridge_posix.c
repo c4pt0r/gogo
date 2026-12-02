@@ -51,6 +51,26 @@ typedef struct SharedRoute {
     uint64_t source_boot;
 } SharedRoute;
 typedef struct OwnerRoute { PeerRouteSpec spec; PeerRouteToken token; uint64_t generation; bool active; } OwnerRoute;
+/* A dense set of slot numbers: O(1) add/remove, and passes that visit its
+ * members only, so per-pass work follows used routes and flows, never the
+ * table capacity. pos holds index+1 (0: absent). Guarded by its owner's
+ * rule (bridge.mu or one thread). */
+typedef struct SlotList { uint32_t *at, *pos, count; } SlotList;
+static bool list_init(SlotList *l, uint32_t capacity) {
+    l->count = 0; l->at = calloc(capacity ? capacity : 1, sizeof *l->at); l->pos = calloc(capacity ? capacity : 1, sizeof *l->pos);
+    return l->at && l->pos;
+}
+static void list_free(SlotList *l) { free(l->at); free(l->pos); l->at = l->pos = NULL; l->count = 0; }
+static void list_add(SlotList *l, uint32_t slot) {
+    if (l->pos[slot]) return;
+    l->at[l->count++] = slot; l->pos[slot] = l->count;
+}
+static void list_remove(SlotList *l, uint32_t slot) {
+    uint32_t p = l->pos[slot]; if (!p) return;
+    uint32_t last = l->at[--l->count]; l->at[p-1] = last; l->pos[last] = p; l->pos[slot] = 0;
+}
+/* One terminals() item: fail a route or report it cleaned (I/O owner). */
+typedef struct TerminalWork { ServerPeerRouteToken token; PeerResult why; uint32_t slot; bool fail; } TerminalWork;
 typedef struct NamedPeer { Peer128 peer, boot; char name[32]; bool known; } NamedPeer;
 /* I/O-owner only. All payload storage remains charged to its existing inbox.
  * Grants reserve real destination buffers; a peer cannot oversubscribe the
@@ -93,6 +113,8 @@ typedef struct Endpoint {
     Vm *vm;
     PeerDispatch *dispatch;
     OwnerRoute *routes;
+    SlotList installed; /* owner only: slots with routes[slot].active */
+    uint32_t *sync_scratch; /* owner only, capacity entries */
     Port *directory_port;
     uint32_t watch_scan, drain_waiters, drain_scan;
     bool drain_notify; /* this boot's drain began (set by the owner's drain_begin) */
@@ -141,17 +163,36 @@ struct ServerPeerBridge {
     ServerBudgetConfig budget; /* immutable after new */
     uint64_t fenced_full, fenced_nomem; /* under mu: sessions/pairs ended by a full queue / OOM */
     /* Under mu. A credit grant found its destination RX storage full: the
-     * next worker that releases RX storage wakes the I/O owner to retry.
-     * retiring_routes counts routes with retiring set, so worker drains
-     * skip the cleanup scan while nothing retires. */
+     * next worker that releases RX storage wakes the I/O owner to retry. */
     bool credit_blocked;
-    uint32_t retiring_routes;
+    /* Under mu: slots with active set, slots with retiring set (worker
+     * drains and terminals() visit only these), and network slots with
+     * fail_requested set. */
+    SlotList active, retiring, failing;
+    /* I/O owner only: used egress slots, used ingress slots (endpoint index *
+     * FLOW_SLOTS + slot), and scratch space for one pass. */
+    SlotList egress_used, ingress_used;
+    TerminalWork *terminal_work; /* network_capacity entries */
+    uint32_t *io_scratch; /* count*FLOW_SLOTS entries */
 };
 static void set_retiring(ServerPeerBridge *b, SharedRoute *s, bool retiring) {
     if (s->retiring == retiring) return;
     s->retiring = retiring;
-    if (retiring) b->retiring_routes++;
-    else { assert(b->retiring_routes); b->retiring_routes--; }
+    if (retiring) list_add(&b->retiring, (uint32_t)(s-b->routes));
+    else list_remove(&b->retiring, (uint32_t)(s-b->routes));
+}
+static void set_active(ServerPeerBridge *b, SharedRoute *s, bool active) {
+    s->active = active;
+    if (active) list_add(&b->active, (uint32_t)(s-b->routes));
+    else list_remove(&b->active, (uint32_t)(s-b->routes));
+}
+/* Local pair slots are retired by local_routes, not terminals(). */
+static void set_fail_requested(ServerPeerBridge *b, SharedRoute *s, bool requested) {
+    uint32_t slot = (uint32_t)(s-b->routes);
+    s->fail_requested = requested;
+    if (slot >= b->network_capacity) return;
+    if (requested) list_add(&b->failing, slot);
+    else list_remove(&b->failing, slot);
 }
 static bool source_idle(const Vm *vm, void *ctx) { (void)vm; (void)ctx; return false; }
 static uint64_t now_ms(void) {
@@ -233,7 +274,7 @@ static void port_code(Vm *vm, Port *p, int code);
 static bool fence_locked(ServerPeerBridge *b, uint32_t slot, PeerResult reason) {
     SharedRoute *r = &b->routes[slot];
     if (!r->active || r->fenced) return false;
-    r->fail_requested = true; r->reason = reason;
+    set_fail_requested(b, r, true); r->reason = reason;
     /* Send admission closes for the entire failed connection immediately. */
     for (uint32_t i = 0; i < b->capacity; i++) {
         SharedRoute *s = &b->routes[i];
@@ -319,8 +360,8 @@ static void fail(void *ctx, const PeerRouteSpec *s, PeerResult why) {
 }
 static PeerResult mux_up(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *value) {
     (void)mux; ServerPeerBridge *b = ctx; pthread_mutex_lock(&b->mu);
-    SharedRoute *s = &b->routes[value->token.slot]; assert(!s->pending && !s->active && !s->retiring);
-    *s = (SharedRoute){.value = *value, .active = true};
+    SharedRoute *s = &b->routes[value->token.slot]; assert(!s->pending && !s->active && !s->retiring && !s->fail_requested);
+    *s = (SharedRoute){.value = *value}; set_active(b, s, true);
     /* A queued failure may precede the I/O owner's next step. */
     for (uint32_t i = 0; i < b->capacity; i++) if (b->routes[i].active && b->routes[i].fenced &&
         connection_equal(&b->routes[i].value.connection.token, &value->connection.token)) s->fenced = true;
@@ -332,7 +373,7 @@ static void mux_down(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *value
     (void)mux; ServerPeerBridge *b = ctx; pthread_mutex_lock(&b->mu);
     SharedRoute *s = &b->routes[value->token.slot]; assert(token_equal(&s->value.token, &value->token));
     if (!s->fenced) event_remote_locked(b, &s->value, EVENT_DOWN);
-    s->active = false; set_retiring(b, s, true); s->fenced = true; s->reason = why; s->fail_requested = false;
+    set_active(b, s, false); set_retiring(b, s, true); s->fenced = true; s->reason = why; set_fail_requested(b, s, false);
     routes_changed_locked(b); pthread_mutex_unlock(&b->mu);
 }
 static void mux_status(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *value) {
@@ -370,7 +411,11 @@ static Ingress *ingress(Endpoint *e, const ServerPeerRouteToken *token, uint64_t
         if (!f->used && !empty) empty = f;
     }
     if (!create || !empty) return NULL;
-    *empty = (Ingress){.token=*token, .boot=boot, .used=true}; return empty;
+    *empty = (Ingress){.token=*token, .boot=boot, .used=true};
+    list_add(&e->bridge->ingress_used, e->index*FLOW_SLOTS+(uint32_t)(empty-e->ingress)); return empty;
+}
+static void ingress_free(Endpoint *e, Ingress *f) {
+    f->used = false; list_remove(&e->bridge->ingress_used, e->index*FLOW_SLOTS+(uint32_t)(f-e->ingress));
 }
 static Egress *egress(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *token, uint64_t boot, bool create) {
     Egress *empty = NULL;
@@ -380,8 +425,10 @@ static Egress *egress(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteTok
         if (!f->used && !empty) empty = f;
     }
     if (!create || !empty) return NULL;
-    *empty = (Egress){.token=*token, .owner=e->index, .boot=boot, .used=true}; return empty;
+    *empty = (Egress){.token=*token, .owner=e->index, .boot=boot, .used=true};
+    list_add(&b->egress_used, (uint32_t)(empty-b->egress)); return empty;
 }
+static void egress_free(ServerPeerBridge *b, Egress *f) { f->used = false; list_remove(&b->egress_used, (uint32_t)(f-b->egress)); }
 static PeerResult mux_credit(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, const PeerFrame *f) {
     (void)mux; ServerPeerBridge *b = ctx;
     if (f->payload_bytes != 8 || !f->payload || f->payload[1] || f->payload[2] || f->payload[3]) return PEER_INVALID;
@@ -418,7 +465,7 @@ static PeerResult mux_frame(void *ctx, ServerPeerMux *mux, const ServerPeerRoute
     if (f->payload_bytes) memcpy(data+sizeof record, f->payload, f->payload_bytes);
     ServerResult rc = server_message_publish(m);
     if (rc != SERVER_OK) e->pending[route->token.slot]--;
-    if (!in->pending && !in->granted) in->used = false;
+    if (!in->pending && !in->granted) ingress_free(e, in);
     result = rc == SERVER_OK ? PEER_OK : PEER_CLOSED;
 end:
     pthread_mutex_unlock(&b->mu); return result;
@@ -431,28 +478,31 @@ static void outgoing_release(ServerPeerBridge *b, ServerMessage *m) {
     Endpoint *e = endpoint_by_id(b, record.source); assert(e && e->tx_pending);
     e->tx_pending--; pthread_mutex_unlock(&b->mu);
 }
+/* One lock for the pass; only used flows are visited. */
 static void flows_clean(ServerPeerBridge *b) {
-    for (uint32_t i = 0; i < FLOW_SLOTS; ++i) {
-        Egress *f = &b->egress[i]; if (!f->used) continue;
-        pthread_mutex_lock(&b->mu); bool live = tx_live(b, &b->endpoints[f->owner], &f->token, f->boot);
-        pthread_mutex_unlock(&b->mu);
-        if (live) continue;
-        while (f->head) { ServerMessage *next = server_message_next(f->head); outgoing_release(b, f->head); f->head = next; }
-        f->used = false;
-    }
+    if (!b->egress_used.count && !b->ingress_used.count) return;
+    uint32_t dead = 0, *scratch = b->io_scratch;
     pthread_mutex_lock(&b->mu);
-    for (uint32_t i = 0; i < b->count; ++i) {
-        Endpoint *e = &b->endpoints[i];
-        for (uint32_t j = 0; j < FLOW_SLOTS; ++j) {
-            Ingress *f = &e->ingress[j]; if (!f->used || (!b->draining && flow_live(b, e, &f->token, f->boot))) continue;
-            for (uint32_t k = 0; k < CREDIT_WINDOW; ++k) if (f->buffers[k]) {
-                server_message_cancel(f->buffers[k]); f->buffers[k] = NULL;
-                assert(e->pending[f->token.slot]); e->pending[f->token.slot]--;
-            }
-            f->used = false; server_inbox_wake(e->rx);
+    for (uint32_t k = 0; k < b->egress_used.count; ++k) {
+        Egress *f = &b->egress[b->egress_used.at[k]];
+        if (!tx_live(b, &b->endpoints[f->owner], &f->token, f->boot)) scratch[dead++] = b->egress_used.at[k];
+    }
+    /* Backwards: ingress_free moves the last member into the freed place. */
+    for (uint32_t k = b->ingress_used.count; k--;) {
+        uint32_t at = b->ingress_used.at[k]; Endpoint *e = &b->endpoints[at/FLOW_SLOTS]; Ingress *f = &e->ingress[at%FLOW_SLOTS];
+        if (!b->draining && flow_live(b, e, &f->token, f->boot)) continue;
+        for (uint32_t j = 0; j < CREDIT_WINDOW; ++j) if (f->buffers[j]) {
+            server_message_cancel(f->buffers[j]); f->buffers[j] = NULL;
+            assert(e->pending[f->token.slot]); e->pending[f->token.slot]--;
         }
+        ingress_free(e, f); server_inbox_wake(e->rx);
     }
     pthread_mutex_unlock(&b->mu);
+    for (uint32_t k = 0; k < dead; ++k) {
+        Egress *f = &b->egress[scratch[k]];
+        while (f->head) { ServerMessage *next = server_message_next(f->head); outgoing_release(b, f->head); f->head = next; }
+        egress_free(b, f);
+    }
 }
 static PeerResult credit_send(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *token,
                                uint64_t boot, uint8_t kind, uint32_t count) {
@@ -467,13 +517,15 @@ static PeerResult credit_send(ServerPeerBridge *b, Endpoint *e, const ServerPeer
         (void)server_peer_mux_fail(b->mux, token, rc);
     return rc;
 }
+/* Used ingress flows only, round robin from a cursor; one lock reserves
+ * for the whole pass, grants are sent after it. */
 static void credits(ServerPeerBridge *b) {
-    uint32_t capacity = b->count*FLOW_SLOTS, budget = DRAIN_ITEMS;
-    for (uint32_t n = 0; n < capacity && budget; ++n) {
-        uint32_t slot = b->ingress_cursor++; if (b->ingress_cursor == capacity) b->ingress_cursor = 0;
-        Endpoint *e = &b->endpoints[slot/FLOW_SLOTS]; Ingress *in = &e->ingress[slot%FLOW_SLOTS];
-        if (!in->used) continue;
-        pthread_mutex_lock(&b->mu);
+    uint32_t used = b->ingress_used.count, budget = DRAIN_ITEMS, grants = 0, visited = 0, *send = b->io_scratch;
+    if (!used) return;
+    pthread_mutex_lock(&b->mu);
+    for (; visited < used && budget; ++visited) {
+        uint32_t at = b->ingress_used.at[(b->ingress_cursor+visited)%used];
+        Endpoint *e = &b->endpoints[at/FLOW_SLOTS]; Ingress *in = &e->ingress[at%FLOW_SLOTS];
         bool live = !b->draining && flow_live(b, e, &in->token, in->boot);
         for (unsigned quantum = 0; live && in->pending && budget && quantum < 4; ++quantum) {
             SharedRoute *r = &b->routes[in->token.slot]; const PeerNegotiated *neg = &r->value.connection.negotiated;
@@ -486,8 +538,13 @@ static void credits(ServerPeerBridge *b) {
             e->pending[in->token.slot]++; in->buffers[(in->head+in->granted)%CREDIT_WINDOW] = m;
             in->pending--; in->granted++; in->notify++; budget--;
         }
-        pthread_mutex_unlock(&b->mu);
-        if (live && in->notify && credit_send(b, e, &in->token, in->boot, CREDIT_GRANT, in->notify) == PEER_OK) {
+        if (live && in->notify) send[grants++] = at;
+    }
+    pthread_mutex_unlock(&b->mu);
+    b->ingress_cursor = (b->ingress_cursor+visited)%used;
+    for (uint32_t k = 0; k < grants; ++k) {
+        Endpoint *e = &b->endpoints[send[k]/FLOW_SLOTS]; Ingress *in = &e->ingress[send[k]%FLOW_SLOTS];
+        if (credit_send(b, e, &in->token, in->boot, CREDIT_GRANT, in->notify) == PEER_OK) {
             b->credit_grants += in->notify; in->notify = 0;
         }
     }
@@ -511,13 +568,19 @@ static void outgoing(ServerPeerBridge *b) {
         }
         m = next;
     }
-    uint32_t budget = DRAIN_ITEMS;
-    for (uint32_t n = 0; n < FLOW_SLOTS && budget; ++n) {
-        uint32_t slot = b->egress_cursor++; if (b->egress_cursor == FLOW_SLOTS) b->egress_cursor = 0;
-        Egress *f = &b->egress[slot]; if (!f->used) continue;
-        Endpoint *e = &b->endpoints[f->owner];
-        pthread_mutex_lock(&b->mu); bool live = tx_live(b, e, &f->token, f->boot); pthread_mutex_unlock(&b->mu);
-        if (!live) continue;
+    /* Used flows only, round robin from a cursor; liveness for the pass is
+     * read under one lock (bit 31 of each visit entry). */
+    uint32_t used = b->egress_used.count, *visit = b->io_scratch, budget = DRAIN_ITEMS, n;
+    if (!used) return;
+    pthread_mutex_lock(&b->mu);
+    for (n = 0; n < used; ++n) {
+        uint32_t slot = b->egress_used.at[(b->egress_cursor+n)%used]; Egress *f = &b->egress[slot];
+        visit[n] = slot | (tx_live(b, &b->endpoints[f->owner], &f->token, f->boot) ? 0x80000000u : 0);
+    }
+    pthread_mutex_unlock(&b->mu);
+    for (n = 0; n < used && budget; ++n) {
+        if (!(visit[n] & 0x80000000u)) continue;
+        Egress *f = &b->egress[visit[n] & 0x7fffffffu]; Endpoint *e = &b->endpoints[f->owner];
         assert(f->credits+f->requested <= f->count && f->credits+f->requested <= CREDIT_WINDOW);
         uint32_t want = f->count < CREDIT_WINDOW ? f->count : CREDIT_WINDOW;
         want -= f->credits+f->requested;
@@ -536,16 +599,24 @@ static void outgoing(ServerPeerBridge *b) {
             } else if (rc != PEER_FULL && rc != PEER_NOMEM && rc != PEER_BUSY && rc != PEER_STALE)
                 (void)server_peer_mux_fail(b->mux, &f->token, rc);
         }
-        if (!f->count) { assert(!f->credits && !f->requested); f->used = false; }
+        if (!f->count) assert(!f->credits && !f->requested);
+    }
+    b->egress_cursor = (b->egress_cursor+n)%used;
+    for (uint32_t k = 0; k < n; ++k) {
+        Egress *f = &b->egress[visit[k] & 0x7fffffffu];
+        if (f->used && !f->count) egress_free(b, f);
     }
 }
 static void announcements(ServerPeerBridge *b) {
+    uint64_t boots[SERVER_PEER_DOMAINS], directories[SERVER_PEER_DOMAINS]; bool readies[SERVER_PEER_DOMAINS];
+    pthread_mutex_lock(&b->mu);
     for (uint32_t i = 0; i < b->count; i++) {
-        pthread_mutex_lock(&b->mu); uint64_t boot = b->draining ? b->endpoints[i].drain_boot :
-            b->endpoints[i].online ? b->endpoints[i].boot : 0;
-        bool ready = !b->draining && b->endpoints[i].business_ready;
-        uint64_t directory = b->endpoints[i].directory;
-        pthread_mutex_unlock(&b->mu);
+        boots[i] = b->draining ? b->endpoints[i].drain_boot : b->endpoints[i].online ? b->endpoints[i].boot : 0;
+        readies[i] = !b->draining && b->endpoints[i].business_ready; directories[i] = b->endpoints[i].directory;
+    }
+    pthread_mutex_unlock(&b->mu);
+    for (uint32_t i = 0; i < b->count; i++) {
+        uint64_t boot = boots[i], directory = directories[i]; bool ready = readies[i];
         if (b->announced[i] != boot) {
             if (b->announced[i]) (void)server_peer_mux_local_down(b->mux, b->endpoints[i].id, b->announced[i]);
             if (boot) (void)server_peer_mux_local_up(b->mux, b->endpoints[i].id, boot);
@@ -556,22 +627,38 @@ static void announcements(ServerPeerBridge *b) {
         if (boot) (void)server_peer_mux_local_directory(b->mux, b->endpoints[i].id, boot, directory);
     }
 }
+/* Network routes whose failure was requested, and retiring network routes
+ * that every endpoint has cleaned: one lock to collect them (a route is
+ * never both: fail_requested needs it active, retiring needs it inactive),
+ * the mux calls after it, one more lock only if something was cleaned. */
 static void terminals(ServerPeerBridge *b) {
-    for (uint32_t slot = 0; slot < b->network_capacity; slot++) {
-        pthread_mutex_lock(&b->mu); SharedRoute *s = &b->routes[slot];
-        ServerPeerRouteToken token = s->value.token; PeerResult why = s->reason;
-        bool fail_now = s->fail_requested, clean = s->retiring && !s->pending;
-        s->fail_requested = false;
+    TerminalWork *w = b->terminal_work; uint32_t n = 0; bool cleaned = false;
+    pthread_mutex_lock(&b->mu);
+    while (b->failing.count) {
+        SharedRoute *s = &b->routes[b->failing.at[b->failing.count-1]];
+        w[n++] = (TerminalWork){.token=s->value.token, .why=s->reason, .slot=(uint32_t)(s-b->routes), .fail=true};
+        set_fail_requested(b, s, false);
+    }
+    for (uint32_t k = 0; k < b->retiring.count; ++k) {
+        uint32_t slot = b->retiring.at[k]; SharedRoute *s = &b->routes[slot];
+        if (slot >= b->network_capacity || s->pending) continue;
+        bool clean = true;
         for (uint32_t i = 0; clean && i < b->count; i++) {
             Endpoint *e = &b->endpoints[i];
-            if (e->pending[slot] || (e->attached && e->cleaned[slot] != token.generation)) clean = false;
+            if (e->pending[slot] || (e->attached && e->cleaned[slot] != s->value.token.generation)) clean = false;
         }
-        pthread_mutex_unlock(&b->mu);
-        if (fail_now) (void)server_peer_mux_fail(b->mux, &token, why);
-        if (clean && server_peer_mux_cleaned(b->mux, &token) == PEER_OK) {
-            pthread_mutex_lock(&b->mu); set_retiring(b, s, false); pthread_mutex_unlock(&b->mu);
-        }
+        if (clean) { assert(n < b->network_capacity); w[n++] = (TerminalWork){.token=s->value.token, .slot=slot}; }
     }
+    pthread_mutex_unlock(&b->mu);
+    for (uint32_t k = 0; k < n; ++k) if (w[k].fail) (void)server_peer_mux_fail(b->mux, &w[k].token, w[k].why);
+    for (uint32_t k = 0; k < n; ++k) if (!w[k].fail) {
+        if (server_peer_mux_cleaned(b->mux, &w[k].token) == PEER_OK) cleaned = true;
+        else w[k].slot = UINT32_MAX;
+    }
+    if (!cleaned) return;
+    pthread_mutex_lock(&b->mu);
+    for (uint32_t k = 0; k < n; ++k) if (!w[k].fail && w[k].slot != UINT32_MAX) set_retiring(b, &b->routes[w[k].slot], false);
+    pthread_mutex_unlock(&b->mu);
 }
 /* Private sessions bind both worker instances. They never enter TLS/wire
  * negotiation and cannot collide with remote-peer routes: their peer is self,
@@ -600,8 +687,8 @@ static void local_routes(ServerPeerBridge *b) {
     for (uint32_t slot = b->network_capacity; slot < b->capacity; slot += 2) {
         SharedRoute *a = &b->routes[slot], *z = &b->routes[slot+1];
         if (a->active && (!current(b, &a->value.token) || !current(b, &z->value.token))) {
-            a->active = z->active = false; a->fenced = z->fenced = true; set_retiring(b, a, true); set_retiring(b, z, true);
-            a->fail_requested = z->fail_requested = false; changed = true;
+            set_active(b, a, false); set_active(b, z, false); a->fenced = z->fenced = true; set_retiring(b, a, true); set_retiring(b, z, true);
+            set_fail_requested(b, a, false); set_fail_requested(b, z, false); changed = true;
             assert(b->local_stats.active_channels); b->local_stats.active_channels--;
         }
         if (a->retiring && local_cleaned(b, a) && local_cleaned(b, z)) { set_retiring(b, a, false); set_retiring(b, z, false); }
@@ -618,7 +705,7 @@ static void local_routes(ServerPeerBridge *b) {
                         .max_frame=PEER_FRAME_MAX, .capabilities=b->config.network.capabilities &
                             (PEER_CAP_IDENTITY | PEER_CAP_REF64 | PEER_CAP_WIDE | PEER_CAP_FLOAT | PEER_CAP_DOMAIN_MUX)}},
                 .remote={*server_peer_host_id(b->host), *server_peer_host_boot(b->host), target->id, target->boot}};
-            r->active = true; r->fenced = r->fail_requested = false;
+            set_active(b, r, true); r->fenced = false; set_fail_requested(b, r, false);
             r->source_boot = b->endpoints[r->owner].boot;
         }
         b->local_stats.active_channels++; changed = true;
@@ -694,23 +781,29 @@ static void *run_io(void *ctx) {
             if (deadline-now < (uint64_t)wait) wait = (int)(deadline-now); }
         rc = server_peer_mux_step(b->mux, wait);
         ServerPeerMuxStats stats; server_peer_mux_stats(b->mux, &stats);
+        /* Names are written only by this thread: compare without the lock,
+         * take it only to publish a change. A peer that is no longer named
+         * keeps its old text with known cleared, as before. */
+        for (uint32_t i = 0; i < b->peer_capacity; ++i) {
+            ServerPeerInfo info; NamedPeer *n = &b->names[i], now = *n;
+            now.known = server_peer_mux_peer_name(b->mux, i, &info, now.name);
+            if (now.known) { now.peer = info.peer; now.boot = info.boot; }
+            if (now.known == n->known && (!now.known || (!strcmp(now.name, n->name) &&
+                peer128_equal(&now.peer, &n->peer) && peer128_equal(&now.boot, &n->boot)))) continue;
+            pthread_mutex_lock(&b->mu); *n = now; pthread_mutex_unlock(&b->mu); b->diag_names = true;
+        }
+        uint64_t waiting = 0, buffers = 0;
+        for (uint32_t k = 0; k < b->egress_used.count; ++k) {
+            Egress *f = &b->egress[b->egress_used.at[k]]; waiting += f->count-f->credits;
+        }
+        for (uint32_t k = 0; k < b->ingress_used.count; ++k) {
+            uint32_t at = b->ingress_used.at[k]; buffers += b->endpoints[at/FLOW_SLOTS].ingress[at%FLOW_SLOTS].granted;
+        }
         pthread_mutex_lock(&b->mu); b->stats = stats.network.io; b->stats.probe_ack = probe;
         b->network_stats = stats.network;
-        bool names_changed = false;
-        for (uint32_t i = 0; i < b->peer_capacity; ++i) {
-            ServerPeerInfo info; NamedPeer *n = &b->names[i], old = *n;
-            n->known = server_peer_mux_peer_name(b->mux, i, &info, n->name);
-            if (n->known) { n->peer = info.peer; n->boot = info.boot; }
-            names_changed |= n->known != old.known || (n->known && (strcmp(n->name, old.name) ||
-                !peer128_equal(&n->peer, &old.peer) || !peer128_equal(&n->boot, &old.boot)));
-        }
-        b->diag_names |= names_changed;
         b->credit_snapshot = (ServerPeerQueueStats){.credit_requests=b->credit_requests,
-            .credit_grants=b->credit_grants, .credit_received=b->credit_received};
-        for (uint32_t i = 0; i < FLOW_SLOTS; ++i) if (b->egress[i].used)
-            b->credit_snapshot.credit_waiting += b->egress[i].count-b->egress[i].credits;
-        for (uint32_t i = 0; i < b->count; ++i) for (uint32_t j = 0; j < FLOW_SLOTS; ++j)
-            if (b->endpoints[i].ingress[j].used) b->credit_snapshot.credit_buffers += b->endpoints[i].ingress[j].granted;
+            .credit_grants=b->credit_grants, .credit_received=b->credit_received,
+            .credit_waiting=waiting, .credit_buffers=buffers};
         if (rc != SERVER_OK) { __atomic_store_n(&b->failed, true, __ATOMIC_RELEASE); b->stopping = true; }
         pthread_mutex_unlock(&b->mu); if (rc != SERVER_OK) break;
         uint64_t now = now_ms();
@@ -759,7 +852,12 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->capacity = b->network_capacity+count*(count-1);
     b->routes = calloc(b->capacity, sizeof *b->routes); b->endpoints = calloc(count, sizeof *b->endpoints);
     b->announced = calloc(count, sizeof *b->announced);
-    if (!b->routes || !b->endpoints || !b->announced) { rc = SERVER_NOMEM; goto failed; }
+    b->terminal_work = calloc(b->network_capacity, sizeof *b->terminal_work);
+    b->io_scratch = calloc((size_t)count*FLOW_SLOTS, sizeof *b->io_scratch);
+    if (!b->routes || !b->endpoints || !b->announced || !b->terminal_work || !b->io_scratch ||
+        !list_init(&b->active, b->capacity) || !list_init(&b->retiring, b->capacity) ||
+        !list_init(&b->failing, b->network_capacity) || !list_init(&b->egress_used, FLOW_SLOTS) ||
+        !list_init(&b->ingress_used, count*FLOW_SLOTS)) { rc = SERVER_NOMEM; goto failed; }
     uint32_t slot = b->network_capacity;
     for (uint32_t i = 0; i < count; ++i) for (uint32_t j = i+1; j < count; ++j, slot += 2) {
         b->routes[slot] = (SharedRoute){.local=true, .owner=i, .target=j, .reverse=slot+1};
@@ -776,7 +874,9 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
         e->cleaned = calloc(b->capacity, sizeof *e->cleaned); e->pending = calloc(b->capacity, sizeof *e->pending);
         e->routes = calloc(b->capacity, sizeof *e->routes);
         e->ingress = calloc(FLOW_SLOTS, sizeof *e->ingress);
-        if (!e->cleaned || !e->pending || !e->routes || !e->ingress) { rc = SERVER_NOMEM; goto failed; }
+        e->sync_scratch = calloc(b->capacity, sizeof *e->sync_scratch);
+        if (!e->cleaned || !e->pending || !e->routes || !e->ingress || !e->sync_scratch ||
+            !list_init(&e->installed, b->capacity)) { rc = SERVER_NOMEM; goto failed; }
         limits.max_producers = 1;
         char name[SERVER_BUDGET_NAME]; snprintf(name, sizeof name, "domain.%u.rx", ids[i]); limits.budget_name = name;
         rc = server_inbox_new(&limits, NULL, &e->rx); if (rc != SERVER_OK) goto failed;
@@ -846,7 +946,10 @@ void server_peer_bridge_free(ServerPeerBridge *b) {
         Endpoint *e = &b->endpoints[i];
         server_producer_free(e->rx_producer); server_producer_free(e->tx_producer); server_inbox_free(e->rx);
         free(e->routes); free(e->pending); free(e->cleaned); free(e->ingress);
+        free(e->sync_scratch); list_free(&e->installed);
     }
+    list_free(&b->active); list_free(&b->retiring); list_free(&b->failing);
+    list_free(&b->egress_used); list_free(&b->ingress_used); free(b->terminal_work); free(b->io_scratch);
     server_inbox_free(b->commands); server_peer_host_close(b->host);
     free(b->announced); free(b->endpoints); free(b->routes); free(b->names); free(b->diag_view); free(b->diag_stage);
     pthread_cond_destroy(&b->started_cv); pthread_mutex_destroy(&b->mu); free(b);
@@ -969,6 +1072,7 @@ end:
 int server_peer_bridge_attach(ServerPeerBridge *b, uint32_t index, Vm *vm, uint64_t boot) {
     Endpoint *e = &b->endpoints[index]; assert(!e->vm); e->vm = vm;
     memset(e->routes, 0, b->capacity*sizeof *e->routes);
+    while (e->installed.count) list_remove(&e->installed, e->installed.at[e->installed.count-1]);
     PeerDispatchConfig c = {.max_routes = b->network_capacity+b->count-1,
         .max_calls = (uint32_t)b->budget.max_calls, .max_watches = (uint32_t)b->budget.max_watches,
         .transport = {e, ready, reserve, publish, cancel, fail}, .passive = b->passive};
@@ -994,19 +1098,32 @@ static void sync_routes(Endpoint *e) {
     ServerPeerBridge *b = e->bridge;
     /* Set under mu by route changes; checked every drain without the lock. */
     if (!__atomic_load_n(&e->dirty, __ATOMIC_ACQUIRE)) return;
-    pthread_mutex_lock(&b->mu); bool dirty = __atomic_exchange_n(&e->dirty, false, __ATOMIC_ACQ_REL); pthread_mutex_unlock(&b->mu);
-    if (!dirty) return;
+    pthread_mutex_lock(&b->mu); bool dirty = __atomic_exchange_n(&e->dirty, false, __ATOMIC_ACQ_REL);
+    if (!dirty) { pthread_mutex_unlock(&b->mu); return; }
     /* Remove every terminal instance before installing replacements, even
-     * when the replacement occupies an earlier mux slot. */
-    for (uint32_t i = 0; i < b->capacity; i++) {
-        OwnerRoute *r = &e->routes[i]; if (!r->active) continue;
-        pthread_mutex_lock(&b->mu); SharedRoute *s = &b->routes[i];
-        bool live = e->online && owned(e, s) && current(b, &s->value.token) && r->generation == s->value.token.generation;
-        pthread_mutex_unlock(&b->mu);
-        if (!live) { (void)peer_dispatch_route_down(e->dispatch, r->token); r->active = false; }
+     * when the replacement occupies an earlier mux slot. Installed routes
+     * are checked under one lock. */
+    uint32_t n = 0, *scratch = e->sync_scratch;
+    for (uint32_t k = 0; k < e->installed.count; k++) {
+        uint32_t i = e->installed.at[k]; SharedRoute *s = &b->routes[i];
+        if (!(e->online && owned(e, s) && current(b, &s->value.token) && e->routes[i].generation == s->value.token.generation))
+            scratch[n++] = i;
     }
-    for (uint32_t i = 0; i < b->capacity; i++) {
-        OwnerRoute *r = &e->routes[i]; if (r->active) continue;
+    pthread_mutex_unlock(&b->mu);
+    for (uint32_t k = 0; k < n; k++) {
+        OwnerRoute *r = &e->routes[scratch[k]];
+        (void)peer_dispatch_route_down(e->dispatch, r->token); r->active = false; list_remove(&e->installed, scratch[k]);
+    }
+    /* Candidates: bridge routes that are active, owned and not installed
+     * here (one lock); each is checked again when its value is copied. */
+    n = 0; pthread_mutex_lock(&b->mu);
+    for (uint32_t k = 0; e->online && k < b->active.count; k++) {
+        uint32_t i = b->active.at[k];
+        if (!e->routes[i].active && owned(e, &b->routes[i]) && current(b, &b->routes[i].value.token)) scratch[n++] = i;
+    }
+    pthread_mutex_unlock(&b->mu);
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t i = scratch[k]; OwnerRoute *r = &e->routes[i];
         pthread_mutex_lock(&b->mu); SharedRoute *s = &b->routes[i];
         bool live = e->online && owned(e, s) && current(b, &s->value.token); ServerPeerRoute value = s->value;
         pthread_mutex_unlock(&b->mu);
@@ -1014,16 +1131,17 @@ static void sync_routes(Endpoint *e) {
             /* A down/up may race the removal pass above. Defer a stable
              * domain replacement until its old owner route is gone. */
             bool previous = false;
-            for (uint32_t j = 0; j < b->capacity; j++) if (e->routes[j].active &&
-                e->routes[j].spec.remote.domain == value.remote.domain &&
-                peer128_equal(&e->routes[j].spec.remote.peer, &value.remote.peer)) previous = true;
+            for (uint32_t j = 0; j < e->installed.count; j++) {
+                OwnerRoute *o = &e->routes[e->installed.at[j]];
+                if (o->spec.remote.domain == value.remote.domain && peer128_equal(&o->spec.remote.peer, &value.remote.peer)) previous = true;
+            }
             if (previous) {
                 __atomic_store_n(&e->dirty, true, __ATOMIC_RELEASE);
                 server_inbox_wake(e->rx); continue;
             }
             PeerRouteSpec spec = route_spec(&value);
             PeerResult rc = peer_dispatch_route_up(e->dispatch, &spec, &r->token);
-            if (rc == PEER_OK) { r->spec = spec; r->generation = value.token.generation; r->active = true; }
+            if (rc == PEER_OK) { r->spec = spec; r->generation = value.token.generation; r->active = true; list_add(&e->installed, i); }
             else if (rc != PEER_AUTH && rc != PEER_CLOSED) fail(e, &spec, rc);
         }
     }
@@ -1064,9 +1182,9 @@ void server_peer_bridge_drain(ServerPeerBridge *b, uint32_t index) {
     late = peer_dispatch_late_replies(e->dispatch) - late;
     sync_routes(e); pthread_mutex_lock(&b->mu);
     b->late_replies += late;
-    for (uint32_t i = 0; b->retiring_routes && i < b->capacity; i++) {
-        SharedRoute *s = &b->routes[i];
-        if (s->retiring && !e->pending[i] && !e->routes[i].active && e->cleaned[i] != s->value.token.generation) {
+    for (uint32_t k = 0; k < b->retiring.count; k++) {
+        uint32_t i = b->retiring.at[k]; SharedRoute *s = &b->routes[i];
+        if (!e->pending[i] && !e->routes[i].active && e->cleaned[i] != s->value.token.generation) {
             e->cleaned[i] = s->value.token.generation; server_inbox_wake(b->commands);
         }
     }
@@ -1261,9 +1379,9 @@ static bool info_door(Endpoint *e, const ServerPeerDomainInfo *d, PeerActor *add
     *address = (PeerActor){.domain={.domain=d->identity.domain_id, .generation=d->identity.domain_boot}};
     memcpy(address->domain.peer.bytes, d->identity.peer_id, 16); memcpy(address->domain.boot.bytes, d->identity.peer_boot, 16);
     if (d->local && d->identity.domain_id == e->id) return true;
-    for (uint32_t i = 0; i < e->bridge->capacity; ++i) {
-        OwnerRoute *r = &e->routes[i];
-        if (r->active && peer_domain_equal(&r->spec.remote, &address->domain) && ready(e, &r->spec)) return true;
+    for (uint32_t k = 0; k < e->installed.count; ++k) {
+        OwnerRoute *r = &e->routes[e->installed.at[k]];
+        if (peer_domain_equal(&r->spec.remote, &address->domain) && ready(e, &r->spec)) return true;
     }
     return false;
 }
@@ -1536,9 +1654,9 @@ static void door_command(Vm *vm, const Actor *from, Port *port, term request) {
         address.domain = (PeerDomain){id, *server_peer_host_boot(e->bridge->host), e->id, e->boot};
         pthread_mutex_unlock(&e->bridge->mu);
     }
-    for (uint32_t i = 0; i < e->bridge->capacity; i++) {
-        OwnerRoute *r = &e->routes[i];
-        if (r->active && r->spec.remote.domain == domain && peer128_equal(&r->spec.remote.peer, &id) && ready(e, &r->spec)) {
+    for (uint32_t k = 0; k < e->installed.count; k++) {
+        OwnerRoute *r = &e->routes[e->installed.at[k]];
+        if (r->spec.remote.domain == domain && peer128_equal(&r->spec.remote.peer, &id) && ready(e, &r->spec)) {
             address.domain = r->spec.remote; found = true; break;
         }
     }
