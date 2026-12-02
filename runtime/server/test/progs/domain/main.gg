@@ -122,6 +122,32 @@ func main() {
 		ip, err := resolve.Lookup("", 10)
 		println("resolve empty", ip, err == errors.BadArg)
 	}
+	if mode == "clock" {
+		// server.clock_us: plain decimal (no padding), never failing,
+		// never going back.
+		last := int64(-1)
+		for i := 0; i < 20000; i++ {
+			v, ok := sys.Config("server.clock_us")
+			if !ok || len(v) == 0 || (len(v) > 1 && v[0] == '0') {
+				println("clock bad", v)
+				return
+			}
+			var n int64
+			for j := 0; j < len(v); j++ {
+				if v[j] < '0' || v[j] > '9' {
+					println("clock bad", v)
+					return
+				}
+				n = n*10 + int64(v[j]-'0')
+			}
+			if n < last {
+				println("clock back")
+				return
+			}
+			last = n
+		}
+		println("clock ok")
+	}
 	if mode == "timer" {
 		actor.Sleep(30)
 		println("timer", id)

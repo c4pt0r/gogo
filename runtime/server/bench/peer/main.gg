@@ -50,7 +50,7 @@ func cfgInt(key string, def int) int {
 // nowUs is the host monotonic clock in microseconds.
 func nowUs() int64 {
 	v, ok := sys.Config("server.clock_us")
-	if !ok || len(v) != 20 {
+	if !ok || len(v) == 0 {
 		panic("server.clock_us unavailable")
 	}
 	var n int64

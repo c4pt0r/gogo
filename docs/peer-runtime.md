@@ -474,6 +474,11 @@ and the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-
 | loopback mTLS, W=1, 16 per client domain | 76k | 10.7k |
 | loopback HMAC, one Call in flight | 14.1k (p50 71 us) | 1.26k (p50 799 us) |
 
+The Xeon same-VM row ran a tree whose benchmark clock read was about 3.5x
+dearer (fixed since; see the
+[scaling record](plans/2026-12-02-server-scaling-measurements.md#same-vm-regression-cause-and-fix)),
+so it understates same-VM Calls there; it was not re-measured.
+
 Messaging on the Broadwell server is 5-11x slower than on the desktop CPU,
 more than its 3-5x slower compute, because the paths are syscall- and
 wakeup-bound and a syscall costs 489 ns there against 41 ns (Meltdown/MDS

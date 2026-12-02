@@ -563,8 +563,10 @@ Use `--config ID:FILE` for per-domain `key=value` settings or repeat
 `--set ID:KEY=VALUE`. Duplicate keys and attempts to override `domain.id`,
 `domain.boot` or `server.clock_us` are rejected. `sys.Config` exposes those
 values to the VM. `server.clock_us` is monotonic microseconds since the
-runtime was created, as 20 zero-padded decimal digits, read synchronously
-on the owner (no message round trip). It is a measurement
+runtime was created, in plain decimal, read synchronously on the owner (no
+message round trip). `sys.Config` asks for the length and then the value;
+the length query reads the clock and the value read returns the same
+reading, so the two agree when the clock gains a digit. It is a measurement
 aid for benchmarks (`runtime/server/bench/peer`), comparable only between
 domains of one process, and not a wall clock. Host threads are named for
 per-thread accounting (`ps`, `/proc/PID/task/*/comm`, `perf`): `gogo-dN` for

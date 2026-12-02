@@ -53,6 +53,10 @@ typedef struct Domain {
     VfsAsyncStats fs_stats; /* atomics; summed over boots */
     /* Owner-thread-only, including all gogo calls. */
     gogo_vm *g;
+    /* server.clock_us: the value a length query (no buffer) read, held for
+     * the value read that sys.Config makes next. */
+    uint64_t clock_us;
+    bool clock_held;
     bool main_failed;
     char error_line[192];
     size_t error_length;
@@ -151,11 +155,16 @@ static int32_t h_config(void *ctx, const uint8_t *key, uint32_t len, uint8_t *ou
     /* Measurement aid: monotonic microseconds since the runtime was
      * created, read synchronously on the owner (no message round trip).
      * Comparable between domains of one process only; not a wall clock.
-     * Fixed width (20 zero-padded digits): sys.Config asks for the length,
-     * then the value, and the two calls must agree as the clock ticks. */
+     * sys.Config asks for the length, then the value, and the two calls
+     * must agree as the clock ticks: the length query reads the clock and
+     * holds the value, and the value read that follows returns it. Plain
+     * decimal, not zero-padded: the program parses every digit, and 20
+     * padded digits made each read about 3.5x dearer in the interpreter. */
     if (len == 15 && !memcmp(key, "server.clock_us", len)) {
-        snprintf(value, sizeof value, "%020llu",
-            (unsigned long long)((clock_ns(CLOCK_MONOTONIC) - d->runtime->clock_base_ns) / 1000u));
+        if (!out || !d->clock_held)
+            d->clock_us = (clock_ns(CLOCK_MONOTONIC) - d->runtime->clock_base_ns) / 1000u;
+        d->clock_held = !out;
+        snprintf(value, sizeof value, "%llu", (unsigned long long)d->clock_us);
         return config_value(value, out, cap);
     }
     if (len == 9 && !memcmp(key, "domain.id", len)) {

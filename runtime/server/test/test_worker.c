@@ -156,6 +156,16 @@ static void named_done(Image image) {
     wait_terminal(r, 0, SERVER_DOMAIN_DONE); CHECK(stats(r, 0).error == 0);
     server_runtime_free(r); capture_end(&c);
 }
+/* server.clock_us reads as plain decimal and never fails or goes back:
+ * the length query and the value read that sys.Config makes agree. */
+static void clock_us(Image image) {
+    Capture c; capture_init(&c);
+    ServerSetting settings[] = {{"test.mode", "clock"}};
+    ServerDomainConfig d; config(&d, image, 0, settings, 1);
+    ServerRuntime *r = create(&c, &d, 1); CHECK(server_runtime_start(r) == SERVER_OK);
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE); CHECK(contains(&c, 0, "clock ok"));
+    server_runtime_free(r); capture_end(&c);
+}
 static void quota(Image image) {
     Capture c; capture_init(&c);
     ServerSetting settings[] = {{"test.mode", "busy"}};
@@ -419,9 +429,9 @@ static void measure(Image image) {
 int main(void) {
     Image image = image_read();
     if (getenv("GOGO_WORKER_MEASURE")) { measure(image); free(image.data); return 0; }
-    fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
+    fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); clock_us(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
     blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image); actor_cap(image);
     free(image.data);
-    puts("server worker: 13 passed, 0 failed (affinity conditional on Linux)");
+    puts("server worker: 14 passed, 0 failed (affinity conditional on Linux)");
     return 0;
 }

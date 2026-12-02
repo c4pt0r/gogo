@@ -39,8 +39,10 @@ reference: [peer runtime](../peer-runtime.md).
   1.5% everywhere), payload copies, and the epoll pattern at saturation.
 - **Surprises:** cross-CCD placement costs 33% of loopback throughput. Same-VM Call
   throughput regressed 43% between cce069b4 (the WP11 record) and the
-  measured tree (494k to 282k/s on one domain, on the server/VM side). The
-  inbox `take` probes up to 256 channel slots per message.
+  measured tree (494k to 282k/s on one domain, on the server/VM side). It
+  was the benchmark's clock read, not the Call path, and is fixed: see
+  [Same-VM regression: cause and fix](#same-vm-regression-cause-and-fix).
+  The inbox `take` probes up to 256 channel slots per message.
 
 ## Plan (written before measuring)
 
@@ -505,9 +507,10 @@ Headroom estimates are for the measured workloads on this host.
   and with the same pinning, cce069b4 gives `self-w1-c4` 494k/s, while
   this tree gives 282k/s. The cce069b4 fixture image on this tree's
   server gives 293k, so the regression is on the server/VM side, not in the
-  fixture. `interp_run` rose from 46% to 58% of samples. It was not
-  bisected (133 commits, including `GOGO_FS_ASYNC`, the merged server
-  program and `--max-actors`). Cross-domain and network paths are within
+  fixture. `interp_run` rose from 46% to 58% of samples. Bisected and
+  fixed afterwards: the fixture's clock read, see
+  [Same-VM regression: cause and fix](#same-vm-regression-cause-and-fix).
+  Cross-domain and network paths are within
   noise of cce069b4 (local-w2-c16 145k vs 155k; loop-tls-w1-c16 77k vs
   73k).
 - **The I/O thread also contends for `bridge.mu`.** It makes 1.8 futex
@@ -554,7 +557,8 @@ Cheap and independent (each local, measurable on its own):
 6. TLS read-ahead. This must account for OpenSSL's buffer in
    `tls-connection-bytes`; the current 0 may be deliberate.
 7. Drain: one `bridge.mu` acquisition per batch instead of two per message.
-8. Bisect the same-VM regression (unrelated to threading).
+8. Bisect the same-VM regression (unrelated to threading). Done: see
+   [Same-VM regression: cause and fix](#same-vm-regression-cause-and-fix).
 
 Items 1-3 and 7 shrink lock hold time and count, but the lock stays global.
 They should move the local peak beyond 2 pairs, not remove it.
@@ -564,6 +568,62 @@ reservation and ownership rules, see
 [flow control](2026-11-29-peer-flow-control.md)): a standing credit window
 per channel, so that bursts and Calls stop paying 1.5-1.8 credit frames per
 data frame.
+
+## Same-VM regression: cause and fix
+
+Done after the sweep. The Call path did not regress. The benchmark's own
+clock read became about 3.5x dearer.
+
+**Culprit.** 65b271c1 ("server: fixed-width server.clock_us; fixture checks
+the read"), on the WP11 perf branch right after the measured cce069b4
+(the branch was rebased before its merge, 5bbf4da4, so cce069b4 is not an
+ancestor of b2ca3baa). First-parent bisect on macOS (M3 Ultra, threshold
+midway): 006be895 358k, 65b271c1 197k, and the later commits tested
+(f94b4c33, the merge 5bbf4da4, a3904384, HEAD) 190-197k.
+
+**Cause.** `sys.Config` asks the host for the value's length, then for the
+value. To keep the two calls in agreement when the clock gains a digit,
+65b271c1 made `server.clock_us` 20 zero-padded digits. The fixture parses
+every digit in the interpreter (`n = n*10 + int64(v[i]-'0')`), so a read
+went from 7-10 digit steps to 20. `clock_read_ns` (the fixture's own
+measurement): 366 ns to 1207 ns on the workstation, 0.5 us to 2.1 us on
+macOS. `self-w1-c4` reads the clock twice per Call: 2 x 0.84 us = 1.7 us
+more per Call, against a measured rise in CPU per Call from 2.04 to 3.67
+us. That is the 43%, and why `interp_run` grew. It also explains why the cce069b4 fixture
+image was slow on the new server: the padded value comes from the server.
+Real programs never paid it. Only the benchmark fixture and the server fs
+test program read `server.clock_us`.
+
+**Fix.** The value is plain decimal again. The length query reads the clock
+and holds the reading in the domain, and the value read that follows
+returns the held reading, so the two calls still agree (owner thread only,
+no VM change). The fixture's check is now "read succeeded and is not
+empty". A worker test (`clock_us`) reads the clock 20000 times and checks
+the format, that it never fails, and that it never goes back.
+
+Workstation, `taskset -c 2-3,18-19` (another benchmark was running on other
+CPUs), each tree's own `peerbench`, 3 runs alternating, medians:
+
+| tree | self-w1-c4 ops/s | CPU us/op | clock_read_ns |
+|---|--:|--:|--:|
+| cce069b4 (`-matrix full`) | 491k | 2.04 | 371 |
+| HEAD 0b6ce4ea | 272k | 3.67 | 1207 |
+| HEAD + fix | 460k | 2.17 | 340 |
+
+macOS (M3 Ultra, unpinned): cce069b4 346-358k, HEAD 190k, HEAD + fix
+337k.
+
+**The remaining 6% is code layout.** A second first-parent bisect with the
+fix applied at every step (5 runs each) moved by 3% at d3786c92, a commit
+that only adds a startup check. Built with `-falign-functions=64`, that
+commit and its parent are within 1% (455k against 458k), and both lose
+3-5% against their default builds. The interpreter's speed shifts by a few
+percent with where `interp_run` lands, so this is not a cause to fix.
+
+Not re-measured: `self-w16-c4` (the CPUs were shared) and box-1 (not
+available). The box-1 record ran c0035638, which already had the padded
+clock, so its same-VM numbers and its 6.0-6.5 us `clock_read_ns` include
+the padded parse.
 
 ## Docs impact
 
@@ -576,7 +636,7 @@ the builds they were measured on.
 | "One I/O thread carries all sockets ... network throughput does not grow with domains (loopback about 45-75k Calls/s)" | [peer-runtime.md, Known limits](../peer-runtime.md#known-limits); [known-issues.md](../known-issues.md); book [24-servers.md](../book/24-servers.md) ("about 45 to 75 thousand") | confirmed. Also flat with connections (fan-in). The range depends on CCD placement (50-58k across, 78-87k on one CCD). |
 | "One bridge lock serializes cross-domain traffic; it falls beyond 4-8 domains" | peer-runtime.md, known-issues.md, book 24-servers.md, [FAQ](../FAQ.md) ("serialized by one lock") | confirmed: the peak is at 4 domains, -67% at 32. Missing: part of the cost scales with the route table, not with traffic. |
 | "Work that stays inside its domain scales with the domains: 12.5x at 16" | book 24-servers.md, peer-runtime.md table | confirmed: 12.8x at 16. |
-| peer-runtime.md performance table "same-VM Calls, 4 per domain, W=1 / 16: 470k / 6.08M" and "cross-domain Calls, W=2: 154k" | [peer-runtime.md](../peer-runtime.md#performance-on-the-test-hosts) | correct for cce069b4. This tree gives 282k / 3.61M for same-VM (regression above), and 143k for cross-domain W=2. Refresh it after the regression is resolved. |
+| peer-runtime.md performance table "same-VM Calls, 4 per domain, W=1 / 16: 470k / 6.08M" and "cross-domain Calls, W=2: 154k" | [peer-runtime.md](../peer-runtime.md#performance-on-the-test-hosts) | correct for cce069b4. This tree gives 282k / 3.61M for same-VM, but that was the fixture's clock read (fixed, [below](#same-vm-regression-cause-and-fix)); 143k for cross-domain W=2. With the fix W=1 is 460k on this host, so the row stands. |
 | "Credit round trips. A Call on an idle channel costs three network round trips" | peer-runtime.md, known-issues.md | confirmed (2.5 wire frames per data frame). Missing: bursts of Sends do not amortize credit either (2.8 per data frame), and credit frames are about 60% of what the I/O thread processes. |
 | `bridge.tx` 256 items "fill" at 16 x 16 concurrent remote Calls | peer-runtime.md, book | confirmed for Send rounds: the default limits fence the session at 8 domains x 4 Actors x 9 frames. |
 | design: one I/O thread owns every socket, TLS/HMAC, framing and credit | [design.md](../design.md) | accurate. The I/O thread also wakes itself through its own inboxes (not stated, not wrong). |
