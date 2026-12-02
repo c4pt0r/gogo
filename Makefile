@@ -1444,7 +1444,14 @@ peer-worker-images: gogo-cmd
 $(BUILD)/test_peer_worker: runtime/server/test/test_peer_worker.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_worker.c $(SERVER_PEER_WORKER_SRCS)
-test-peer-worker: $(BUILD)/test_peer_worker peer-worker-images
+# The bridge's route admission on a hand-built table (white box: the test
+# compiles peer_bridge_posix.c itself).
+SERVER_PEER_BRIDGE_TEST_SRCS = $(filter-out runtime/server/peer_bridge_posix.c,$(SERVER_PEER_WORKER_SRCS))
+$(BUILD)/test_peer_bridge: runtime/server/test/test_peer_bridge.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_bridge.c $(SERVER_PEER_BRIDGE_TEST_SRCS)
+test-peer-worker: $(BUILD)/test_peer_worker $(BUILD)/test_peer_bridge peer-worker-images
+	$(BUILD)/test_peer_bridge
 	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb GOGO_PEER_COMPACT_IMAGE=$(CURDIR)/$(BUILD)/peer-compact.ggb $(BUILD)/test_peer_worker
 test-peer-worker-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker

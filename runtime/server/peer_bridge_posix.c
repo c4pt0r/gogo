@@ -181,14 +181,17 @@ static bool current(ServerPeerBridge *b, const ServerPeerRouteToken *t) {
         b->endpoints[r->owner].boot == r->source_boot && b->endpoints[r->target].boot == r->value.remote.generation);
 }
 static bool owned(Endpoint *e, SharedRoute *r) { return !r->local || r->owner == e->index; }
+/* The spec names its slot and generation (route_spec): one slot is checked,
+ * never the table. A reused slot has a new generation and session, so an old
+ * spec never matches its replacement. */
 static int route_slot(Endpoint *e, const PeerRouteSpec *spec) {
     ServerPeerBridge *b = e->bridge;
-    if (!e->online) return -1;
-    for (uint32_t i = 0; i < b->capacity; i++) {
-        SharedRoute *s = &b->routes[i];
-        if (owned(e, s) && current(b, &s->value.token) && spec->connection == s->value.connection.token.generation &&
-            peer128_equal(&spec->session, &s->value.token.session) && peer_domain_equal(&spec->remote, &s->value.remote)) return (int)i;
-    }
+    uint32_t i = spec->transport_slot;
+    if (!e->online || i >= b->capacity) return -1;
+    SharedRoute *s = &b->routes[i];
+    if (owned(e, s) && s->value.token.generation == spec->transport_generation && current(b, &s->value.token) &&
+        spec->connection == s->value.connection.token.generation &&
+        peer128_equal(&spec->session, &s->value.token.session) && peer_domain_equal(&spec->remote, &s->value.remote)) return (int)i;
     return -1;
 }
 /* mu held: no VM terms, heaps or ports cross this publication boundary. */
@@ -984,7 +987,8 @@ int server_peer_bridge_fd(ServerPeerBridge *b, uint32_t index) { return server_i
 static PeerRouteSpec route_spec(const ServerPeerRoute *r) {
     return (PeerRouteSpec){.remote = r->remote, .session = r->token.session, .connection = r->connection.token.generation,
         .capabilities = r->connection.negotiated.capabilities, .max_frame = r->connection.negotiated.max_frame,
-        .ref_bits = r->connection.negotiated.ref_bits};
+        .ref_bits = r->connection.negotiated.ref_bits, .transport_slot = r->token.slot,
+        .transport_generation = r->token.generation};
 }
 static void sync_routes(Endpoint *e) {
     ServerPeerBridge *b = e->bridge;

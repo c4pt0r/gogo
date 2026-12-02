@@ -16,6 +16,11 @@ typedef struct PeerRouteSpec {
     uint64_t capabilities;
     uint32_t max_frame;
     uint8_t ref_bits; /* always 64: route_up refuses anything else */
+    /* The transport's own index of this route incarnation, opaque to the
+     * dispatcher (its PeerRouteToken is the dispatcher's index): a direct
+     * lookup key that the transport still verifies against its route. */
+    uint32_t transport_slot;
+    uint64_t transport_generation;
 } PeerRouteSpec;
 typedef struct PeerReservation {
     uint8_t *data;
