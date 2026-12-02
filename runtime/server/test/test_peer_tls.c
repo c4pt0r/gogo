@@ -1,5 +1,5 @@
-#include <poll.h>
 #include "peer_tls_fixture.h"
+#include <poll.h>
 #include <pthread.h>
 
 static void startup(void) {
