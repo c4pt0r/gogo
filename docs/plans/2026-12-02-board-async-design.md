@@ -1,8 +1,8 @@
 # Design: blocking operations off the VM task on the ESP32-S3 boards
 
-Status: draft for review, 2026-12-02. No code yet. Base: origin/main
-b2ca3baa. Section 13 lists the questions only the owner can answer, each
-with a recommended answer.
+Status: reviewed 2026-12-02; the review's fixes and the owner's rulings
+(section 13) are in. Base: origin/main b2ca3baa. Implementation record:
+[2026-12-02-board-async.md](2026-12-02-board-async.md).
 
 Related: the server's non-blocking `gogo/fs`
 ([design](2026-12-01-host-async-fs-design.md),
@@ -160,8 +160,14 @@ typedef struct IoJob {
 
 typedef struct IoHelper {
     void *ctx;
-    /* VM thread. 0: queued (QUEUED); -1: no helper (it could not be
-     * created): the caller runs j->run itself, now, on the VM thread. */
+    /* VM thread: make sure the helper runs (creates it the first time).
+     * 0 running; -1 it could not be created (no memory): jobs run inline
+     * until a later start succeeds. Called when a tls or ble port opens
+     * and at the first call on an asynchronous mount, never in the middle
+     * of a handshake. */
+    int (*start)(void *ctx);
+    /* VM thread. 0: queued; -1: no helper running: the caller runs
+     * j->run itself, now, on the VM thread (io_submit does both). */
     int (*submit)(void *ctx, IoJob *j);
     /* VM thread, at VM stop: waits until no job is QUEUED or RUNNING. */
     void (*drain)(void *ctx);
@@ -172,6 +178,12 @@ typedef struct IoHelper {
   the `BleBoard`); the helper allocates nothing per job. The VM side
   frees a job's memory only after it has seen `IOJ_DONE` (acquire), on
   the VM thread.
+- The helper's release store of `IOJ_DONE` is its last access to the
+  job: it records `j->us`, its own statistics and unlinks `j->next`
+  before that store, and never reads or writes the job after it (the VM
+  thread may free it at once). The wake follows the store and uses only
+  the helper's own state. A thread-mode test under ASan frees each job
+  the moment it sees DONE.
 - Completion: the helper sets `IOJ_DONE` and calls the host's wake
   (`platform_notify` on the ESP32-S3). Each user's existing `PortSource`
   checks its own jobs' state in `pending()` / `drain()`, so the helper
@@ -183,6 +195,13 @@ typedef struct IoHelper {
 - No cancel of a running job: a running FatFs call, ECDHE or NimBLE stop
   runs to its end. `cancel` lets a queued job skip its work (a dead
   actor's queued fs request, as on the server).
+- Head-of-line blocking (ruling: one FIFO, documented): a job waits for
+  every job before it. The long ones are a BLE stop (up to 2 s with a
+  phone connected), a BLE start (up to `BLE_HOST_SYNC_MS`, 2 s, when the
+  host does not sync) and the first exFAT `Usage` (seconds). Meanwhile
+  a TLS handshake or a `/sd` call waits; the other actors still run. A
+  second lane for BLE would cost a second stack (internal RAM) for a
+  rare overlap, so it is not built; the known issues say it.
 - `VmBoard` (`runtime/vm/host.h`) gets `const struct IoHelper *io`: a
   table field, no VM code. NULL: today's behaviour everywhere.
 
@@ -191,20 +210,24 @@ typedef struct IoHelper {
 - Task `gogo_io`, pinned to core 0, priority 2 (above the LCD render task
   1, equal to the config task, below every ESP-IDF task: Wi-Fi 23,
   esp_timer 22, NimBLE host). Core 1 belongs to the VM.
-- Created by the first `submit` (`xTaskCreatePinnedToCore`, internal
-  RAM) and never deleted: firmware that never touches `/sd`, TLS or BLE
-  pays nothing at run time. If creation fails (no memory), `submit`
-  answers -1 for the rest of the boot and the callers run inline: exactly
-  today's synchronous behaviour, logged once
-  (`gogo: io helper not started (free N): calls block the VM`). Once the
-  helper exists the VM thread never runs a job inline, so FatFs keeps a
-  single caller at any time (its no-op mutexes stay correct).
+- Created by `start` (`xTaskCreatePinnedToCore`, internal RAM): when a
+  `tls` or `ble` port opens (before the 34 KB TLS context or the 65 KB
+  BLE stack is allocated) or at the first call on `/sd`; never deleted.
+  Firmware that never uses them pays nothing at run time. If creation
+  fails (no memory), jobs run inline (today's synchronous behaviour,
+  logged once: `gogo: io helper not started (free N): calls block the
+  VM`) and a later `start` tries again. Once the helper exists the VM
+  thread never runs a job inline, so FatFs keeps a single caller at any
+  time (its no-op mutexes stay correct; jobs run inline only while no
+  helper has ever run).
 - Queue: an intrusive list under a `portMUX` spinlock plus a task
   notification to the helper; no FreeRTOS queue object.
-- Stack: 6144 bytes at first, trimmed in phase 2 to the measured
-  high-water mark over the worst job (FatFs with LFN and exFAT on the
-  stack, PSA X25519 / P-256, `nimble_port_init`) plus 1 KB; target
-  5120. `gogo device stats` gains `io_stack_free`, `io_jobs`,
+- Stack: 6144 bytes, trimmed in phase 2 only to the measured
+  high-water mark over the worst job plus 1 KB. The jobs to measure:
+  FatFs with LFN and exFAT on the stack, PSA X25519 / P-256,
+  `nimble_port_init`, and every path that logs (`platform_esp_log` goes
+  through newlib's `vfprintf`, about 1.5 KB of stack: the BLE start and
+  stop log lines, an SD mount failure). 5120 is a hope, not a target. `gogo device stats` gains `io_stack_free`, `io_jobs`,
   `io_max_us`, `io_inline` (calls run inline because no helper).
 - Watchdog: the helper must never keep CPU0's idle task off for long.
   Jobs that wait on DMA (SD) or semaphores (NimBLE) block; the only long
@@ -213,17 +236,21 @@ typedef struct IoHelper {
   when the current job has run 200 ms without blocking. Phase 2 measures
   the exFAT scan with the task watchdog armed.
 - Built only when `CONFIG_GOGO_SD || CONFIG_GOGO_TLS || CONFIG_GOGO_BLE`
-  and the developer switch `CONFIG_GOGO_IO_HELPER` (default y; off gives
-  today's firmware, for A/B measurements; section 13 Q4).
+  and the developer switch `CONFIG_GOGO_IO_HELPER` is on. It defaults to
+  **n** until the board tests of phases 2–4 pass (boards are unavailable
+  now), so releases keep today's behaviour; CI and the simulator run the
+  asynchronous paths. Off gives today's firmware (A/B measurements).
 
 ### 5.3 Host implementations (`platform/unix/iohelper_unix.c`)
 
-`gogo-sim` takes `--io-helper step|thread|off` (a test flag; section 13
-Q5 for the default):
-- `step`: `submit` runs the job at once on the VM thread and marks it
-  DONE; the caller still parks and is resumed by its source on the next
-  scheduler round. Deterministic (golden outputs stay stable) and it
-  exercises every park/resume path. Windows builds have this mode only.
+`gogo-sim` takes `--io-helper step|thread|off` (a test flag; default
+`step`, section 13 Q5):
+- `step`: no helper thread (`submit` answers -1), so every job runs
+  inline on the VM thread and is DONE at once; the caller still parks
+  and is resumed by its source on the next scheduler round. This is also
+  exactly the firmware's path when its helper could not start.
+  Deterministic (golden outputs stay stable) and it exercises every
+  park/resume path. Windows builds have this mode only.
 - `thread`: one pthread, the ESP32-S3 semantics (FIFO, wake through
   `gogo_host.wake`). With `--io-delay-ms N` (test flag) every job sleeps N
   ms first: the stand-in for a slow card or a 300 ms ECDHE.
@@ -236,41 +263,59 @@ synchronous, as the firmware will; `--board sticks3` has no `/sd`.
 ### 6.1 Per-mount mode
 
 `VmMount` gets a flags byte; `VM_MOUNT_ASYNC` marks a mount whose calls
-go through the executor. `vfs_init` attaches the asynchronous state
-(`vfs_async_attach`) when any mount has the flag and the board has an
-`io`. `B_FS` dispatches each call by its mount (paths by prefix, file
-calls by `slot.mnt`): an asynchronous mount takes the parked path, a
-synchronous one the existing synchronous code. The slot table is shared,
-so the Busy / TooMany / owner rules see every open file whichever mount;
-a slot keeps the `VFS_S_ASYNC` bit to say how its file is held (the
-`file` port's close must test that bit, not `vm->vfs->as`, which today
-routes every close to `async_close` once attached). Cross-mount renames
-are `BadPath` already, so no call spans both modes.
+go through the executor. After `vfs_init`, the board boot path attaches
+the asynchronous state (`vfs_io_attach`) when any mount has the flag and
+the board has an `io`. `B_FS` dispatches each call by its mount (paths
+by prefix, file calls by `slot.mnt`): an asynchronous mount takes the
+parked path, a synchronous one the existing synchronous code. The slot
+table is shared, so the Busy / TooMany / owner rules see every open file
+whichever mount. A slot's `VFS_S_ASYNC` bit says how its file is held;
+the `file` port's close needs no change (`async_close` already hands a
+slot without that bit to `vfs_close`). Cross-mount renames are `BadPath`
+already, so no call spans both modes.
 
 Board mounts: Cardputer `/sd` async; `/flash` sync on both boards until
 section 9 decides. The server keeps every mount async.
 
+VM exit: the board boot path drains the helper (`io->drain`) after the
+run and before anything is torn down, so a WriteFile (or any request)
+whose job is queued or running finishes on the medium instead of being
+cut off, and no job outlives the memory it points into.
+
 ### 6.2 The board executor (`runtime/vfs/exec_io.c`)
 
-A `VfsExecutor` over an `IoHelper`, used by the firmware and by gogo-sim:
-- `submit` (VM thread) allocates one request block from the VM arena
-  (`vm_chunk_alloc`): `IoJob`, the `VfsReq` (234 bytes on 32-bit), the
-  data piece, the result area. The arena is already reserved internal
-  RAM, so storage requests take nothing from the 40 KB of free heap; the
-  block does not move and is freed on the VM thread after DONE. At most
-  `IO_FS_INFLIGHT` blocks (default 2: one running, one queued) exist;
-  beyond that `submit` says `VFS_X_AGAIN` and the call waits in the
-  existing owner-side FIFO (a `Wait`, never `Busy`).
-- `run` (helper) is `vfs_exec` into the result area; a request whose
-  `cancel` is set and whose file handle was dropped returns without
-  touching the medium (the server's rule).
-- `ready` / `take` / `done` walk the executor's in-flight list for DONE
-  blocks (VM thread). `cancel(ticket)` sets `IoJob.cancel`.
-- `file_alloc` / `file_free`: `heap_caps_malloc` internal (task-safe);
-  a `VfsFile` is about 90 bytes, one per open `/sd` file.
-- `charge` / `uncharge` (ReadDir's gathered names): against the VM
-  arena's free bytes minus a reserve, so a ReadDir that would starve the
-  arena is `NoMemory`.
+A `VfsExecutor` over an `IoHelper`, used by the firmware and by
+gogo-sim. On the ESP32-S3 there is no reserved VM arena: the host's
+`chunk_alloc` (`platform_esp.c`) is `heap_caps_malloc` of internal RAM
+with a 160 KB counter, so every VM-side allocation competes with Wi-Fi,
+TLS and BLE for the ~40 KB that may be free, and fragments it. Hence:
+- **A fixed request pool**: `IO_FS_BLOCKS` blocks (board default 1) of
+  one size, allocated together the first time the executor needs one
+  (the first call on an asynchronous mount, right after `io->start`),
+  kept for the rest of the run, never resized. A block holds the
+  `IoJob`, the `VfsReq` (234 bytes on 32-bit), and a data area that
+  takes either a write piece or a result: `VFS_READ_MAX` (4096) +
+  `sizeof(VfsRes)`. About 4.4 KB. With one helper, a second block would
+  only let the VM prepare the next request while the helper runs one;
+  that is not worth 4.4 KB of internal RAM. When the pool is busy,
+  `submit` says `VFS_X_AGAIN` and the call waits in the existing
+  owner-side FIFO (a `Wait`, never `Busy`); CLOSE requests queue in the
+  existing pending-close list. If the pool cannot be allocated, the call
+  is `NoMemory` and the next call tries again.
+- `run` (helper) is `vfs_exec` into the block; a request whose file
+  handle was dropped returns without touching the medium (the server's
+  rule). A cancelled request is never handed back by `take`; its block
+  returns to the pool when its job is DONE.
+- `ready` / `take` / `done` look at the pool's blocks (VM thread);
+  `vfs_req_release` runs once per request when its block is freed.
+- `file_alloc` / `file_free`: the platform heap (task-safe); a `VfsFile`
+  is about 90 bytes, one per open `/sd` file.
+- `charge` / `uncharge` (ReadDir's gathered names): a byte cap
+  (`IO_FS_GATHER_MAX`, board 8 KB), so a huge directory listing is
+  `NoMemory` rather than a heap exhaustion.
+- `Wait` records (~360 bytes each, one per caller waiting on `/sd`) still
+  come from `vm_chunk_alloc`, as on the server: internal heap on the
+  board, transient.
 - No deadline: boards have no `fs-timeout-ms`; `Timeout` never comes from
   `gogo/fs` on a board, and the DEAD state never arises.
 
@@ -278,23 +323,25 @@ A `VfsExecutor` over an `IoHelper`, used by the firmware and by gogo-sim:
 
 | Constant | Server | Board |
 |---|---|---|
-| `VFS_CHUNK` (Write, WriteAt, WriteFile, ReadFile pieces) | 64 KiB | 2 KiB |
-| `RF_FIRST` (ReadFile's first piece) | 16 KiB | 2 KiB |
-| `DIR_PIECE` (ReadDir names per request) | 16 KiB | 2 KiB |
+| `VFS_CHUNK` (Write, WriteAt, WriteFile, ReadFile pieces) | 64 KiB | 4 KiB (fits the block) |
+| `RF_FIRST` (ReadFile's first piece) | 16 KiB | 4 KiB |
+| `DIR_PIECE` (ReadDir names per request) | 16 KiB | 4 KiB |
 | `Read` | one request, ≤ 4096 (`VFS_READ_MAX`) | same |
-| slot table | grows from 8, `fs-open` cap | 4 program files (`GOGO_FS_MAX_OPEN`) + 2 PSEUDO / CLOSING spares |
+| slot table | grows from 8, `fs-open` cap | 8 slots, at most 4 program files (`GOGO_FS_MAX_OPEN`, `VfsState.file_cap`); PSEUDO claims do not count |
 
 All become `#ifndef` defaults in `vfs.h`, set by the firmware and by
-gogo-sim's board profile. A 2 KiB piece is four SD sectors: the per-piece
-helper round trip (two task notifications across cores, expected tens of
-µs, measured in phase 2) is small next to an SD transfer.
+gogo-sim's board profile. A 4 KiB piece is eight SD sectors: the
+per-piece helper round trip (two task notifications across cores,
+expected tens of µs, measured in phase 2) is small next to an SD
+transfer. The file cap applies to the synchronous `vfs_open` as well, so
+mixed mounts never exceed 4 open files together.
 
 ### 6.4 ReadFile without a second copy
 
 The server gathers a ReadFile in a host buffer the size of the file and
 builds the `Bytes` at the end, because a heap `Bytes` cannot stay
-unrooted between pieces. On a board that doubles a large read's memory.
-Instead, when the first piece reports the size:
+unrooted between pieces. On a board that doubles a large read's memory
+in the internal heap. Instead, when the first piece reports the size:
 - the resumed `B_FS` (the caller is running) allocates the result with
   `bytes_make` (may collect, charges the caller, as the synchronous code
   does) and pins it with `bytes_retain`, keeping the term in the `Wait`;
@@ -304,9 +351,9 @@ Instead, when the first piece reports the size:
   `bytes_actor_exit`) is never written to;
 - the last resume stores the term in the result register, then
   `bytes_release`s the pin.
-Files ≤ `GOGO_BYTES_INLINE` (64 bytes) fit the first piece and are built
-on the heap at resume, as now. This replaces the host gather on the
-server too (one implementation; the server's tests cover it).
+Files that fit the first piece are built at resume, as now. This
+replaces the host gather on the server too (one implementation; the
+server's tests cover it).
 
 ### 6.5 Positioned reads
 
@@ -328,6 +375,8 @@ column says whether a board program can observe them.
 | A File with a request in flight is BUSY | yes | no (only its owner may use it, and the owner waits) |
 | WriteFile claims its target for the whole call: another actor's `Open(Write/Append)`, `Remove` or `Rename` of that path meanwhile is `Busy` | yes | yes, newly: today no other actor runs during a WriteFile |
 | PSEUDO claims do not count against the 4 open files | board rule (section 6.3) | no: `WriteFile` with 3 files open works, with 4 open it is `TooMany`, both as today |
+| A ReadFile holds a slot (its file, read mode) and a WriteFile holds one (its temporary) for the whole call, all pieces | yes | yes, newly: while they run, another actor's `Open` (or ReadFile, WriteFile) can get `TooMany` when the 4 are taken; today these calls held their slot only inside one uninterrupted call |
+| A ReadFile's file counts as open for the path rules | yes | yes, newly, on `/sd` (FAT: no truncate under a reader): another actor's `Open(Write)` of a path being ReadFile'd is `Busy` meanwhile; `Remove` / `Rename` of it are `Busy` on every mount |
 | A slot whose request still runs after its File was closed (its owner was killed) stays CLOSING: counts against the table, keeps its path Busy | yes | yes, for at most that request's duration: a 4th open can be `TooMany` and a write open of that path `Busy` meanwhile |
 | Pieces: other actors' calls may run between the pieces of one Write / WriteFile / ReadFile / ReadDir | yes | yes: a `ReadDir`, `Stat` or other File may see a Write half done, as data written before `Sync`/`Close` was never guaranteed |
 | An unfinished write is uncertain: a Write whose actor is killed may have written some pieces | yes | yes, newly: today a kill took effect only after the call returned |
@@ -385,9 +434,16 @@ the PSA key it creates). The VM thread may:
 - receive into `t->rx` (`u_rx`), count ACKs (`u_acked`), answer `u_tx`
   (length 0), run TCP timers, set `TS_KICK`, `TS_FIN`, `TS_SHUT`;
 - queue `Out`s (`t_command`; they wait for `TS_HS_DONE` anyway).
-It must not call any `mbedtls_ssl_*` on the context: `drive()` skips the
-connection while `TS_OFFLOAD` is set (pump and `close_notify` only run
-after the handshake; `handshake()` is the only caller before it). The
+It must not call any `mbedtls_ssl_*` on the context. `drive()` first
+clears `TS_KICK` (and `TS_RETRY`), then, while `TS_OFFLOAD` is set,
+returns without touching the context: otherwise a `TS_KICK` set by
+`u_rx` / `u_acked` during the offload keeps the layer's `pending()` true
+and the VM spins for the whole 0.3 s. The completion check (job DONE)
+comes before anything dereferences `t->c`, because a zombie has
+`t->c == NULL`. Pump and `close_notify` only run after the handshake;
+`handshake()` is the only caller before it. Records, an RST or an alert
+that arrive during the offload wait in `rx` / TCP's state and are seen
+by the first step after the completion. The
 time hooks are not needed on the helper (no clock read in this step);
 the helper thread's `clock_vm` stays NULL, and a test asserts that no
 time hook runs during an offloaded step.
@@ -396,18 +452,24 @@ time hook runs during an offloaded step.
 
 `conn_free` (port close, owner exit, TCP reset or timeout, `NoRoute`,
 handshake `TimeoutMs`) on an offloaded connection does not free it. It
-marks it a zombie: the TCP side ends as today (`t->c` and the
-`TcpUpper` link cleared, `Closed` posted by TCP's rules), and the
-`TlsConn` waits for its job. The completion path sees the zombie flag
+marks it a zombie: the TCP side ends as today (`t->c` cleared, `Closed`
+posted by TCP's rules), and the `TlsConn` waits for its job, **still in
+`ns->tls.conn`** (today `conn_free` clears that pointer; for a zombie it
+stays, so the zombie is the stack's one connection and `pending()` /
+`drain()` keep finding it). The completion path sees the zombie flag
 and frees it (`mbedtls_ssl_free`, `mbedtls_ssl_config_free`,
 `verify_free`, `hw->free`) on the VM thread. The ECDHE cannot be
 interrupted, so a zombie lives at most one step (~0.3 s). At VM stop,
 `io->drain` waits for it first.
 
-Whether the zombie still counts as the stack's one TLS connection
-(`GOGO_TLS_MAX` 1: a new `tls` open in that window is refused, as a
-second open is today) or a second context may be allocated beside it is
-section 13 Q2.
+Ruling (Q2): the zombie counts as the stack's one TLS connection
+(`GOGO_TLS_MAX` 1): a `tls` open in that window is refused, as a second
+open is today. `conn_of(ns, c)` never matches a zombie (its `c` is
+NULL), so TCP callbacks for the old pcb find nothing.
+
+The helper is started (`io->start`) in `t_open`, before the context is
+allocated; a start that fails there means this connection's ECDHE runs
+inline as today.
 
 ### 8.5 Stats and checks
 
@@ -426,12 +488,31 @@ slow parts as helper jobs. `BleHal.start` splits into:
   internal RAM below the start floor → `NoMemory` (skipped when a STOP
   job is pending: the stopping stack gives its ~65 KB back before the
   new start runs, and the start job checks the floor itself);
-  `ble_config_decode` as today; values dropped here, not in the job (so
-  a `SetValue` right after `Open` is kept).
-- `start` (helper job): `ble_host_acquire` (controller, host task, wait
-  for sync), build the GATT tables, advertise.
+  `ble_config_decode` as today.
+- `start` (helper job): works on a **private copy** of the decoded
+  `BleConfig` taken on the VM thread at submit (the driver's `b->cfg`
+  may be rewritten by the next `Open` while the job runs);
+  `ble_host_acquire` (controller, host task, wait for sync), build the
+  GATT tables, advertise; then, under the HAL's lock, it opens the event
+  queue for this session (below).
 - `stop` (helper job): stop advertising, `ble_host_release` (up to 2 s
-  with a phone connected), drop the values.
+  with a phone connected). It does **not** touch the values.
+
+Values (`SetValue`'s store, read by the host task under the lock) are
+dropped only on the VM thread: at close and in `start_check`. Never in
+a job: otherwise Close → Open → `SetValue(k)` followed by the old
+session's stop job would wipe the new `val[k]`.
+
+Sessions: every start gets a generation number; the radio side tags
+each queued event with the generation it was started under, and the
+queue accepts events only while `accepting` holds the current
+generation. `accepting` is set by the start job under the HAL's lock
+when advertising begins, and cleared on the VM thread at close; events
+of an earlier session (a late `Disconnected` from the old phone during
+the stop) are dropped, so they never reach the new port. The HAL's
+lock is created at boot (not lazily by the first open), since the
+helper and the host task may now take it before the VM does; the
+`hal_lock` comment in `ble_esp.c` changes accordingly.
 
 Program view: `ble.Open` returns as soon as `start_check` passes; the
 port is open and advertising begins when the job finishes (a phone
@@ -442,7 +523,7 @@ events stop at once (`accepting = false`), the stop runs on the helper.
 An `Open` while a stop is pending is accepted and its start job queues
 behind the stop (FIFO). A start that fails in the job (the stack did not
 start, rare once the checks passed) cannot be an `Open` error any more;
-section 13 Q1 decides how the program learns of it. Memory a closed port
+the driver posts `port.Closed{IO|NoMemory}` (section 13, ruling 1). Memory a closed port
 held comes back when the stop job ends, not when the close returns
 (documented). Provisioning at boot (`ble_prov_boot`) runs before the VM
 and is unchanged.
@@ -478,9 +559,19 @@ Constraints from the IDF docs and source:
   SR bit 15). The driver's capability table enables it only for: GD
   0xC84016/17/18 and 0xC84319, Winbond 0xEF4017, XMC-D (manufacturer
   0x46, or 0x20 with the SFDP bit), FM (0xA1). For any other ID,
-  `esp_flash_suspend_cmd_init` fails and the firmware does not boot
-  (`esp_flash_init_default_chip` returns the error). Recovery is a
-  normal `gogo flash` (ROM download mode does not depend on the app).
+  `esp_flash_suspend_cmd_init` returns an error, `init_flash`
+  (`esp_flash_spi_init.c`) asserts on it, and the board **boot-loops**
+  (assert, reset, assert). Note that the log line "Flash suspend feature
+  is enabled" is printed *before* the capability check, so it proves
+  nothing.
+- Recovery and every experiment flash are **app-only**: write the app
+  image to the app partition and nothing else, e.g.
+  `esptool --chip esp32s3 write-flash 0x10000 build/gogo.bin` (the
+  `factory` partition, `partitions.csv`) from ROM download mode (hold
+  BOOT while resetting; it does not depend on the app). Never
+  `gogo setup` (it writes the bootloader too), never `erase-flash` /
+  erase-all, never touch NVS, the image partition or `gogofs`: the
+  board's program, config and files stay.
 - Frequent interrupts or cache misses lengthen the erase ("ISR interval
   minus ISR time" must exceed tSUS, ~40 µs typical; otherwise the CPU
   starves and the task watchdog may fire). IDF suggests running only
@@ -506,8 +597,11 @@ Constraints from the IDF docs and source:
    fragment `sdkconfig.flash-suspend` (`CONFIG_SPI_FLASH_AUTO_SUSPEND=y`).
    Both with `/flash` as an **asynchronous** mount (an experiment
    switch): with auto-suspend but a synchronous mount the VM is the
-   eraser and waits anyway. Boot log must show "Flash suspend feature is
-   enabled".
+   eraser and waits anyway. Success at boot: the board boots (no
+   assert loop), the flash ID read at boot is one of the IDs in 9.1's
+   list, and the log has no line "Suspend and resume may not supported
+   for this flash model yet". (Not the "Flash suspend feature is
+   enabled" line: it comes before the check.) Flashed app-only (9.1).
 3. **Probes**:
    - VM level: `platform/esp32s3/examples/stallprobe` (new): an actor
      sleeping 1 ms in a loop records the largest gap between wakes
@@ -532,7 +626,7 @@ Constraints from the IDF docs and source:
 
 | Outcome | Condition (per board) | Action |
 |---|---|---|
-| A. Unsupported | chip not in IDF's list, or the suspend firmware does not boot | `/flash` stays synchronous on that board; known issues gain the measured erase stall; book: put `/flash` writes in actors whose latency does not matter, prefer `/sd` on the Cardputer |
+| A. Unsupported | chip not in IDF's list, or the suspend firmware boot-loops | `/flash` stays synchronous on that board; known issues gain the measured erase stall; book: put `/flash` writes in actors whose latency does not matter, prefer `/sd` on the Cardputer |
 | B. Works | VM gap p99 ≤ 5 ms and max ≤ 20 ms during erases, throughput ≥ 50 % of baseline, no reset or corruption in the soak (thresholds: section 13 Q3) | that board's sdkconfig sets auto-suspend; its `/flash` mount becomes asynchronous (same executor; LittleFS's lock already allows two callers); consider `SPI_FLASH_PLACE_FUNCTIONS_IN_IRAM=n` (+~10 KB internal RAM) as a separate measured step |
 | C. Works, too slow | stalls gone but throughput < 50 % | owner decides (Q3): either B with the slowdown documented, or A |
 | D. Unstable | any watchdog reset, corruption or boot failure in the soak | A, and the result recorded; not retried without an IDF change |
@@ -543,28 +637,35 @@ LittleFS's reads go through SPI1 with the cache disabled too.
 
 ## 10. Memory budget
 
-Internal heap, Cardputer ADV (the tight one); StickS3 the same minus
-`/sd`:
+Everything below is internal heap on the ESP32-S3: there is no reserved
+VM arena (`chunk_alloc` is `heap_caps_malloc` with a 160 KB counter), so
+"VM memory" and the ~40 KB of free heap are the same pool. Cardputer ADV
+(the tight one); StickS3 the same minus `/sd`:
 
-| Item | Where | Bytes | When |
-|---|---|---|---|
-| helper stack | internal heap | 6144 first, target 5120 (HWM + 1 KB) | from first use, never freed |
-| helper TCB and queue state | internal heap + .bss | ~400 | from first use |
-| `VfsFile` | internal heap | ~90 each | per open `/sd` file |
-| fs request blocks | VM arena | ≤ 2 × (234 + 2048 + 16), 4.4 KB for a `Read` of 4096 | per call in flight |
-| `Wait` | VM arena | ~360 | per waiting caller |
-| `VfsAsync`, slot table, PID table, stats | VM arena | ~500 | once, at attach |
-| `VfsState` growth | .bss (vfs fixed state, gate 3072) | ~40 | firmware with `/sd` |
-| TLS job | inside `TlsConn` (PSRAM on StickS3) | ~20 | per connection |
-| BLE job | `BleBoard` (.bss) | ~20 | `ble` firmware |
-| zombie TLS context | mbedTLS allocator | ≤ 34 KB peak, ≤ 0.3 s | only if Q2 allows a second context |
+| Item | Bytes | When |
+|---|---|---|
+| helper stack | 6144 (trimmed only to measured HWM + 1 KB) | from `start` (first tls/ble open or `/sd` call), never freed |
+| helper TCB and queue state | ~400 | same |
+| fs request pool (1 block: job, `VfsReq`, 4096 + 16 data) | ~4.4 KB | from the first `/sd` call, never freed |
+| `VfsFile` | ~90 each | per open `/sd` file |
+| `Wait` | ~360 | per caller waiting on `/sd`, transient |
+| `VfsAsync`, 8-slot table, PID table, stats | ~1.2 KB | at attach (boot) in firmware with async `/sd` |
+| ReadDir gather | ≤ 8 KB (`IO_FS_GATHER_MAX`) | during a ReadDir on `/sd` |
+| `VfsState` growth | ~50 (.bss, vfs fixed-state gate 3072) | firmware with `/sd` |
+| TLS job | ~20 inside `TlsConn` (PSRAM on StickS3) | per connection |
+| BLE job and config copy | ~20 + `sizeof(BleConfig)` (~400) .bss | `ble` firmware |
+| zombie TLS context | none extra: it is the connection that closed, freed ≤ 0.3 s later (Q2 ruling) | — |
 
-New permanent internal heap: about 5.5 KB once the helper has started;
-storage requests come from the already reserved VM arena (they compete
-with actors, as the synchronous `Read` result did). Possible offset: the
-VM task's 16 KB stack no longer needs room for FatFs and the ECDHE; if
-phase 2 measures a lower high-water mark, the VM stack can shrink by the
-difference (section 13 Q6).
+Permanent internal heap once started: about 6.5 KB with only TLS/BLE
+(the helper), about 11 KB on a Cardputer that has used `/sd` (helper +
+request pool), plus ~1.2 KB at boot for the async fs state. That is a
+quarter of the worst-case 40 KB margin, which is why
+`CONFIG_GOGO_IO_HELPER` stays off by default until phase 2–4 measure it
+on the boards. One block keeps fragmentation down: it is allocated once
+and never freed, instead of a 2–4 KB allocation per call. Possible
+offset: the VM task's 16 KB stack no longer needs room for FatFs and the
+ECDHE; if phase 2 measures a lower high-water mark, the VM stack can
+shrink by the difference.
 
 How it is measured (phases 2–4, on each board, A/B firmware from one
 commit with `CONFIG_GOGO_IO_HELPER` on and off):
@@ -576,8 +677,10 @@ commit with `CONFIG_GOGO_IO_HELPER` on and off):
 - scenario: boot, Wi-Fi up, `ble` port open with a phone connected, an
   https GET loop and a `/sd` write–Sync–read-back loop for 10 minutes,
   one stats line a minute;
-- acceptance: `heap_min` with the helper ≥ `heap_min` without − 6 KB, no
-  allocation failure logged, stack high-water ≥ 1 KB free on every task.
+- acceptance: `heap_min` with the helper ≥ `heap_min` without − 12 KB,
+  no allocation failure logged, stack high-water ≥ 1 KB free on every
+  task; the largest free block before and after a 10-minute run differs
+  by less than 4 KB (fragmentation).
 
 ## 11. VM core and library size
 
@@ -613,44 +716,36 @@ Target ≈ 0 holds: 0 or 4 bytes. `tools/vmsize.sh --record` after phase 2.
   events (the owner's choice).
 - **`/flash` async without suspend**: no gain (section 9.3).
 
-## 13. Questions for the owner (with recommended answers)
+## 13. Owner rulings (2026-12-02)
 
-1. **A BLE start that fails after `Open` returned.** Options: (a) the
-   driver posts `port.Closed{Reason: IO or NoMemory}` and the port stays
-   inert until the owner closes it (the message and meaning tcp, tls and
-   host ports already use; the known issue about the microphone already
-   says a port may start sending it without breaking programs);
-   (b) silent: logged and counted in `gogo device stats`, the port never
-   advertises. *Recommended: (a)*, documented in gogo/ble's comment and
-   the book; `ble.Open`'s own errors stay for what is checked at once
-   (Busy, NoMemory, BadArg).
-2. **A TLS connection closed during its offloaded step.** Its context
-   (≤ 34 KB peak) is freed when the step ends (≤ 0.3 s). (a) It still
-   counts as the stack's one connection: a `tls` open in that window is
-   refused, as a second open is today; (b) a new connection may be
-   allocated beside it (two contexts for up to 0.3 s; on the Cardputer
-   that can exhaust internal RAM, and Wi-Fi's buffers come from it too).
-   *Recommended: (a)*: bounded memory on the Cardputer; the window is
-   short and the failure is the existing one.
-3. **Thresholds for adopting flash auto-suspend** (section 9.3).
-   *Recommended:* VM gap p99 ≤ 5 ms and max ≤ 20 ms while erasing;
-   `/flash` throughput ≥ 50 % of today's; zero resets or corruptions in
-   the 1 h soak and 10 power cuts; decided per board; outcome C goes to
-   A.
-4. **Is the I/O helper a `gogo firmware` feature** (`-without iohelper`)
-   or only a developer Kconfig switch? *Recommended: Kconfig only*
-   (`CONFIG_GOGO_IO_HELPER`, default y, used for A/B measurements and as
-   an escape hatch); it changes no API, and the feature list stays about
-   hardware and ports.
-5. **gogo-sim's default `--io-helper`.** *Recommended: `step`*
-   (deterministic, exercises the same park/resume code, golden outputs
-   stable); CI also runs the fs, TLS and BLE suites with `thread` and
-   under ThreadSanitizer.
-6. **Helper creation and the VM stack.** (a) Lazy at first use, inline
-   fallback if it cannot start (no cost for firmware that never uses
-   it); (b) static at boot, and shrink the VM task's stack by what phase
-   2 measures it no longer needs. *Recommended: (a) now; revisit (b)
-   with phase 2's numbers* (b only pays if the VM stack shrinks by ≥ 4 KB).
+The questions of the first draft, as decided after review:
+
+1. **A BLE start that fails after `Open` returned:** the driver posts
+   `port.Closed{Reason: IO or NoMemory}` and the port stays inert until
+   the owner closes it (the message and meaning tcp, tls and host ports
+   already use), with the session generation of 8.6 so a stale event
+   never reaches a new port. `ble.Open`'s own errors stay for what is
+   checked at once (Busy, NoMemory, BadArg).
+2. **A TLS connection closed during its offloaded step:** the zombie
+   stays in `ns->tls.conn` and counts as the stack's one connection; a
+   `tls` open in that window (≤ 0.3 s) is refused, as a second open is
+   today.
+3. **Flash auto-suspend thresholds:** VM gap p99 ≤ 5 ms and max ≤ 20 ms
+   while erasing; `/flash` throughput ≥ 50 % of today's; zero resets or
+   corruptions in the 1 h soak and 10 power cuts; per board; outcome C
+   goes to A. Success at boot is judged by the flash ID and the absence
+   of the "Suspend and resume may not supported" line (9.2), never by
+   the "enabled" line.
+4. **The helper switch** is a developer Kconfig option only
+   (`CONFIG_GOGO_IO_HELPER`), not a `gogo firmware` feature. It defaults
+   to **n** until the board tests pass, so releases keep today's
+   behaviour; CI and the simulator exercise the asynchronous paths.
+5. **gogo-sim's default `--io-helper` is `step`.** The thread mode under
+   ThreadSanitizer is a hard CI gate for the fs, TLS and BLE suites.
+6. **Helper creation:** when a `tls` or `ble` port opens or at the first
+   `/sd` call (not in the middle of a handshake, after the 34 KB context
+   exists); a failed creation may be retried later. Creating it at boot
+   and shrinking the VM stack is revisited with phase 2's numbers.
 
 ## 14. Phases and acceptance
 
@@ -664,7 +759,13 @@ issues, book, platform README, `docs/design.md`).
   net simulator with the hand-off of section 8.2 done inline (offload bio
   swapped, the step run directly, the bio restored, `TS_KICK`): the
   handshake completes and the byte stream equals the non-offloaded run.
-  This confirms the mbedTLS 4.1.1 property before any helper exists.
+  Byte equality needs a deterministic RNG: the test's `TlsHw.random` is
+  a seeded generator (splitmix64) reset to the same seed before each run,
+  and with `GOGO_TLS_MBEDTLS_HOOKS` 1 every PSA draw (client random,
+  ECDHE key) comes from it; the peer side uses the same generator, the
+  simulated clock is fixed, and both runs are made in fresh processes so
+  PSA's global state starts equal. This confirms the mbedTLS 4.1.1
+  property before any helper exists.
 - **[board]** B0 numbers on both boards: ECDHE ms (`tls_stats`),
   handshake total, `heap_min` with Wi-Fi + TLS (+ BLE open), BLE open and
   close ms (with and without a phone), `/sd` call latencies (2 KB and
@@ -673,14 +774,18 @@ issues, book, platform README, `docs/design.md`).
 
 **Phase 1: the helper and the board executor (host)**
 - Code: `iohelper.h`, `iohelper_unix.c` (step, thread, delay),
-  `exec_io.c`, board sizes, per-mount mode, `read_at` for lfs and fat,
-  ReadFile into a pinned handle (server too), PSEUDO outside the cap,
-  `file` close by slot bit.
+  `exec_io.c` with its fixed pool, board sizes, per-mount mode, the
+  file cap, `read_at` for lfs and fat, ReadFile into a pinned handle
+  (server too), PSEUDO outside the cap, the helper drained at VM exit.
 - Tests:
   - `make test-iohelper` and `-tsan`: FIFO order, wake per completion,
-    cancel of a queued job, `drain`, inline fallback (`submit` -1).
+    cancel of a queued job, `drain`, inline fallback (`submit` -1), a
+    failed `start` retried later; under ASan the VM side frees each job
+    the moment it sees DONE (the helper must not touch it after);
+    head-of-line: a long job delays the next one by its length.
   - `make test-vfs-async` (+`-san`, `-tsan`) with a board profile
-    (`VFS_CHUNK=2048`, 4 files) over `exec_io` in step and thread modes:
+    (`VFS_CHUNK=4096`, 8 slots, file cap 4, one pool block) over
+    `exec_io` in step and thread modes:
     the whole existing suite, plus: 3 files open + WriteFile succeeds and
     4 open + WriteFile is `TooMany` (as sync); WriteFile target claim
     (`Busy` for another writer); ReadFile with a GC of the parked caller
@@ -688,7 +793,11 @@ issues, book, platform README, `docs/design.md`).
     pieces (ASan: no write after free; the handle gone); mixed mounts
     (`/flash` sync memfs, `/sd` async memfs): Busy across them, close of
     a sync slot while attached, rename across mounts `BadPath`; queue
-    full → FIFO, never `Busy`.
+    full → FIFO, never `Busy`; another actor's `Open` during a
+    multi-piece ReadFile / WriteFile gets `TooMany` with 3 others open
+    and `Busy` for a write open of the ReadFile'd path on a
+    case-insensitive (FAT-like) mount; VM exit with a job running: the
+    drain completes it and the WriteFile's target is whole.
   - Server regression: `make test-vfs-async test-server-fs` (+`-san`,
     `-tsan`) unchanged.
   - `make test-sim-async` (new): every golden program and book example
@@ -728,7 +837,10 @@ issues, book, platform README, `docs/design.md`).
   suites; known issues); a `tls` open during a zombie follows Q2; no
   time hook during the offloaded step; the real bio restored; the
   handshake never waits for an ACK after an offload (regression for
-  8.2 step 5).
+  8.2 step 5); records, an RST and an alert arriving during the
+  offload (handled by the first step after it; no busy spin: the drain
+  count during a 300 ms offload stays small); a TLS step queued behind
+  a long fs job (head-of-line) still completes.
 - **[board]** StickS3 and Cardputer: https GET of a few sites (X25519 and
   a P-256-only server); stallprobe max gap during the handshake ≤ 60 ms
   (B0: ≥ 204 ms); `offload_max_us` ≈ B0's ECDHE; handshake total within
@@ -744,7 +856,11 @@ issues, book, platform README, `docs/design.md`).
   start completes is served to the phone; `SendNotify` before a phone is
   `NotifyFailed{Closed}`; close during STARTING; open during STOPPING
   queues; a failing start job gives Q1's report; provisioning active →
-  `Busy` at `Open`.
+  `Busy` at `Open`; Close → Open → `SetValue(k)` with the old stop job
+  still pending keeps `k`'s new value; a `Disconnected` of the previous
+  session posted during its stop never reaches the new port; the start
+  job works on its own copy of the config while the next `Open`
+  rewrites the driver's.
 - **[board]** open and close with a phone connected: stallprobe max gap
   ≤ 10 ms (B0: the open/close time); 100 open/close cycles with no heap
   loss; the memory floor still refuses an open under pressure; `bleprov`
@@ -767,15 +883,16 @@ steps (8.7).
    every handshake waits forever for an ACK that cannot come.
 3. **Zombie lifetime**: freed exactly once, on the VM thread, after DONE;
    `io->drain` at VM stop; Q2's accounting.
-4. **Cross-task memory**: `IoJob.state` release/acquire; jobs embedded in
-   VM-arena blocks freed only after DONE; no VM allocator call on the
-   helper (`vm_chunk_alloc` is VM-thread only).
+4. **Cross-task memory**: `IoJob.state` release/acquire, and nothing
+   touches a job after its DONE store; pool blocks reused only after
+   DONE; no VM allocator call on the helper (`vm_chunk_alloc` is
+   VM-thread only).
 5. **FatFs single caller**: once the helper exists the VM never calls
    FatFs; the inline fallback only when the helper never started; no
    other task touches `/sd`.
 6. **Slots with a cap of 4**: PSEUDO claims outside the cap; CLOSING slots
-   of killed callers; the `file` port close dispatching on the slot's
-   `VFS_S_ASYNC` bit, not on `vm->vfs->as`.
+   of killed callers; the file cap shared by the synchronous `vfs_open`;
+   slots held for a whole ReadFile / WriteFile.
 7. **ReadFile into a pinned handle**: `bytes_make` + `bytes_retain` on
    the running caller; pieces copied on the VM thread only after the
    liveness and tag check; `bytes_actor_exit` racing a completion; the
@@ -783,14 +900,16 @@ steps (8.7).
 8. **Watchdogs and priorities on core 0**: ECDHE ≤ 0.3 s and the exFAT
    scan versus CPU0's idle task (task watchdog 5 s, RTC hang guard);
    the LCD render task starved during an ECDHE; Wi-Fi unaffected.
-9. **BLE ordering**: values dropped in `start_check`, not in the job; the
-   floor check while a stop is pending; memory returned after the close.
+9. **BLE ordering**: values dropped only on the VM thread; the session
+   generation; the start job's private config copy; the floor check while
+   a stop is pending; memory returned after the close.
 10. **Determinism**: `step` mode keeps golden outputs; `thread` mode
     differences in interleaving are expected only where actors print
     concurrently; any other difference is a bug.
 11. **`/flash` experiment safety**: never ship auto-suspend for a chip
     outside IDF's list; the firmware pair built from one commit; a boot
-    failure is recovered with `gogo flash`.
+    boot loop is recovered with an app-only `esptool write-flash 0x10000`
+    of the baseline app, never `gogo setup` or an erase.
 12. **Server regressions** from the shared changes (ReadFile, per-mount
     dispatch, `#ifndef` sizes): the server suites and the golden
     comparison against gogo-server run in phase 1.
