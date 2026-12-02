@@ -180,9 +180,35 @@ static void late_reply(ValueImage image) {
     CHECK(peer_dispatch_late_replies(a.dispatch) == 3); /* forged is not counted as late */
     finish_fixture(&a); finish_fixture(&b);
 }
+/* One transport check per route per admission: the target route once (its
+ * reserve/publish check it again in the transport), each other route named
+ * by a body PID once; a body PID whose route is down is still refused. */
+static void admission_checks(ValueImage image) {
+    DispatchFixture a, b, c; init(&a, image, 1, 8); init(&b, image, 2, 8); init(&c, image, 3, 8);
+    route(&a, 2); route(&a, 3); route(&b, 1); route(&b, 3); route(&c, 1); route(&c, 2);
+    a.readies = 0;
+    CHECK(send_to(&a, 1, &b, 0, 0, T_TRUE, WIDE_SEND) == 0 && a.readies == 1);
+    b.readies = 0; CHECK(deliver(&a, &b) == PEER_OK && b.readies == 1); (void)take(&b, 0);
+    a.readies = 0; /* the sender's own PID: on B, a PID of the entry route */
+    CHECK(send_to(&a, 1, &b, 0, 0, pid(&a, &a, 1), WIDE_SEND) == 0 && a.readies == 1);
+    b.readies = 0; CHECK(deliver(&a, &b) == PEER_OK && b.readies == 1); (void)take(&b, 0);
+    a.readies = 0; /* a PID on another route: one more */
+    CHECK(send_to(&a, 1, &b, 0, 0, pid(&a, &c, 1), WIDE_SEND) == 0 && a.readies == 2);
+    b.readies = 0; CHECK(deliver(&a, &b) == PEER_OK && b.readies == 2); (void)take(&b, 0);
+    a.readies = 0; /* a Call: the reply route is the target route */
+    CHECK(send_to(&a, 1, &b, 0, 7, T_TRUE, WIDE_CALL) == 0 && a.readies == 1);
+    CHECK(deliver(&a, &b) == PEER_OK); (void)take(&b, 0);
+    wide_call_done(&a.value.g->vm, a.value.actor[1], 7);
+    a.live[2] = false; uint32_t publishes = a.publishes; /* route to C down */
+    CHECK(send_to(&a, 1, &b, 0, 0, pid(&a, &c, 1), WIDE_SEND) == 1 && a.publishes == publishes);
+    a.live[2] = true;
+    CHECK(send_to(&a, 1, &b, 0, 0, pid(&a, &c, 1), WIDE_SEND) == 0); b.live[2] = false;
+    CHECK(deliver(&a, &b) == PEER_UNKNOWN_ROUTE);
+    finish_fixture(&a); finish_fixture(&b); finish_fixture(&c);
+}
 int main(void) {
     ValueImage image = value_image();
     round_trip(image); permissions(image); failed_admission(image); disconnect_and_fencing(image); receive_failures(image);
-    late_reply(image);
-    free(image.data); puts("peer native Actor dispatcher: 6 passed, 0 failed"); return 0;
+    late_reply(image); admission_checks(image);
+    free(image.data); puts("peer native Actor dispatcher: 7 passed, 0 failed"); return 0;
 }

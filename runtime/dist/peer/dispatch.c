@@ -8,6 +8,7 @@ typedef struct Route {
     PeerRouteSpec spec;
     uint8_t domain[PEER_DOMAIN_BYTES];
     uint64_t generation;
+    uint32_t prev, next; /* active-route list, UINT32_MAX ends it */
     bool active;
 } Route;
 typedef struct Pending {
@@ -30,6 +31,7 @@ struct PeerDispatch {
     PeerDomain self;
     PeerTransport transport;
     uint32_t nroutes, ncalls, pending, nwatches, watching, watch_head;
+    uint32_t route_head; /* active routes: lookups cost O(active), not O(max_routes) */
     uint64_t next_link;
     uint64_t late_replies; /* Replies dropped because their Call had completed */
     bool accepting, passive;
@@ -38,11 +40,17 @@ struct PeerDispatch {
     Watch *watches;
     uint64_t *exports; /* full incarnation indexed by native actor slot */
 };
+enum { ADMISSION_CHECKED = 4 };
+/* One encode or decode. Routes whose transport check passed during this
+ * admission are not checked again (begin, every PID of the body); a PID on
+ * another route costs one check per distinct route. The transport's own
+ * reserve/publish keep their checks, so a fence still wins at publish. */
 typedef struct Admission {
     PeerDispatch *dispatch;
     Route *route;
     uint64_t exports[PEER_TXN_MAX+1]; /* body identities plus Call.From */
-    uint32_t count;
+    uint32_t count, nchecked;
+    Route *checked[ADMISSION_CHECKED];
     bool active;
 } Admission;
 static uint64_t read64(const uint8_t *p) {
@@ -65,10 +73,29 @@ static PeerDispatch *state(Vm *vm) {
 static bool ready(PeerDispatch *d, Route *r) {
     return d->accepting && r->active && d->transport.ready(d->transport.ctx, &r->spec);
 }
-static Route *route_of(PeerDispatch *d, const uint8_t domain[PEER_DOMAIN_BYTES]) {
-    for (uint32_t i = 0; i < d->nroutes; i++)
-        if (!memcmp(d->routes[i].domain, domain, PEER_DOMAIN_BYTES) && ready(d, &d->routes[i])) return &d->routes[i];
+/* At most one active route has these exact domain bytes (route_up refuses
+ * a second route to one peer/domain). */
+static Route *route_find(PeerDispatch *d, const uint8_t domain[PEER_DOMAIN_BYTES]) {
+    for (uint32_t i = d->route_head; i != UINT32_MAX; i = d->routes[i].next)
+        if (!memcmp(d->routes[i].domain, domain, PEER_DOMAIN_BYTES)) return &d->routes[i];
     return NULL;
+}
+static Route *route_of(PeerDispatch *d, const uint8_t domain[PEER_DOMAIN_BYTES]) {
+    Route *r = route_find(d, domain);
+    return r && ready(d, r) ? r : NULL;
+}
+static bool admission_checked(Admission *a, Route *r) {
+    for (uint32_t i = 0; i < a->nchecked; i++) if (a->checked[i] == r) return true;
+    return false;
+}
+static void admission_check(Admission *a, Route *r) {
+    if (a->nchecked < ADMISSION_CHECKED && !admission_checked(a, r)) a->checked[a->nchecked++] = r;
+}
+/* ready() once per route per admission. */
+static bool admission_ready(Admission *a, Route *r) {
+    if (admission_checked(a, r)) return true;
+    if (!ready(a->dispatch, r)) return false;
+    admission_check(a, r); return true;
 }
 static Route *route_token(PeerDispatch *d, PeerRouteToken token) {
     if (!d || token.slot >= d->nroutes) return NULL;
@@ -99,7 +126,7 @@ static PeerResult stage(Admission *a, uint64_t actor) {
 static PeerResult begin(void *ctx, bool incoming) {
     Admission *a = ctx; (void)incoming;
     if (a->active) return PEER_BUSY;
-    if (!ready(a->dispatch, a->route)) return PEER_CLOSED;
+    if (!admission_ready(a, a->route)) return PEER_CLOSED;
     a->active = true; return PEER_OK;
 }
 static PeerResult identity(void *ctx, bool incoming, uint32_t kind, const uint8_t id[52]) {
@@ -110,7 +137,8 @@ static PeerResult identity(void *ctx, bool incoming, uint32_t kind, const uint8_
         uint64_t actor = read64(id+44);
         return incoming ? (peer_dispatch_exported(d, actor) ? PEER_OK : PEER_FORGED) : stage(a, actor);
     }
-    return route_of(d, id) ? PEER_OK : PEER_UNKNOWN_ROUTE;
+    Route *r = route_find(d, id);
+    return r && admission_ready(a, r) ? PEER_OK : PEER_UNKNOWN_ROUTE;
 }
 static void finish(void *ctx, bool commit) {
     Admission *a = ctx;
@@ -292,8 +320,7 @@ static bool link_actor(Vm *vm, Actor *a, const uint8_t to[52], bool on) {
     /* Unlink is local cancellation even after the transport stops being
      * ready, before its terminal event is consumed. Its failed control
      * submission then fences all remaining state on that connection. */
-    if (!r && !on) for (uint32_t i = 0; i < d->nroutes; i++)
-        if (d->routes[i].active && !memcmp(d->routes[i].domain, to, PEER_DOMAIN_BYTES)) { r = &d->routes[i]; break; }
+    if (!r && !on) r = route_find(d, to);
     if (!r) return !on || immediate(d, a, to, 0, R_NO_CONNECTION);
     if (on && !remote) return immediate(d, a, to, 0, R_NO_PROC); /* door cannot be linked */
     bool found;
@@ -379,7 +406,8 @@ static int message(Vm *vm, Actor *from, const uint8_t to[52], uint64_t serial, t
         d->transport.cancel(d->transport.ctx, &reservation); return -R_BAD_CODE;
     }
     Pending *pending = NULL;
-    Admission admission = { .dispatch = d, .route = r };
+    /* route_of just checked r; reserve and publish check it again. */
+    Admission admission = { .dispatch = d, .route = r, .nchecked = 1, .checked = {r} };
     PeerValuePolicy policy = { &admission, begin, identity, finish };
     PeerCodec c = codec(d, r, prefix, &policy);
     if (kind == WIDE_CALL) {
@@ -404,7 +432,7 @@ static int message(Vm *vm, Actor *from, const uint8_t to[52], uint64_t serial, t
         .source = d->self.domain, .target = r->spec.remote.domain,
         .source_boot = d->self.generation, .target_boot = r->spec.remote.generation,
         .payload = out, .payload_bytes = prefix+written };
-    if (!ready(d, r)) { result = PEER_CLOSED; goto abort; }
+    /* No ready() here: publish re-verifies the route (PeerTransport). */
     result = d->transport.publish(d->transport.ctx, &r->spec, &reservation, &frame);
     if (result == PEER_OK) commit(&admission);
     else if (pending) forget(d, pending, false);
@@ -440,7 +468,7 @@ PeerResult peer_dispatch_install(Vm *vm, const PeerDispatchConfig *c, PeerDispat
     (void)peer_domain_read(w->domain, PEER_DOMAIN_BYTES, &d->self);
     d->transport = c->transport; d->nroutes = c->max_routes; d->ncalls = c->max_calls;
     d->routes = (Route *)(d+1); d->calls = (Pending *)(d->routes+d->nroutes);
-    d->nwatches = c->max_watches; d->watch_head = UINT32_MAX; d->next_link = 1;
+    d->nwatches = c->max_watches; d->watch_head = UINT32_MAX; d->next_link = 1; d->route_head = UINT32_MAX;
     d->watches = (Watch *)(d->calls+d->ncalls);
     d->exports = (uint64_t *)(d->watches+d->nwatches);
     if (!port_add_source(vm, &source, d)) { va_free(vm, d, (size_t)bytes); return PEER_FULL; }
@@ -459,20 +487,27 @@ PeerResult peer_dispatch_route_up(PeerDispatch *d, const PeerRouteSpec *s, PeerR
     if (!d->accepting) return PEER_CLOSED;
     if (!d->transport.ready(d->transport.ctx, s)) return PEER_AUTH;
     Route *slot = NULL;
-    for (uint32_t i = 0; i < d->nroutes; i++) {
+    for (uint32_t i = d->route_head; i != UINT32_MAX; i = d->routes[i].next) {
         Route *r = &d->routes[i];
-        if (r->active && peer128_equal(&r->spec.remote.peer, &s->remote.peer) && r->spec.remote.domain == s->remote.domain)
+        if (peer128_equal(&r->spec.remote.peer, &s->remote.peer) && r->spec.remote.domain == s->remote.domain)
             return PEER_CONFLICT;
-        if (!r->active && r->generation != UINT64_MAX && !slot) slot = r;
     }
+    for (uint32_t i = 0; i < d->nroutes && !slot; i++)
+        if (!d->routes[i].active && d->routes[i].generation != UINT64_MAX) slot = &d->routes[i];
     if (!slot) return PEER_FULL;
     slot->spec = *s; (void)peer_domain_write(&s->remote, slot->domain, sizeof slot->domain);
     slot->generation++; slot->active = true;
+    uint32_t index = (uint32_t)(slot-d->routes);
+    slot->prev = UINT32_MAX; slot->next = d->route_head;
+    if (d->route_head != UINT32_MAX) d->routes[d->route_head].prev = index;
+    d->route_head = index;
     *out = (PeerRouteToken){ (uint32_t)(slot-d->routes), slot->generation }; return PEER_OK;
 }
 PeerResult peer_dispatch_route_down(PeerDispatch *d, PeerRouteToken token) {
     Route *r = route_token(d, token); if (!r) return PEER_STALE;
     r->active = false;
+    if (r->prev == UINT32_MAX) d->route_head = r->next; else d->routes[r->prev].next = r->next;
+    if (r->next != UINT32_MAX) d->routes[r->next].prev = r->prev;
     for (uint32_t i = 0; i < d->ncalls; i++) {
         Pending *p = &d->calls[i];
         if (p->caller && p->route == token.slot && p->generation == token.generation) forget(d, p, true);
@@ -489,8 +524,8 @@ PeerResult peer_dispatch_route_down(PeerDispatch *d, PeerRouteToken token) {
 void peer_dispatch_stop(PeerDispatch *d) {
     if (!d || !d->accepting) return;
     d->accepting = false;
-    for (uint32_t i = 0; i < d->nroutes; i++)
-        if (d->routes[i].active) (void)peer_dispatch_route_down(d, (PeerRouteToken){i, d->routes[i].generation});
+    while (d->route_head != UINT32_MAX)
+        (void)peer_dispatch_route_down(d, (PeerRouteToken){d->route_head, d->routes[d->route_head].generation});
 }
 static PeerResult receive_control(PeerDispatch *d, Route *r, const PeerFrame *f) {
     const uint8_t *p = f->payload;
@@ -608,7 +643,7 @@ PeerResult peer_dispatch_receive(PeerDispatch *d, PeerRouteToken token, const Pe
             d->late_replies++; return PEER_STALE;
         }
     } else if (!peer_dispatch_exported(d, actor)) return PEER_FORGED;
-    Admission admission = { .dispatch = d, .route = r };
+    Admission admission = { .dispatch = d, .route = r, .nchecked = 1, .checked = {r} }; /* checked at entry */
     PeerValuePolicy policy = { &admission, begin, identity, finish };
     PeerCodec c = codec(d, r, prefix, &policy);
     PeerResult result;

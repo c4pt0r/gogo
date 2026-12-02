@@ -16,6 +16,7 @@ typedef struct DispatchFixture {
     PeerResult reserve_error, publish_error;
     uint32_t reserves, publishes, cancels;
     uint32_t failures;
+    uint32_t readies; /* transport ready() calls made by the dispatcher */
     uint8_t payload[PEER_FRAME_MAX];
     PeerFrame sent;
     bool capture;
@@ -23,7 +24,7 @@ typedef struct DispatchFixture {
     PeerFrame captured[8];
     uint8_t captured_payload[8][PEER_CONTROL_BYTES];
 } DispatchFixture;
-static inline bool transport_ready(void *ctx, const PeerRouteSpec *s) {
+static inline bool transport_live(void *ctx, const PeerRouteSpec *s) {
     DispatchFixture *f = ctx;
     for (unsigned i = 0; i < 4; i++) {
         const PeerRouteSpec *t = &f->specs[i];
@@ -32,14 +33,17 @@ static inline bool transport_ready(void *ctx, const PeerRouteSpec *s) {
     }
     return false;
 }
+static inline bool transport_ready(void *ctx, const PeerRouteSpec *s) {
+    ((DispatchFixture *)ctx)->readies++; return transport_live(ctx, s);
+}
 static inline PeerResult reserve(void *ctx, const PeerRouteSpec *s, uint32_t n, PeerReservation *out) {
-    DispatchFixture *f = ctx; CHECK(transport_ready(ctx, s) && !f->reserved && n <= sizeof f->payload);
+    DispatchFixture *f = ctx; CHECK(transport_live(ctx, s) && !f->reserved && n <= sizeof f->payload);
     f->reserves++;
     if (f->reserve_error) return f->reserve_error;
     f->reserved = true; *out = (PeerReservation){f->payload, sizeof f->payload, f}; return PEER_OK;
 }
 static inline PeerResult publish(void *ctx, const PeerRouteSpec *s, PeerReservation *r, const PeerFrame *frame) {
-    DispatchFixture *f = ctx; CHECK(transport_ready(ctx, s) && f->reserved && r->ticket == f);
+    DispatchFixture *f = ctx; CHECK(transport_live(ctx, s) && f->reserved && r->ticket == f);
     f->reserved = false; f->publishes++;
     if (f->publish_error) return f->publish_error;
     f->sent = *frame; CHECK(frame->payload == f->payload);
