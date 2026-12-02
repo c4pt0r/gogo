@@ -31,8 +31,9 @@
 //	agents.history   bytes of conversation an agent keeps (default 3000)
 //	agents.log       1: print to the console also while the screen is open
 //	agents.ntp       the NTP server that sets the clock for TLS (default pool.ntp.org)
-//	agents.crash     for the tests: the coordinator crashes in this round
-//	                 of the first run (its agents must go with it)
+//
+// Test only, an argument (never read from the store): crash=N makes the
+// coordinator crash in round N (its agents and gate must go with it).
 package main
 
 import (
@@ -135,13 +136,13 @@ func settings() Settings {
 			c.Log = v == "1"
 		case "ntp":
 			c.NTP = v
-		case "crash":
+		case "crash": // test only: an argument, never read from the store
 			c.Crash = atoiIn(v, 0, 5, 0)
 		default:
 			c.Notes = append(c.Notes, "unknown setting "+clean(k))
 		}
 	}
-	for _, k := range []string{"base", "model", "task", "rounds", "tokens", "budget", "timeout", "parallel", "history", "log", "ntp", "crash"} {
+	for _, k := range []string{"base", "model", "task", "rounds", "tokens", "budget", "timeout", "parallel", "history", "log", "ntp"} {
 		if v, ok := sys.Config("agents." + k); ok && v != "" {
 			set(k, v)
 		}
@@ -154,6 +155,9 @@ func settings() Settings {
 		}
 		set(k, v)
 	}
+	// A compact image (target cardputer or sticks3) is a board's: the
+	// identity profile stands in for "running on a board" (it is also so
+	// in gogo-sim --board, which models a board's memory).
 	if !sys.WideIdentity() && c.Tokens > boardTokens {
 		c.Notes = append(c.Notes, "agents.tokens "+strconv.Itoa(c.Tokens)+" is over a board's "+strconv.Itoa(boardTokens)+": using "+strconv.Itoa(boardTokens))
 		c.Tokens = boardTokens

@@ -49,6 +49,9 @@ type Coord struct {
 	Calls  int
 	Tokens int
 	Spent  bool // the token budget is spent
+	// GateDown: the gate ended (it only does if it crashes); the run
+	// stops, as no call could get a slot.
+	GateDown bool
 }
 
 func (co *Coord) say(who, text string) { actor.Send(co.UI, line{who, text}) }
@@ -63,12 +66,16 @@ func (co *Coord) find(name string) *slot {
 }
 
 // start spawns s's actor with its memory limit, linked to the
-// coordinator (the agent links itself first thing): an agent ends with
-// the coordinator, and the coordinator, which traps exits, gets an
-// ExitMsg when the agent ends.
+// coordinator: the agent links itself first thing (there is no SpawnOpt
+// that links), so it ends with the coordinator, and the coordinator,
+// which traps exits, gets an ExitMsg when it ends. An agent that ends
+// before its Link runs sends no ExitMsg: the coordinator also monitors
+// it, and whichever of the two messages comes first counts (the other
+// names a PID that is no longer the agent's).
 func (co *Coord) start(s *slot) {
 	r, c, g, me := s.R, co.C, co.Gate, actor.Self()
 	s.PID = actor.SpawnOpt(func() { agent(r, c, g, me) }, actor.Options{MaxMemory: c.agentMemory()})
+	actor.Monitor(s.PID)
 	co.tellTeam()
 }
 
@@ -81,20 +88,21 @@ func (co *Coord) tellTeam() {
 	actor.Send(co.UI, team{pids})
 }
 
-// down handles an agent's exit: it is restarted (with an empty history),
-// up to maxRestarts times. It reports whether m was one of the agents'.
-func (co *Coord) down(m actor.ExitMsg) (*slot, bool) {
+// down handles the exit of from with reason code (an ExitMsg or a
+// DownMsg): an agent is restarted (with an empty history), up to
+// maxRestarts times. It reports whether from was one of the agents.
+func (co *Coord) down(from actor.PID, code int) (*slot, bool) {
 	for _, s := range co.Agents {
-		if s.PID != m.From || s.Gone {
+		if s.PID != from || s.Gone {
 			continue
 		}
 		s.Restarts++
 		if s.Restarts > maxRestarts {
 			s.Gone = true
-			co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(m.Reason.Code)+"), not restarted: too many crashes")
+			co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(code)+"), not restarted: too many crashes")
 			return s, true
 		}
-		co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(m.Reason.Code)+"), restarted "+
+		co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(code)+"), restarted "+
 			strconv.Itoa(s.Restarts)+"/"+strconv.Itoa(maxRestarts))
 		co.start(s)
 		return s, true
@@ -123,7 +131,7 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 		}
 		pid, prompt := s.PID, prompts[i]
 		co.Calls++
-		waiting[name] = actor.SpawnOpt(func() {
+		w := actor.SpawnOpt(func() {
 			actor.Link(me)
 			r, err := actor.Call(pid, Ask{prompt}, wait)
 			rep, ok := r.(Reply)
@@ -132,8 +140,12 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 			}
 			actor.Send(me, answer{seq, name, rep})
 		}, actor.Options{MaxMemory: co.C.maxBody() + 8192})
+		actor.Monitor(w) // as for an agent: a backstop for its Link
+		waiting[name] = w
 	}
 	for len(waiting) > 0 {
+		var from actor.PID
+		code := 0
 		switch m := actor.Receive().(type) {
 		case answer:
 			if m.Seq != seq {
@@ -143,23 +155,41 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 				delete(waiting, m.Name)
 				got[m.Name] = m.Rep
 			}
+			continue
 		case actor.ExitMsg:
-			s, ok := co.down(m)
-			if !ok {
-				for name, w := range waiting { // a waiter that ended without its answer
-					if w == m.From && m.Reason.Code != actor.Normal {
-						delete(waiting, name)
-						got[name] = Reply{Err: "no answer (reason " + strconv.Itoa(m.Reason.Code) + ")"}
-						break
-					}
-				}
-				continue
+			from, code = m.From, m.Reason.Code
+		case actor.DownMsg:
+			from, code = m.From, m.Reason.Code
+		default:
+			continue
+		}
+		if from == co.Gate { // no more calls can be made: the run ends
+			if !co.GateDown {
+				co.GateDown = true
+				co.say("agents", "the gate ended (reason "+strconv.Itoa(code)+"): stopping")
 			}
-			if w, busy := waiting[s.R.Name]; busy {
+			for name, w := range waiting {
 				actor.Kill(w, actor.Shutdown)
-				delete(waiting, s.R.Name)
-				got[s.R.Name] = Reply{Err: "crashed"}
+				got[name] = Reply{Err: "the gate ended"}
 			}
+			waiting = map[string]actor.PID{}
+			break
+		}
+		s, ok := co.down(from, code)
+		if !ok {
+			for name, w := range waiting { // a waiter that ended without its answer
+				if w == from && code != actor.Normal {
+					delete(waiting, name)
+					got[name] = Reply{Err: "no answer (reason " + strconv.Itoa(code) + ")"}
+					break
+				}
+			}
+			continue
+		}
+		if w, busy := waiting[s.R.Name]; busy {
+			actor.Kill(w, actor.Shutdown)
+			delete(waiting, s.R.Name)
+			got[s.R.Name] = Reply{Err: "crashed"}
 		}
 	}
 	for _, name := range names {
@@ -177,6 +207,14 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 // ask1 is ask with one agent.
 func (co *Coord) ask1(name, prompt string) Reply {
 	return co.ask([]string{name}, []string{prompt})[name]
+}
+
+// stopped ends the run if the gate has ended, and reports whether it did.
+func (co *Coord) stopped() bool {
+	if co.GateDown {
+		co.end()
+	}
+	return co.GateDown
 }
 
 // overBudget reports whether the token budget is spent, and says so the
@@ -212,6 +250,7 @@ func coordinate(c Settings, task string, ui actor.PID) {
 	}
 	me := actor.Self()
 	co.Gate = actor.Spawn(func() { gate(me, n) })
+	actor.Monitor(co.Gate) // as for an agent: a backstop for its Link
 	for _, r := range roles {
 		s := &slot{R: r}
 		co.Agents = append(co.Agents, s)
@@ -227,6 +266,9 @@ func coordinate(c Settings, task string, ui actor.PID) {
 			sp = "Current draft:\n" + draft + "\nWhat is still weak?"
 		}
 		got := co.ask([]string{"researcher", "skeptic"}, []string{rp, sp})
+		if co.stopped() {
+			return
+		}
 		if round == c.Crash {
 			panic("agents.crash") // the tests' crash: the agents and the gate must end too
 		}
@@ -236,6 +278,9 @@ func coordinate(c Settings, task string, ui actor.PID) {
 				retry = "Task: " + task + "\nYour answer so far:\n" + draft + "\n\n" + rp
 			}
 			got["researcher"] = co.ask1("researcher", retry)
+			if co.stopped() {
+				return
+			}
 		}
 		r := got["researcher"]
 		if r.Err != "" {
@@ -255,6 +300,9 @@ func coordinate(c Settings, task string, ui actor.PID) {
 			objections = "(none)"
 		}
 		e := co.ask1("editor", "Task: "+task+"\n\nDraft:\n"+draft+"\n\nObjections:\n"+objections)
+		if co.stopped() {
+			return
+		}
 		text := strings.TrimSpace(e.Text)
 		if strings.HasPrefix(text, "FINAL:") {
 			final = strings.TrimSpace(text[len("FINAL:"):])
@@ -272,6 +320,9 @@ func coordinate(c Settings, task string, ui actor.PID) {
 	}
 	if final == "" && draft != "" && !co.overBudget() {
 		e := co.ask1("editor", "The rounds are over. Reply with FINAL: and the best final answer you can make from:\n"+draft)
+		if co.stopped() {
+			return
+		}
 		text := strings.TrimSpace(e.Text)
 		if strings.HasPrefix(text, "FINAL:") {
 			final = strings.TrimSpace(text[len("FINAL:"):])

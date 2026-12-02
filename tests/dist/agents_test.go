@@ -354,12 +354,10 @@ func TestAgentsKeys(t *testing.T) {
 	}
 }
 
-// TestAgentsCoordinatorCrash: the coordinator crashes (agents.crash=1, a
-// test setting) in round 1. Its agents and its gate are linked to it and
-// end with it: 200 ms later none of them is still running (each would
-// leak on every crash and rerun otherwise; the ui checks with
-// actor.Limit). On a Cardputer with the keyboard the ui then waits for a
-// new task; a run with arguments ends.
+// TestAgentsCoordinatorCrash: the coordinator crashes (crash=1, a test
+// argument) in round 1. Its agents and its gate are linked to it and end
+// with it: 200 ms later none of them is still running (each would leak on
+// every crash and rerun otherwise; the ui checks with actor.Limit).
 func TestAgentsCoordinatorCrash(t *testing.T) {
 	agentVariants(t, func(t *testing.T, flags []string) {
 		f := startFakeLLM(t, teamReply)
@@ -369,19 +367,15 @@ func TestAgentsCoordinatorCrash(t *testing.T) {
 		n.has("agents> the crashed run left 0 actors running")
 		n.hasNot("editor>")
 	})
+}
 
-	vm := os.Getenv("GOGO_VM")
-	if vm == "" {
-		t.Fatal("GOGO_VM is not set: run `make test-go`, or build the VM with `make vm` and set GOGO_VM=$PWD/build/gogovm")
-	}
+// TestAgentsCrashNotFromStore: crash is an argument only: agents.crash in
+// the config store is not read, and the run ends normally.
+func TestAgentsCrashNotFromStore(t *testing.T) {
 	f := startFakeLLM(t, teamReply)
-	conf := writeConfig(t, []string{"agents.base=" + f.url, "agents.model=fake-model", "agents.rounds=1",
-		"agents.log=1", "agents.crash=1"})
-	cmd := exec.Command(vm, "--host-net", "--board", "cardputer", "--fs-root", t.TempDir(), build(t, agentsEx))
-	cmd.Env = append(os.Environ(), "GOGO_CONFIG="+conf)
-	cmd.Stdin = strings.NewReader("key a\nkey enter\n")
-	n := launch(t, "agents", cmd)
-	n.waitLine("agents> the coordinator crashed (reason 10)")
-	n.waitLine("agents> the crashed run left 0 actors running")
-	n.waitSub("Enter: new task")
+	n := startArgs(t, agentsEx, []string{"--board", "cardputer", "--screen", "none"},
+		[]string{"base=" + f.url, "model=fake-model", "task=t", "rounds=1"}, "agents.crash=1")
+	n.wait()
+	n.hasNot("coordinator crashed")
+	n.has("final> best effort")
 }

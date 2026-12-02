@@ -198,7 +198,7 @@ researcher's and the skeptic's calls overlap; each agent remembers its
 conversation), a 401 whose message quotes the key (redacted), a hung API
 (timeouts reported, the run goes on), a reply without `choices` (the
 agent crashes and is restarted), the bounds (rounds, token budget), a
-crash of the coordinator (`agents.crash`, a setting for the tests: none
-of its actors may be left) and typing the task. Error bodies that are not
+crash of the coordinator (the argument `crash=N`, test only and never
+read from the config store: none of its actors may be left) and typing the task. Error bodies that are not
 JSON, long messages and short keys are covered too; every test checks
 that no 8-byte part of the key shows in the output.
