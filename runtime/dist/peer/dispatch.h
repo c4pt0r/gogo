@@ -39,7 +39,9 @@ typedef struct PeerTransport {
      * dispatcher, GC, yield or deliver a message synchronously. */
     PeerResult (*reserve)(void *ctx, const PeerRouteSpec *route, uint32_t payload_capacity, PeerReservation *out);
     /* Takes the reservation on EVERY result. OK means the whole frame is
-     * accepted into the bounded transport queue. Failure must discard it;
+     * accepted into the bounded transport queue. Publish must verify the
+     * route again as ready does (the dispatcher checks it once per
+     * admission, not again before publishing). Failure must discard it;
      * if any bytes were submitted, fence/close that session, never replay.
      * Source/target fields are filled; sequence/MAC belong to transport. */
     PeerResult (*publish)(void *ctx, const PeerRouteSpec *route, PeerReservation *reservation, const PeerFrame *frame);
