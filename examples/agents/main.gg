@@ -14,20 +14,25 @@
 // The config keys (gogo config set KEY VALUE; on the host also as
 // arguments KEY=VALUE after the program, without "agents."):
 //
-//	agents.key       the API key (required by hosted APIs; typed with
-//	                 gogo config set agents.key -, never in a file of the
-//	                 repository). Sent over https only.
+//	agents.key       the API key (required by hosted APIs). On a board:
+//	                 gogo config set agents.key - (typed, kept in the
+//	                 board's store). On a computer an argument key=...
+//	                 shows in ps and the shell's history: prefer the
+//	                 local store, gogo config -local set agents.key -.
+//	                 Sent over https only, never printed.
 //	agents.base      the API's base URL (default https://api.openai.com/v1)
 //	agents.model     the model (default gpt-4o-mini)
 //	agents.task      the task (default: typed on a Cardputer, else a canned one)
 //	agents.rounds    rounds at most, 1 to 5 (default 2)
-//	agents.tokens    max_tokens of each reply (default 600)
+//	agents.tokens    max_tokens of each reply (default 600; at most 1500 on a board)
 //	agents.budget    total tokens for the run (default 20000)
 //	agents.timeout   ms for one API call (default 60000)
 //	agents.parallel  calls at once over http:// (default 3; https: 1)
 //	agents.history   bytes of conversation an agent keeps (default 3000)
 //	agents.log       1: print to the console also while the screen is open
 //	agents.ntp       the NTP server that sets the clock for TLS (default pool.ntp.org)
+//	agents.crash     for the tests: the coordinator crashes in this round
+//	                 of the first run (its agents must go with it)
 package main
 
 import (
@@ -37,8 +42,9 @@ import (
 	"gogo/sys"
 )
 
-// Settings is what the config keys and arguments say. The key is kept
-// here and in the agents' memory only: it is never printed.
+// Settings is what the config keys and arguments say. Key is empty in
+// the copy the screen actor holds: only the coordinator reads the key
+// (readKey) and hands it to the agents. It is never printed.
 type Settings struct {
 	Key, Base, Model, Task string
 	Rounds, Tokens, Budget int
@@ -46,6 +52,8 @@ type Settings struct {
 	History                int
 	Log                    bool
 	NTP                    string
+	Crash                  int
+	Notes                  []string // what settings() has to say, shown at start
 }
 
 // cannedTask is the task when none is configured or typed.
@@ -54,6 +62,11 @@ const cannedTask = "Explain in three short points when a microcontroller program
 // uiMemory is the screen actor's limit: the screen grid, the transcript
 // it keeps and the task editor (a board's default is 16 KB).
 const uiMemory = 40 * 1024
+
+// boardTokens is the largest agents.tokens on a board: the replies, the
+// agents' and the coordinator's limits grow with it, and a board has 160
+// KB for all actors.
+const boardTokens = 1500
 
 func main() {
 	c := settings()
@@ -78,14 +91,25 @@ func atoiIn(v string, lo, hi, def int) int {
 	return n
 }
 
-// settings reads the config keys agents.*, then the arguments KEY=VALUE.
+// readKey returns the key: agents.key, or the argument key=.
+func readKey() string {
+	k, _ := sys.Config("agents.key")
+	for _, a := range sys.Args() {
+		if strings.HasPrefix(a, "key=") {
+			k = a[len("key="):]
+		}
+	}
+	return strings.TrimSpace(k)
+}
+
+// settings reads the config keys agents.*, then the arguments KEY=VALUE,
+// all but the key (readKey).
 func settings() Settings {
 	c := Settings{Base: "https://api.openai.com/v1", Model: "gpt-4o-mini", Rounds: 2, Tokens: 600,
 		Budget: 20000, TimeoutMs: 60000, Parallel: 3, History: 3000, NTP: "pool.ntp.org"}
 	set := func(k, v string) {
 		switch k {
 		case "key":
-			c.Key = strings.TrimSpace(v)
 		case "base":
 			c.Base = strings.TrimSpace(v)
 			for strings.HasSuffix(c.Base, "/") {
@@ -111,11 +135,13 @@ func settings() Settings {
 			c.Log = v == "1"
 		case "ntp":
 			c.NTP = v
+		case "crash":
+			c.Crash = atoiIn(v, 0, 5, 0)
 		default:
-			println("agents: unknown setting", k)
+			c.Notes = append(c.Notes, "unknown setting "+clean(k))
 		}
 	}
-	for _, k := range []string{"key", "base", "model", "task", "rounds", "tokens", "budget", "timeout", "parallel", "history", "log", "ntp"} {
+	for _, k := range []string{"base", "model", "task", "rounds", "tokens", "budget", "timeout", "parallel", "history", "log", "ntp", "crash"} {
 		if v, ok := sys.Config("agents." + k); ok && v != "" {
 			set(k, v)
 		}
@@ -123,10 +149,14 @@ func settings() Settings {
 	for _, a := range sys.Args() {
 		k, v, ok := strings.Cut(a, "=")
 		if !ok {
-			println("agents: argument", a, "is not KEY=VALUE")
+			c.Notes = append(c.Notes, "an argument is not KEY=VALUE") // not shown: it may be a key
 			continue
 		}
 		set(k, v)
+	}
+	if !sys.WideIdentity() && c.Tokens > boardTokens {
+		c.Notes = append(c.Notes, "agents.tokens "+strconv.Itoa(c.Tokens)+" is over a board's "+strconv.Itoa(boardTokens)+": using "+strconv.Itoa(boardTokens))
+		c.Tokens = boardTokens
 	}
 	return c
 }
@@ -147,13 +177,21 @@ func (c Settings) maxBody() int {
 
 // agentMemory is an agent's memory limit: the reply (charged in full to
 // the agent), the text taken out of it, the request it builds and its
-// history.
+// history: 45.8 KiB for the defaults.
 func (c Settings) agentMemory() int { return 2*c.maxBody() + 4*c.History + 12*1024 }
 
-// redact removes the key from s (an error message from the server, which
-// may quote it) and cuts s to a line.
+// coordMemory is the coordinator's limit: a round's replies (two at once,
+// then the editor's), the draft, the notes and the editor's prompt made
+// of them: about 60 KiB for the defaults, 102 KiB for a board's most tokens.
+func (c Settings) coordMemory() int { return 4*c.maxBody() + 16*1024 }
+
+// redact returns s (an error message from the server, which may quote the
+// key) with every occurrence of the key replaced, then cut to a line. A
+// cut can leave the start of the key at the end only if s held a part of
+// the key the replacement did not match; that tail is dropped too.
 func (c Settings) redact(s string) string {
-	if len(c.Key) >= 4 {
+	s = clean(s)
+	if c.Key != "" {
 		for {
 			i := strings.Index(s, c.Key)
 			if i < 0 {
@@ -162,8 +200,38 @@ func (c Settings) redact(s string) string {
 			s = s[:i] + "[redacted]" + s[i+len(c.Key):]
 		}
 	}
-	if len(s) > 160 {
-		s = s[:160] + "..."
+	if len(s) <= 160 {
+		return s
 	}
-	return s
+	s = s[:160]
+	for k := len(c.Key) - 1; k > 0; k-- {
+		if k <= len(s) && s[len(s)-k:] == c.Key[:k] {
+			s = s[:len(s)-k]
+			break
+		}
+	}
+	return s + "..."
+}
+
+// clean replaces the control bytes of text from the network (a reply, an
+// error message) but newlines with spaces, so that it cannot move the
+// cursor or change colours on a terminal or the screen.
+func clean(s string) string {
+	bad := false
+	for i := 0; i < len(s); i++ {
+		if (s[i] < 0x20 && s[i] != '\n') || s[i] == 0x7f {
+			bad = true
+			break
+		}
+	}
+	if !bad {
+		return s
+	}
+	b := []byte(s)
+	for i, ch := range b {
+		if (ch < 0x20 && ch != '\n') || ch == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return string(b)
 }

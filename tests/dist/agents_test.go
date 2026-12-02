@@ -151,9 +151,12 @@ func runAgents(t *testing.T, flags []string, base string, args ...string) *node 
 	a := append([]string{"base=" + base, "model=fake-model", "key=" + testKey, "task=Name three primes."}, args...)
 	n := startArgs(t, agentsEx, flags, a)
 	n.wait()
-	out := strings.Join(n.output(), "\n")
-	if strings.Contains(out, testKey) || strings.Contains(n.errs, testKey) {
-		t.Errorf("the key shows in the output:\n%s\n%s", out, n.errs)
+	out := strings.Join(n.output(), "\n") + "\n" + n.errs
+	for i := 0; i+8 <= len(testKey); i++ { // not even a part of it
+		if strings.Contains(out, testKey[i:i+8]) {
+			t.Errorf("a part of the key (%q) shows in the output:\n%s", testKey[i:i+8], out)
+			break
+		}
 	}
 	return n
 }
@@ -229,6 +232,31 @@ func TestAgentsAPIError(t *testing.T) {
 		n.has("agents> stopping: researcher: " + msg)
 		n.has("agents> done: 2 calls, 0 tokens")
 		n.hasNot("editor>")
+
+		// A body that is not JSON is not shown, only its size: here the
+		// key straddles the 120th byte, where a cut would split it.
+		plain := strings.Repeat("x", 100) + " bad key " + testKey
+		f = startFakeLLM(t, func(role string, users int, text string, call int) (int, string) {
+			return 401, plain
+		})
+		n = runAgents(t, flags, f.url)
+		n.has(fmt.Sprintf("agents> stopping: researcher: HTTP 401: (a body of %d bytes)", len(plain)))
+
+		// A long JSON message is redacted first, then cut to 160 bytes;
+		// the start of a key (not the whole of it) left at the cut goes too.
+		long := strings.Repeat("y", 155) + testKey[:12] + "zzz"
+		f = startFakeLLM(t, func(role string, users int, text string, call int) (int, string) {
+			return 401, `{"error":{"message":"` + long + `"}}`
+		})
+		n = runAgents(t, flags, f.url)
+		n.has("agents> stopping: researcher: HTTP 401: " + strings.Repeat("y", 155) + "...")
+
+		// Any key is redacted, however short.
+		f = startFakeLLM(t, func(role string, users int, text string, call int) (int, string) {
+			return 429, `{"error":"slow down, k3y"}`
+		})
+		n = runAgents(t, flags, f.url, "key=k3y")
+		n.has("agents> stopping: researcher: HTTP 429: slow down, [redacted]")
 	})
 }
 
@@ -324,4 +352,36 @@ func TestAgentsKeys(t *testing.T) {
 	if out := strings.Join(n.output(), "\n"); strings.Contains(out, testKey) {
 		t.Errorf("the key shows in the output")
 	}
+}
+
+// TestAgentsCoordinatorCrash: the coordinator crashes (agents.crash=1, a
+// test setting) in round 1. Its agents and its gate are linked to it and
+// end with it: 200 ms later none of them is still running (each would
+// leak on every crash and rerun otherwise; the ui checks with
+// actor.Limit). On a Cardputer with the keyboard the ui then waits for a
+// new task; a run with arguments ends.
+func TestAgentsCoordinatorCrash(t *testing.T) {
+	agentVariants(t, func(t *testing.T, flags []string) {
+		f := startFakeLLM(t, teamReply)
+		n := runAgents(t, flags, f.url, "crash=1")
+		n.has("researcher> draft 1")
+		n.has("agents> the coordinator crashed (reason 10)")
+		n.has("agents> the crashed run left 0 actors running")
+		n.hasNot("editor>")
+	})
+
+	vm := os.Getenv("GOGO_VM")
+	if vm == "" {
+		t.Fatal("GOGO_VM is not set: run `make test-go`, or build the VM with `make vm` and set GOGO_VM=$PWD/build/gogovm")
+	}
+	f := startFakeLLM(t, teamReply)
+	conf := writeConfig(t, []string{"agents.base=" + f.url, "agents.model=fake-model", "agents.rounds=1",
+		"agents.log=1", "agents.crash=1"})
+	cmd := exec.Command(vm, "--host-net", "--board", "cardputer", "--fs-root", t.TempDir(), build(t, agentsEx))
+	cmd.Env = append(os.Environ(), "GOGO_CONFIG="+conf)
+	cmd.Stdin = strings.NewReader("key a\nkey enter\n")
+	n := launch(t, "agents", cmd)
+	n.waitLine("agents> the coordinator crashed (reason 10)")
+	n.waitLine("agents> the crashed run left 0 actors running")
+	n.waitSub("Enter: new task")
 }

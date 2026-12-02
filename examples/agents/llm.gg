@@ -11,8 +11,10 @@ import (
 // The gate: an actor that lets at most n API calls run at once. Over
 // https n is 1 (a board has one TLS connection), over http
 // agents.parallel. An agent takes a slot with an actor.Call (answered when
-// one is free) and gives it back with a Send; the gate monitors the
-// holders, so a slot held by an agent that crashed comes back by itself.
+// one is free) and gives it back with a Send; the gate monitors each
+// holder and waiter while it is one, so a slot held by an agent that
+// crashed comes back by itself. It is linked to the coordinator and ends
+// with it.
 
 // take asks the gate for a slot (the Call's reply grants it).
 type take struct{}
@@ -20,38 +22,49 @@ type take struct{}
 // give returns From's slot, or withdraws its waiting take.
 type give struct{ From actor.PID }
 
-func gate(n int) {
-	var holders []actor.PID
-	var waiting []actor.Request
+// held is a holder of a slot, or a waiter (Req: its Call), and the monitor
+// that watches it.
+type held struct {
+	PID actor.PID
+	Ref actor.Ref
+	Req actor.Request
+}
+
+func gate(coord actor.PID, n int) {
+	actor.Link(coord) // dead already: this ends the gate too
+	var holders, waiting []held
+	// drop removes p's slot or waiting take, then grants free slots.
 	drop := func(p actor.PID) {
 		for i, h := range holders {
-			if h == p {
+			if h.PID == p {
+				actor.Demonitor(h.Ref)
 				holders = append(holders[:i], holders[i+1:]...)
 				break
 			}
 		}
-		for i, r := range waiting {
-			if r.From == p {
+		for i, h := range waiting {
+			if h.PID == p {
+				actor.Demonitor(h.Ref)
 				waiting = append(waiting[:i], waiting[i+1:]...)
 				break
 			}
 		}
 		for len(holders) < n && len(waiting) > 0 {
-			r := waiting[0]
+			h := waiting[0]
 			waiting = waiting[1:]
-			holders = append(holders, r.From)
-			actor.Reply(r, true)
+			holders = append(holders, h)
+			actor.Reply(h.Req, true)
 		}
 	}
 	for {
 		switch m := actor.Receive().(type) {
 		case actor.Request:
-			actor.Monitor(m.From)
+			h := held{PID: m.From, Ref: actor.Monitor(m.From), Req: m}
 			if len(holders) < n {
-				holders = append(holders, m.From)
+				holders = append(holders, h)
 				actor.Reply(m, true)
 			} else {
-				waiting = append(waiting, m)
+				waiting = append(waiting, h)
 			}
 		case give:
 			drop(m.From)
@@ -62,8 +75,9 @@ func gate(n int) {
 }
 
 // Reply is what one API call gave: the text, or why not. Bad marks a
-// reply that is not what the API promises (status 200 without
-// choices[0].message.content): the agent lets that crash it.
+// reply that is not what the API promises (status 200 with a body that is
+// not JSON or has no choices[0].message object): the agent lets that
+// crash it.
 type Reply struct {
 	Text   string
 	Tokens int
@@ -103,7 +117,7 @@ func complete(c Settings, g actor.PID, msgs json.Array) Reply {
 		return Reply{Err: "request failed: " + err.Error()}
 	}
 	if r.Status != 200 {
-		return Reply{Err: "HTTP " + strconv.Itoa(r.Status) + ": " + c.redact(apiError(r))}
+		return Reply{Err: "HTTP " + strconv.Itoa(r.Status) + ": " + apiError(c, r)}
 	}
 	if r.Truncated {
 		return Reply{Err: "reply over " + strconv.Itoa(c.maxBody()) + " bytes"}
@@ -117,13 +131,16 @@ func complete(c Settings, g actor.PID, msgs json.Array) Reply {
 		return Reply{Err: "reply has no choices[0].message", Bad: true}
 	}
 	n, _ := v.Get("usage", "total_tokens")
-	tokens, _ := n.Int()
+	tokens, err := n.Int()
+	if err != nil || tokens < 0 { // missing or nonsense: not counted
+		tokens = 0
+	}
 	reason, _ := v.Get("choices", 0, "finish_reason")
 	why, _ := reason.Str()
 	content, _ := msg.Key("content") // null when a reasoning model spent max_tokens thinking
 	text, _ := content.Str()
 	if text == "" {
-		return Reply{Err: "empty reply (finish_reason " + why + ": raise agents.tokens)", Tokens: tokens}
+		return Reply{Err: "empty reply (finish_reason " + clean(why) + ": raise agents.tokens)", Tokens: tokens}
 	}
 	if why == "length" {
 		text = text + " [cut at max_tokens]"
@@ -131,25 +148,20 @@ func complete(c Settings, g actor.PID, msgs json.Array) Reply {
 	return Reply{Text: text, Tokens: tokens}
 }
 
-// apiError is the message of an error response: OpenAI's
-// {"error": {"message": ...}}, a string "error", or the body's start.
-func apiError(r http.Response) string {
+// apiError describes an error response: its message if the body is JSON
+// with one (OpenAI's {"error": {"message": ...}}, or a string "error"),
+// with the key redacted; else only the body's size. A body that is not
+// JSON is never shown: it could hold the key in any form.
+func apiError(c Settings, r http.Response) string {
 	v, err := json.Parse(r.Body)
 	if err == nil {
-		if m, err := v.Get("error", "message"); err == nil {
-			if s, err := m.Str(); err == nil {
-				return s
-			}
+		m, err := v.Get("error", "message")
+		if err != nil {
+			m, err = v.Get("error")
 		}
-		if m, err := v.Get("error"); err == nil {
-			if s, err := m.Str(); err == nil {
-				return s
-			}
+		if s, err := m.Str(); err == nil {
+			return c.redact(s)
 		}
 	}
-	n := r.Body.Len()
-	if n > 120 {
-		n = 120
-	}
-	return r.Body.Slice(0, n).String()
+	return "(a body of " + strconv.Itoa(r.Body.Len()) + " bytes)"
 }

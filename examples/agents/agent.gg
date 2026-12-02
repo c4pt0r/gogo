@@ -38,8 +38,9 @@ type turn struct {
 // can touch it, and it is cut (oldest turns first) to c.History bytes.
 // A reply that breaks the API's contract crashes the agent ("let it
 // crash"): its supervisor, the coordinator, restarts it with an empty
-// history.
-func agent(r Role, c Settings, g actor.PID) {
+// history. The agent is linked to the coordinator and ends with it.
+func agent(r Role, c Settings, g, coord actor.PID) {
+	actor.Link(coord) // ends with the coordinator (at once, if it is gone)
 	var hist []turn
 	for {
 		m, ok := actor.Receive().(actor.Request)

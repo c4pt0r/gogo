@@ -18,6 +18,10 @@ type line struct {
 // finished tells the ui actor the run is over.
 type finished struct{}
 
+// team tells the ui actor which actors the run has (the agents and the
+// gate), so that it can check, before the next run, that none is left.
+type team struct{ PIDs []actor.PID }
+
 // slot is a supervised agent: its role, its actor and how often it was
 // restarted.
 type slot struct {
@@ -58,16 +62,28 @@ func (co *Coord) find(name string) *slot {
 	return nil
 }
 
-// start spawns s's actor with its memory limit and monitors it.
+// start spawns s's actor with its memory limit, linked to the
+// coordinator (the agent links itself first thing): an agent ends with
+// the coordinator, and the coordinator, which traps exits, gets an
+// ExitMsg when the agent ends.
 func (co *Coord) start(s *slot) {
-	r, c, g := s.R, co.C, co.Gate
-	s.PID = actor.SpawnOpt(func() { agent(r, c, g) }, actor.Options{MaxMemory: c.agentMemory()})
-	actor.Monitor(s.PID)
+	r, c, g, me := s.R, co.C, co.Gate, actor.Self()
+	s.PID = actor.SpawnOpt(func() { agent(r, c, g, me) }, actor.Options{MaxMemory: c.agentMemory()})
+	co.tellTeam()
+}
+
+// tellTeam sends the ui the run's actors.
+func (co *Coord) tellTeam() {
+	pids := []actor.PID{co.Gate}
+	for _, s := range co.Agents {
+		pids = append(pids, s.PID)
+	}
+	actor.Send(co.UI, team{pids})
 }
 
 // down handles an agent's exit: it is restarted (with an empty history),
-// up to maxRestarts times. It reports whether pid was one of the agents.
-func (co *Coord) down(m actor.DownMsg) (*slot, bool) {
+// up to maxRestarts times. It reports whether m was one of the agents'.
+func (co *Coord) down(m actor.ExitMsg) (*slot, bool) {
 	for _, s := range co.Agents {
 		if s.PID != m.From || s.Gone {
 			continue
@@ -87,10 +103,11 @@ func (co *Coord) down(m actor.DownMsg) (*slot, bool) {
 }
 
 // ask sends each prompt to its agent (prompts[name]) at once and gathers
-// the replies. Each Call runs in a waiter actor of its own, so the calls
-// (and the agents' HTTP requests) are in flight together; the
-// coordinator meanwhile watches its agents, and an agent that crashes
-// mid-call answers "crashed" at once instead of after the Call's timeout.
+// the replies. Each Call runs in a waiter actor of its own, linked to the
+// coordinator, so the calls (and the agents' HTTP requests) are in flight
+// together; the coordinator meanwhile watches its agents, and an agent
+// that crashes mid-call answers "crashed" at once instead of after the
+// Call's timeout. A waiter that ends without answering is "no answer".
 func (co *Coord) ask(names, prompts []string) map[string]Reply {
 	co.Seq++
 	seq := co.Seq
@@ -107,6 +124,7 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 		pid, prompt := s.PID, prompts[i]
 		co.Calls++
 		waiting[name] = actor.SpawnOpt(func() {
+			actor.Link(me)
 			r, err := actor.Call(pid, Ask{prompt}, wait)
 			rep, ok := r.(Reply)
 			if err != nil || !ok {
@@ -125,10 +143,17 @@ func (co *Coord) ask(names, prompts []string) map[string]Reply {
 				delete(waiting, m.Name)
 				got[m.Name] = m.Rep
 			}
-		case actor.DownMsg:
+		case actor.ExitMsg:
 			s, ok := co.down(m)
 			if !ok {
-				continue // a waiter's end is no news
+				for name, w := range waiting { // a waiter that ended without its answer
+					if w == m.From && m.Reason.Code != actor.Normal {
+						delete(waiting, name)
+						got[name] = Reply{Err: "no answer (reason " + strconv.Itoa(m.Reason.Code) + ")"}
+						break
+					}
+				}
+				continue
 			}
 			if w, busy := waiting[s.R.Name]; busy {
 				actor.Kill(w, actor.Shutdown)
@@ -171,6 +196,10 @@ func (co *Coord) overBudget() bool {
 // of researcher and skeptic (at once), then the editor. It tells ui each
 // line and, at the end, finished.
 func coordinate(c Settings, task string, ui actor.PID) {
+	// Linked actors (the agents, the gate, the waiters) end with the
+	// coordinator, crash or not; their ends come here as ExitMsg.
+	actor.TrapExit(true)
+	c.Key = readKey()
 	co := &Coord{C: c, UI: ui}
 	n := 1
 	if !c.secure() {
@@ -181,7 +210,8 @@ func coordinate(c Settings, task string, ui actor.PID) {
 	if c.Key != "" && !c.secure() {
 		co.say("agents", "the key is not sent over http:// (https only)")
 	}
-	co.Gate = actor.Spawn(func() { gate(n) })
+	me := actor.Self()
+	co.Gate = actor.Spawn(func() { gate(me, n) })
 	for _, r := range roles {
 		s := &slot{R: r}
 		co.Agents = append(co.Agents, s)
@@ -197,8 +227,15 @@ func coordinate(c Settings, task string, ui actor.PID) {
 			sp = "Current draft:\n" + draft + "\nWhat is still weak?"
 		}
 		got := co.ask([]string{"researcher", "skeptic"}, []string{rp, sp})
+		if round == c.Crash {
+			panic("agents.crash") // the tests' crash: the agents and the gate must end too
+		}
 		if got["researcher"].Err == "crashed" { // restarted: one more try, alone
-			got["researcher"] = co.ask1("researcher", "Task: "+task)
+			retry := rp
+			if draft != "" { // the restarted researcher has lost its conversation
+				retry = "Task: " + task + "\nYour answer so far:\n" + draft + "\n\n" + rp
+			}
+			got["researcher"] = co.ask1("researcher", retry)
 		}
 		r := got["researcher"]
 		if r.Err != "" {
@@ -250,7 +287,7 @@ func coordinate(c Settings, task string, ui actor.PID) {
 }
 
 // end reports the totals and tells the ui the run is over; the agents and
-// the gate end with the coordinator (they are killed: nothing links them).
+// the gate are killed (they would end with the coordinator anyway).
 func (co *Coord) end() {
 	co.say("agents", "done: "+strconv.Itoa(co.Calls)+" calls, "+strconv.Itoa(co.Tokens)+" tokens")
 	for _, s := range co.Agents {

@@ -5,6 +5,7 @@ import (
 	"gogo/dhcp"
 	"gogo/screen"
 	"gogo/sntp"
+	"gogo/strconv"
 	"gogo/strings"
 	"gogo/sys"
 	"gogo/tui"
@@ -13,9 +14,8 @@ import (
 // keepRows is how many wrapped transcript rows the screen keeps.
 const keepRows = 80
 
-// coordMemory is the coordinator's limit: the task, the draft, the notes
-// and the replies of one round.
-const coordMemory = 48 * 1024
+// checkTeam is the ui's reminder to check a crashed run's actors.
+type checkTeam struct{}
 
 // row is one screen row of the transcript, in its colour.
 type row struct {
@@ -37,6 +37,7 @@ type View struct {
 	Editing bool
 	Edit    tui.Edit
 	Running bool
+	Team    []actor.PID // the last run's agents and gate
 }
 
 // screenMain is the ui actor: it brings the network up, gets the task
@@ -52,6 +53,9 @@ func screenMain(c Settings) {
 		v.K, v.Keys = tui.OpenKeys(tui.Buttons{A: tui.ButtonA, B: tui.ButtonB})
 	}
 	v.Log = c.Log || !v.UI || once
+	for _, n := range c.Notes {
+		v.add("agents", n)
+	}
 	v.status("starting the network")
 	if dhcp.Start(dhcp.Config{TimeoutMs: 15000}) == nil { // a host VM has its address already
 		if c.secure() && sys.Time() == 0 && c.NTP != "" { // TLS checks certificate dates
@@ -81,6 +85,8 @@ func screenMain(c Settings) {
 		switch m := msg.(type) {
 		case line:
 			v.add(m.Who, m.Text)
+		case team:
+			v.Team = m.PIDs
 		case finished:
 			v.Running = false
 			if !v.Keys {
@@ -94,11 +100,24 @@ func screenMain(c Settings) {
 		case actor.DownMsg:
 			if v.Running { // the coordinator crashed: finished never came
 				v.Running = false
-				v.add("agents", "the coordinator crashed")
-				if !v.Keys {
-					return
+				v.add("agents", "the coordinator crashed (reason "+strconv.Itoa(m.Reason.Code)+")")
+				// Its agents and gate are linked to it: give their exits a
+				// moment, then check that none is left running.
+				actor.SendAfter(actor.Self(), checkTeam{}, 200)
+			}
+		case checkTeam:
+			left := 0
+			for _, p := range v.Team {
+				if actor.Limit(p) != 0 {
+					left++
 				}
 			}
+			v.Team = nil
+			v.add("agents", "the crashed run left "+strconv.Itoa(left)+" actors running")
+			if !v.Keys {
+				return
+			}
+			v.status("Enter: new task")
 		}
 	}
 }
@@ -110,7 +129,8 @@ func (v *View) run(task string) {
 	}
 	v.Editing, v.Running, v.Back = false, true, 0
 	c, me := v.C, actor.Self()
-	actor.Monitor(actor.SpawnOpt(func() { coordinate(c, task, me) }, actor.Options{MaxMemory: coordMemory}))
+	v.C.Crash = 0 // the tests' crash is for the first run only
+	actor.Monitor(actor.SpawnOpt(func() { coordinate(c, task, me) }, actor.Options{MaxMemory: c.coordMemory()}))
 	v.status("working: " + c.Model)
 }
 
@@ -184,9 +204,10 @@ func colorOf(who string) int {
 }
 
 // add puts who's text in the transcript: on the console one line each,
-// "who> text"; on the screen wrapped to its width.
+// "who> text"; on the screen wrapped to its width. Control bytes (from a
+// server or a model) are shown as spaces.
 func (v *View) add(who, text string) {
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(clean(text), "\n")
 	if v.Log {
 		for _, l := range lines {
 			if strings.TrimSpace(l) != "" {
