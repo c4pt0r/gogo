@@ -253,6 +253,11 @@ Tests:
   (checked on the list, not by a flag: `BleBoard` is board storage, and a
   later Vm of the process, even at the same address, starts with an empty
   list). Tests: `ble_async_source_freed`, `ble_async_source_second_vm`.
+  Ruling (second re-review): in practice no kick outside a drain follows
+  a Close made while the start job ran, so that marked source stays
+  registered (one source slot, `pending` false) until the next Open
+  reuses it or the Vm ends. Accepted: the case is rare, costs one slot
+  and no events, and `src_on` keeps a later Vm correct.
 
 ## Verification (macOS)
 
