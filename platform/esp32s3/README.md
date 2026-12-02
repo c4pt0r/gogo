@@ -720,7 +720,7 @@ under "gogo", or `CONFIG_...=n` lines in an `SDKCONFIG_DEFAULTS` overlay):
 
 - `GOGO_IO_HELPER` (default **n** until it has run on the boards): the I/O
   helper (`iohelper_esp.c`, `docs/plans/2026-12-02-board-async-design.md`):
-  one task `gogo_io` on core 0, priority 2, 6 KB stack, created by the
+  one task `gogo_io` on core 0, priority 2, 8 KB stack (not measured yet), created by the
   first `tls` or `ble` open or `/sd` call, runs the `/sd` calls (FatFs; the
   Cardputer's firmware then builds the non-blocking `B_FS`,
   `GOGO_FS_ASYNC=1`, with 4 KB pieces and one 4.4 KB request block), the

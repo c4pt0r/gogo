@@ -25,7 +25,13 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 
-#define IO_STACK_BYTES 6144u   /* measured trim: high-water + 1 KB (plan phase 2) */
+/* Not measured yet (no board): the largest jobs (PSA X25519 / P-256,
+ * nimble_port_init, FatFs with LFN and exFAT on the stack, a log line's
+ * vfprintf) ran on the VM task's 16 KB before. 8 KB until a board's
+ * io_stack_free says; then trim to the high-water mark + 1 KB (plan, a
+ * [board] TODO). An overflow is caught by FreeRTOS's stack canary
+ * (CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY, ESP-IDF's default, on). */
+#define IO_STACK_BYTES 8192u
 #define IO_PRIORITY    2
 #define IO_CORE        0
 #define IO_YIELD_US    200000u /* a job running this long without blocking gives CPU0's idle a tick */

@@ -194,7 +194,7 @@ menu "gogo"
             step (ECDHE) and the BLE radio's start and stop on one helper
             task (core 0), so only the actor that asked waits and the other
             actors keep running (docs/plans/2026-12-02-board-async-design.md).
-            The task (about 6 KB of internal RAM) starts with the first tls
+            The task (an 8 KB stack of internal RAM) starts with the first tls
             or ble open or /sd call. Off until the plan's board tests pass:
             every such call then stops all actors, as before. A developer
             switch (A/B measurements), not a `gogo firmware` feature.

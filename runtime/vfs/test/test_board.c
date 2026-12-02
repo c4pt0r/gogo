@@ -314,6 +314,100 @@ TEST(board_queue_while_held) {
     bye(c);
 }
 
+/* The program ends with 4 files open on /sd and writes still pending (each
+ * owner killed while its second Write waits): the board's exit (a drain,
+ * the completions, vfs_io_detach: runtime/board/board_main.c) closes every
+ * file, the queued closes too (one request block takes one at a time), and
+ * what was written is there. Thread and step modes. */
+TEST(board_exit_closes_every_file) {
+    setup();
+    Actor *a[4];
+    uint32_t n = VFS_CHUNK - 100u;
+    uint8_t *p = pattern(n, 13);
+    term f[4];
+    for (int i = 0; i < 4; i++) {
+        char path[16];
+        snprintf(path, sizeof path, "/sd/x%d", i);
+        a[i] = actor();
+        CHECK_EQ(fs(a[i], FS_OPEN, "si", path, VFS_WRITE), R_NORMAL);
+        CHECK_EQ(ERR2(a[i]), GOGO_E_OK);
+        f[i] = R(a[i])[0];
+        CHECK_EQ(fs(a[i], FS_WRITE, "tD", f[i], p, n), R_NORMAL);
+        CHECK_EQ(ERR1(a[i]), GOGO_E_OK);
+    }
+    CHECK_EQ(gate_open_files(gate), 4);
+    if (!afx_board_step()) gate_delay(gate, 5000);
+    for (int i = 0; i < 4; i++) {
+        uint32_t r = fs_start(a[i], FS_WRITE, "tD", f[i], p, n);   /* pending (step: done, not taken) */
+        CHECK(r == VM_BUILTIN_PARK || r == R_NORMAL);
+    }
+    for (int i = 0; i < 4; i++) actor_exit(&vm, a[i], R_NORMAL, T_EMPTYSTR);   /* the program ends */
+    port_drain(&vm, vm_now(&vm));
+    afx_detach(&vm);                            /* the exit: drain, take, vfs_io_detach */
+    gate_delay(gate, 0);
+    CHECK_EQ(gate_open_files(gate), 0);         /* every file closed */
+    for (int i = 0; i < 4; i++) {
+        char rel[8];
+        snprintf(rel, sizeof rel, "/x%d", i);
+        int32_t sz;
+        bool d;
+        CHECK_EQ(memfs_be[1].stat(memfs_ctx(1), rel, &sz, &d), GOGO_E_OK);
+        CHECK(sz >= (int32_t)n);                /* the first write is there; the second may be too */
+    }
+    free(p);
+}
+
+/* Closes with no room anywhere (the one block busy, no VM memory for the
+ * pending-close list): the slots keep their files (a close owed) and the
+ * closes go to the helper later; the VM thread never closes a file itself
+ * (it would enter the held medium here and hang). */
+TEST(board_close_owed_without_memory) {
+    if (afx_board_step()) return;
+    setup();
+    Actor *a = actor(), *b = actor();
+    term f[3];
+    for (int i = 0; i < 3; i++) {
+        char path[16];
+        snprintf(path, sizeof path, "/sd/c%d", i);
+        CHECK_EQ(fs(a, FS_OPEN, "si", path, VFS_WRITE), R_NORMAL);
+        CHECK_EQ(ERR2(a), GOGO_E_OK);
+        f[i] = R(a)[0];
+        CHECK_EQ(fs(a, FS_WRITE, "ts", f[i], "data"), R_NORMAL);
+    }
+    gate_hold(gate, true);
+    int e0 = gate_entered(gate);
+    CHECK_EQ(fs_start(b, FS_STAT, "s", "/sd/c0"), VM_BUILTIN_PARK);   /* holds the one block */
+    CHECK(gate_wait_entered(gate, e0 + 1, 2000));
+    test_host_set_arena_cap(test_host_arena_used());                  /* no VM memory left */
+    for (int i = 0; i < 3; i++) port_close(&vm, f[i]);
+    CHECK_EQ(gate_open_files(gate), 3);                               /* nothing closed on the VM thread */
+    test_host_set_arena_cap(0);
+    gate_hold(gate, false);
+    CHECK_EQ(fs_finish(b, "s"), R_NORMAL);
+    afx_settle(&vm);
+    CHECK_EQ(gate_open_files(gate), 0);                               /* the owed closes went */
+    bye(a);
+    bye(b);
+}
+
+/* A helper that could not start (no memory) is tried again at the next
+ * /sd call; the call before it ran on the VM thread. */
+TEST(board_start_retried) {
+    if (afx_board_step()) return;
+    setup();
+    IoUnix *u = afx_board_io(&vm);
+    CHECK(u != NULL);
+    u->start_fails = 1;
+    Actor *a = actor();
+    CHECK_EQ(fs(a, FS_MKDIR, "s", "/sd/r1"), R_NORMAL);   /* inline */
+    CHECK_EQ(ERR1(a), GOGO_E_OK);
+    CHECK(!u->running);
+    CHECK_EQ(fs(a, FS_MKDIR, "s", "/sd/r2"), R_NORMAL);   /* the helper started now */
+    CHECK_EQ(ERR1(a), GOGO_E_OK);
+    CHECK(u->running);
+    bye(a);
+}
+
 /* Detach (VM exit) with a request running: the helper is drained first;
  * the WriteFile cut between pieces never reaches its target, no file is
  * left open and no job outlives its block. */

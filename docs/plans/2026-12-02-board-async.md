@@ -61,12 +61,18 @@ Rulings:
   A WriteFile cut between pieces by the VM's stop never reaches its target;
   its `<name>.tmp` may stay (as on a server domain's stop); the next
   WriteFile of that file replaces it.
-- **Ruling: the VM thread may still close a `/sd` file in two places**:
-  the out-of-memory fallback of `close_queue` and detach (after the
-  drain). Everywhere else the last reference of an opened file is a
-  request's, dropped on the helper. — why: FatFs's no-op locks need one
-  caller at a time; both places run only with the helper idle or in a
-  case that has never been seen (no VM memory for an 8-byte list).
+- **Ruling (revised after review): the VM thread closes a `/sd` file only
+  in detach, after the drain.** Everywhere else the last reference of an
+  opened file is a request's, dropped on the helper. The out-of-memory
+  fallback of `close_queue` (it closed the file on the VM thread, while
+  the helper might be inside FatFs) is gone: when neither the executor nor
+  the pending-close list has room, the slot keeps the file (`CLOSING |
+  VFS_S_CLOSEQ`, counted in `owed`) and its close is sent when room comes
+  back (`send_owed`, on the 2 ms retry). The slot table bounds them, so no
+  preallocation is needed. A timed-out request's File, which has no slot
+  left, is still dropped on the owner thread: server builds only (boards
+  have no fs timeout). — why: FatFs's no-op locks need one caller at a
+  time (`board_close_owed_without_memory`).
 - **Ruling: `tools/vmsize.sh` grows by 4 bytes (34423 → 34427)** although
   the board VM core is unchanged: the script's roots are the names code
   outside `runtime/vm` uses, and `builtin.c` now names `bytes_adopt` and
@@ -93,7 +99,8 @@ Tests:
 What was built:
 
 - `platform/esp32s3/main/iohelper_esp.c`: the task `gogo_io` (core 0,
-  priority 2, 6144-byte stack), created by `start`, an intrusive FIFO under
+  priority 2, an 8192-byte stack: a start, not a measure; see the TODOs),
+  created by `start`, an intrusive FIFO under
   a spinlock, the task notification, `platform_notify` after each job;
   `iohelper_esp_maybe_yield` (a job running 200 ms without blocking gives
   CPU0's idle a tick) called from `fs_fat.c`'s disk read;
@@ -217,6 +224,29 @@ Tests:
 | `make test-ble` | the fake HAL with a helper run by hand: Open returns before the start job, SetValue kept, no events before the session; Close → Open → SetValue with the old stop pending keeps the value; a Disconnected of the old session posted during its stop never reaches the new port; the start job's config copy survives the next Open; a failed start is Open's error without a helper and a `port.Closed{IO}` with one |
 | `tests/ble` | the socket phone, also with `--io-helper thread --io-delay-ms 50` (`make test-io-thread`, `test-io-tsan`) |
 
+## Review fixes
+
+- **Every `/sd` file is closed at exit.** With one request block, the
+  boot path's one drain left the third and later queued closes in the
+  pending-close list, never reaching `f_close` (FatFs flushes there):
+  their data was lost. `gogo_board_main` now calls `vfs_io_detach` after
+  the run (it drains, closes what is queued and what is still open, and
+  drains again); gogo-sim runs the same path. Test:
+  `board_exit_closes_every_file` (4 files open, second writes pending,
+  owners killed: every file closed, the data there; thread and step).
+- **The helper stack is 8 KB, not "measured" 6 KB.** The trim stays a
+  board TODO; FreeRTOS's stack canary is on (ESP-IDF's default
+  `CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y`, seen in the built
+  `sdkconfig`; our `sdkconfig.defaults` does not set it).
+- **A failed helper start is retried for `/sd` too**: `x_submit` calls
+  `io_start` on every request (`board_start_retried`).
+- **No close on the VM thread for want of memory**: the ruling above,
+  revised (`board_close_owed_without_memory`).
+- **The ble source is not removed inside its own drain.** `port_drain`
+  iterates the sources and the swap-remove would skip one for that pass;
+  `kick` leaves an idle source registered there (nothing pending) until a
+  later Open reuses it or a Close outside the drain removes it.
+
 ## Verification (macOS)
 
 - `make -k test`: all targets pass (including the new `test-vfs-board`,
@@ -250,7 +280,7 @@ Tests:
   high-water.
 - [board] A firmware with `CONFIG_GOGO_IO_HELPER=y` boots on both boards;
   `io_stack_free` after every kind of job (FatFs with LFN and exFAT, PSA
-  X25519 and P-256, `nimble_port_init`, the log lines); trim the 6144-byte
+  X25519 and P-256, `nimble_port_init`, the log lines); trim the 8192-byte
   stack only to high-water + 1 KB.
 - [board] Cardputer `/sd`: the full `examples/sddemo` checklist with the
   helper; a ticker's max gap <= 10 ms during 64 KB writes and WriteFile;

@@ -77,8 +77,12 @@ static int x_submit(void *ctx, const VfsReq *req, const uint8_t *data, uint32_t 
                     uint64_t *ticket) {
     VfsIo *x = ctx;
     if (n + cap > AREA) return VFS_X_NOMEM;
+    /* The helper first (then the pool), on every request: a start that
+     * failed (no memory) is tried again; cheap once the helper runs. Jobs
+     * run inline only while none has ever started, so the medium keeps one
+     * caller at a time. */
+    (void)io_start(x->io);
     if (!x->pool) {
-        (void)io_start(x->io);   /* the helper first: then the pool (it cannot fail later for want of one) */
         x->pool = vm_chunk_alloc(x->vm, VFS_IO_BLOCKS * sizeof(Blk));
         if (!x->pool) return VFS_X_NOMEM;
         memset(x->pool, 0, VFS_IO_BLOCKS * sizeof(Blk));

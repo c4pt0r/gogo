@@ -28,6 +28,8 @@ void afx_detach(Vm *vm);   /* no-op if not attached */
 VfsAsyncStats *afx_stats(void);
 /* TEST_FS_BOARD built with $GOGO_TEST_IO=step: no helper thread. */
 bool afx_board_step(void);
+/* TEST_FS_BOARD: vm's IoUnix (iohelper_unix.h), or NULL. */
+void *afx_board_io(Vm *vm);
 
 /* Runs vm's fs source until a is woken (true) or ms pass (false); a is
  * then off the run queue and WAITING again (a test drives it by hand). */

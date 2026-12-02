@@ -222,12 +222,14 @@ typedef struct IoHelper {
   helper has ever run).
 - Queue: an intrusive list under a `portMUX` spinlock plus a task
   notification to the helper; no FreeRTOS queue object.
-- Stack: 6144 bytes, trimmed in phase 2 only to the measured
+- Stack: 8192 bytes to start (review: 6144 was never measured), trimmed
+  only to the measured
   high-water mark over the worst job plus 1 KB. The jobs to measure:
   FatFs with LFN and exFAT on the stack, PSA X25519 / P-256,
   `nimble_port_init`, and every path that logs (`platform_esp_log` goes
   through newlib's `vfprintf`, about 1.5 KB of stack: the BLE start and
-  stop log lines, an SD mount failure). 5120 is a hope, not a target. `gogo device stats` gains `io_stack_free`, `io_jobs`,
+  stop log lines, an SD mount failure). An overflow trips FreeRTOS's stack
+  canary (`CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY`, ESP-IDF's default). `gogo device stats` gains `io_stack_free`, `io_jobs`,
   `io_max_us`, `io_inline` (calls run inline because no helper).
 - Watchdog: the helper must never keep CPU0's idle task off for long.
   Jobs that wait on DMA (SD) or semaphores (NimBLE) block; the only long
@@ -644,7 +646,7 @@ VM arena (`chunk_alloc` is `heap_caps_malloc` with a 160 KB counter), so
 
 | Item | Bytes | When |
 |---|---|---|
-| helper stack | 6144 (trimmed only to measured HWM + 1 KB) | from `start` (first tls/ble open or `/sd` call), never freed |
+| helper stack | 8192 (trimmed only to measured HWM + 1 KB) | from `start` (first tls/ble open or `/sd` call), never freed |
 | helper TCB and queue state | ~400 | same |
 | fs request pool (1 block: job, `VfsReq`, 4096 + 16 data) | ~4.4 KB | from the first `/sd` call, never freed |
 | `VfsFile` | ~90 each | per open `/sd` file |
@@ -656,8 +658,8 @@ VM arena (`chunk_alloc` is `heap_caps_malloc` with a 160 KB counter), so
 | BLE job and config copy | ~20 + `sizeof(BleConfig)` (~400) .bss | `ble` firmware |
 | zombie TLS context | none extra: it is the connection that closed, freed ≤ 0.3 s later (Q2 ruling) | — |
 
-Permanent internal heap once started: about 6.5 KB with only TLS/BLE
-(the helper), about 11 KB on a Cardputer that has used `/sd` (helper +
+Permanent internal heap once started: about 8.5 KB with only TLS/BLE
+(the helper), about 13 KB on a Cardputer that has used `/sd` (helper +
 request pool), plus ~1.2 KB at boot for the async fs state. That is a
 quarter of the worst-case 40 KB margin, which is why
 `CONFIG_GOGO_IO_HELPER` stays off by default until phase 2–4 measure it

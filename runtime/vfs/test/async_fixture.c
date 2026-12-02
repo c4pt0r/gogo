@@ -103,6 +103,10 @@ VfsAsyncStats *afx_stats(void) { return &stats; }
 static IoUnix io_units[8];
 static bool step_mode(void) { const char *m = getenv("GOGO_TEST_IO"); return m && m[0] == 's'; }
 bool afx_board_step(void) { return step_mode(); }
+void *afx_board_io(Vm *vm) {
+    for (int i = 0; i < 8; i++) if (atts[i].vm == vm) return &io_units[i];
+    return NULL;
+}
 void afx_attach(Vm *vm, uint32_t max_open, uint32_t timeout_ms) {
     (void)max_open;
     CHECK_EQ(timeout_ms, 0u);                      /* boards have no fs timeout */

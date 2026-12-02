@@ -88,6 +88,13 @@ int gogo_board_main(const VmBoard *b, const gogo_host *h, BoardRun *r, const uin
     /* ...and their completions are taken (a TLS connection closed during
      * its offloaded step is freed now). */
     if (b->io) port_drain(r->vm, vm_now(r->vm));
+#if GOGO_FS_ASYNC
+    /* The asynchronous mounts' files: every close still queued (one
+     * request block takes one at a time) and every file still open is
+     * closed now, on the drained helper's medium (FatFs flushes at f_close:
+     * a close left in the queue would lose the data). */
+    vfs_io_detach(r->vm);
+#endif
 #if GOGO_BOARD_PORTS
     if (ports) board_ports_end(ports);
 #endif

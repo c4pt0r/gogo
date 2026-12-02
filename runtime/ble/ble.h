@@ -149,6 +149,7 @@ typedef struct BleBoard {
     bool opening;               /* in ble_open: a start that fails at once is Open's error */
     int32_t closed_reason;
     bool src;                   /* the event source is registered (ctx: the BleHal) */
+    bool draining;              /* inside its drain: kick leaves the source registered */
 } BleBoard;
 enum { BLE_JOB_START = 1, BLE_JOB_STOP = 2 };
 enum { BLE_RADIO_OFF = 0, BLE_RADIO_ON = 1 };

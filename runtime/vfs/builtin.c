@@ -516,6 +516,7 @@ struct VfsAsync {
     Pending *closes;                 /* CLOSEs not sent yet (no room) */
     uint32_t n_closes, cap_closes;
     uint32_t inflight;               /* requests sent and not taken, CLOSEs included */
+    uint32_t owed;                   /* slots holding a close not sent yet (VFS_S_CLOSEQ) */
     uint64_t retry_at, sweep_at;
     uint16_t next_tag;
     VfsAsyncStats *stats, own;
@@ -631,21 +632,17 @@ static bool slots_grow(Vm *vm, VfsState *st, VfsAsync *as) {
 
 static void slot_free(VfsState *st, int i) { if (i >= 0) slot_at(st, i)->used = 0; }
 
-static void close_queue(Vm *vm, VfsAsync *as, VfsFile *f, int slot) {
+/* False: no VM memory for the list (nothing kept). */
+static bool close_queue(Vm *vm, VfsAsync *as, VfsFile *f, int slot) {
     if (as->n_closes == as->cap_closes) {
         uint32_t cap = as->cap_closes ? as->cap_closes * 2u : 8u;
         Pending *t = vm_chunk_alloc(vm, cap * sizeof *t);
-        if (!t) {
-            /* Out of VM memory with nowhere to keep it: drop the reference
-             * here (this thread then closes the descriptor). */
-            vfs_file_unref(f);
-            slot_free(vm->vfs, slot);
-            return;
-        }
+        if (!t) return false;
         if (as->closes) { memcpy(t, as->closes, as->n_closes * sizeof *t); vm_chunk_free(vm, as->closes, as->cap_closes * sizeof *t); }
         as->closes = t; as->cap_closes = cap;
     }
     as->closes[as->n_closes++] = (Pending){ f, slot };
+    return true;
 }
 static bool close_send(VfsAsync *as, VfsFile *f, int slot) {
     VfsReq q;
@@ -677,8 +674,40 @@ static void retire(Vm *vm, VfsAsync *as, VfsFile *f, int slot, bool idle) {
      * board's Close frees it (Close then Open never sees TooMany); the
      * descriptor closes on a pool thread. Else the slot stays CLOSING
      * until the CLOSE completes. */
-    if (idle) { slot_free(vm->vfs, slot); slot = -1; }
-    if (as->n_closes || !close_send(as, f, slot)) close_queue(vm, as, f, slot);
+    int cs = idle ? -1 : slot;
+    if ((!as->n_closes && close_send(as, f, cs)) || close_queue(vm, as, f, cs)) {
+        if (idle) slot_free(vm->vfs, slot);
+        return;
+    }
+    /* No room in the executor and no VM memory to queue the close: the
+     * slot keeps the reference (CLOSING, a close owed) and the close goes
+     * when room comes back (src_drain). Never closed here: on a board the
+     * VM thread must not call the medium while the helper may be in it. */
+    if (slot >= 0) {
+        VfsSlot *s = slot_at(vm->vfs, slot);
+        s->used = (uint8_t)(s->used | VFS_S_CLOSING | VFS_S_CLOSEQ);
+        s->f.p = f;
+        as->owed++;
+        if (!as->retry_at) as->retry_at = vm_now(vm) + RETRY_MS;
+        return;
+    }
+    /* No slot to keep it in: a timed-out request's File (server builds
+     * only: boards have no fs timeout); the host's medium is thread-safe. */
+    vfs_file_unref(f);
+}
+
+/* The closes the slots still owe (VFS_S_CLOSEQ), as room allows. */
+static void send_owed(Vm *vm, VfsAsync *as) {
+    VfsState *st = vm->vfs;
+    for (uint32_t i = 0; as->owed && i < VFS_NSLOTS(st); i++) {
+        VfsSlot *s = slot_at(st, (int)i);
+        if (!(s->used & VFS_S_CLOSEQ)) continue;
+        VfsFile *f = s->f.p;
+        if (!((!as->n_closes && close_send(as, f, (int)i)) || close_queue(vm, as, f, (int)i))) return;
+        s->used &= (uint8_t)~VFS_S_CLOSEQ;   /* CLOSING until its CLOSE completes */
+        s->f.p = NULL;
+        as->owed--;
+    }
 }
 
 static void async_close(Vm *vm, int slot) {
@@ -1426,19 +1455,19 @@ static bool src_pending(const Vm *vm, void *ctx) {
     if (as->ex->ready(as->ex->ctx)) return true;
     uint64_t now = vm_now(vm), d = first_deadline(as);
     if (d && d <= now) return true;
-    if ((as->fifo || as->n_closes) && as->retry_at <= now) return true;
+    if ((as->fifo || as->n_closes || as->owed) && as->retry_at <= now) return true;
     return as->woken && as->sweep_at <= now;
 }
 static bool src_live(const Vm *vm, void *ctx) {
     (void)vm;
     const VfsAsync *as = ctx;
-    return as->count || as->inflight || as->n_closes;
+    return as->count || as->inflight || as->n_closes || as->owed;
 }
 static bool src_deadline(const Vm *vm, void *ctx, uint64_t *deadline) {
     (void)vm;
     VfsAsync *as = ctx;
     uint64_t d = first_deadline(as), best = d ? d : UINT64_MAX;
-    if ((as->fifo || as->n_closes) && as->retry_at < best) best = as->retry_at;
+    if ((as->fifo || as->n_closes || as->owed) && as->retry_at < best) best = as->retry_at;
     if (as->woken && as->sweep_at < best) best = as->sweep_at;
     if (best == UINT64_MAX) return false;
     *deadline = best;
@@ -1505,7 +1534,8 @@ static void src_drain(Vm *vm, void *ctx, uint64_t now_unused) {
             woken_add(as, w);
             wake(vm, w->pid);
         }
-        as->retry_at = as->fifo || as->n_closes ? now + RETRY_MS : 0;
+        send_owed(vm, as);
+        as->retry_at = as->fifo || as->n_closes || as->owed ? now + RETRY_MS : 0;
     }
 }
 
@@ -1571,7 +1601,7 @@ void vfs_async_detach(Vm *vm) {
 
 bool vfs_async_idle(const Vm *vm) {
     const VfsAsync *as = vm->vfs ? vm->vfs->as : NULL;
-    return !as || (!as->count && !as->inflight && !as->n_closes);
+    return !as || (!as->count && !as->inflight && !as->n_closes && !as->owed);
 }
 #endif
 

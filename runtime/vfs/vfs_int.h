@@ -42,7 +42,9 @@ enum {
     VFS_S_BUSY = 4,                  /* a request runs on it */
     VFS_S_CLOSING = 8,               /* its File was closed; freed when its last request returns */
     VFS_S_DEAD = 16,                 /* a request timed out: every file op is Closed */
-    VFS_S_PSEUDO = 32                /* a WriteFile's claim on its target: no file */
+    VFS_S_PSEUDO = 32,               /* a WriteFile's claim on its target: no file */
+    VFS_S_CLOSEQ = 64                /* CLOSING, its close not sent yet (no VM memory to queue
+                                      * it): the slot keeps the reference in f.p until it goes */
 };
 /* Live for the path rules: in use and not closed, or closed while a
  * request still runs on it (its file may still be written). */

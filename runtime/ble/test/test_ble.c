@@ -421,7 +421,13 @@ TEST(ble_async_open_then_start) {
     run_jobs();
     CHECK_EQ(stops, 2);
     drain();
-    CHECK(!board.src);                                            /* nothing left: the source went */
+    CHECK(board.src);                                             /* not removed inside its own drain */
+    CHECK(!board.port && !board.job_op);                          /* idle: nothing pending */
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* reused */
+    CHECK(bp != T_NIL);
+    port_close(&vm, bp);
+    run_jobs();
+    drain();
     teardown();
 }
 

@@ -297,7 +297,11 @@ static bool post_closed(struct Vm *vm, Port *p, int32_t reason);
 static void src_drain(struct Vm *vm, void *ctx, uint64_t now) {
     const BleHal *hal = ctx;
     BleBoard *b = hal->board;
-    if (job_waits(b)) kick(vm, hal);            /* may end the source: hal stays, b->port says */
+    if (job_waits(b)) {
+        b->draining = true;
+        kick(vm, hal);                          /* hal stays; b->port says whether a port is left */
+        b->draining = false;
+    }
     Port *p = b->port;
     if (!p) return;
     if (b->closed_owed && post_closed(vm, p, b->closed_reason)) b->closed_owed = false;
@@ -441,7 +445,11 @@ static void kick(struct Vm *vm, const BleHal *hal) {
             break;
         }
     }
-    if (!b->job_op && !b->port && b->src) {
+    /* Never from inside the source's own drain: port_drain iterates the
+     * sources, and a removal there (the last moved into this place) would
+     * skip one for that pass. There the idle source stays (nothing
+     * pending) until a later Open reuses it or a Close removes it. */
+    if (!b->job_op && !b->port && b->src && !b->draining) {
         port_remove_source(vm, &ble_source);
         b->src = false;
     }
