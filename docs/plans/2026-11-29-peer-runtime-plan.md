@@ -202,17 +202,17 @@ flowchart TD
 
 ## 当前执行记录
 
-| 工作包 | 状态 | 本轮证据 |
+| 工作包 | 状态 | 证据 |
 |---|---|---|
-| 00 | 完成 | `e3c625a`，Go 1.27.1，固定分片长期决策 |
-| 01 | 完成，随消息闭环里程碑提交 | 7 个 hostnet 回归、ASan/UBSan/LSan、Clang TSan、C/Go 分布式回归通过 |
-| 02 | 完成，随消息闭环里程碑提交 | 9 个场景，两轮 3 秒基线；JSONL 与测量口径已保存 |
-| 03 | 完成，随消息闭环里程碑提交 | 10 个 inbox 测试；ASan/UBSan/LSan、Clang TSan、无可变全局状态检查通过 |
-| 04 | Linux 验收完成并提交；macOS 待验证 | 单 VM reactor CLI、真实分布式回归、sanitizer、并发检查和四轮性能对照 |
-| 05 | Linux 验收完成并提交；macOS 待验证 | 独立多 VM server、共享 reactor；7 组 worker / 2 组 Go 集成测试及 ASan/UBSan/LSan/TSan 通过，含 main 退出后槽位复用 |
-| 06 | 进行中：wire/identity、VM codec、生命周期绑定已验证；06-W 的宽值、本地 PID/Ref、I/O、宿主接口、宽 codec、native 审计和镜像/C embedding 契约已完成 | 协议 9、紧凑 VM 10；宽值 22、hostnet 11、宿主 6、codec 8、订阅 3、mic 2；profile 宽 5 / compact 3；dispatcher/同机三进程链路已接通；大规模身份 churn 和容量验收尚未完成 |
-| 07 | Linux 同机多进程静态切片验收完成；跨物理主机待验收 | `gogopeer`、`gogo/peer.Door`；C worker 集成 3 组、Go 进程/CLI 2 组；ASan/UBSan/LSan/TSan 及 v1/MCU 回归；Cardputer 真机 16 个 C 用例、64 次 Wi-Fi RPC 与 pump 2 项通过 |
-| 08–11 | 进行中：08/09 基本链路与完整实例事件已接通，10 已接通 domain 名称、业务 Ready、分页状态、Actor 服务目录、node wide facade 和 factory 放置；按最新优先级先功能、后异常/稳定性测试 | 成员传播/直连、内存 transport、credit/公平调度、正常离开、名称冲突/Ready、服务目录、事件订阅及 factory 均通过基本验证；候选/重复身份诊断、统一预算、阻塞池、业务生命周期及最终跨物理主机/异常/性能/稳定性验收待完成 |
+| 00–05 | 完成（Linux 与 macOS） | 各节执行记录；2026-11-30 接手时补齐 macOS 验证 |
+| 06 / 06-W | 完成 | 宽身份显式协商、紧凑镜像拒绝、churn/容量测试（2026-11-30 接手记录） |
+| 07 | 完成 | 同机多进程与跨物理主机（Mac/kqueue ↔ Linux/epoll）25 场景 75/75 |
+| 08 | 完成 | 发现、反熵、LEAVE、mTLS、心跳、身份诊断；netns 故障注入 18 场景 54/54 |
+| 09 | 完成 | 内存 transport、通道额度、wire credit |
+| 10 | 完成 | 名称/Ready、服务目录、factory、blocking pool、统一预算、应用生命周期 |
+| 11 | 除 24 小时稳定性外完成 | 兼容门槛、性能矩阵、容量审核、参考文档；soak 第 1 次 9h11m PASS（提前停止），第 2 次 24h 于 2026-12-02 在 box-1 运行，见 [soak](2026-11-30-peer-soak.md) |
+
+计划外但同期完成：服务器异步文件 I/O（[记录](2026-12-01-host-async-fs.md)）、`gogo/journal`（[记录](2026-12-01-journal.md)）、toolchain 重构与 `gogo-server` 合并（[记录](2026-12-01-toolchain.md)、[服务器](2026-12-01-toolchain-server.md)）。
 
 本文件随代码更新实际进度、执行命令、结果与限制，不仅记录计划。
 
