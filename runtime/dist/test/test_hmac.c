@@ -8,7 +8,7 @@
 static int fails;
 
 static void hex(const uint8_t *d, char out[65]) {
-    for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", d[i]);
+    for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
 }
 
 static void expect(const char *name, const uint8_t got[32], const char *want) {
