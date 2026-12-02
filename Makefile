@@ -886,7 +886,8 @@ SERVER_PEER_TLS_SRCS = runtime/server/peer_tls_openssl.c runtime/server/peer_con
 $(BUILD)/test_peer_tls: runtime/server/test/test_peer_tls.c runtime/server/test/peer_tls_fixture.h $(SERVER_PEER_TLS_SRCS) $(SERVER_REACTOR_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_tls.c $(SERVER_PEER_TLS_SRCS) $(SERVER_REACTOR_SRCS) $(PEER_TLS_LIBS)
-test-peer-tls: $(BUILD)/test_peer_tls
+test-peer-tls: $(BUILD)/test_hmac_openssl $(BUILD)/test_peer_tls
+	$(BUILD)/test_hmac_openssl
 	$(BUILD)/test_peer_tls
 test-peer-tls-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-tls-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-tls
@@ -1305,6 +1306,10 @@ $(BUILD)/test_dist_failure_mcu: $(DIST_FAILURE_SRCS) runtime/dist/dist.c $(VM_SR
 $(BUILD)/test_hmac: runtime/dist/test/test_hmac.c runtime/dist/hmac.c runtime/dist/hmac.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/dist -o $@ runtime/dist/test/test_hmac.c runtime/dist/hmac.c
+# The same known answers through OpenSSL's SHA-256 (gogo-server's HMAC).
+$(BUILD)/test_hmac_openssl: runtime/dist/test/test_hmac.c runtime/dist/hmac.c runtime/dist/hmac.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(PEER_TLS_CFLAGS) -DGOGO_PEER_TLS=1 -Iruntime/dist -o $@ runtime/dist/test/test_hmac.c runtime/dist/hmac.c $(PEER_TLS_LIBS)
 
 # A server at the caps' ceiling (2048 ports, 2047 links), filled with Go
 # peers until its node agent refuses more (some 2000 file descriptors).

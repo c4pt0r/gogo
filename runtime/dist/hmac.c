@@ -1,6 +1,15 @@
 /* SHA-256 and HMAC-SHA-256 (hmac.h). */
+#if GOGO_PEER_TLS
+#define OPENSSL_SUPPRESS_DEPRECATED /* SHA256_*: the only API with copyable midstates */
+#endif
 #include "hmac.h"
 #include <string.h>
+
+#if GOGO_PEER_TLS
+void sha256_init(Sha256 *s) { SHA256_Init(&s->ctx); }
+void sha256_update(Sha256 *s, const uint8_t *p, size_t n) { if (n) SHA256_Update(&s->ctx, p, n); }
+void sha256_final(Sha256 *s, uint8_t out[32]) { SHA256_Final(out, &s->ctx); }
+#else
 
 static const uint32_t K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -75,6 +84,8 @@ void sha256_final(Sha256 *s, uint8_t out[32]) {
         out[4 * i + 3] = (uint8_t)s->h[i];
     }
 }
+
+#endif
 
 void hmac_key(HmacKey *k, const uint8_t *key, size_t n) {
     uint8_t ip[64], op[64];
