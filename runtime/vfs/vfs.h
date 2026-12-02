@@ -82,6 +82,13 @@ typedef struct VfsBackend {
     int (*write_at)(void *ctx, void *f, uint32_t off, const uint8_t *buf, uint32_t n);
 } VfsBackend;
 
+/* Positioned reads for a mount (Read and ReadFile track their offset on
+ * the owner in non-blocking builds, so a result that no longer fits the caller leaves nothing
+ * consumed). NULL for a backend without: its reads are then sequential. */
+typedef struct VfsBackendAt {
+    int (*read_at)(void *ctx, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got);
+} VfsBackendAt;
+
 /* One instance's mounts and open-file slots (vfs_int.h; VFS_STATE_BYTES).
  * Zeroed storage (a static) is an empty state; so is one after vfs_reset.
  * Every call below runs on the thread that owns the Vm it is attached to. */
@@ -135,14 +142,16 @@ struct Vm;
  *    actor.h) and builds the result on its own heap.
  * Large Write, WriteAt, ReadFile and WriteFile go in VFS_CHUNK pieces,
  * one request at a time. Read stays at most VFS_READ_MAX bytes. */
+#ifndef VFS_CHUNK
 #define VFS_CHUNK (64u * 1024u)
+#endif
+#ifndef RF_FIRST
+#define RF_FIRST (16u * 1024u)        /* ReadFile's first piece: a file this small is one request */
+#endif
+#ifndef DIR_PIECE
+#define DIR_PIECE (16u * 1024u)       /* ReadDir's names per request */
+#endif
 
-/* Positioned reads for a mount (Read and ReadFile track their offset on
- * the owner, so a result that no longer fits the caller leaves nothing
- * consumed). NULL for a backend without: its reads are then sequential. */
-typedef struct VfsBackendAt {
-    int (*read_at)(void *ctx, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got);
-} VfsBackendAt;
 
 /* vfs_mount plus a read-only switch (writes are GOGO_E_REFUSED: Open
  * Write/Append, WriteFile, Mkdir, Remove, Rename) and positioned reads. */
@@ -251,6 +260,26 @@ uint64_t vfs_async_percentile(const VfsAsyncStats *s, uint32_t q);
 bool vfs_async_attach(struct Vm *vm, const VfsExecutor *ex, uint32_t max_open, uint32_t timeout_ms,
                       VfsAsyncStats *stats);
 void vfs_async_detach(struct Vm *vm);
+
+/* ---- The board executor (exec_io.c): the I/O helper (iohelper.h) ----
+ * vfs_io_attach: B_FS of vm (vfs_init done) runs its asynchronous mounts'
+ * calls (VfsState.sync clear: every mount vfs_mount added, the board
+ * mounts flagged VM_MOUNT_ASYNC) through io, which may be NULL or not
+ * running (each request then runs on the VM thread, the actor still
+ * parks once); a table of slots slots, at most file_cap files open (0:
+ * the table). vfs_io_attach_board: the same for vm's board (its io, its
+ * mounts flagged VM_MOUNT_ASYNC), VFS_IO_SLOTS slots and
+ * GOGO_FS_MAX_OPEN files; false (nothing attached) when the board has no
+ * helper or no such mount. vfs_io_detach: drains io, then
+ * vfs_async_detach (after vm_stop) and frees the executor. */
+#ifndef VFS_IO_SLOTS
+#define VFS_IO_SLOTS 8u
+#endif
+struct IoHelper;
+bool vfs_io_attach(struct Vm *vm, const struct IoHelper *io, uint32_t slots, uint32_t file_cap);
+bool vfs_io_attach_board(struct Vm *vm);
+void vfs_io_detach(struct Vm *vm);
+const VfsAsyncStats *vfs_io_stats(const struct Vm *vm);
 /* No request in flight or queued and no close pending (tests, shutdown). */
 bool vfs_async_idle(const struct Vm *vm);
 #endif

@@ -109,6 +109,7 @@
 #include "fs_dir.h"
 #include "screen_unix.h"
 #include "board_main.h"
+#include "iohelper_unix.h"
 #include "board_ports.h"
 #include "hostnet.h"
 #include "ble_unix.h"
@@ -132,6 +133,14 @@
 /* The board's one Vm's vfs, input and net state (runtime/ keeps none). */
 static VfsState vfs_state;
 static FsDir *fs_flash, *fs_sd;   /* --fs-root: /flash and /sd */
+
+/* --io-helper (iohelper.h). */
+enum { IO_OFF, IO_STEP, IO_THREAD };
+static int io_mode = IO_STEP;
+static uint32_t io_delay_ms;
+static int io_none(void *ctx) { (void)ctx; return -1; }
+static int io_none_submit(void *ctx, IoJob *j) { (void)ctx; (void)j; return -1; }
+static void io_wake(void *ctx);   /* below unix_host's users */
 static InputState input_state;
 static NetState net_state;
 
@@ -319,7 +328,7 @@ static const PortDriver *const unix_ports_all[] = {
 #define UNIX_PORTS_ALL (sizeof unix_ports_all / sizeof unix_ports_all[0])
 /* /flash and /sd: served from --fs-root's flash/ and sd/ (main fills in
  * the backend), else listed with none (NotMounted). */
-static VmMount unix_flash = { .prefix = "/flash" }, unix_sd = { .prefix = "/sd" };
+static VmMount unix_flash = { .prefix = "/flash" }, unix_sd = { .prefix = "/sd", .flags = VM_MOUNT_ASYNC };
 static VmMount *const unix_mounts_all[] = { &unix_flash, &unix_sd };
 static const PortDriver *unix_ports[UNIX_PORTS_ALL + 1u];   /* filled by main: NULL-terminated */
 static const VmMount *unix_mounts[3];                        /* likewise */
@@ -423,11 +432,17 @@ static int usage(FILE *f, int rc, int all) {
               "  --without NAME,...   leave drivers (kbd, tls, ...) and mounts (/sd) out of the board\n"
               "  --expect-ports NAME,... say at boot each of these board ports that is not registered\n"
               "  --fs-quota BYTES     each medium holds at most BYTES of files\n"
+          "  --io-helper MODE     the I/O helper (/sd calls, the TLS key exchange, BLE start and stop):\n"
+          "                       step (default: run on the VM thread, the caller still waits once),\n"
+          "                       thread (a helper thread, as the boards' task) or off (all on the VM thread)\n"
+          "  --io-delay-ms N      with --io-helper thread: every job sleeps N ms first (a slow card)\n"
               "  --sizeof-actor | --sizeof-net | --has-tls   build facts (alone)\n"
               "  environment: GOGO_NET=host (--host-net), GOGO_UNIX_TIME_MS, GOGO_TLS_CA_FILE,\n"
               "  GOGO_TLS_BUNDLE_FILE, GOGO_TLS_STATS, GOGO_BLE\n", f);
     return rc;
 }
+
+static void io_wake(void *ctx) { (void)ctx; if (unix_host.wake) unix_host.wake(NULL); }
 
 /* A usage mistake: what is wrong, then where the help is (exit 1). */
 static int usage_error(const char *what, const char *arg) {
@@ -568,6 +583,17 @@ int main(int argc, char **argv) {
             without = argv[2];
         } else if (strcmp(argv[1], "--fs-root") == 0) {
             fs_root = argv[2];
+        } else if (strcmp(argv[1], "--io-helper") == 0) {
+            /* --io-helper step|thread|off: test only (iohelper.h). */
+            if (strcmp(argv[2], "step") == 0) io_mode = IO_STEP;
+            else if (strcmp(argv[2], "thread") == 0) io_mode = IO_THREAD;
+            else if (strcmp(argv[2], "off") == 0) io_mode = IO_OFF;
+            else return usage_error("--io-helper must be step, thread or off, not", argv[2]);
+        } else if (strcmp(argv[1], "--io-delay-ms") == 0) {
+            char tail;
+            unsigned v;
+            if (sscanf(argv[2], "%u%c", &v, &tail) != 1 || v > 60000) return usage_error("bad --io-delay-ms", argv[2]);
+            io_delay_ms = v;
         } else if (strcmp(argv[1], "--fs-quota") == 0) {
             /* --fs-quota <bytes>: test only, the bytes the files of each
              * medium may hold (fs_dir.h); a write past it is NoSpace, 0
@@ -725,12 +751,14 @@ int main(int argc, char **argv) {
         }
         unix_flash.be = fs_dir_vfs(fs_flash);
         unix_flash.ctx = fs_flash;
+        unix_flash.at = fs_dir_at();
         if (!listed(without, "/sd") && snprintf(dir, sizeof dir, "%s/sd", fs_root) < (int)sizeof dir &&
             stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
             fs_sd = fs_dir_open(&unix_host, NULL, dir, fs_quota, NULL);
             if (fs_sd) {
                 unix_sd.be = fs_dir_vfs(fs_sd);
                 unix_sd.ctx = fs_sd;
+                unix_sd.at = fs_dir_at();
             }
         }
     }
@@ -769,8 +797,20 @@ int main(int argc, char **argv) {
         .booting = set_wall_clock, .ready = host_net ? host_net_ready : NULL, .run = run_main,
         .ports_host = &unix_ports_host, .ports_expected = expect_ports,
     };
+    /* The I/O helper (iohelper.h): as a board's task, a thread
+     * (--io-helper thread), or none, every job then running on the VM
+     * thread (step; off: no asynchronous mount at all). */
+    static IoUnix io_unix;
+    static const IoHelper io_step = { .start = io_none, .submit = io_none_submit };
+    if (io_mode == IO_THREAD) {
+        io_unix_init(&io_unix, io_wake, NULL, io_delay_ms * 1000u);
+        unix_board.io = io_unix_helper(&io_unix);
+    } else if (io_mode == IO_STEP) {
+        unix_board.io = &io_step;
+    }
     int run_rc = 0;
     int rc = gogo_board_main(&unix_board, &host, &run, words, (uint32_t)(size / 4), &run_rc);
+    if (io_mode == IO_THREAD) io_unix_free(&io_unix);   /* drained by gogo_board_main */
     if (rc != VM_BOOT_OK) {
         uint32_t ver = size >= 8 ? words[1] : 0u;
         free(words);

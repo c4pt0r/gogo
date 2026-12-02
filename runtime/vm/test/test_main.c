@@ -1,4 +1,6 @@
 #include "test.h"
+#include <stdlib.h>
+#include <string.h>
 
 #define MAX_TESTS 512
 
@@ -32,13 +34,18 @@ void test_fail_eq(const char *file, int line, const char *ea, const char *eb,
     n_failed_checks++;
 }
 
+/* $TEST_ONLY: run only the tests whose name contains it; $TEST_VERBOSE:
+ * name each test as it starts (to find a hang). */
 int main(void) {
+    const char *only = getenv("TEST_ONLY"), *verbose = getenv("TEST_VERBOSE");
     if (!n_tests) {
         printf("ERROR: no tests registered\n");
         return 1;
     }
     int passed = 0, failed = 0;
     for (int i = 0; i < n_tests; i++) {
+        if (only && !strstr(tests[i].name, only)) continue;
+        if (verbose) { printf("RUN %s\n", tests[i].name); fflush(stdout); }
         n_failed_checks = 0;
         test_host_arena_forget();
         tests[i].fn();

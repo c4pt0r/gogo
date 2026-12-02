@@ -146,6 +146,12 @@ func TestGolden(t *testing.T) {
 				if extra, err := os.ReadFile(filepath.Join(dir, "vmargs")); err == nil {
 					vmArgs = append(strings.Fields(string(extra)), vmArgs...)
 				}
+				// $GOGO_GOLDEN_FS_VMARGS: extra VM flags for the goldens with
+				// files (make test-sim-async: --io-helper thread / off), before
+				// the golden's own vmargs, which win.
+				if extra := os.Getenv("GOGO_GOLDEN_FS_VMARGS"); extra != "" && slices.Contains(vmArgs, "--fs-root") {
+					vmArgs = append(strings.Fields(extra), vmArgs...)
+				}
 				// A file `progargs` holds the program's arguments (sys.Args),
 				// one per line, after the image.
 				if b, err := os.ReadFile(filepath.Join(dir, "progargs")); err == nil {

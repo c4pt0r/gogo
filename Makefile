@@ -61,12 +61,12 @@ SERVER_HDRS = $(wildcard runtime/server/*.h)
 # event source for the post inbox when DRIVERS are given.
 BOARD_PORTS_SRCS = runtime/board/board_ports.c runtime/embed/hostport.c runtime/embed/inbox.c runtime/embed/poster.c runtime/embed/version.c
 BOARD_PORTS_FLAGS = -DGOGO_BOARD_PORTS=1 -DEMBED_HOST_PORTS=8 -DEMBED_BOARD_PORTS_MAX=32 -DGOGO_BOARD_POST_BYTES=1048576u -Iruntime/include
-MAIN_SRCS = platform/unix/main.c platform/unix/screen_unix.c platform/unix/hostnet.c platform/unix/sockopts.c $(BLE_SRCS) platform/unix/ble_unix.c runtime/board/board_main.c $(PARAMS_SRCS) runtime/embed/fs_dir.c $(wildcard runtime/vfs/*.c) $(wildcard runtime/input/*.c) $(SCREEN_SRCS) $(DIST_SRCS) $(BOARD_PORTS_SRCS) $(SERVER_REACTOR_SRCS)
+MAIN_SRCS = platform/unix/main.c platform/unix/iohelper_unix.c platform/unix/screen_unix.c platform/unix/hostnet.c platform/unix/sockopts.c $(BLE_SRCS) platform/unix/ble_unix.c runtime/board/board_main.c $(PARAMS_SRCS) runtime/embed/fs_dir.c $(wildcard runtime/vfs/*.c) $(wildcard runtime/input/*.c) $(SCREEN_SRCS) $(DIST_SRCS) $(BOARD_PORTS_SRCS) $(SERVER_REACTOR_SRCS)
 # runtime/ble/ (BLE_SRCS, pure C99): the "ble" port; ble_unix.c: its radio,
 # a Unix-domain socket a test client plays the phone on (a thread: -pthread).
 # Its event source, taken while the port is open, is one more than the
 # default 4 (GOGOVM_SOURCES).
-GOGOVM_FLAGS = -Iruntime/ble -pthread
+GOGOVM_FLAGS = -Iruntime/ble -pthread -DGOGO_FS_ASYNC=1
 GOGOVM_SOURCES = -DGOGO_MAX_SOURCES=5u
 # make vm DRIVERS="dir|file.c ...": gogovm with those board-port drivers
 # compiled in (an ESP-IDF driver component's directory: its *.c but the
@@ -302,6 +302,24 @@ test-vfs-async-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) LSAN_OPTIONS=suppressions=$(CURDIR)/runtime/vfs/test/lsan.supp $(MAKE) BUILD=build/vfs-async-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-vfs-async
 test-vfs-async-tsan:
 	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/vfs-async-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-vfs-async
+
+# The same suites in the board profile (docs/plans/2026-12-02-board-async-design.md):
+# the board executor (runtime/vfs/exec_io.c) over the unix I/O helper
+# (platform/unix/iohelper_unix.c), board piece sizes, 8 slots and 4 files;
+# run with a helper thread and in step mode (no thread: GOGO_TEST_IO=step).
+VFS_BOARD_FLAGS = -DTEST_FS_BOARD=1 -DVFS_CHUNK=4096u -DRF_FIRST=4096u -DDIR_PIECE=4096u -DVFS_IO_GATHER_MAX=8192u -DMEMFS_DATA=32768u
+.PHONY: test-vfs-board test-vfs-board-san test-vfs-board-tsan
+test: test-vfs-board
+test-vfs-board: $(BUILD)/test_vfs_board
+	$(BUILD)/test_vfs_board
+	GOGO_TEST_IO=step $(BUILD)/test_vfs_board
+$(BUILD)/test_vfs_board: $(VFS_DEPS) $(VFS_ASYNC_SRCS) $(SERVER_HDRS) platform/unix/iohelper_unix.c platform/unix/iohelper_unix.h $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(VFS_ASYNC_FLAGS) $(VFS_BOARD_FLAGS) $(VFS_INC) -o $@ $(VFS_SRCS) $(VFS_TEST_SRCS) $(VM_SRCS) $(VFS_ASYNC_SRCS) platform/unix/iohelper_unix.c
+test-vfs-board-san:
+	ASAN_OPTIONS=$(LEAK_CHECK) LSAN_OPTIONS=suppressions=$(CURDIR)/runtime/vfs/test/lsan.supp $(MAKE) BUILD=build/vfs-board-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-vfs-board
+test-vfs-board-tsan:
+	TSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build/vfs-board-tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" test-vfs-board
 
 # input (pure C99): the kbd port and the input source against a fake InputHw
 # (runtime/input/test/fakehw.c) on a real VM, in the host and MCU VM configs.
@@ -720,6 +738,16 @@ float-corpus:
 
 test-go: vm server $(BUILD)/gogovm_mcu $(BUILD)/gogovm_nofloat
 	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/$(BUILD)/gogovm_nofloat go test ./...
+
+# The goldens with files (fs, kv, ringlog, journal: those with an `fsroot`)
+# again with the I/O helper as a thread and with none at all: the outputs
+# must be the step mode's (test-go's default) and the synchronous run's
+# (docs/plans/2026-12-02-board-async-design.md, phase 1).
+.PHONY: test-sim-async
+test: test-sim-async
+test-sim-async: vm $(BUILD)/gogovm_mcu $(BUILD)/gogovm_nofloat
+	cd tests && GOGO_GOLDEN_FS_VMARGS="--io-helper thread" GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/$(BUILD)/gogovm_nofloat go test -count=1 -run '^TestGolden$$' .
+	cd tests && GOGO_GOLDEN_FS_VMARGS="--io-helper off" GOGO_VM=$(CURDIR)/$(BUILD)/gogovm GOGO_VM_MCU=$(CURDIR)/$(BUILD)/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/$(BUILD)/gogovm_nofloat go test -count=1 -run '^TestGolden$$' .
 
 # gogovm without floating point (-DGOGO_FLOAT=0): the goldens marked
 # `nofloat` run on it (an image that uses floats is refused at load).

@@ -26,7 +26,10 @@ struct VfsState {
     uint32_t n_slots;
     uint8_t ro[VFS_MAX_MOUNTS];                 /* read-only mount: writes are Refused */
     const VfsBackendAt *at[VFS_MAX_MOUNTS];     /* positioned reads (vfs_mount_at) */
+    uint8_t sync[VFS_MAX_MOUNTS];               /* while attached: this mount's calls stay on the VM thread */
+    uint8_t file_cap;                           /* most files open at once (PSEUDO claims not counted); 0: the table's size */
     struct VfsAsync *as;
+    struct VfsIo *io_exec;                      /* exec_io.c's executor while attached by vfs_io_attach */
     VfsSlot fixed[GOGO_FS_MAX_OPEN];
 };
 #define VFS_SLOTS(st) ((st)->slots ? (st)->slots : (st)->fixed)
@@ -80,6 +83,8 @@ typedef char vfs_plen_fits[VFS_PATH_MAX <= 255u ? 1 : -1];
  * reserve: vfs_open's rules; the slot is taken USED|ASYNC|BUSY.
  * writefile: the temporary reserved for Write (*tslot) and the target
  * claimed (*pslot, PSEUDO) when neither is open; q->a target, q->b temp. */
+/* The mount a valid path p is under, or -1 (bad path, nothing mounted). */
+int vfs_mount_of(const VfsState *st, const char *p, uint32_t len);
 int vfs_q_path(VfsState *st, const char *p, uint32_t len, int kind, VfsReq *q);
 int vfs_q_reserve(VfsState *st, const char *p, uint32_t len, int mode, int *slot, VfsReq *q);
 int vfs_q_rename(VfsState *st, const char *a, uint32_t alen, const char *b, uint32_t blen, VfsReq *q);

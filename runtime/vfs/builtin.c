@@ -288,6 +288,29 @@ static int write_file(VfsState *st, const char *p, uint32_t len, const uint8_t *
 
 #if GOGO_FS_ASYNC
 static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op, bool two);
+
+/* While attached: the call is on a mount kept on the VM thread
+ * (VfsState.sync), or on a File opened there; the synchronous code below
+ * runs it. Anything else (an asynchronous mount, a bad path, no such
+ * File) goes to fs_async, which decides it the same way. */
+static bool sync_call(Vm *vm, const Actor *a, int32_t op, const term *R, uint32_t rb) {
+    VfsState *st = vm->vfs;
+    switch (op) {
+    case FS_READ: case FS_WRITE: case FS_SYNC: case FS_SIZE: case FS_WRITEAT: {
+        Port *f = file_of(vm, a, R[rb + 1]);
+        if (!f || f->state[0] >= VFS_NSLOTS(st)) return false;
+        const VfsSlot *x = &VFS_SLOTS(st)[f->state[0]];
+        return x->used && !(x->used & VFS_S_ASYNC);
+    }
+    default: {
+        char p[VFS_PATH_MAX + 1];
+        uint32_t n;
+        if (!arg_path(vm, a, R[rb + 1], p, &n)) return false;
+        int mi = vfs_mount_of(st, p, n);
+        return mi >= 0 && st->sync[mi];
+    }
+    }
+}
 #endif
 
 static uint32_t fs_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t rc, uint32_t nregs) {
@@ -299,7 +322,7 @@ static uint32_t fs_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t 
     bool two = (TWO_RESULTS >> op) & 1u;
     if (two && ra + 1u >= nregs) return R_BAD_CODE;
 #if GOGO_FS_ASYNC
-    if (st->as) return fs_async(vm, a, ra, rb, op, two);
+    if (st->as && !sync_call(vm, a, op, R, rb)) return fs_async(vm, a, ra, rb, op, two);
 #endif
     char pa[VFS_PATH_MAX + 1], pb[VFS_PATH_MAX + 1];
     uint32_t la = 0, lb = 0, n = 0;
@@ -449,8 +472,9 @@ static uint32_t fs_builtin(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, uint32_t 
  * arrives (counted as late): what the call held is released then. */
 
 enum { W_RUN, W_DONE, W_FIFO, W_TURN };
-#define RF_FIRST (16u * 1024u)        /* ReadFile's first piece: a file this small is one request */
-#define DIR_PIECE (16u * 1024u)       /* ReadDir's names per request */
+/* A ReadFile past its first piece is bigger than inline Bytes: a handle. */
+typedef char rf_first_is_a_handle[RF_FIRST > GOGO_BYTES_INLINE ? 1 : -1];
+
 #define RETRY_MS 2u
 #define SWEEP_MS 100u
 #define RES_BYTES ((uint32_t)sizeof(VfsRes))
@@ -472,7 +496,9 @@ typedef struct Wait {
     const VfsRes *res;               /* its result (&rc; NULL: never ran) */
     const uint8_t *rdata;            /* the bytes after it */
     VfsRes rc;
-    uint8_t *buf;                    /* ReadFile, ReadDir: the pieces so far (charged) */
+    uint8_t *buf;                    /* ReadDir: the names so far (charged) */
+    term hold;                       /* ReadFile: the result Bytes (a handle), pinned for the caller */
+    bool held;
     uint32_t buf_n, buf_cap;
     VfsReq q;                        /* the request; q.file: the call's file */
 } Wait;
@@ -945,6 +971,12 @@ static int dir_build(Vm *vm, Actor *a, const uint8_t *b, uint32_t len, term *out
     return GOGO_E_OK;
 }
 
+/* Drops the pin a ReadFile keeps on its result (the caller lives). */
+static void unhold(Vm *vm, Actor *a, Wait *w) {
+    if (w->held) bytes_release(vm, a, w->hold);
+    w->held = false;
+}
+
 /* The completion of w's step is in: the next step, or the result. */
 static uint32_t resume(Vm *vm, VfsAsync *as, Actor *a, Wait *w, uint32_t ra, uint32_t rb, bool two) {
     VfsState *st = vm->vfs;
@@ -1041,28 +1073,48 @@ static uint32_t resume(Vm *vm, VfsAsync *as, Actor *a, Wait *w, uint32_t ra, uin
             if (e) return fail(vm, as, a, w, ra, two, e);
             w->total = (uint32_t)r->v;
             done_release(as, w);
-            /* A result the caller cannot hold is NoMemory before reading,
-             * as new_bytes would refuse it first. */
-            if ((uint64_t)a->mem_words + actor_charged_words(a) + 2u + (w->total + 3u) / 4u > actor_max_words(a) ||
-                !buf_room(as, w, w->total, w->total)) return fail(vm, as, a, w, ra, two, GOGO_E_NOMEMORY);
+            /* The result, made now (as the synchronous code makes it
+             * before reading: NoMemory reads nothing) and pinned for the
+             * caller while the pieces come; each piece is copied in here,
+             * on the owner thread, while the caller runs. More than
+             * RF_FIRST bytes: a handle, whose block never moves. */
+            {
+                term t;
+                if ((uint64_t)a->mem_words + actor_charged_words(a) + 2u + (w->total + 3u) / 4u > actor_max_words(a) ||
+                    !new_bytes(vm, a, w->total, &t, &bp)) return fail(vm, as, a, w, ra, two, GOGO_E_NOMEMORY);   /* may GC */
+                if (!bytes_retain(vm, a, t)) return fail(vm, as, a, w, ra, two, GOGO_E_NOMEMORY);
+                w->hold = t;
+                w->held = true;
+            }
             w->step = 1;
             w->pos = 0;
             return go(vm, as, a, w, ra, rb, two, true);
         }
-        if (e) return fail(vm, as, a, w, ra, two, e);
-        memcpy(w->buf + w->pos, d, r->n);
+        if (e) { unhold(vm, a, w); return fail(vm, as, a, w, ra, two, e); }
+        {
+            uint32_t len;
+            uint8_t *dst = (uint8_t *)(uintptr_t)bytes_data(vm, w->hold, &len);
+            if (!dst || len != w->total || r->n > w->total - w->pos) {
+                unhold(vm, a, w);
+                return fail(vm, as, a, w, ra, two, GOGO_E_IO);
+            }
+            memcpy(dst + w->pos, d, r->n);
+        }
         w->pos += r->n;
         STAT_ADD(as, bytes_r, r->n);
         done_release(as, w);
         if (w->pos < w->total) return go(vm, as, a, w, ra, rb, two, true);
         {
-            term t;
-            res = T_EMPTYBYTES;
-            if (!new_bytes(vm, a, w->total, &t, &bp)) e = GOGO_E_NOMEMORY;
-            else { memcpy(bp, w->buf, w->total); res = t; }
+            term t = w->hold;
+            w->held = false;
+            cleanup(vm, as, w, false, true);
+            uint32_t why = finish(vm, as, a, w, ra, two, t, e);   /* in the register first */
+            /* Reachable again (a collection while it was only pinned
+             * marked it unreached), then unpinned. */
+            (void)bytes_adopt(vm, a, t);
+            bytes_release(vm, a, t);
+            return why;
         }
-        cleanup(vm, as, w, false, true);
-        return finish(vm, as, a, w, ra, two, res, e);
     case FS_WRITEFILE:
         done_release(as, w);
         if (w->step == 0) {
@@ -1322,6 +1374,7 @@ static uint32_t fs_async(Vm *vm, Actor *a, uint32_t ra, uint32_t rb, int32_t op,
  * Wait. Without VM memory for that, the request is cancelled instead. */
 static void time_out(Vm *vm, VfsAsync *as, Wait *w) {
     Actor *a = live(vm, w);
+    if (a) unhold(vm, a, w);                 /* the request's pieces are never copied now */
     STAT_ADD(as, timeouts, 1);
     w->timed_out = true;
     if (w->st == W_RUN && a) {
@@ -1525,6 +1578,13 @@ bool vfs_async_idle(const Vm *vm) {
 void vfs_init(Vm *vm, VfsState *st) {
     vm->vfs = st;
     vm->fs_builtin = fs_builtin;
-    for (const VmMount *const *m = vm->board ? vm->board->mounts : NULL; m && *m; m++)
-        if ((*m)->be) vfs_mount(st, (*m)->prefix, (*m)->be, (*m)->ctx);
+    for (const VmMount *const *m = vm->board ? vm->board->mounts : NULL; m && *m; m++) {
+        if (!(*m)->be) continue;
+#if GOGO_FS_ASYNC
+        if (vfs_mount_at(st, (*m)->prefix, (*m)->be, (*m)->ctx, (*m)->at, false))
+            st->sync[st->n_mounts - 1u] = !((*m)->flags & VM_MOUNT_ASYNC);
+#else
+        vfs_mount(st, (*m)->prefix, (*m)->be, (*m)->ctx);
+#endif
+    }
 }

@@ -165,6 +165,12 @@ static int t_read(void *c, void *f, uint8_t *buf, uint32_t n, uint32_t *got) {
     *got = br;
     return GOGO_E_OK;
 }
+/* A positioned read (vfs.h VfsBackendAt): Read opens only, whose
+ * position the owner keeps, so it is not put back. */
+static int t_read_at(void *c, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got) {
+    int e = map_err(c, f_lseek((FIL *)f, off));
+    return e ? e : t_read(c, f, buf, n, got);
+}
 static int t_write(void *c, void *f, const uint8_t *buf, uint32_t n) {
     UINT bw = 0;
     int e = map_err(c, f_write(f, buf, n, &bw));
@@ -264,3 +270,4 @@ const VfsBackend fat_be_backend = {
     true, t_open, t_read, t_write, t_sync, t_size, t_close,
     t_stat, t_readdir, t_mkdir, t_remove, t_rename, t_usage, t_write_at
 };
+const VfsBackendAt fat_be_at = { t_read_at };

@@ -1,0 +1,40 @@
+// On a board-like VM, a slow /sd call stops only its caller: the I/O
+// helper runs it (here a thread that sleeps 200 ms per request, vmargs: the
+// stand-in for a slow card) while another actor's 10 ms ticker keeps
+// running. A WriteFile is three requests (begin, data, end), a ReadFile
+// one: about 0.8 s in which the ticker fires many times.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/fs"
+)
+
+type stop struct{ reply actor.PID }
+
+func ticker() {
+	n := 0
+	for {
+		m, ok := actor.ReceiveTimeout(10)
+		if ok {
+			if s, is := m.(stop); is {
+				actor.Send(s.reply, n)
+				return
+			}
+		}
+		n++
+	}
+}
+
+func main() {
+	t := actor.Spawn(ticker)
+	t0 := actor.Now()
+	println("write", int(fs.WriteFile("/sd/slow.txt", "on a slow card")))
+	b, e := fs.ReadFile("/sd/slow.txt", 100)
+	println("read", b.String(), int(e))
+	ms := actor.Now() - t0
+	actor.Send(t, stop{actor.Self()})
+	n := actor.Receive().(int)
+	println("took at least 0.8 s:", ms >= 800)
+	println("ticker ran meanwhile:", n >= 40)
+}

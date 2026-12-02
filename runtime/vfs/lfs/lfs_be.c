@@ -111,6 +111,14 @@ static int u_read(void *c, void *f, uint8_t *buf, uint32_t n, uint32_t *got) {
     *got = (uint32_t)k;
     return GOGO_E_OK;
 }
+/* A positioned read (vfs.h VfsBackendAt): Read opens only, whose
+ * position the owner keeps, so it is not put back. */
+static int u_read_at(void *c, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got) {
+    LfsVol *v = c;
+    lfs_soff_t at = lfs_file_seek(&v->lfs, &((Lf *)f)->f, (lfs_soff_t)off, LFS_SEEK_SET);
+    if (at < 0) return map_err((int)at);
+    return u_read(c, f, buf, n, got);
+}
 static int u_write(void *c, void *f, const uint8_t *buf, uint32_t n) {
     LfsVol *v = c;
     lfs_ssize_t k = lfs_file_write(&v->lfs, &((Lf *)f)->f, buf, n);
@@ -208,6 +216,9 @@ static void (*take(void *c))(bool) {
 static int give(void (*lock)(bool), int r) { if (lock) lock(false); return r; }
 static int l_open(void *c, void *f, const char *rel, int mode) { return give(take(c), u_open(c, f, rel, mode)); }
 static int l_read(void *c, void *f, uint8_t *buf, uint32_t n, uint32_t *got) { return give(take(c), u_read(c, f, buf, n, got)); }
+static int l_read_at(void *c, void *f, uint32_t off, uint8_t *buf, uint32_t n, uint32_t *got) {
+    return give(take(c), u_read_at(c, f, off, buf, n, got));
+}
 static int l_write(void *c, void *f, const uint8_t *buf, uint32_t n) { return give(take(c), u_write(c, f, buf, n)); }
 static int l_write_at(void *c, void *f, uint32_t off, const uint8_t *buf, uint32_t n) { return give(take(c), u_write_at(c, f, off, buf, n)); }
 static int l_sync(void *c, void *f) { return give(take(c), u_sync(c, f)); }
@@ -224,6 +235,7 @@ const VfsBackend lfs_be_backend = {
     false, l_open, l_read, l_write, l_sync, l_size, l_close,
     l_stat, l_readdir, l_mkdir, l_remove, l_rename, l_usage, l_write_at
 };
+const VfsBackendAt lfs_be_at = { l_read_at };
 
 /* ---- mount ---- */
 

@@ -87,10 +87,51 @@ static uint64_t wait_wake(uint64_t seen, uint32_t ms) {
 }
 static uint64_t wake_count(void) { pthread_mutex_lock(&wmu); uint64_t n = wakes; pthread_mutex_unlock(&wmu); return n; }
 
-static uint64_t generation;
+static uint64_t generation __attribute__((unused));
 static VfsAsyncStats stats;
+#if !TEST_FS_BOARD
 VfsAsyncStats *afx_stats(void) { return &stats; }
+#endif
 
+#if TEST_FS_BOARD
+/* The board profile (make test-vfs-board): the board executor (exec_io.c)
+ * over the unix I/O helper: a thread, or none ($GOGO_TEST_IO=step: every
+ * request runs on the VM thread, the caller still parks once). The slot
+ * table is VFS_IO_SLOTS with the board's GOGO_FS_MAX_OPEN files; the
+ * tests' max_open asks are for the server's table and are not used. */
+#include "iohelper_unix.h"
+static IoUnix io_units[8];
+static bool step_mode(void) { const char *m = getenv("GOGO_TEST_IO"); return m && m[0] == 's'; }
+bool afx_board_step(void) { return step_mode(); }
+void afx_attach(Vm *vm, uint32_t max_open, uint32_t timeout_ms) {
+    (void)max_open;
+    CHECK_EQ(timeout_ms, 0u);                      /* boards have no fs timeout */
+    afx_detach(vm);
+    for (int i = 0; i < 8; i++) {
+        if (atts[i].vm) continue;
+        io_unix_init(&io_units[i], on_wake, NULL, 0);
+        const IoHelper *io = step_mode() ? NULL : io_unix_helper(&io_units[i]);
+        CHECK(vfs_io_attach(vm, io, VFS_IO_SLOTS, GOGO_FS_MAX_OPEN));
+        atts[i] = (Att){ vm, vm->vfs, NULL };
+        return;
+    }
+    CHECK(false);
+}
+void afx_detach(Vm *vm) {
+    for (int i = 0; i < 8; i++) {
+        if (atts[i].vm != vm) continue;
+        vm->vfs = atts[i].st;
+        vfs_io_detach(vm);
+        io_unix_free(&io_units[i]);
+        atts[i] = (Att){ NULL, NULL, NULL };
+    }
+}
+VfsAsyncStats *afx_stats(void) {
+    for (int i = 0; i < 8; i++) if (atts[i].vm) return (VfsAsyncStats *)(uintptr_t)vfs_io_stats(atts[i].vm);
+    return &stats;
+}
+#else
+bool afx_board_step(void) { return false; }
 void afx_attach(Vm *vm, uint32_t max_open, uint32_t timeout_ms) {
     afx_detach(vm);
     ServerBlockingClient *cl;
@@ -111,6 +152,7 @@ void afx_detach(Vm *vm) {
         atts[i] = (Att){ NULL, NULL, NULL };
     }
 }
+#endif
 
 static void drain(Vm *vm) { port_drain(vm, vm_now(vm)); }
 

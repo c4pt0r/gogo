@@ -1,0 +1,4 @@
+write 0
+read on a slow card 0
+took at least 0.8 s: true
+ticker ran meanwhile: true

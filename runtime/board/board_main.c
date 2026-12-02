@@ -8,6 +8,7 @@
 #include "input.h"
 #include "port.h"
 #include "params.h"
+#include "iohelper.h"
 #if GOGO_BOARD_PORTS
 #include "board_ports.h"
 #endif
@@ -74,9 +75,16 @@ int gogo_board_main(const VmBoard *b, const gogo_host *h, BoardRun *r, const uin
     /* After vm_init: it starts the Vm's source list and fs hook empty. */
     if (r->net && r->net_install) r->net_install(r->vm, r->net);
     if (r->vfs) vfs_init(r->vm, r->vfs);
+#if GOGO_FS_ASYNC
+    /* The board's asynchronous mounts (VM_MOUNT_ASYNC) on its I/O helper. */
+    if (r->vfs) (void)vfs_io_attach_board(r->vm);
+#endif
     if (r->input) input_install(r->vm, r->input);
     if (r->ready) r->ready(r->vm, r->ctx);
     *run_rc = r->run ? r->run(r->vm, r->ctx) : vm_run(r->vm);
+    /* No helper job outlives the run (a queued or running request, a TLS
+     * step, a BLE stop finishes first). */
+    io_drain(b->io);
 #if GOGO_BOARD_PORTS
     if (ports) board_ports_end(ports);
 #endif

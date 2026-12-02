@@ -8,7 +8,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
-#if GOGO_FS_ASYNC
+#if GOGO_FS_ASYNC && !TEST_FS_BOARD
 #include "test_host.h"
 #include "async_fixture.h"
 #include "actor.h"

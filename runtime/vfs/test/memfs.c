@@ -2,7 +2,10 @@
 #include <string.h>
 
 #define NODES 16
-#define DATA 4200     /* > 4096: lets the builtin tests see Read's clamp */
+#ifndef MEMFS_DATA
+#define MEMFS_DATA 4200u   /* > 4096: lets the builtin tests see Read's clamp */
+#endif
+#define DATA MEMFS_DATA
 #define PMAX 97
 
 typedef struct { bool used, dir; char path[PMAX]; uint32_t size; uint8_t data[DATA]; } Node;

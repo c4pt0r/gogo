@@ -76,6 +76,8 @@ typedef struct LfsVol {
 /* The backend; its ctx is the LfsVol. On a volume that is not mounted
  * every call is GOGO_E_NOTMOUNTED. */
 extern const VfsBackend lfs_be_backend;
+/* Its positioned reads (Read opens), for an asynchronous mount. */
+extern const VfsBackendAt lfs_be_at;
 
 /* lfs_be_mount's modes. */
 enum {

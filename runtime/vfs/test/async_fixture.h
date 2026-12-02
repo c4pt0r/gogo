@@ -26,6 +26,8 @@ void afx_budget_limit(size_t limit);
 void afx_attach(Vm *vm, uint32_t max_open, uint32_t timeout_ms);
 void afx_detach(Vm *vm);   /* no-op if not attached */
 VfsAsyncStats *afx_stats(void);
+/* TEST_FS_BOARD built with $GOGO_TEST_IO=step: no helper thread. */
+bool afx_board_step(void);
 
 /* Runs vm's fs source until a is woken (true) or ms pass (false); a is
  * then off the run queue and WAITING again (a test drives it by hand). */

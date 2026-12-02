@@ -36,11 +36,17 @@ struct VfsBackend;
  * satisfies a requirement, and with nothing mounted there every path under
  * it is NotMounted. A backend whose volume failed to come up answers
  * NotMounted itself. The prefix is the first member, as a PortDriver's
- * name is (port_name_find). */
+ * name is (port_name_find). flags: VM_MOUNT_ASYNC runs the mount's gogo/fs
+ * calls on the board's I/O helper (VmBoard.io; the calling actor waits,
+ * the others run; a build with GOGO_FS_ASYNC); without it, or without a
+ * helper, they run on the VM thread. */
+enum { VM_MOUNT_ASYNC = 1 };
 typedef struct VmMount {
     const char *prefix;
     const struct VfsBackend *be;
     void *ctx;
+    const struct VfsBackendAt *at;   /* positioned reads (vfs.h), NULL: none */
+    uint32_t flags;                  /* VM_MOUNT_* */
 } VmMount;
 
 typedef struct VmBoard {
@@ -51,6 +57,10 @@ typedef struct VmBoard {
     /* A board whose stream ports can hand their connection to a node port
      * (runtime/dist, DistCarrier: host sockets); NULL = none. */
     const struct DistCarrier *dist_carrier;
+    /* The board's I/O helper (iohelper.h): slow work off the VM thread
+     * (asynchronous mounts, the TLS key exchange, BLE start and stop);
+     * NULL = none, everything runs on the VM thread. */
+    const struct IoHelper *io;
 } VmBoard;
 
 /* ---- wrappers (host.c; two one-liners inline in actor.h): the only callers of the host's hooks ---- */

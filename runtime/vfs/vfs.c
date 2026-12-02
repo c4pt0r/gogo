@@ -43,6 +43,21 @@ static int resolve(const VfsState *st, const char *p, uint32_t len, bool root_ok
 /* s is open on the path of this length and hash. */
 static bool same_path(const Slot *s, uint32_t hash, uint32_t len) { return s->hash == hash && s->plen == len; }
 
+#if GOGO_FS_ASYNC
+/* The file cap (a board's 4 open files, VfsState.file_cap) is reached:
+ * every slot in use but WriteFile's target claims counts, whichever mount
+ * and mode (synchronous or not). */
+static bool at_cap(const VfsState *st) {
+    if (!st->file_cap) return false;
+    uint32_t n = 0;
+    const Slot *slots = VFS_SLOTS(st);
+    for (uint32_t i = 0; i < VFS_NSLOTS(st); i++) n += slots[i].used && !(slots[i].used & VFS_S_PSEUDO);
+    return n >= st->file_cap;
+}
+#else
+#define at_cap(st) false
+#endif
+
 static bool is_open(const VfsState *st, uint32_t hash, uint32_t len) {
     const Slot *slots = VFS_SLOTS(st);
     for (uint32_t i = 0; i < VFS_NSLOTS(st); i++)
@@ -69,7 +84,7 @@ int vfs_open(VfsState *st, const char *p, uint32_t len, int mode, int *slot) {
                  (slots[i].mode != VFS_READ || (mode == VFS_WRITE && m->be->case_insensitive)))
             return GOGO_E_BUSY;   /* one writer; on FAT no truncate under a reader */
     }
-    if (s < 0) return GOGO_E_TOOMANY;
+    if (s < 0 || at_cap(st)) return GOGO_E_TOOMANY;
     e = m->be->open(m->ctx, &slots[s].f, rel, mode);
     if (e) return e;
     slots[s].used = 1;
@@ -263,6 +278,12 @@ bool vfs_mount_at(VfsState *st, const char *prefix, const VfsBackend *b, void *b
     return true;
 }
 
+int vfs_mount_of(const VfsState *st, const char *p, uint32_t len) {
+    char rel[VFS_PATH_MAX + 1];
+    uint32_t mi, h;
+    return resolve(st, p, len, true, &mi, rel, &h) ? -1 : (int)mi;
+}
+
 static void route(const VfsState *st, uint32_t mi, VfsReq *q) {
     q->be = st->mounts[mi].be;
     q->ctx = st->mounts[mi].ctx;
@@ -297,7 +318,7 @@ int vfs_q_reserve(VfsState *st, const char *p, uint32_t len, int mode, int *slot
                  (slots[i].mode != VFS_READ || (mode == VFS_WRITE && m->be->case_insensitive)))
             return GOGO_E_BUSY;
     }
-    if (s < 0) return GOGO_E_TOOMANY;
+    if (s < 0 || at_cap(st)) return GOGO_E_TOOMANY;
     slots[s].used = VFS_S_USED | VFS_S_ASYNC | VFS_S_BUSY;
     slots[s].mode = (uint8_t)mode;
     slots[s].mnt = (uint8_t)mi;

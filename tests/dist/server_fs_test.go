@@ -54,6 +54,7 @@ func fsGoldens(t *testing.T) []fsGolden {
 		// a server has none of; any other flag cannot be reproduced on a
 		// server, and the test says so.
 		quota := ""
+		slow := false
 		if b, err := os.ReadFile(filepath.Join(dir, "vmargs")); err == nil {
 			f := strings.Fields(string(b))
 			for i := 0; i < len(f); i++ {
@@ -62,10 +63,18 @@ func fsGoldens(t *testing.T) []fsGolden {
 					i++
 				} else if f[i] == "--without" && i+1 < len(f) {
 					i++ // board drivers a server domain never has (mic, speaker)
+				} else if f[i] == "--io-helper" && i+1 < len(f) {
+					i++ // the board's I/O helper: a server domain's calls are asynchronous anyway
+				} else if f[i] == "--io-delay-ms" && i+1 < len(f) {
+					slow = true // a simulated slow card: timing a server cannot reproduce
+					i++
 				} else {
 					t.Fatalf("%s: vmargs %q has no server equivalent", dir, f[i])
 				}
 			}
+		}
+		if slow {
+			continue
 		}
 		out = append(out, fsGolden{filepath.Base(dir), dir, string(mark), quota})
 	}

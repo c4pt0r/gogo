@@ -129,6 +129,18 @@ TEST(fat_files_and_rules) {
     CHECK(total > 3000000 && used > 0 && used < total);
     CHECK_EQ(attaches, 1);                                   /* mounted once, lazily */
     CHECK_EQ(says, 0);
+    /* Positioned reads (an asynchronous mount's Read): any offset, any order. */
+    int slot;
+    uint32_t got = 0;
+    CHECK_EQ(vfs_open(&vs, S("/sd/d/x"), VFS_READ, &slot), GOGO_E_OK);
+    void *f = &VFS_SLOTS(&vs)[slot].f;
+    CHECK_EQ(fat_be_at.read_at(&vol, f, 3, (uint8_t *)b, 10, &got), GOGO_E_OK);
+    CHECK_EQ(got, 2u);
+    CHECK(!memcmp(b, "lo", 2));
+    CHECK_EQ(fat_be_at.read_at(&vol, f, 0, (uint8_t *)b, 2, &got), GOGO_E_OK);
+    CHECK_EQ(got, 2u);
+    CHECK(!memcmp(b, "he", 2));
+    vfs_close(&vs, slot);
 }
 
 TEST(fat_second_attempt) {

@@ -74,6 +74,8 @@ typedef struct FatVol {
 
 /* The backend; its ctx is the FatVol. */
 extern const VfsBackend fat_be_backend;
+/* Its positioned reads (Read opens), for an asynchronous mount. */
+extern const VfsBackendAt fat_be_at;
 
 /* Binds v to hal (nothing is touched until the first call). */
 void fat_be_init(FatVol *v, const DiskHal *hal, const char *name, void (*say)(const char *fmt, ...));
