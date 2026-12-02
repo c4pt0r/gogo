@@ -261,11 +261,19 @@ func freePort(t *testing.T) int {
 		if portsUsed[p] {
 			continue
 		}
-		l, err := net.Listen("tcp", fmt.Sprintf(":%d", p))
+		// Probe IPv4 and IPv6 apart: ":p" opens a dual-stack socket on
+		// macOS that binds even while another program holds 0.0.0.0:p,
+		// the address the VM listens on.
+		l4, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", p))
 		if err != nil {
 			continue
 		}
-		l.Close()
+		l4.Close()
+		if l6, err := net.Listen("tcp6", fmt.Sprintf("[::]:%d", p)); err == nil {
+			l6.Close()
+		} else if !strings.Contains(err.Error(), "address family") && !strings.Contains(err.Error(), "cannot assign") {
+			continue
+		}
 		portsUsed[p] = true
 		return p
 	}
