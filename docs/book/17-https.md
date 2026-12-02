@@ -117,6 +117,21 @@ https `Get` asks in HTTP/1.1 (with `Connection: close`), where a plain one
 asks in HTTP/1.0: some servers, Cloudflare among them, answer an HTTP/1.0
 request with exactly such a body, and in HTTP/1.1 they frame it.
 
+**An API key: `http.DoAuth`.** Many web APIs want a key in an
+`Authorization: Bearer <key>` header. `DoAuth` is `Do` with one more
+argument, the token, sent in that header when it is not empty:
+
+```go
+func DoAuth(method, url, contentType, token string, body bytes.Bytes, maxBody, timeoutMs int) (Response, error)
+```
+
+As with `http.Upload` (17.4), the token goes over **https only**: with an
+`http://` URL (or a token with spaces or control bytes) the call fails at
+once with `http.BadURL` and nothing is sent, so a mistyped URL cannot put
+the key on the network in the clear. Keep the key out of the source: store
+it with `gogo config set` and read it with `sys.Config`; `gogo/http` never
+prints it.
+
 ## 17.3 Keep-alive: `http.Client`
 
 ```go

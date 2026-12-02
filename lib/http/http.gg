@@ -3,7 +3,8 @@
 // compiled into every image that imports it (the client calls, client.gg,
 // only where they are used).
 //
-// Client: Get, Post and Do take an http:// or https:// URL, resolve the
+// Client: Get, Post, Do and DoAuth (Do with a Bearer token, https only)
+// take an http:// or https:// URL, resolve the
 // host with dns.Lookup and send a request with Host and "Connection:
 // close": HTTP/1.0 over http, HTTP/1.1 over https, so the server frames
 // the body (Content-Length or chunked; some, Cloudflare among them, answer

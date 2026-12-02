@@ -4,6 +4,8 @@
 //	time         sys.SetTime(test.time seconds)
 //	GET:url      http.Get (one-shot, HTTP/1.0)
 //	POST:url     http.Post with body test.body (text/plain)
+//	APOST:url    http.DoAuth POST with body test.body (application/json)
+//	             and the Bearer token sys.Config("upload.token")
 //	new          c = http.NewClient()
 //	CGET:url     http.ClientDo(c, "GET", ...)
 //	CPOST:url    http.ClientDo(c, "POST", ...) with body test.body
@@ -122,6 +124,10 @@ func main() {
 			show(op, arg, r, err == nil)
 		} else if op == "POST" {
 			r, err := http.Post(arg, "text/plain", bytes.FromString(text), timeout)
+			show(op, arg, r, err == nil)
+		} else if op == "APOST" {
+			token, _ := sys.Config("upload.token")
+			r, err := http.DoAuth("POST", arg, "application/json", token, bytes.FromString(text), 0, timeout)
 			show(op, arg, r, err == nil)
 		} else if op == "CGET" {
 			r, err := http.ClientDo(c, "GET", arg, "", none, timeout)

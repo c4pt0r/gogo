@@ -269,6 +269,7 @@ const (http.MaxBody = 8192; MaxBodyLimit = 65536; MaxHead = 2048;
 func http.Get(url string, timeoutMs int) (Response, error)
 func http.Post(url, contentType string, body bytes.Bytes, timeoutMs int) (Response, error)
 func http.Do(method, url, contentType string, body bytes.Bytes, maxBody, timeoutMs int) (Response, error)
+func http.DoAuth(method, url, contentType, token string, body bytes.Bytes, maxBody, timeoutMs int) (Response, error) // Bearer token, https only
 func http.HeaderValue(h []Header, name string) (string, bool)
 func http.Serve(port int, handler func(Request) Response) actor.PID
 

@@ -52,8 +52,17 @@ func Post(url, contentType string, body bytes.Bytes, timeoutMs int) (Response, e
 // or control bytes (resp. control bytes) fails at once with
 // errors.BadURL.
 func Do(method, url, contentType string, body bytes.Bytes, maxBody, timeoutMs int) (Response, error) {
+	return DoAuth(method, url, contentType, "", body, maxBody, timeoutMs)
+}
+
+// DoAuth is Do with "Authorization: Bearer <token>" when token is not ""
+// (an API key: take it from the store, sys.Config, never from the source;
+// gogo/http never prints it). As with Upload, a token goes over https
+// only: with an http:// URL, or with spaces or control bytes in it, it
+// is BadURL at once, before anything is sent.
+func DoAuth(method, url, contentType, token string, body bytes.Bytes, maxBody, timeoutMs int) (Response, error) {
 	u, ok := parseURL(url)
-	if !ok || method == "" || !safe(method, false) || !safe(contentType, true) {
+	if !ok || method == "" || !safe(method, false) || !safe(contentType, true) || !safe(token, false) || (token != "" && !u.Secure) {
 		return Response{}, BadURL
 	}
 	if timeoutMs <= 0 {
@@ -66,7 +75,7 @@ func Do(method, url, contentType string, body bytes.Bytes, maxBody, timeoutMs in
 	}
 	w := actor.SpawnOpt(worker, actor.Options{MaxMemory: connMemory(u.Secure, maxBody)})
 	// https: HTTP/1.1, so the body is framed (see the package doc).
-	r, _ := actor.Call(w, job{Method: method, ContentType: contentType, URL: u, MaxBody: maxBody, Body: body,
+	r, _ := actor.Call(w, job{Method: method, ContentType: contentType, Token: token, URL: u, MaxBody: maxBody, Body: body,
 		Deadline: actor.Now() + int64(timeoutMs), V11: u.Secure}, timeoutMs+replySlackMs)
 	if x, ok := r.(result); ok { // r is nil if the Call failed
 		return x.Resp, errOf(x.Err)

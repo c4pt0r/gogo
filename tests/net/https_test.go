@@ -180,6 +180,31 @@ func TestHTTPSGet(t *testing.T) {
 	}
 }
 
+// DoAuth sends "Authorization: Bearer <token>" over https (an API call
+// with a key), and refuses the token over plain http (BadURL, nothing
+// sent: it would go in the clear). The token never shows in the output.
+func TestHTTPSDoAuth(t *testing.T) {
+	const token = "sk-test-0123456789"
+	s := leafServer(t, false, hello)
+	plain := startHTTPServer(t, nil, false, hello)
+	r := runHTTPS(t, map[uint16]string{443: s.addr, 80: plain.addr}, nil,
+		"time APOST:https://gogo.test/v1/chat APOST:http://gogo.test/v1/chat",
+		"test.body={\"a\":1}\nupload.token="+token+"\n",
+		"start true\ntime true\n"+
+			"APOST https://gogo.test/v1/chat true 201 7 false\n  body [{\"a\":1}]\n"+
+			"APOST http://gogo.test/v1/chat false 0 0 false\n  body []\n"+
+			"done\n")
+	if _, reqs := s.count(); len(reqs) != 1 || reqs[0] != `POST /v1/chat HTTP/1.1 gogo.test "close" "Bearer `+token+`"` {
+		t.Errorf("https requests %q", reqs)
+	}
+	if _, reqs := plain.count(); len(reqs) != 0 {
+		t.Errorf("the token went over http: %q", reqs)
+	}
+	if strings.Contains(r.v.Stdout.String()+r.v.Stderr.String(), token) {
+		t.Errorf("the token shows in the VM's output")
+	}
+}
+
 // A certificate for another name is refused: no handshake, no request.
 func TestHTTPSWrongHost(t *testing.T) {
 	s := leafServer(t, false, hello)

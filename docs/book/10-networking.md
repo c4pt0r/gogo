@@ -188,6 +188,7 @@ To set the date from the network, see section 10.8.
 func Get(url string, timeoutMs int) (http.Response, error)
 func Post(url, contentType string, body bytes.Bytes, timeoutMs int) (http.Response, error)
 func Do(method, url, contentType string, body bytes.Bytes, maxBody, timeoutMs int) (http.Response, error)
+func DoAuth(method, url, contentType, token string, body bytes.Bytes, maxBody, timeoutMs int) (http.Response, error) // chapter 17
 func HeaderValue(h []http.Header, name string) (string, bool) // case-insensitive
 
 type Response struct {
