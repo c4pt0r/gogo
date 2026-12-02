@@ -335,10 +335,30 @@ free space, so it works on a full card; on `/flash` it needs a free block.
   runs. Erasing flash takes tens of milliseconds, and an SD card
   occasionally hundreds. Write in large pieces, and keep storage out of
   actors that must react quickly. (On a server only the calling actor
-  waits, section 9.8. A board firmware built with the I/O helper,
-  `CONFIG_GOGO_IO_HELPER`, does the same for `/sd`, with the server's
-  rules; it is off by default until tested on the boards: see the
-  known issues.)
+  waits, section 9.8. A board firmware built with the I/O helper does
+  the same for `/sd`: see below.)
+- **With the I/O helper** (a firmware built with `CONFIG_GOGO_IO_HELPER`,
+  off by default until it has run on the boards; `gogo-sim --io-helper
+  thread` behaves the same way), a `/sd` call stops only the actor that
+  makes it: a task beside the VM does the card's work while the other
+  actors, timers and ports go on. `/flash` stays synchronous (erasing the
+  chip's own flash stops both cores, whatever task asks). The calls,
+  their results and the error codes do not change, but other actors now
+  run during a call, so a few things can be seen that could not before:
+  - `ReadFile` and `WriteFile` hold their file slot for the whole call,
+    so another actor's `Open`, `ReadFile` or `WriteFile` meanwhile can be
+    `TooMany` when the 4 are taken (a `WriteFile`'s claim on its target
+    does not count against the 4);
+  - a `WriteFile` claims its target: another actor's write open,
+    `Remove` or `Rename` of that path meanwhile is `Busy`; a `ReadFile`'s
+    file is open for the rules, so a write open of it on `/sd` is `Busy`;
+  - a large `Write` goes to the card in 4 KB pieces and other actors'
+    calls may run between them (a `ReadDir` may see the file half
+    written, as data before `Sync` was never guaranteed); a `Write` whose
+    actor is killed may have written some of its pieces;
+  - the helper does one job at a time, so a slow card, a Bluetooth stop
+    or the first exFAT `Usage` (seconds) delays the next `/sd` call and
+    the next https handshake.
 
 Copying between media takes a read and a write, since `Rename` cannot
 cross them:

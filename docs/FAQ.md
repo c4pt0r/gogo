@@ -235,7 +235,15 @@ Some operations still run synchronously on the scheduler thread and pause
 all actors while they last: file reads and writes (a flash write can take
 milliseconds), I2C reads of the keyboard and IMU, and the unsliced step of
 a TLS handshake (about 200 ms). This keeps the VM small and free of locks;
-the cost is that a long blocking operation is felt by every actor. Host
+the cost is that a long blocking operation is felt by every actor.
+The I/O helper changes that for the slowest of them: a firmware built
+with `CONFIG_GOGO_IO_HELPER` (off by default until it has run on the
+boards) has one more task (`gogo_io`, on the other core) that runs `/sd`
+calls, the TLS key exchange and the Bluetooth radio's start and stop
+while only the actor that asked waits. It works on buffers the VM hands
+over and never touches the VM; `/flash` stays synchronous (an erase of
+the chip's own flash stops both cores anyway). `gogo-sim --io-helper
+thread` simulates it. Host
 network ports for embedded VMs are planned with an I/O thread that only
 reports readiness, so the reads and writes themselves stay on the VM
 thread.

@@ -1134,9 +1134,12 @@ rebuilt:
   have written some pieces. `/flash` stays synchronous. The helper runs
   one job at a time: a BLE stop (up to 2 s) or the first exFAT `Usage`
   (seconds) delays the `/sd` calls and TLS handshakes queued behind it.
-  In gogo-sim, `--io-helper thread` (a test flag) runs `/sd` that way;
-  the default (`step`) runs each call at once, so every actor still
-  stops for it, as on a board without the helper.
+  When the program ends, every `/sd` file still open is closed (its data
+  flushed), but a `WriteFile` cut between its pieces never reaches its
+  target and may leave its `<name>.tmp` (the next `WriteFile` of that
+  file replaces it). In gogo-sim, `--io-helper thread` (a test flag) runs
+  `/sd` that way; the default (`step`) runs each call at once, so every
+  actor still stops for it, as on a board without the helper.
 - **Server: a waiting actor handles no messages.** While its file call
   runs, an actor's mailbox fills but is not read, so a request-serving
   actor that writes files makes its callers wait for the disk.

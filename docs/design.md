@@ -976,7 +976,15 @@ FatFs).
   (`OK` = 0, `NotFound` ... `NotMounted`: the shared codes of
   `gogo/errors`, `GOGO_E_*` in C). Calls are
   synchronous and stop every actor while they run (a flash erase takes
-  tens of ms, an SD access occasionally hundreds).
+  tens of ms, an SD access occasionally hundreds), except on a mount
+  flagged `VM_MOUNT_ASYNC` with a board I/O helper (`VmBoard.io`,
+  `runtime/vm/iohelper.h`): there `B_FS` parks the caller (as on a server
+  domain, `GOGO_FS_ASYNC`) and the board executor (`runtime/vfs/exec_io.c`,
+  one fixed 4.4 KB request block) runs the request on the helper; the
+  owner-thread rules (Busy, TooMany, claims) are the server's. The
+  Cardputer's `/sd` is such a mount in a firmware built with
+  `CONFIG_GOGO_IO_HELPER`; `/flash` stays synchronous. Plan and rules:
+  `docs/plans/2026-12-02-board-async-design.md`.
 - **A File is a port.** Its PID is an ordinary port PID owned by the
   opener; it closes (and commits) when the owner exits, crashes or is
   killed, and `port.Handoff` passes it on. At most 4 files are open in
@@ -1237,6 +1245,14 @@ program needs neither Wi-Fi nor the network stack, a board without an SD
 slot needs no FatFs, and an English-only interface needs no 160 KB CJK
 font.
 
+- **Developer switches** (not `gogo firmware` features; `gogo firmware`
+  always writes them off): `GOGO_IO_HELPER` (default off until it has run
+  on the boards): the I/O helper task (`iohelper_esp.c`, core 0, 8 KB
+  stack, started by the first `tls` or `ble` open or `/sd` call) that
+  runs `/sd` calls, the TLS ClientKeyExchange step and the BLE radio's
+  start and stop; `gogo device stats` adds `io_jobs`, `io_max_us`,
+  `io_stack_free`. `GOGO_FLASH_ASYNC` (needs it): `/flash` on the helper
+  too, for the flash auto-suspend experiment only.
 - **Build switches** (Kconfig, `platform/esp32s3/main/Kconfig.projbuild`,
   all on by default): `GOGO_NET` (Wi-Fi and the network stack), `GOGO_TLS`
   (depends on `GOGO_NET`), `GOGO_SD` (the Cardputer's `/sd`),
@@ -1443,6 +1459,14 @@ font.
 The contract is at the top of `runtime/net/tls/tls.h`; book chapter 17
 explains it from the user's side.
 
+- **The key exchange on the I/O helper.** With a board helper
+  (`VmBoard.io`) the step that starts in ClientKeyExchange (the unsliced
+  ECDHE) runs there, behind a bio that neither sends nor reads; the VM
+  keeps receiving into the connection's buffer and takes the step back
+  on its next drain. A connection that ends meanwhile stays the stack's
+  one connection (a zombie) until the step returns. Not when output is
+  still pending (a server that asked for a client certificate): then the
+  step runs on the VM.
 - **Port.** `tls`, configured with `net.DialTLS{IP, Port, TimeoutMs,
   Host}` (reserved type 41). Its messages are exactly those of `tcp`
   (`Connected`, `Shutdown` and the stream protocol's `Out`, `Done`,
@@ -1602,6 +1626,13 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   the program declares at open; peripheral only, one connection at a
   time, one port per board (the radio is the board's). The central role
   and scanning are not built. Book chapter 23 is the user's view.
+- **Start and stop as jobs.** Open makes the quick checks
+  (`BleHal.check`) and returns; the radio's start and stop are jobs on the
+  board's I/O helper (inline without one, where a failed start is still
+  Open's error), driven by a desired-state loop; with a helper a start
+  that fails later is a `port.Closed{Reason}`. Each start is a session:
+  the radio side's events are queued only while its session is the open
+  port's, so a previous phone's `Disconnected` never reaches a new port.
 - **No new types.** The port speaks the generic host-port types: the cfg
   is a `port.Host{Arg: 1, Data}` whose Data encodes the Config (name,
   services, UUIDs little-endian, flags: `runtime/ble/ble.h`), commands are

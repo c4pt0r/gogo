@@ -413,7 +413,12 @@ What the numbers say:
   to SD, say) should not start an https request while it is busy. A
   firmware built with the I/O helper (`CONFIG_GOGO_IO_HELPER`, off by
   default until tested on the boards) runs this step on the other core,
-  so the other actors keep running (`docs/known-issues.md`).
+  so the other actors keep running; `gogo device stats` then counts it
+  in `io_jobs`. Two exceptions: a server that asks for a client
+  certificate (the step then runs on the VM, as without the helper), and
+  a new https request in the 0.3 s after a connection was closed during
+  that step, which is refused (the closing one is still the board's one
+  TLS connection until its step returns; `docs/known-issues.md`).
 - **The wrong name is refused.** Here the server itself refuses a name it
   does not serve (`Closed{TLS}`, reason 23); a server that answers with its
   certificate anyway gets `Closed{BadCert}` (21) from the name check.

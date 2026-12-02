@@ -616,9 +616,18 @@ actor_memory=32K memory=128K max_actors=1024 max_ports=16 max_links=8 code_mem=1
 | `--provides` | print the requirement names this VM provides (drivers, mounts, board ports) and exit |
 
 The test flags (`--net-fd`, `--sim-clock`, `--without`, `--fs-quota`,
-`--expect-ports`, `--host-reactor`, `--sizeof-*`, `--has-tls`) and
-environment variables are listed by `gogo-sim --help-all` and in
-`platform/unix/main.c`.
+`--expect-ports`, `--host-reactor`, `--io-helper`, `--io-delay-ms`,
+`--sizeof-*`, `--has-tls`) and environment variables are listed by
+`gogo-sim --help-all` and in `platform/unix/main.c`. `--io-helper
+step|thread|off` chooses how the board's I/O helper is simulated (the
+task that runs `/sd` calls, the TLS key exchange and the Bluetooth
+start and stop on a firmware built with `CONFIG_GOGO_IO_HELPER`, chapter
+9): `step` (the default) runs each such job at once on the VM thread,
+the caller still waiting for it once, so every actor stops as on a
+board without the helper; `thread` runs them on a thread, as the board's
+task would, and `off` has no helper at all. `--io-delay-ms N` makes every
+`thread` job wait N ms first, the stand-in for a slow card or a 0.3 s
+key exchange.
 
 **Environment.**
 
@@ -948,7 +957,11 @@ Operations on the board itself, over its serial console:
   `Done{-1}`, these show whether a table is full. A firmware built
   without `net` prints no network counters and no `subs`.
   `console_stack_free=N/4096` is the least stack the console task (which
-  answers these commands and writes `gogo push` files) has had free.
+  answers these commands and writes `gogo push` files) has had free. A
+  firmware built with the I/O helper (`CONFIG_GOGO_IO_HELPER`, chapter 9)
+  adds `io_jobs` (jobs it has run), `io_max_us` (the longest, in
+  microseconds) and `io_stack_free` (the least stack its task has had
+  free; 0 until it has started).
 - `format-flash` erases every file on `/flash`: the board restarts and
   formats its `/flash` partition at the size `fs.flash.size` sets
   (chapter 9). Nothing else is touched: not the configuration store
