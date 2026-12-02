@@ -27,6 +27,7 @@ typedef struct Channel {
     uint64_t key, generation, source_generation, target_generation;
     size_t items, bytes;
     ServerMessage *head, *tail;
+    uint32_t next_ready; /* ready FIFO link, UINT32_MAX ends it */
 } Channel;
 
 struct ServerInbox {
@@ -43,7 +44,10 @@ struct ServerInbox {
     ServerBudget *budget;
     size_t refs, allocation;
     int pipe[2];
-    uint32_t terminal_cursor, channel_cursor;
+    uint32_t terminal_cursor;
+    /* Channels with queued frames, in round-robin order: take pops the
+     * first and requeues it at the end while it still has frames. */
+    uint32_t ready_head, ready_tail;
     bool latched;
     /* server_inbox_bind: wakes made by the bound consumer thread itself
      * set self_wake instead of writing the pipe (it polls
@@ -169,6 +173,7 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
     in->limits.budget_name = NULL; /* copied by the node */
     in->allocation = bytes;
     in->refs = 1;
+    in->ready_head = in->ready_tail = UINT32_MAX;
     if (l->budget_name) {
         ServerBudgetLimits b = { .bytes = l->max_bytes, .items = l->max_items,
             .control_bytes = l->budget_control_bytes, .control_items = l->budget_control_items };
@@ -394,6 +399,13 @@ void *server_message_buffer(ServerMessage *m) {
     return m->data;
 }
 
+static void ready_push(ServerInbox *in, uint32_t slot) {
+    in->channels[slot].next_ready = UINT32_MAX;
+    if (in->ready_tail == UINT32_MAX) in->ready_head = slot;
+    else in->channels[in->ready_tail].next_ready = slot;
+    in->ready_tail = slot;
+}
+
 ServerResult server_message_publish(ServerMessage *m) {
     assert(m->state == MESSAGE_RESERVED);
     ServerInbox *in = m->in;
@@ -406,7 +418,10 @@ ServerResult server_message_publish(ServerMessage *m) {
             Channel *c = &in->channels[m->channel_slot]; head = &c->head; tail = &c->tail;
         }
         if (*tail) (*tail)->next = m;
-        else *head = m;
+        else {
+            *head = m;
+            if (m->channel_slot != UINT32_MAX) ready_push(in, m->channel_slot); /* the channel had no frame */
+        }
         *tail = m;
         in->stats.queued++;
         in->stats.published++;
@@ -439,8 +454,7 @@ ServerMessage *server_inbox_take(ServerInbox *in, size_t max_items, size_t max_b
         ServerMessage *head = NULL, *tail = NULL;
         size_t count = 0, bytes = 0;
         while (in->stats.queued && count < max_items) {
-            uint32_t slot = in->channel_cursor;
-            while (!in->channels[slot].head) slot = (slot+1)%in->limits.max_channels;
+            uint32_t slot = in->ready_head; assert(slot != UINT32_MAX);
             Channel *c = &in->channels[slot]; ServerMessage *m = c->head;
             size_t cost = server_message_cost(m->length);
             if (count && (bytes >= max_bytes || cost > max_bytes-bytes)) break;
@@ -448,7 +462,8 @@ ServerMessage *server_inbox_take(ServerInbox *in, size_t max_items, size_t max_b
             m->next = NULL; m->state = MESSAGE_TAKEN;
             if (tail) tail->next = m; else head = m;
             tail = m; count++; bytes += cost; in->stats.queued--;
-            in->channel_cursor = (slot+1)%in->limits.max_channels;
+            in->ready_head = c->next_ready; if (in->ready_head == UINT32_MAX) in->ready_tail = UINT32_MAX;
+            if (c->head) ready_push(in, slot);
         }
         pthread_mutex_unlock(&in->mu); return head;
     }

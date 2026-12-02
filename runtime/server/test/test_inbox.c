@@ -679,12 +679,34 @@ static void channel_index_churn(void) {
     server_producer_free(p); server_inbox_free(in);
 }
 
+/* Channels take turns in the order they got their first queued frame; a
+ * channel that still has frames after its turn goes to the end of the
+ * round, and one that becomes ready joins the end. No channel waits more
+ * than one round, however sparse the table. */
+static void ready_round_robin(void) {
+    ServerInboxLimits l = channel_limits(); l.max_channels = 256;
+    ServerInbox *in = make_inbox(l); ServerProducer *p = producer(in, 10);
+    ServerTag a = plain, b = plain, c = plain; a.channel = 1; b.channel = 2; c.channel = 3;
+    CHECK(server_inbox_post(p, &a, "a1", 3) == SERVER_OK && server_inbox_post(p, &a, "a2", 3) == SERVER_OK);
+    CHECK(server_inbox_post(p, &b, "b1", 3) == SERVER_OK);
+    ServerMessage *m = server_inbox_take(in, 1, SIZE_MAX); CHECK(m && !strcmp(server_message_data(m), "a1"));
+    server_message_release(m);
+    CHECK(server_inbox_post(p, &c, "c1", 3) == SERVER_OK);
+    const char *order[] = {"b1", "a2", "c1"}; m = server_inbox_take(in, 8, SIZE_MAX);
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(m && !strcmp(server_message_data(m), order[i]));
+        ServerMessage *next = server_message_next(m); server_message_release(m); m = next;
+    }
+    CHECK(!m && !stats(in).used_channels);
+    server_producer_free(p); server_inbox_free(in);
+}
+
 int main(void) {
     void (*tests[])(void) = { validation, budget_and_ownership, allocation_rollback,
         terminal_under_pressure, close_during_reservation, release_before_credit,
         detached_lifetime_and_generation, wake_latch, concurrent_fifo_and_wake, concurrent_close,
-        fair_channels, channel_credits, channel_byte_credits, budget_accounting, channel_index_churn };
+        fair_channels, channel_credits, channel_byte_credits, budget_accounting, channel_index_churn, ready_round_robin };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) tests[i]();
-    puts("server inbox: 15 passed, 0 failed");
+    puts("server inbox: 16 passed, 0 failed");
     return 0;
 }
