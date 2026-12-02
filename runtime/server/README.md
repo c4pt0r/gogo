@@ -600,6 +600,11 @@ runs on owners and must return promptly; CLI output to a blocked pipe can
 stall an owner. Blocking host work goes through the
 [bounded blocking pool](#bounded-blocking-pool-implemented), never an owner.
 
+`--io-cpu LIST` pins the I/O thread (peer `gogo-io`, star `gogo-reactor`)
+to a CPU list (`ServerRuntimeConfig.io_cpus`, `server_cpu_list_parse`); the
+runtime refuses a list `server_cpu_list_check` refuses (a CPU outside the
+process's affinity, or a non-Linux host).
+
 `--cpu ID:CPU` requests Linux thread affinity. `--numa ID:NODE` restricts the
 worker to CPUs of that node, intersected with its allowed CPU set, before
 VM allocation. If both are specified, the CPU must belong to that allowed

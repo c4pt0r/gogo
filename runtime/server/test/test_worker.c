@@ -2,12 +2,14 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include "worker.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #ifdef __linux__
+#include <dirent.h>
 #include <sched.h>
 #endif
 
@@ -221,6 +223,58 @@ static void affinity(Image image) {
 #endif
 }
 
+/* --io-cpu: the list syntax, and the I/O thread (here the star's
+ * gogo-reactor) pinned to the list; a CPU the process may not use, or any
+ * list where threads cannot be pinned, refuses the runtime. */
+#ifdef __linux__
+static bool io_thread_cpus(char *out, size_t n) {
+    DIR *dir = opendir("/proc/self/task"); CHECK(dir);
+    for (struct dirent *t; (t = readdir(dir));) {
+        if (t->d_name[0] == '.') continue;
+        char path[300], comm[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%s/comm", t->d_name);
+        FILE *f = fopen(path, "r"); if (!f) continue;
+        bool io = fgets(comm, sizeof comm, f) && !strncmp(comm, "gogo-reactor", 12); fclose(f);
+        if (!io) continue;
+        snprintf(path, sizeof path, "/proc/self/task/%s/status", t->d_name); f = fopen(path, "r"); CHECK(f);
+        char line[256]; bool found = false;
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "Cpus_allowed_list:", 18)) {
+            char *v = line+18; while (*v == ' ' || *v == '\t') v++;
+            v[strcspn(v, "\n")] = 0; snprintf(out, n, "%s", v); found = true;
+        }
+        fclose(f); closedir(dir); return found;
+    }
+    closedir(dir); return false;
+}
+#endif
+static void io_affinity(Image image) {
+    ServerCpuList l;
+    CHECK(server_cpu_list_parse("2-5,18", &l) && l.bits[0] == 0x4003cu && !l.bits[1]);
+    CHECK(server_cpu_list_parse("1023", &l) && l.bits[15] == UINT64_C(1) << 63);
+    const char *bad[] = {"", "-1", "2-", "5-2", "1024", "1,", ",1", "a", "1 2", "+1", "2--3"};
+    for (unsigned i = 0; i < sizeof bad/sizeof *bad; i++) CHECK(!server_cpu_list_parse(bad[i], &l));
+    ServerDomainConfig d; config(&d, image, 0, NULL, 0);
+    ServerRuntimeConfig c; server_runtime_defaults(&c); c.reactor.max_connections = 16; c.write = capture;
+    Capture cap; capture_init(&cap); c.ctx = &cap;
+    ServerRuntime *r = NULL;
+#ifdef __linux__
+    cpu_set_t mask; CHECK(sched_getaffinity(0, sizeof mask, &mask) == 0);
+    int cpu = -1; for (int i = CPU_SETSIZE-1; i >= 0 && cpu < 0; i--) if (CPU_ISSET(i, &mask)) cpu = i;
+    char text[16]; snprintf(text, sizeof text, "%d", cpu);
+    CHECK(server_cpu_list_parse(text, &c.io_cpus) && !server_cpu_list_check(&c.io_cpus));
+    CHECK(server_runtime_new(&c, &d, 1, &r) == SERVER_OK && server_runtime_start(r) == SERVER_OK);
+    char got[64]; CHECK(io_thread_cpus(got, sizeof got) && !strcmp(got, text));
+    wait_terminal(r, 0, SERVER_DOMAIN_DONE); server_runtime_free(r); capture_end(&cap);
+    int outside = -1; for (int i = 0; i < 1024 && outside < 0; i++) if (i >= CPU_SETSIZE || !CPU_ISSET(i, &mask)) outside = i;
+    snprintf(text, sizeof text, "%d", outside);
+    CHECK(server_cpu_list_parse(text, &c.io_cpus) && server_cpu_list_check(&c.io_cpus) == EINVAL);
+#else
+    CHECK(server_cpu_list_parse("0", &c.io_cpus) && server_cpu_list_check(&c.io_cpus) == ENOTSUP);
+#endif
+    capture_init(&cap); c.ctx = &cap;
+    CHECK(server_runtime_new(&c, &d, 1, &r) == SERVER_INVALID);
+    capture_end(&cap);
+}
+
 /* Resolver hook for the "resolve" port: slow.test's k-th call blocks on
  * the pool thread until the test releases k, then answers 10.0.0.k and
  * 10.0.0.100. The struct is static: it outlives every pool thread. */
@@ -429,9 +483,9 @@ static void measure(Image image) {
 int main(void) {
     Image image = image_read();
     if (getenv("GOGO_WORKER_MEASURE")) { measure(image); free(image.data); return 0; }
-    fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); clock_us(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image);
+    fixed_domains(image); failures_are_local(image); main_incarnation(image); named_done(image); clock_us(image); quota(image); stalled_owner(image); startup_stop(image); affinity(image); io_affinity(image);
     blocked_lookup(image); stale_completion(image); shutdown_blocked(image); host_resolver(image); actor_cap(image);
     free(image.data);
-    puts("server worker: 14 passed, 0 failed (affinity conditional on Linux)");
+    puts("server worker: 15 passed, 0 failed (affinity conditional on Linux)");
     return 0;
 }

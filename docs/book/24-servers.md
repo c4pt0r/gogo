@@ -607,6 +607,7 @@ Each domain is sized by options that apply to every domain:
 | `--cpu-limit ID:PCT` | 100 | CPU time of domain ID, 1..100% of one core, measured per 100 ms window (a soft quota) |
 | `--config ID:FILE`, `--set ID:KEY=VALUE` | | settings of domain ID for `sys.Config`, at most 128 |
 | `--cpu ID:CPU`, `--numa ID:NODE` | the OS's | Linux only: pin domain ID's thread to a CPU or to a NUMA node's CPUs (elsewhere the domain fails to start) |
+| `--io-cpu LIST` | the OS's | Linux only: run the process's I/O thread (sockets, TLS, framing) on these CPUs, for example `2-3,18-19`; a CPU the process may not use, or another OS, is a usage error |
 | `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` | 4, 256, 1 MiB | the pool of host threads for lookups (24.8) |
 
 Every host buffer that carries traffic (each domain's inbox, the queue
@@ -761,7 +762,10 @@ has the details):
   I/O thread carries every socket of a process (about 45 to 75 thousand
   remote Calls a second on loopback on the desktop, several times less
   on an older server CPU). On a two-socket host, keep domains that talk
-  to each other on one node with `--numa`.
+  to each other on one node with `--numa`. Where the CPU's cores sit in
+  groups that share a cache (AMD CCDs), put the I/O thread on the group
+  of the domains that use the network most (`--io-cpu`, `--cpu`):
+  across groups, loopback traffic is about a third slower.
 - **Many concurrent remote sends.** Each queued frame reserves about
   4.2 KB; 16 domains with 16 Calls each in flight fill the default
   256-item queue to the I/O thread, so raise `--limit bridge-tx-items`

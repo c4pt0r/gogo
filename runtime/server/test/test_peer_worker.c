@@ -10,6 +10,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <time.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <sched.h>
+#endif
 
 typedef struct Capture {
     pthread_mutex_t mu;
@@ -831,6 +835,38 @@ static void resolve_test(const void *image, size_t bytes) {
     finish(nodes);
     puts("peer worker: host name resolution on the blocking pool PASS");
 }
+/* --io-cpu in peer mode: gogo-io runs on the listed CPU (Linux). */
+static void io_cpu_test(const void *image, size_t bytes) {
+#ifdef __linux__
+    Node nodes[1]; setup_n(nodes, 1); Node *n = &nodes[0];
+    cpu_set_t mask; CHECK(sched_getaffinity(0, sizeof mask, &mask) == 0);
+    int cpu = -1; for (int i = CPU_SETSIZE-1; i >= 0 && cpu < 0; i--) if (CPU_ISSET(i, &mask)) cpu = i;
+    char want[16]; snprintf(want, sizeof want, "%d", cpu);
+    ServerDomainConfig d; server_domain_defaults(&d); d.id = 1; d.image = image; d.image_bytes = bytes;
+    ServerSetting idle = {"test.mode", "local"}; d.settings = &idle; d.setting_count = 1;
+    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+    CHECK(server_cpu_list_parse(want, &config.io_cpus));
+    CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+    DIR *dir = opendir("/proc/self/task"); CHECK(dir); bool found = false;
+    for (struct dirent *t; (t = readdir(dir));) {
+        char path[300], line[256]; snprintf(path, sizeof path, "/proc/self/task/%s/comm", t->d_name);
+        FILE *f = fopen(path, "r"); if (!f) continue;
+        bool io = fgets(line, sizeof line, f) && !strncmp(line, "gogo-io", 7); fclose(f);
+        if (!io) continue;
+        snprintf(path, sizeof path, "/proc/self/task/%s/status", t->d_name); f = fopen(path, "r"); CHECK(f);
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "Cpus_allowed_list:", 18)) {
+            char *v = line+18; while (*v == ' ' || *v == '\t') v++; v[strcspn(v, "\n")] = 0;
+            CHECK(!strcmp(v, want)); found = true;
+        }
+        fclose(f);
+    }
+    closedir(dir); CHECK(found);
+    finish_n(nodes, 1); puts("peer worker: --io-cpu pins gogo-io PASS");
+#else
+    (void)image; (void)bytes; puts("peer worker: --io-cpu skipped (Linux-only binding)");
+#endif
+}
 int main(void) {
     const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
@@ -848,5 +884,6 @@ int main(void) {
     signal_mask_test(image, (size_t)n);
     resolve_test(image, (size_t)n);
     resolve_budget_test(image, (size_t)n);
+    io_cpu_test(image, (size_t)n);
     free(image); return 0;
 }

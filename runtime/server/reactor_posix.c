@@ -740,6 +740,11 @@ ServerResult server_reactor_new_owned(const ServerReactorConfig *config, uint32_
     return create(config, watches, true, out);
 }
 
+bool server_reactor_thread(ServerReactor *r, pthread_t *out) {
+    if (!r || !r->started) return false;
+    *out = r->thread; return true;
+}
+
 void server_reactor_stop(ServerReactor *r) {
     pthread_mutex_lock(&r->mu);
     if (!r->stopping) {

@@ -128,5 +128,9 @@ bool server_reactor_matches_framing(const ServerReactor *reactor, uint32_t prefi
  * have stopped using reactor before free. Never cancels a running thread.
  * Event producers keep inbox shells alive after their owners leave. */
 void server_reactor_stop(ServerReactor *reactor);
+/* The reactor's own thread (server_reactor_new), for placement; false for
+ * an owned reactor. */
+#include <pthread.h>
+bool server_reactor_thread(ServerReactor *reactor, pthread_t *out);
 void server_reactor_free(ServerReactor *reactor);
 #endif

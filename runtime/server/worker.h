@@ -48,11 +48,23 @@ typedef struct ServerDomainConfig {
     const char *const *args;
     uint32_t arg_count;
 } ServerDomainConfig;
+/* A set of CPU numbers (0..1023) for thread placement; all zero: OS
+ * placement. */
+typedef struct ServerCpuList { uint64_t bits[16]; } ServerCpuList;
+/* "2-5,18,20-21": false on a syntax error, a CPU above 1023 or no CPU. */
+bool server_cpu_list_parse(const char *text, ServerCpuList *out);
+/* 0 when every CPU of the list may run this process (Linux), EINVAL when
+ * one may not, ENOTSUP where threads cannot be pinned. */
+int server_cpu_list_check(const ServerCpuList *list);
 typedef struct ServerRuntimeConfig {
     ServerReactorConfig reactor; /* v1 transport; the peer runtime takes TX limits from budget */
     ServerBudgetConfig budget;   /* peer runtime host-buffer capacities (budget.h) */
     const struct ServerPeerConfig *peer; /* optional (NULL: the v1 star); copied by new; wide build only */
     size_t max_image_bytes; /* sum of copied images */
+    /* The I/O thread (peer mode gogo-io, star gogo-reactor) runs on these
+     * CPUs; all zero: OS placement. start refuses (SERVER_INVALID) a list
+     * server_cpu_list_check refuses. */
+    ServerCpuList io_cpus;
     /* Bounded blocking pool shared by all domains (blocking.h). ops are
      * set by the runtime; threads/queue/bytes/budget hooks are the
      * caller's. Each domain incarnation is one pool client. new refuses

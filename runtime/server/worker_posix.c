@@ -348,6 +348,59 @@ static int place(const ServerDomainConfig *c) {
 #endif
 }
 
+bool server_cpu_list_parse(const char *text, ServerCpuList *out) {
+    memset(out, 0, sizeof *out);
+    const char *p = text; bool any = false;
+    while (p && *p) {
+        char *end; long lo = strtol(p, &end, 10), hi = lo;
+        if (end == p || *p == '-' || *p == '+' || lo < 0 || lo > 1023) return false;
+        p = end;
+        if (*p == '-') {
+            p++; if (*p < '0' || *p > '9') return false;
+            hi = strtol(p, &end, 10); if (end == p || hi < lo || hi > 1023) return false;
+            p = end;
+        }
+        for (long i = lo; i <= hi; i++) out->bits[i/64] |= UINT64_C(1) << (i%64);
+        any = true;
+        if (*p == ',') { p++; if (!*p) return false; }
+        else if (*p) return false;
+    }
+    return any;
+}
+static bool cpu_list_empty(const ServerCpuList *l) {
+    for (unsigned i = 0; i < 16; i++) if (l->bits[i]) return false;
+    return true;
+}
+#ifdef __linux__
+static int cpu_set_of(const ServerCpuList *l, cpu_set_t *out) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed)) return errno;
+    CPU_ZERO(out);
+    for (int i = 0; i < 1024; i++) if (l->bits[i/64] >> (i%64) & 1) {
+        if (i >= CPU_SETSIZE || !CPU_ISSET(i, &allowed)) return EINVAL;
+        CPU_SET(i, out);
+    }
+    return CPU_COUNT(out) ? 0 : EINVAL;
+}
+#endif
+int server_cpu_list_check(const ServerCpuList *l) {
+#ifdef __linux__
+    cpu_set_t set; return cpu_set_of(l, &set);
+#else
+    (void)l; return ENOTSUP;
+#endif
+}
+/* Pins an I/O thread; an empty list leaves OS placement. */
+static int pin_thread(pthread_t thread, const ServerCpuList *l) {
+    if (cpu_list_empty(l)) return 0;
+#ifdef __linux__
+    cpu_set_t set; int err = cpu_set_of(l, &set);
+    return err ? err : pthread_setaffinity_np(thread, sizeof set, &set);
+#else
+    (void)thread; return ENOTSUP;
+#endif
+}
+
 static bool control(Domain *d) {
     ServerRuntime *r = d->runtime;
     pthread_mutex_lock(&r->mu);
@@ -773,6 +826,10 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
     result = server_reactor_new(&c->reactor, &r->reactor);
     r->config.peer = NULL;
     if (result != SERVER_OK) goto fail;
+    if (r->reactor) {
+        pthread_t io;
+        if (server_reactor_thread(r->reactor, &io) && pin_thread(io, &c->io_cpus)) { result = SERVER_INVALID; goto fail; }
+    }
     ServerBlockingConfig blocking = c->blocking;
     memset(blocking.ops, 0, sizeof blocking.ops);
     blocking.ops[SERVER_RESOLVE_OP] = (ServerBlockingOp){ .fn = server_resolve_op, .ctx = (void *)c->resolve };
@@ -833,6 +890,9 @@ ServerResult server_runtime_start(ServerRuntime *r) {
     pthread_mutex_unlock(&r->mu);
 #if GOGO_WIDE_IDENTITY
     if (result == SERVER_OK && r->peer) result = server_peer_bridge_start(r->peer);
+    pthread_t io;
+    if (result == SERVER_OK && r->peer && server_peer_bridge_thread(r->peer, &io) && pin_thread(io, &r->config.io_cpus))
+        result = SERVER_INVALID;
 #endif
     if (result == SERVER_OK) for (uint32_t i = 0; i < r->count; i++) start_domain(&r->domains[i]);
     return result;

@@ -129,7 +129,8 @@ static void usage(FILE *f, bool all) {
           "                          the VM's limits, as for 'gogo run' ('gogo help run')\n\n"
           "Placement (Linux):\n"
           "  --cpu ID:CPU            run domain ID on that CPU\n"
-          "  --numa ID:NODE          run domain ID on the CPUs of NUMA node NODE (memory first-touch)\n\n"
+          "  --numa ID:NODE          run domain ID on the CPUs of NUMA node NODE (memory first-touch)\n"
+          "  --io-cpu LIST           run the I/O thread (sockets, TLS, framing) on these CPUs, e.g. 2-3,18-19\n\n"
           "Operations:\n"
           "  --stats-ms N            report domain, I/O, pool and peer counters on stderr every N ms\n"
           "  --peer-diag MODE        with --stats-ms in peer mode: conflicts (default) or all\n"
@@ -332,7 +333,7 @@ static int init_id(const char *dir) {
 static bool flag_known(const char *f) {
     static const char *const known[] = { "--domain", "--peer-config", "--config", "--set", "--memory-mb",
         "--max-actors", "--cpu-limit", "--fs", "--blocking-threads", "--blocking-queue", "--blocking-bytes",
-        "--limit", "--cpu", "--numa", "--stats-ms", "--peer-diag", "--budget", "--rebuild-on-usr1", "--workers" };
+        "--limit", "--cpu", "--numa", "--io-cpu", "--stats-ms", "--peer-diag", "--budget", "--rebuild-on-usr1", "--workers" };
     for (size_t k = 0; k < sizeof known / sizeof *known; k++) if (!strcmp(f, known[k])) return true;
     return false;
 }
@@ -667,6 +668,7 @@ int main(int argc, char **argv) {
     ServerPeerConfig peer;
     ServerBudgetConfig limits; server_budget_config_defaults(&limits);
     bool rebuild_one = false; uint32_t rebuild_one_id = 0;
+    ServerCpuList io_cpus = {{0}}; bool io_cpu_set = false;
     Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);
     if (!entries) return EXIT_FAIL;
     for (int i = limits_only ? 2 : 1; i < argc; i++) {
@@ -740,6 +742,13 @@ int main(int argc, char **argv) {
             if (!number(value, SIZE_MAX, &blocking_bytes) || !blocking_bytes) goto bad;
         } else if (!strcmp(option, "--stats-ms")) {
             if (!number(value, 60000, &stats_ms) || !stats_ms) goto bad;
+        } else if (!strcmp(option, "--io-cpu")) {
+            if (io_cpu_set) { usage_error("--io-cpu given twice"); goto cleanup; }
+            if (!server_cpu_list_parse(value, &io_cpus)) goto bad;
+            int err = server_cpu_list_check(&io_cpus);
+            if (err == ENOTSUP) { usage_error("--io-cpu: pinning threads is supported on Linux only"); goto cleanup; }
+            if (err) { usage_error("--io-cpu %s: a CPU this process may not use", value); goto cleanup; }
+            io_cpu_set = true;
         } else if (strcmp(option, "--set") && strcmp(option, "--config") && strcmp(option, "--cpu-limit") &&
                    strcmp(option, "--cpu") && strcmp(option, "--numa")) {
             usage_error("unknown flag %s", option); goto cleanup;
@@ -886,7 +895,7 @@ invalid:
     if (peer_mode) sigaction(SIGHUP, &action, NULL);
     if (rebuild_one) sigaction(SIGUSR1, &action, NULL); /* otherwise SIGUSR1 keeps its default */
     ServerRuntimeConfig config; server_runtime_defaults(&config);
-    config.ctx = &out; config.write = output;
+    config.ctx = &out; config.write = output; config.io_cpus = io_cpus;
     config.fs_mounts = mounts; config.fs_mount_count = mount_count;
     config.fs_open = (uint32_t)fs_open; config.fs_timeout_ms = (uint32_t)fs_timeout_ms;
     if (blocking_threads) config.blocking.threads = (uint32_t)blocking_threads;

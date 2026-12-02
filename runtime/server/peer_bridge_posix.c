@@ -967,6 +967,10 @@ ServerResult server_peer_bridge_start(ServerPeerBridge *b) {
     while (!b->initialized) pthread_cond_wait(&b->started_cv, &b->mu);
     ServerResult rc = b->startup; pthread_mutex_unlock(&b->mu); return rc;
 }
+bool server_peer_bridge_thread(ServerPeerBridge *b, pthread_t *out) {
+    if (!b || !b->started) return false;
+    *out = b->thread; return true;
+}
 void server_peer_bridge_stop(ServerPeerBridge *b) {
     if (!b) return;
     pthread_mutex_lock(&b->mu);

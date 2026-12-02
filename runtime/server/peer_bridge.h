@@ -23,6 +23,9 @@ void server_peer_bridge_passive(ServerPeerBridge *);
 /* VM memory each domain spends on its max-calls/max-watches tables. */
 uint64_t server_peer_bridge_vm_tables(const ServerBudgetConfig *);
 ServerResult server_peer_bridge_start(ServerPeerBridge *);
+/* The I/O thread (gogo-io) once started, for placement. */
+#include <pthread.h>
+bool server_peer_bridge_thread(ServerPeerBridge *, pthread_t *out);
 void server_peer_bridge_free(ServerPeerBridge *); /* workers must be joined */
 void server_peer_bridge_stop(ServerPeerBridge *);
 void server_peer_bridge_join(ServerPeerBridge *); /* controller only, after stop */

@@ -161,6 +161,7 @@ the two exclude each other.
 | `--max-actors N` | 16384 | live Actors per domain, 1..64512 (actor and port PIDs share 65536 slots; 1024 ports) |
 | `--cpu-limit ID:PCT` | 100 | CPU time budget of one domain, 1..100% of a core |
 | `--cpu ID:CPU`, `--numa ID:NODE` | OS placement | Linux thread affinity |
+| `--io-cpu LIST` | OS placement | Linux affinity of the I/O thread (`gogo-io`), a CPU list such as `2-3,18-19`; every CPU must be one the process may use, and other systems refuse the flag |
 | `--blocking-threads N` | 4 | 1..64 |
 | `--blocking-queue N` | 256 | 1..65536 waiting tasks |
 | `--blocking-bytes N` | 1048576 | task memory, at least one resolve task |
