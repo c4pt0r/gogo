@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,11 @@ func start(t *testing.T, name string, extra ...string) *sim.VM {
 	vmPath := os.Getenv("GOGO_VM")
 	if vmPath == "" {
 		t.Fatal("GOGO_VM is not set: run `make test-go`, or build the VM with `make vm` and set GOGO_VM=$PWD/build/gogovm")
+	}
+	// $GOGO_NET_VMARGS: extra VM flags for every run (make test-tls-offload:
+	// --io-helper thread / off), before the test's own, which win.
+	if x := os.Getenv("GOGO_NET_VMARGS"); x != "" {
+		extra = append(strings.Fields(x), extra...)
 	}
 	v, err := sim.Start(vmPath, build(t, name), realLimit, extra...)
 	if err != nil {

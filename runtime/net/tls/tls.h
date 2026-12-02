@@ -201,6 +201,8 @@ typedef struct TlsStats {
     uint32_t live;          /* connections now on this stack (0 or 1) */
     uint32_t last_hs_us;    /* the last completed handshake, first slice to done (network waits included) */
     int32_t last_error;     /* the mbedTLS error of the last failed connection (0: none yet) */
+    uint32_t offloads;      /* ClientKeyExchange steps run on the I/O helper (VmBoard.io) */
+    uint32_t offload_max_us;/* the longest of them (not in max_step_us: the VM ran meanwhile) */
 } TlsStats;
 
 /* One net stack's TLS state (NetState.tls, runtime/net/net_int.h): its

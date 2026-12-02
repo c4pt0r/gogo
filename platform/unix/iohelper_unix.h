@@ -30,6 +30,8 @@ typedef struct IoUnix {
 void io_unix_init(IoUnix *u, void (*wake)(void *ctx), void *wake_ctx, uint32_t delay_us);
 /* u's IoHelper table. */
 const IoHelper *io_unix_helper(IoUnix *u);
+/* A job is queued or running. */
+bool io_unix_busy(IoUnix *u);
 /* Drains, stops and joins the thread; u may be initialised again. */
 void io_unix_free(IoUnix *u);
 

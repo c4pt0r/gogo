@@ -885,6 +885,12 @@ rebuilt:
   card, for example) suffers during a handshake. Removing the stall needs
   a patch to mbedTLS's TLS 1.2 client (interruptible key generation and
   agreement, with P-256, whose multiplication is restartable).
+  With the I/O helper (`CONFIG_GOGO_IO_HELPER`, off by default, not yet
+  run on a board) the ECDHE step runs on core 0 and the other actors run
+  meanwhile, except when the server asks for a client certificate (the
+  step then runs on the VM, as before). A `tls` open in the ~0.3 s after
+  a connection was closed during that step is refused (the old one is
+  still the stack's one connection until its step returns).
 - **TLS memory.** The owner is charged about 23 KB per connection; the
   peak is about 34 KB. The difference (the peer's chain, key exchange
   state) is uncharged but bounded and freed when the handshake ends.

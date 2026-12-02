@@ -141,6 +141,8 @@ static uint32_t io_delay_ms;
 static int io_none(void *ctx) { (void)ctx; return -1; }
 static int io_none_submit(void *ctx, IoJob *j) { (void)ctx; (void)j; return -1; }
 static void io_wake(void *ctx);   /* below unix_host's users */
+static IoUnix io_unix;
+static bool io_busy(void) { return io_unix_busy(&io_unix); }
 static InputState input_state;
 static NetState net_state;
 
@@ -363,9 +365,10 @@ static void tls_report(void) {
     size_t now, peak;
     platform_unix_tls_heap(&now, &peak);
     fprintf(stderr, "tls-stats opens=%u handshakes=%u steps=%u restarts=%u max_step_us=%u max_step_state=%d "
-            "max_io_us=%u live=%u last_hs_us=%u last_error=%d heap_base=%zu heap_now=%zu heap_peak=%zu vm_peak=%zu\n", s->opens,
+            "max_io_us=%u live=%u last_hs_us=%u last_error=%d heap_base=%zu heap_now=%zu heap_peak=%zu vm_peak=%zu "
+            "offloads=%u offload_max_us=%u\n", s->opens,
             s->handshakes, s->steps, s->restarts, s->max_step_us, (int)s->max_step_state, s->max_io_us, s->live,
-            s->last_hs_us, (int)s->last_error, tls_heap_base, now, peak, tls_vm_peak);
+            s->last_hs_us, (int)s->last_error, tls_heap_base, now, peak, tls_vm_peak, s->offloads, s->offload_max_us);
 }
 #endif
 
@@ -800,11 +803,11 @@ int main(int argc, char **argv) {
     /* The I/O helper (iohelper.h): as a board's task, a thread
      * (--io-helper thread), or none, every job then running on the VM
      * thread (step; off: no asynchronous mount at all). */
-    static IoUnix io_unix;
     static const IoHelper io_step = { .start = io_none, .submit = io_none_submit };
     if (io_mode == IO_THREAD) {
         io_unix_init(&io_unix, io_wake, NULL, io_delay_ms * 1000u);
         unix_board.io = io_unix_helper(&io_unix);
+        platform_unix_io_busy = io_busy;
     } else if (io_mode == IO_STEP) {
         unix_board.io = &io_step;
     }

@@ -92,6 +92,13 @@ void io_unix_init(IoUnix *u, void (*wake)(void *ctx), void *wake_ctx, uint32_t d
 
 const IoHelper *io_unix_helper(IoUnix *u) { return &u->table; }
 
+bool io_unix_busy(IoUnix *u) {
+    pthread_mutex_lock(&u->mu);
+    bool busy = u->pending != 0;
+    pthread_mutex_unlock(&u->mu);
+    return busy;
+}
+
 void io_unix_free(IoUnix *u) {
     u_drain(u);
     pthread_mutex_lock(&u->mu);

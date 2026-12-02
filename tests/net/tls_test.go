@@ -717,6 +717,9 @@ func TestTLSEchoECDSA(t *testing.T) {
 // only while the VM is idle, so a stall shows as simulated time; without
 // the fix every ECDSA restart cost a step.
 func TestTLSHandshakeNoIdleStall(t *testing.T) {
+	if strings.Contains(os.Getenv("GOGO_NET_VMARGS"), "thread") {
+		t.Skip("a helper thread's key exchange takes real time, which the simulated clock then follows")
+	}
 	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
 	srv := startServer(t, &cert, echoHandler)
 	r := runTLS(t, srv, "time sleep:100 dialtime close", "", "")
@@ -1049,5 +1052,87 @@ func TestTLSNoEntropy(t *testing.T) {
 	r := runTLS(t, nil, "time sleep:100 dial", "", "time true\ndial false\ndone\n")
 	if r.stats["opens"] != 0 || len(r.b.all) != 0 {
 		t.Errorf("a connection was made: %v", r.stats)
+	}
+}
+
+// ---- the key exchange on the I/O helper (docs/plans/2026-12-02-board-async-design.md 8) ----
+
+// With a helper thread whose every job sleeps first (the stand-in for the
+// boards' 0.2-0.3 s ECDHE), the ClientKeyExchange step runs there: the
+// handshake completes, the step is not one of the VM's slices
+// (max_step_us), and every TLS buffer is freed.
+func TestTLSOffloadThread(t *testing.T) {
+	t.Setenv("GOGO_NET_VMARGS", "--io-helper thread --io-delay-ms 300")
+	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
+	srv := startServer(t, &cert, echoHandler)
+	r := runTLS(t, srv, "time sleep:100 dial send:hi echo:2 shut close", "",
+		"time true\ndial true\nconnected\nwritten\necho hi\nclosed 0\nclosed port\ndone\n")
+	s := r.stats
+	if s["offloads"] != 1 || s["offload_max_us"] < 300000 || s["max_step_us"] >= 300000 {
+		t.Errorf("offloads %d (longest %d us), longest VM slice %d us: want 1, >= 300000, < 300000",
+			s["offloads"], s["offload_max_us"], s["max_step_us"])
+	}
+}
+
+// The default (gogo-sim's step mode: no helper thread) hands the step over
+// too and takes it back on the next drain: the same handshake.
+func TestTLSOffloadStep(t *testing.T) {
+	if os.Getenv("GOGO_NET_VMARGS") != "" {
+		t.Skip("about the default mode (step)")
+	}
+	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
+	srv := startServer(t, &cert, echoHandler)
+	r := runTLS(t, srv, "time sleep:100 dial send:hi echo:2 shut close", "",
+		"time true\ndial true\nconnected\nwritten\necho hi\nclosed 0\nclosed port\ndone\n")
+	if r.stats["offloads"] != 1 {
+		t.Errorf("offloads %d, want 1", r.stats["offloads"])
+	}
+}
+
+// The owner exits while the step runs on the helper (a 1.5 s step): the
+// connection becomes a zombie, still the stack's one connection, and is
+// freed when the step returns: no use after free (the sanitizer runs),
+// every TLS buffer back (runTLS checks the heap at exit).
+func TestTLSOffloadOwnerExitsDuringStep(t *testing.T) {
+	t.Setenv("GOGO_NET_VMARGS", "--io-helper thread --io-delay-ms 1500")
+	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
+	srv := startServer(t, &cert, func(s *tlsServer, c net.Conn) { io.Copy(io.Discard, c) })
+	r := runTLS(t, srv, "time sleep:100 open sleep:500 exit", "", "time true\nopen true\nexit\ndone\n")
+	if r.stats["offloads"] != 1 || r.stats["handshakes"] != 0 {
+		t.Errorf("stats %v: want the exit during the offloaded step", r.stats)
+	}
+}
+
+// A port closed during the step, then a new dial at once: refused while
+// the zombie lives (one TLS connection per stack), as a second open is.
+func TestTLSOffloadCloseThenDial(t *testing.T) {
+	t.Setenv("GOGO_NET_VMARGS", "--io-helper thread --io-delay-ms 1500")
+	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
+	srv := startServer(t, &cert, func(s *tlsServer, c net.Conn) { io.Copy(io.Discard, c) })
+	r := runTLS(t, srv, "time sleep:100 open sleep:500 close dial2", "",
+		"time true\nopen true\nclosed port\ndial2 false\ndone\n")
+	if r.stats["offloads"] != 1 {
+		t.Errorf("stats %v: want the close during the offloaded step", r.stats)
+	}
+}
+
+// The peer closes the TCP connection while the step runs on the helper:
+// the FIN waits for the step to return, then the handshake ends with a
+// Closed; nothing spins meanwhile (the step count stays small).
+func TestTLSOffloadPeerClosesDuringStep(t *testing.T) {
+	t.Setenv("GOGO_NET_VMARGS", "--io-helper thread --io-delay-ms 1500")
+	cert := pki(t).leaf(t, certOpts{host: "gogo.test"})
+	srv := startServer(t, nil, func(s *tlsServer, c net.Conn) {
+		tc := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		go func() { time.Sleep(700 * time.Millisecond); c.Close() }() // during the VM's 1.5 s step
+		s.logf("handshake %v", tc.Handshake())
+	})
+	r := runTLS(t, srv, "time sleep:100 dial close", "", "")
+	out := r.v.Stdout.String()
+	if !strings.HasPrefix(out, "time true\ndial true\nclosed ") || !strings.HasSuffix(out, "closed port\ndone\n") {
+		t.Errorf("stdout %q", out)
+	}
+	if r.stats["offloads"] != 1 || r.stats["steps"] > 200 {
+		t.Errorf("stats %v: want one offload and no spinning", r.stats)
 	}
 }

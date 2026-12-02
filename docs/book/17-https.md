@@ -410,8 +410,10 @@ What the numbers say:
 - **One step is not sliced.** The key exchange (X25519, the faster curve
   here) is a single step of about 200 ms. For that long nothing else runs:
   no other actor, no timer. A program that must not pause that long (audio
-  to SD, say) should not start an https request while it is busy. Making
-  this step sliced too is on the list (`docs/known-issues.md`).
+  to SD, say) should not start an https request while it is busy. A
+  firmware built with the I/O helper (`CONFIG_GOGO_IO_HELPER`, off by
+  default until tested on the boards) runs this step on the other core,
+  so the other actors keep running (`docs/known-issues.md`).
 - **The wrong name is refused.** Here the server itself refuses a name it
   does not serve (`Closed{TLS}`, reason 23); a server that answers with its
   certificate anyway gets `Closed{BadCert}` (21) from the name check.

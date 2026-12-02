@@ -124,3 +124,57 @@ Rulings:
   CPU-bound job (the first exFAT `Usage`'s bitmap scan) passes through
   often; other jobs block on DMA or semaphores.
 
+
+## Phase 3: the TLS key exchange on the helper
+
+What was built (`runtime/net/tls/tls.c`):
+
+- `handshake()` hands a step that starts in `MBEDTLS_SSL_CLIENT_KEY_EXCHANGE`
+  to the board's helper (`VmBoard.io`, started in `t_open` before the
+  connection's memory) behind an offload bio (`WANT_WRITE` / `WANT_READ`,
+  touching nothing); `drive()` clears `TS_KICK` first, skips the
+  connection while `TS_OFFLOAD`, and takes the completion before it reads
+  `t->c`; the completion restores the bio and sets `TS_KICK` (the record
+  is in mbedTLS's buffer, TCP has none of it).
+- A connection that ends during the step is a zombie: `t->c` NULL, still
+  `ns->tls.conn` (a new `tls` open is refused meanwhile), freed by the
+  completion. `TlsStats` gains `offloads` and `offload_max_us`.
+- The board boot path takes completions once more after the final drain,
+  so a zombie of a program that ended is freed too.
+- Docs: known issues (TLS), book 17 (HTTPS).
+- gogo-sim: with `--io-helper thread` and `--sim-clock`, simulated time
+  follows real time while the helper works (`platform_unix_io_busy`), as
+  a board's clock runs through a 0.3 s key exchange, instead of jumping
+  to the next deadline (a handshake's 30 s limit passed in an instant).
+
+Rulings:
+
+- **Ruling: no `mbedtls_ssl_flush_output` before the hand-off.** It is not
+  public in mbedTLS 4.1.1 (`ssl_misc.h`). The step is handed over only
+  with nothing pending: `out_left == 0` (the step's own first flush is a
+  no-op) and `tx_len == 0` (TCP holds no pointer into the output buffer).
+  That holds after the server's flight unless the server asked for a
+  client certificate (the empty Certificate's flush may still be pending):
+  then the step runs on the VM, as without a helper.
+- **Ruling: `offload_max_us` is the helper's measure of the job** (on the
+  host it includes the test delay), else the step's own time.
+- **Ruling: the Phase 0 byte-for-byte check is replaced.** Both mbedTLS
+  ends would need a seeded RNG: the VM's through a test-only random hook
+  in the shipped simulator, which a TLS stack should not have. Instead:
+  the step-mode run (the hand-off done inline, the same code as with a
+  thread) completes the same handshake and echo as before
+  (`TestTLSOffloadStep`, and the whole `tests/net` suite in the default
+  mode), and with `--io-helper off` (no hand-off) too.
+
+Tests (`tests/net/tls_test.go`; `make test-io-thread` runs `tests/net` with
+`--io-helper thread` and `off`; `make test-tls-asan` runs them on an ASan
+gogovm, `make test-io-tsan` on a TSan one):
+
+| Test | What |
+|---|---|
+| `TestTLSOffloadThread` | 300 ms per job on a helper thread: the handshake and an echo complete; one offload of >= 300 ms; the VM's longest slice < 300 ms; every TLS buffer freed |
+| `TestTLSOffloadStep` | the default mode: one offload, the same handshake |
+| `TestTLSOffloadOwnerExitsDuringStep` | the owner exits during a 1.5 s step: the zombie is freed, no buffer left, no handshake |
+| `TestTLSOffloadCloseThenDial` | the port closed during the step, a new dial at once: refused (the zombie is the one connection) |
+| `TestTLSOffloadPeerClosesDuringStep` | the server closes during the step: the FIN waits for it, the handshake ends with a Closed, no spinning (step count) |
+

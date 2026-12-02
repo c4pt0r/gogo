@@ -673,6 +673,21 @@ test-ble-tsan:
 	$(MAKE) BUILD=build/tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/tsan/gogovm
 	TSAN_OPTIONS="halt_on_error=1" GOGO_VM=$(CURDIR)/build/tsan/gogovm go test -count=1 ./tests/ble/
 
+# The I/O helper as a thread (docs/plans/2026-12-02-board-async-design.md):
+# the network tests (TLS's key exchange offloaded) with --io-helper thread,
+# and with off (no helper: everything on the VM thread, as before).
+# test-io-tsan: the same thread runs and the goldens with files on a
+# ThreadSanitizer gogovm (a CI gate).
+.PHONY: test-io-thread test-io-tsan
+test: test-io-thread
+test-io-thread: vm
+	GOGO_NET_VMARGS="--io-helper thread" GOGO_VM=$(CURDIR)/$(BUILD)/gogovm go test -count=1 ./tests/net/
+	GOGO_NET_VMARGS="--io-helper off" GOGO_VM=$(CURDIR)/$(BUILD)/gogovm go test -count=1 ./tests/net/
+test-io-tsan:
+	$(MAKE) BUILD=build/tsan EXTRA_CFLAGS="-fsanitize=thread $(TSAN_WNO)" build/tsan/gogovm build/tsan/gogovm_mcu build/tsan/gogovm_nofloat
+	TSAN_OPTIONS="halt_on_error=1" GOGO_NET_VMARGS="--io-helper thread" GOGO_VM=$(CURDIR)/build/tsan/gogovm go test -count=1 -run 'TLS' ./tests/net/
+	cd tests && TSAN_OPTIONS="halt_on_error=1" GOGO_GOLDEN_FS_VMARGS="--io-helper thread" GOGO_VM=$(CURDIR)/build/tsan/gogovm GOGO_VM_MCU=$(CURDIR)/build/tsan/gogovm_mcu GOGO_VM_NOFLOAT=$(CURDIR)/build/tsan/gogovm_nofloat go test -count=1 -run '^TestGolden$$' .
+
 # examples/dice-driver: a third-party port driver on gogo.h alone (book
 # chapter 22), an ESP-IDF component (dice/). test.sh runs its program on
 # a gogovm built with the component (DICE_DRIVER: make vm DRIVERS=...

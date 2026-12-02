@@ -85,6 +85,9 @@ int gogo_board_main(const VmBoard *b, const gogo_host *h, BoardRun *r, const uin
     /* No helper job outlives the run (a queued or running request, a TLS
      * step, a BLE stop finishes first). */
     io_drain(b->io);
+    /* ...and their completions are taken (a TLS connection closed during
+     * its offloaded step is freed now). */
+    if (b->io) port_drain(r->vm, vm_now(r->vm));
 #if GOGO_BOARD_PORTS
     if (ports) board_ports_end(ports);
 #endif

@@ -333,7 +333,26 @@ static bool net_poll(int timeout) {
     return rc > 0;
 }
 
+bool (*platform_unix_io_busy)(void);
+
 static void net_wait(uint32_t ms) {
+    /* The I/O helper has a job (gogo-sim --io-helper thread): simulated
+     * time moves at the real pace while it works, as a board's clock runs
+     * through a 0.3 s key exchange and does not race ahead of it (a
+     * handshake's 30 s limit must not pass in a moment): wait for the
+     * helper's wake in real time, and advance by what passed, up to the
+     * simulator's target (acknowledged there, so it sets the next). */
+    if (sim_clock && platform_unix_io_busy && platform_unix_io_busy()) {
+        if (sim_now >= sim_target && ack_owed) {
+            ack_owed = false;
+            net_put(NET_MSG_ACK, NULL, 0);
+        }
+        uint64_t t0 = mono_ms();
+        net_poll(ms < 10u ? (int)ms : 10);
+        uint64_t dt = mono_ms() - t0, room = sim_target > sim_now ? sim_target - sim_now : 0u;
+        sim_now += dt < room ? dt : room;
+        return;
+    }
     if (!sim_clock) {
         net_poll(ms == UINT32_MAX ? -1 : (ms > 2000000000u ? 2000000000 : (int)ms));
         return;

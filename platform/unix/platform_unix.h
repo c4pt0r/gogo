@@ -50,5 +50,8 @@ int64_t platform_unix_wall_start(void);
  * it. */
 struct pollfd;
 extern int (*platform_unix_extra_fds)(struct pollfd *p, int max);
+/* Set by gogovm with --io-helper thread: true while the helper has a job;
+ * under --sim-clock simulated time then stands still (net_wait). */
+extern bool (*platform_unix_io_busy)(void);
 
 #endif

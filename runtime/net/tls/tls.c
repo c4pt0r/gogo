@@ -6,6 +6,8 @@
 #include "msg.h"
 #include "opcodes.h"
 #include "host.h"
+#include "iohelper.h"
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #if GOGO_TLS_MBEDTLS_HOOKS
@@ -42,7 +44,9 @@ enum {
     TS_SHUT_DONE = 32,  /* close_notify acknowledged, FIN queued */
     TS_DEAD = 64,       /* failed: reset at the next drain */
     TS_RETRY = 128,     /* a Chunk or a Done waits for the owner's room until retry_at */
-    TS_EOF = 256        /* Closed{Normal} posted (the peer finished sending) */
+    TS_EOF = 256,       /* Closed{Normal} posted (the peer finished sending) */
+    TS_OFFLOAD = 512,   /* the ClientKeyExchange step runs on the I/O helper: it owns ssl */
+    TS_ZOMBIE = 1024    /* ended while offloaded: freed when the step returns */
 };
 
 struct TlsConn {
@@ -62,6 +66,12 @@ struct TlsConn {
     uint16_t rx_off, rx_len;    /* ciphertext waiting for mbedTLS */
     uint16_t flags;
     uint8_t verify_set;
+    /* The offloaded step (TS_OFFLOAD; docs/plans/2026-12-02-board-async-design.md
+     * section 8): the job, its result and how long it ran. */
+    const IoHelper *io;         /* the board's helper (VmBoard.io), NULL: none */
+    IoJob job;
+    int off_r;
+    uint32_t off_us;
     uint8_t rx[RX_CAP];
 };
 typedef struct TlsConn TlsConn;
@@ -242,6 +252,14 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
 /* ---- connection state ---- */
 
 static void conn_free(TlsConn *t) {
+    /* A step on the helper owns ssl: the connection becomes a zombie,
+     * still the stack's one connection (a new open is refused, as a second
+     * open is), no longer any pcb's; the completion frees it. */
+    if (t->flags & TS_OFFLOAD) {
+        t->flags |= TS_ZOMBIE;
+        t->c = NULL;
+        return;
+    }
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
     if (t->verify_set) t->hw->verify_free(t->verify);
@@ -343,9 +361,80 @@ static void io_slice(const TlsConn *t, uint64_t t0) {
 
 /* ---- the drain's work ---- */
 
+/* The offload bio: while the helper runs a step, mbedTLS's output stays in
+ * its buffer (the step's forced flush gets WANT_WRITE, as the real
+ * bio_send's first offer of a record does) and no input is read; neither
+ * touches the TlsConn, which the VM thread keeps using. */
+static int off_send(void *ctx, const unsigned char *buf, size_t len) {
+    (void)ctx; (void)buf; (void)len;
+    return MBEDTLS_ERR_SSL_WANT_WRITE;
+}
+static int off_recv(void *ctx, unsigned char *buf, size_t len) {
+    (void)ctx; (void)buf; (void)len;
+    return MBEDTLS_ERR_SSL_WANT_READ;
+}
+
+/* The helper's job: one handshake step (ClientKeyExchange: the ECDHE key
+ * generation and agreement, which cannot be sliced). It reads no input
+ * and no clock; the time hooks see no Vm on this thread. */
+static void off_run(IoJob *j) {
+    TlsConn *t = (TlsConn *)(void *)((char *)j - offsetof(TlsConn, job));
+    uint64_t t0 = t->hw->clock_us ? t->hw->clock_us() : 0u;
+    t->off_r = mbedtls_ssl_handshake_step(&t->ssl);
+    uint64_t t1 = t->hw->clock_us ? t->hw->clock_us() : 0u;
+    t->off_us = t1 > t0 ? (uint32_t)(t1 - t0) : 0u;
+}
+
+/* Hands the ClientKeyExchange step to the I/O helper (VM thread). Only
+ * with nothing of earlier steps left to send: no record in mbedTLS's
+ * output buffer (out_left 0: the step's own flush is then a no-op) and
+ * none with TCP (tx_len 0: TCP holds no pointer into that buffer while the
+ * helper writes it). That is the rule: the steps before it read the
+ * server's flight, and each began with a complete flush. The one
+ * exception is a server that asks for a client certificate: the empty
+ * Certificate goes out in the step before, and its flush may still be
+ * pending; that step then runs here, as without a helper. False: not
+ * handed over. The context then belongs to the helper until
+ * offload_done. */
+static bool offload(TlsConn *t) {
+    if (t->ssl.MBEDTLS_PRIVATE(out_left) || t->tx_len) return false;
+    mbedtls_ssl_set_bio(&t->ssl, t, off_send, off_recv, NULL);
+    t->flags |= TS_OFFLOAD;
+    io_job_init(&t->job, off_run);
+    io_submit(t->io, &t->job);                  /* without a running helper: here, now */
+    return true;
+}
+
+/* The offloaded step returned (VM thread): the context is the VM's again.
+ * False if t is gone (a zombie, freed here). */
+static bool offload_done(Vm *vm, TlsConn *t) {
+    TlsStats *st = &t->ns->tls.st;
+    t->flags &= (uint16_t)~TS_OFFLOAD;
+    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
+    st->offloads++;
+    uint32_t us = t->job.us ? t->job.us : t->off_us;   /* the helper's measure (a queue wait too), else run's */
+    if (us > st->offload_max_us) st->offload_max_us = us;
+    if (t->flags & TS_ZOMBIE) {
+        t->flags &= (uint16_t)~TS_ZOMBIE;
+        conn_free(t);
+        return false;
+    }
+    int r = t->off_r;
+    if (r == 0 || r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ ||
+        r == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS) {
+        /* The record is in mbedTLS's buffer and TCP has none of it, so no
+         * ACK will come: the next step must run to send it. */
+        t->flags |= TS_KICK;
+        return true;
+    }
+    fail(vm, t, reason_of(t, r));
+    return true;
+}
+
 static void handshake(Vm *vm, TlsConn *t) {
     TlsStats *st = &t->ns->tls.st;
     int32_t state = t->ssl.MBEDTLS_PRIVATE(state);
+    if (t->io && state == MBEDTLS_SSL_CLIENT_KEY_EXCHANGE && offload(t)) return;
     uint64_t t0 = slice_start(t);
     if (!t->hs_t0) t->hs_t0 = t0 ? t0 : 1u;
     int r = mbedtls_ssl_handshake_step(&t->ssl);
@@ -455,8 +544,14 @@ static int pump_read(Vm *vm, TlsConn *t) {
 }
 
 static void drive(Vm *vm, TlsConn *t) {
-    TcpPcb *c = t->c;
     t->flags &= (uint16_t)~(TS_KICK | TS_RETRY);
+    /* While the helper owns the context nothing here touches it (a KICK
+     * from rx or an ACK meanwhile is cleared above, or the VM would spin);
+     * its completion comes before anything reads t->c (NULL in a zombie). */
+    if (t->flags & TS_OFFLOAD) {
+        if (!io_job_done(&t->job) || !offload_done(vm, t)) return;
+    }
+    TcpPcb *c = t->c;
     if (!(t->flags & TS_DEAD) && c->state != TCP_SYN_SENT) {
         if (!(t->flags & TS_HS_DONE)) {
             handshake(vm, t);
@@ -574,6 +669,7 @@ static bool retry_due(const TlsConn *t) {
 
 static bool u_pending(const NetState *ns) {
     const TlsConn *t = ns->tls.conn;
+    if (t && (t->flags & TS_OFFLOAD)) return io_job_done(&t->job);   /* nothing else until it returns */
     return t && ((t->flags & (TS_KICK | TS_DEAD)) || retry_due(t));
 }
 
@@ -619,6 +715,10 @@ static int t_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg)
     const TlsHw *hw = vm->board->tls;
     uint8_t probe;
     if (!hw || !bind_hw(vm, hw) || hw->random(&probe, 1) != 0) return -1;   /* no secure randomness: no TLS */
+    /* The I/O helper runs the key exchange: started now, before the
+     * connection's memory exists; if it cannot start, the step runs here. */
+    const IoHelper *io = vm->board->io;
+    (void)io_start(io);
     ns->upper = &upper;
     if (vm_unix_time_ms(vm) <= 0) {             /* certificates cannot be checked */
         tcp_hold_closed(ns, p, GOGO_E_NOTIME);
@@ -636,6 +736,7 @@ static int t_open(Vm *vm, const Actor *owner, Port *p, uint16_t index, term cfg)
         return -1;
     }
     t->c = c;
+    t->io = io;
     ns->tls.conn = t;
     c->flags |= TF_UPPER;
     p->charge_words = (uint16_t)(p->charge_words + TLS_CHARGE_WORDS);
