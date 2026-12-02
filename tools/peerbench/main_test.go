@@ -67,3 +67,45 @@ func TestLayoutNUMASplit(t *testing.T) {
 		t.Fatalf("server domain 3: %s", got)
 	}
 }
+
+// fanin: one server process holds every server domain; client domains are
+// spread over Procs client processes that know only the server.
+func TestLayoutFanin(t *testing.T) {
+	procs := layoutFor(t, Case{Name: "fanin", Topo: "fanin", Workers: 4, Procs: 2})
+	if len(procs) != 3 || procs[0].name != "server" || len(procs[0].domains) != 4 {
+		t.Fatalf("procs %d", len(procs))
+	}
+	if procs[1].name != "client" || procs[2].name != "client2" || len(procs[1].domains) != 2 || len(procs[2].domains) != 2 {
+		t.Fatalf("clients %s %s", procs[1].name, procs[2].name)
+	}
+	ids := map[string]bool{}
+	for _, p := range procs {
+		if ids[p.id] {
+			t.Fatalf("duplicate peer id %s", p.id)
+		}
+		ids[p.id] = true
+	}
+	// client2's first domain (its id 1) calls server domain 2.
+	found := false
+	for _, s := range procs[2].domains[0].settings {
+		found = found || s == "bench.domains=2"
+	}
+	if procs[2].domains[0].id != 1 || !found {
+		t.Fatalf("client2 domain %d %v", procs[2].domains[0].id, procs[2].domains[0].settings)
+	}
+	if _, err := layout(Case{Topo: "fanin", Workers: 3, Procs: 2}, &Host{}, nil, func(*Host, string) string { return "" }); err == nil {
+		t.Fatal("uneven fan-in accepted")
+	}
+}
+
+func TestCPUListAndPorts(t *testing.T) {
+	old := optCPUs
+	defer func() { optCPUs = old }()
+	optCPUs = map[string]string{"server": "2-9", "client": "10-15", "all": "0-31"}
+	if cpuList("server") != "2-9" || cpuList("client3") != "10-15" || cpuList("a") != "0-31" {
+		t.Fatal(cpuList("server"), cpuList("client3"), cpuList("a"))
+	}
+	if p1, p2 := freePort(), freePort(); p1 == p2 {
+		t.Fatal("freePort repeated", p1)
+	}
+}

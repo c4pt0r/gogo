@@ -6,6 +6,16 @@
 // --stats-ms snapshot (budget peaks/queue watermarks/frame counters) and
 // merges the latency histograms. Run from the repository root after
 // `make peer-bench`; see docs/plans/2026-11-30-peer-performance.md.
+//
+// Scaling measurements (docs/plans/2026-12-02-server-scaling-measurements.md)
+// add: -matrix scale (topology fanin: one server, N client processes; mode
+// send: Send rounds), -cpus (taskset per process), -args (extra gogo-server
+// arguments), -extra-peers (unreachable static peers), -size, -env (e.g.
+// LD_PRELOAD of `make mutexprof`), and -probe, a command run against each
+// process during the window (tools/peerbench/probe.sh: perf stat/trace/
+// record, futex waits, mutexprof). Per-thread context switches are recorded
+// on Linux. tools/peerbench/statsum.py, perftop.py and mutexprof/report.py
+// turn the results into tables.
 package main
 
 import (
@@ -82,7 +92,24 @@ type Case struct {
 	// domain, clients on node 0 and servers on node 0 / node 1 (first CPUs
 	// of each node's cpulist). I/O and blocking threads are never pinned.
 	Place string `json:"place,omitempty"`
+	// Batch (mode "send"): each client Actor sends Batch one-way messages,
+	// then one Call that returns after the echo Actor has taken them all
+	// (per-pair order); ops count every message, latency is per round.
+	Batch int `json:"batch,omitempty"`
 }
+
+// Measurement options (scaling work, docs/plans/2026-12-02-server-scaling-measurements.md).
+var (
+	optCPUs       = map[string]string{} // process name (server, client, client2.., a, all) -> taskset CPU list
+	optArgs       []string              // extra gogo-server arguments for every process
+	optExtraPeers int                   // unreachable static peers added to every config (route table size)
+	optProbe      string                // shell command run against each probed process during the window
+	optProbeProcs = map[string]bool{}   // process names to probe (empty: all)
+	optProbeDir   = "build/probes"
+	optRep        int
+	optEnv        []string // extra environment for gogo-server processes; {name}, {case}, {rep}
+	optCase       string
+)
 
 type domainSpec struct {
 	id       int
@@ -168,6 +195,20 @@ func (p *proc) consume(r io.Reader, stdout bool) {
 	}
 }
 
+// cpuList is the taskset list of a process: by its name, by its role
+// ("client" covers client2, client3...), or "all".
+func cpuList(name string) string {
+	if l, ok := optCPUs[name]; ok {
+		return l
+	}
+	if strings.HasPrefix(name, "client") {
+		if l, ok := optCPUs["client"]; ok {
+			return l
+		}
+	}
+	return optCPUs["all"]
+}
+
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func (p *proc) start(binary string, statsMS int) error {
@@ -180,7 +221,12 @@ func (p *proc) start(binary string, statsMS int) error {
 		}
 		args = append(args, d.place...)
 	}
+	args = append(args, optArgs...)
 	bin := p.host.Dir + "/" + p.host.Build + "/" + binary
+	if list := cpuList(p.name); list != "" {
+		args = append([]string{"-c", list, bin}, args...)
+		bin = "taskset"
+	}
 	if p.host.Remote {
 		var q []string
 		for _, a := range append([]string{bin}, args...) {
@@ -189,6 +235,16 @@ func (p *proc) start(binary string, statsMS int) error {
 		p.cmd = exec.Command("ssh", p.host.Name, "echo PEERBENCH-PID $$ >&2; exec "+strings.Join(q, " "))
 	} else {
 		p.cmd = exec.Command(bin, args...)
+		if len(optEnv) > 0 {
+			p.cmd.Env = os.Environ()
+			for _, kv := range optEnv {
+				kv = strings.NewReplacer("{name}", p.name, "{case}", optCase, "{rep}", strconv.Itoa(optRep)).Replace(kv)
+				if k, v, ok := strings.Cut(kv, "="); ok && k == "MUTEXPROF_DIR" {
+					_ = os.MkdirAll(v, 0o755)
+				}
+				p.cmd.Env = append(p.cmd.Env, kv)
+			}
+		}
 	}
 	stdout, err := p.cmd.StdoutPipe()
 	if err != nil {
@@ -427,13 +483,35 @@ func (c *ca) leaf(stage, final, id, cluster string) (string, error) {
 	return fmt.Sprintf("security=mutual-tls\ntls-cert-file=%s/peer.pem\ntls-key-file=%s/peer.key\ntls-ca-file=%s/ca.pem\n", final, final, final), nil
 }
 
-func freePort() int {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 47000 + int(time.Now().UnixNano()%1000)
+var usedPorts = map[int]bool{}
+
+var extraPorts []int
+
+// extraPort is the address port of the n-th -extra-peers peer, the same in
+// every process of a run (peer addresses must be distinct).
+func extraPort(n int) int {
+	for len(extraPorts) <= n {
+		extraPorts = append(extraPorts, freePort())
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return extraPorts[n]
+}
+
+// freePort returns a port the kernel just handed out, never the same one
+// twice in a run (two peers of one case must not share an address).
+func freePort() int {
+	for i := 0; i < 100; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			break
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		l.Close()
+		if !usedPorts[port] {
+			usedPorts[port] = true
+			return port
+		}
+	}
+	return 47000 + int(time.Now().UnixNano()%1000)
 }
 
 const cluster = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
@@ -466,9 +544,15 @@ func prepare(procs []*proc, security, runID string) error {
 		conf := fmt.Sprintf("cluster=%s\nstate-dir=%s/state\nlisten=%s:%d\nadvertise=%s:%d\ndrain-ms=1000\n",
 			cluster, final, p.ip, p.port, p.ip, p.port)
 		for _, q := range procs {
-			if q != p {
+			// fanin: client processes know only the server.
+			if q != p && (p.name == "server" || !strings.HasPrefix(q.name, "client")) {
 				conf += fmt.Sprintf("peer=%s@%s:%d\n", q.id, q.ip, q.port)
 			}
+		}
+		for n := 0; n < optExtraPeers; n++ {
+			// Never reachable (a port just released, nothing listens):
+			// only grows the route tables.
+			conf += fmt.Sprintf("peer=%032x@127.0.0.1:%d\n", 0xee0000+n, extraPort(n))
 		}
 		if authority != nil {
 			s, err := authority.leaf(stage, final, p.id, cluster)
@@ -502,7 +586,8 @@ func prepare(procs []*proc, security, runID string) error {
 func benchSettings(c Case, role string, extra ...string) []string {
 	s := []string{"bench.role=" + role, "bench.ms=" + strconv.Itoa(c.MS), "bench.warm_ms=" + strconv.Itoa(c.WarmMS),
 		"bench.conc=" + strconv.Itoa(c.Conc), "bench.mode=" + c.Mode, "bench.rate=" + strconv.Itoa(c.Rate),
-		"bench.size=" + strconv.Itoa(c.Size), "bench.work=" + strconv.Itoa(c.Work), "bench.tag=" + c.Name}
+		"bench.size=" + strconv.Itoa(c.Size), "bench.work=" + strconv.Itoa(c.Work), "bench.tag=" + c.Name,
+		"bench.batch=" + strconv.Itoa(c.Batch)}
 	return append(s, extra...)
 }
 
@@ -584,6 +669,9 @@ func placer(place string, clients int) (func(id, seq, k int, server bool) ([]str
 
 func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]*proc, error) {
 	ids := []string{fmt.Sprintf("%032x", 0x11), fmt.Sprintf("%032x", 0x22), fmt.Sprintf("%032x", 0x33), fmt.Sprintf("%032x", 0x44)}
+	for n := 4; n < 40; n++ {
+		ids = append(ids, fmt.Sprintf("%032x", 0x100+n))
+	}
 	mk := func(name, id string, h *Host) *proc {
 		ip := h.IP
 		if c.Topo != "lan" {
@@ -675,6 +763,42 @@ func layout(c Case, local, remote *Host, runRoot func(*Host, string) string) ([]
 			sv.domains = append(sv.domains, d)
 		}
 		return []*proc{sv, cl}, nil
+	case "fanin":
+		// One server process with W server domains; Procs client processes
+		// (each with its own I/O thread) hold the W client domains, client
+		// domain i calling server domain i. Isolates the server's I/O path
+		// from the load generator's.
+		procs := max(c.Procs, 1)
+		if w%procs != 0 || procs+1 > len(ids) {
+			return nil, fmt.Errorf("%d workers do not split over %d client processes", w, procs)
+		}
+		sv := mk("server", ids[1], local)
+		out := []*proc{sv}
+		var cls []*proc
+		for n := 0; n < procs; n++ {
+			name := "client"
+			if n > 0 {
+				name = fmt.Sprintf("client%d", n+1)
+			}
+			id := ids[0]
+			if n > 0 {
+				id = ids[n+1]
+			}
+			cls = append(cls, mk(name, id, local))
+		}
+		for i := 1; i <= w; i++ {
+			cl := cls[(i-1)%procs]
+			d, err := spec(len(cl.domains)+1, false, benchSettings(c, "client", "bench.target="+ids[1], "bench.domains="+strconv.Itoa(i)))
+			if err != nil {
+				return nil, err
+			}
+			cl.domains = append(cl.domains, d)
+			if d, err = spec(i, true, benchSettings(c, "server")); err != nil {
+				return nil, err
+			}
+			sv.domains = append(sv.domains, d)
+		}
+		return append(out, cls...), nil
 	}
 	return nil, fmt.Errorf("unknown topology %q", c.Topo)
 }
@@ -836,8 +960,24 @@ func runCase(c Case, local, remote *Host, runRoot func(*Host, string) string, st
 		wg.Wait()
 		return out
 	}
+	switches := func() []map[string]float64 {
+		out := make([]map[string]float64, len(procs))
+		for i, p := range procs {
+			if !p.host.Remote {
+				p.mu.Lock()
+				pid := p.pid
+				p.mu.Unlock()
+				out[i] = localSwitches(pid)
+			}
+		}
+		return out
+	}
 	begin := window(readyAt.Add(time.Duration(20+c.WarmMS) * time.Millisecond))
+	beginSw := switches()
+	probes := startProbes(c, procs)
 	end := window(readyAt.Add(time.Duration(20+c.WarmMS+c.MS) * time.Millisecond))
+	endSw := switches()
+	probeFiles := waitProbes(probes)
 	if err := wait(func() bool { return count(func(p *proc) int { return len(p.benches) }) >= clients }); err != nil {
 		return nil, err
 	}
@@ -892,6 +1032,7 @@ func runCase(c Case, local, remote *Host, runRoot func(*Host, string) string, st
 		}
 		procRecs = append(procRecs, map[string]any{"name": p.name, "host": p.host.Name, "domains": len(p.domains),
 			"thread_cpu_s": threads, "cpu_s": sum, "peak_rss_bytes": peak, "stats": statsRecord(p),
+			"thread_ctxsw": diff(beginSw[i], endSw[i]), "cpus": cpuList(p.name), "probe": probeFiles[p.name],
 			"stderr": strings.TrimSpace(p.stderr.String())})
 	}
 	rec["processes"] = procRecs
@@ -904,6 +1045,66 @@ func runCase(c Case, local, remote *Host, runRoot func(*Host, string) string, st
 	}
 	rec["load_after"] = loadAfter
 	return rec, nil
+}
+
+// ---- probes ----
+
+type probeRun struct {
+	name, path string
+	cmd        *exec.Cmd
+	done       chan struct{}
+}
+
+// startProbes runs -probe once per probed local process at the start of the
+// measurement window. Placeholders: {pid} {name} {case} {rep} {ms} {sec}
+// (window seconds, for "perf ... -- sleep {sec}"). Output goes to
+// probe-dir/CASE-rREP-NAME.txt.
+func startProbes(c Case, procs []*proc) []*probeRun {
+	if optProbe == "" {
+		return nil
+	}
+	_ = os.MkdirAll(optProbeDir, 0o755)
+	var out []*probeRun
+	for _, p := range procs {
+		if p.host.Remote || (len(optProbeProcs) > 0 && !optProbeProcs[p.name]) {
+			continue
+		}
+		p.mu.Lock()
+		pid := p.pid
+		p.mu.Unlock()
+		path := filepath.Join(optProbeDir, fmt.Sprintf("%s-r%d-%s.txt", c.Name, optRep, p.name))
+		script := strings.NewReplacer("{pid}", strconv.Itoa(pid), "{name}", p.name, "{case}", c.Name,
+			"{rep}", strconv.Itoa(optRep), "{ms}", strconv.Itoa(c.MS), "{sec}", fmt.Sprintf("%.3f", float64(c.MS)/1000)).Replace(optProbe)
+		f, err := os.Create(path)
+		if err != nil {
+			continue
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdout, cmd.Stderr = f, f
+		r := &probeRun{name: p.name, path: path, cmd: cmd, done: make(chan struct{})}
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintf(f, "probe start: %v\n", err)
+			f.Close()
+			continue
+		}
+		go func() { _ = cmd.Wait(); f.Close(); close(r.done) }()
+		out = append(out, r)
+	}
+	return out
+}
+
+func waitProbes(runs []*probeRun) map[string]string {
+	files := map[string]string{}
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-time.After(60 * time.Second):
+			_ = r.cmd.Process.Kill()
+			<-r.done
+		}
+		files[r.name] = r.path
+	}
+	return files
 }
 
 // ---- matrix ----
@@ -992,6 +1193,46 @@ func matrix(name string, ms, warm int, lan bool) []Case {
 				add(c)
 			}
 		}
+	case "scale":
+		// Scaling sweep (docs/plans/2026-12-02-server-scaling-measurements.md):
+		// 1..16 of each thing, Call and Send, small and large payloads.
+		for _, w := range ws {
+			add(base(fmt.Sprintf("self-w%d-c4", w), "self", "hmac", w, "closed", 4, 0))
+		}
+		for _, w := range ws {
+			// W client + W server domains in one process.
+			add(base(fmt.Sprintf("local-p%d-c16", w), "local", "hmac", 2*w, "closed", 16, 0))
+			add(base(fmt.Sprintf("local-p%d-c1", w), "local", "hmac", 2*w, "closed", 1, 0))
+			c := base(fmt.Sprintf("local-p%d-send8", w), "local", "hmac", 2*w, "send", 4, 0)
+			c.Batch = 8
+			add(c)
+		}
+		for _, sec := range []string{"tls", "hmac"} {
+			for _, w := range ws {
+				add(base(fmt.Sprintf("loop-%s-w%d-c16", sec, w), "loopback", sec, w, "closed", 16, 0))
+			}
+		}
+		for _, w := range ws {
+			add(base(fmt.Sprintf("loop-tls-w%d-c1", w), "loopback", "tls", w, "closed", 1, 0))
+			c := base(fmt.Sprintf("loop-tls-w%d-send8", w), "loopback", "tls", w, "send", 4, 0)
+			c.Batch = 8
+			add(c)
+		}
+		for _, w := range ws {
+			// One client process per client domain: the server's I/O
+			// thread is the only shared network path.
+			c := base(fmt.Sprintf("fanin-tls-w%d-c16", w), "fanin", "tls", w, "closed", 16, 0)
+			c.Procs = w
+			add(c)
+		}
+		for _, size := range []int{64, 1024, 3800} {
+			c := base(fmt.Sprintf("local-p4-c16-s%d", size), "local", "hmac", 8, "closed", 16, 0)
+			c.Size = size
+			add(c)
+			c = base(fmt.Sprintf("loop-tls-w4-c16-s%d", size), "loopback", "tls", 4, "closed", 16, 0)
+			c.Size = size
+			add(c)
+		}
 	}
 	if name == "full" {
 		if lan {
@@ -1035,7 +1276,7 @@ func hostEnv(h *Host) map[string]any {
 }
 
 func main() {
-	matrixName := flag.String("matrix", "smoke", "smoke, full or numa (multi-socket Linux)")
+	matrixName := flag.String("matrix", "smoke", "smoke, full, numa (multi-socket Linux) or scale (scaling sweep)")
 	only := flag.String("only", "", "comma-separated case-name prefixes to run (NAME$: exact)")
 	out := flag.String("out", "build/peerbench.jsonl", "JSONL output (appended)")
 	ms := flag.Int("ms", 3000, "measurement window per case (ms)")
@@ -1048,7 +1289,36 @@ func main() {
 	statsMS := flag.Int("stats-ms", 500, "gogo-server --stats-ms")
 	build := flag.String("build", "build", "build directory (make BUILD=...) on every host")
 	summary := flag.Bool("summary", false, "print a markdown table of the JSONL files given as arguments and exit")
+	cpus := flag.String("cpus", "", "taskset CPU lists per process, e.g. server=2-9,18-25;client=10-15 (names: server, client, client2.., a, all)")
+	extraArgs := flag.String("args", "", "extra gogo-server arguments for every process (space separated), e.g. --limit bridge-tx-items=4096")
+	flag.IntVar(&optExtraPeers, "extra-peers", 0, "add N unreachable static peers to every config (grows the bridge route table)")
+	flag.StringVar(&optProbe, "probe", "", "shell command run against each probed process during the window; {pid} {name} {case} {rep} {ms} {sec}")
+	probeProcs := flag.String("probe-procs", "", "comma-separated process names to probe (default: all local)")
+	flag.StringVar(&optProbeDir, "probe-dir", optProbeDir, "directory for probe output")
+	size := flag.Int("size", 0, "override the payload bytes of every case")
+	envFlag := flag.String("env", "", "extra environment for local gogo-server processes, ;-separated K=V ({name} {case} {rep}), e.g. LD_PRELOAD=build/mutexprof.so;MUTEXPROF_DIR=build/mp/{name}")
 	flag.Parse()
+	if *cpus != "" {
+		for _, kv := range strings.Split(*cpus, ";") {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				fmt.Fprintln(os.Stderr, "bad -cpus entry", kv)
+				os.Exit(2)
+			}
+			optCPUs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	optArgs = strings.Fields(*extraArgs)
+	for _, kv := range strings.Split(*envFlag, ";") {
+		if kv != "" {
+			optEnv = append(optEnv, kv)
+		}
+	}
+	for _, n := range strings.Split(*probeProcs, ",") {
+		if n != "" {
+			optProbeProcs[n] = true
+		}
+	}
 	if *summary {
 		if err := summarize(flag.Args(), os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -1089,6 +1359,7 @@ func main() {
 		"git_head": command("git", "rev-parse", "HEAD"), "git_status": command("git", "status", "--short"), "build": *build,
 		"go": runtime.Version(), "image_sha256": fileHash(filepath.Join(*build, "peer-bench.ggb")), "matrix": *matrixName,
 		"ms": *ms, "warm_ms": *warm, "reps": *reps, "stats_ms": *statsMS,
+		"cpus": optCPUs, "args": optArgs, "env": optEnv, "extra_peers": optExtraPeers, "probe": optProbe,
 		"latency_note": "fixture histogram upper bounds: exact <32us, then 16 buckets per power of two (<=6.25%); includes about one server.clock_us read (clock_read_ns); open loop measures from ticket issue, pacer lateness separate",
 		"load_note":    "closed: one Call in flight per client Actor; open: fixed arrival per client domain, conc = in-flight cap, latency from scheduled time, capped requests counted as failed"}
 	_ = enc.Encode(env)
@@ -1102,6 +1373,9 @@ func main() {
 	}
 	failures := 0
 	for _, c := range matrix(*matrixName, *ms, *warm, remote != nil) {
+		if *size > 0 {
+			c.Size = *size
+		}
 		if prefixes != nil {
 			match := false
 			for _, p := range prefixes {
@@ -1114,6 +1388,7 @@ func main() {
 			}
 		}
 		for r := 0; r < *reps; r++ {
+			optRep, optCase = r, c.Name
 			rec, err := runCase(c, local, remote, runRoot, *statsMS)
 			if err != nil {
 				failures++

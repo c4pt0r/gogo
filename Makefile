@@ -862,6 +862,14 @@ peer-bench: server gogo-cmd
 bench-peer: peer-bench
 	go run ./tools/peerbench $(PEERBENCH_ARGS)
 
+# LD_PRELOAD mutex profiler for scaling measurements (Linux/glibc only;
+# docs/plans/2026-12-02-server-scaling-measurements.md).
+.PHONY: mutexprof
+mutexprof: $(BUILD)/mutexprof.so
+$(BUILD)/mutexprof.so: tools/peerbench/mutexprof/mutexprof.c
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl -pthread
+
 .PHONY: test-server test-server-san test-server-tsan test-dist-reactor
 
 # LeakSanitizer exists only on Linux; Apple's ASan aborts if asked for it.

@@ -61,3 +61,6 @@ func localThreads(pid int) (map[string]float64, error) {
 
 // localRSS is the current resident size; the peak comes from rusage at exit.
 func localRSS(pid int) int64 { return int64(C.gogo_rss(C.int(pid))) }
+
+// localSwitches is Linux only (context switches per thread).
+func localSwitches(pid int) map[string]float64 { return nil }

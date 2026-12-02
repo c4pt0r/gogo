@@ -4,6 +4,7 @@
 //
 //	bench.role=server   the main Actor is the door; "echo" spawns an echo Actor
 //	bench.role=client   Call workload against bench.target / bench.domains
+//	                    (bench.mode=send: bench.batch Sends, then a Call)
 //	bench.role=cpu      independent CPU loops, no messages (scaling check)
 //	bench.role=idle     nothing (a domain that only exists)
 //	bench.role=hold     spawn bench.actors idle Actors (each blocked in
@@ -143,8 +144,12 @@ func record(r *Result, start, end int64, err error) {
 	}
 }
 
-// closed: one Call in flight per Actor, back to back.
-func closedClient(svc actor.PID, body string, timeout int, boss actor.PID) {
+// closed: one Call in flight per Actor, back to back. With batch > 0
+// (mode send) each round is batch one-way Sends followed by one Call; the
+// echo Actor drops non-requests and replies in order, so the reply means
+// the whole round arrived. ok and attempted count every message; the
+// latency sample is the round.
+func closedClient(svc actor.PID, body string, timeout, batch int, boss actor.PID) {
 	st := actor.Receive().(Start)
 	r := Result{Hist: newHist()}
 	for {
@@ -152,10 +157,17 @@ func closedClient(svc actor.PID, body string, timeout int, boss actor.PID) {
 		if s >= st.End {
 			break
 		}
+		for i := 0; i < batch; i++ {
+			actor.Send(svc, body)
+		}
 		_, err := actor.Call(svc, body, timeout)
 		e := nowUs()
 		if s >= st.WarmEnd {
 			record(&r, s, e, err)
+			if err == nil {
+				r.Ok += batch
+				r.Attempted += batch
+			}
 		}
 	}
 	actor.Send(boss, r)
@@ -228,6 +240,7 @@ func coordinator(role string) {
 	warm := cfgInt("bench.warm_ms", 500)
 	timeout := cfgInt("bench.timeout_ms", 1000)
 	mode := cfg("bench.mode", "closed")
+	batch := cfgInt("bench.batch", 0)
 	rate := cfgInt("bench.rate", 1000)
 	body := payload(cfgInt("bench.size", 64))
 	tag := cfg("bench.tag", "")
@@ -270,7 +283,7 @@ func coordinator(role string) {
 			if mode == "open" {
 				workers = append(workers, actor.Spawn(func() { openClient(index, svc, body, timeout, boss, boss) }))
 			} else {
-				workers = append(workers, actor.Spawn(func() { closedClient(svc, body, timeout, boss) }))
+				workers = append(workers, actor.Spawn(func() { closedClient(svc, body, timeout, batch, boss) }))
 			}
 		}
 	}

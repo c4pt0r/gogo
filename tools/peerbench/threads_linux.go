@@ -39,3 +39,33 @@ func localRSS(pid int) int64 {
 	}
 	return parseRSS(string(b), "VmRSS:")
 }
+
+// localSwitches returns voluntary plus involuntary context switches per
+// thread name from /proc/PID/task/*/status.
+func localSwitches(pid int) map[string]float64 {
+	tasks, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
+	if err != nil {
+		return nil
+	}
+	out := map[string]float64{}
+	for _, t := range tasks {
+		dir := filepath.Join("/proc", strconv.Itoa(pid), "task", t.Name())
+		comm, err1 := os.ReadFile(filepath.Join(dir, "comm"))
+		status, err2 := os.ReadFile(filepath.Join(dir, "status"))
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		name := strings.TrimSpace(string(comm))
+		if name == "gogo-server" {
+			name = "main"
+		}
+		for _, line := range strings.Split(string(status), "\n") {
+			f := strings.Fields(line)
+			if len(f) == 2 && (f[0] == "voluntary_ctxt_switches:" || f[0] == "nonvoluntary_ctxt_switches:") {
+				n, _ := strconv.ParseFloat(f[1], 64)
+				out[name] += n
+			}
+		}
+	}
+	return out
+}

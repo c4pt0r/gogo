@@ -463,7 +463,10 @@ go run ./tools/peerbench -build build/final -matrix full -only lan,open-lan \
 ```
 
 `-only` takes case-name prefixes (`NAME$` for an exact name), `-ms`/`-warm`
-the window and warmup, `-reps` repetitions.
+the window and warmup, `-reps` repetitions. The scaling sweep, CPU pinning
+(`-cpus`), fan-in and Send workloads, perf/bpftrace probes (`-probe`) and the
+`mutexprof` lock profiler are described in the
+[server scaling measurements](2026-12-02-server-scaling-measurements.md#tooling-added).
 
 ## Verification
 
