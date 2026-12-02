@@ -278,19 +278,30 @@ static bool queued(const BleHal *hal) {
     return any;
 }
 
+static void kick(struct Vm *vm, const BleHal *hal);
+static bool job_waits(const BleBoard *b) { return b->job_op && io_job_done(&b->job); }
+
 static bool src_pending(const struct Vm *vm, void *ctx) {
-    const Port *p = ctx;
-    const BleBoard *b = board_of(p);
+    const BleHal *hal = ctx;
+    const BleBoard *b = hal->board;
+    if (job_waits(b)) return true;
+    if (!b->port) return false;
     if (b->retry_at) return vm_now(vm) >= b->retry_at;
-    return queued(hal_of(p));
+    return queued(hal);
 }
 
 static void drain_queue(struct Vm *vm, Port *p, BleBoard *b, uint64_t now);
 
+static bool post_closed(struct Vm *vm, Port *p, int32_t reason);
+
 static void src_drain(struct Vm *vm, void *ctx, uint64_t now) {
-    Port *p = ctx;
-    const BleHal *hal = hal_of(p);
+    const BleHal *hal = ctx;
     BleBoard *b = hal->board;
+    if (job_waits(b)) kick(vm, hal);            /* may end the source: hal stays, b->port says */
+    Port *p = b->port;
+    if (!p) return;
+    if (b->closed_owed && post_closed(vm, p, b->closed_reason)) b->closed_owed = false;
+    if (b->closed_owed && (!b->retry_at || b->retry_at > now + BLE_RETRY_MS)) b->retry_at = now + BLE_RETRY_MS;
     if (b->retry_at) {
         if (now < b->retry_at) return;
         b->retry_at = 0;
@@ -334,13 +345,107 @@ static bool src_any_live(const struct Vm *vm, void *ctx) { (void)vm; (void)ctx; 
 
 static bool src_deadline(const struct Vm *vm, void *ctx, uint64_t *d) {
     (void)vm;
-    const BleBoard *b = board_of(ctx);
+    const BleBoard *b = ((const BleHal *)ctx)->board;
     if (!b->retry_at) return false;
     *d = b->retry_at;
     return true;
 }
 
 static const PortSource ble_source = { src_pending, src_drain, src_any_live, src_deadline, NULL };
+
+/* ---- the radio's start and stop (jobs on the I/O helper) ---- */
+
+/* Under the lock: events are taken only for the open port's session. */
+static void set_accepting(BleBoard *b) { b->accepting = b->radio_gen && b->radio_gen == b->port_gen; }
+
+/* The start job (helper): its session first, so events of the new radio
+ * are queued; none come before advertising. */
+static void job_start(IoJob *j) {
+    BleBoard *b = (BleBoard *)(void *)((char *)j - offsetof(BleBoard, job));
+    const BleHal *hal = b->hal;
+    hal->lock(hal->ctx);
+    b->radio_gen = b->job_gen;
+    set_accepting(b);
+    hal->unlock(hal->ctx);
+    int r = hal->start(hal->ctx, &b->job_cfg);
+    if (r) {
+        hal->lock(hal->ctx);
+        b->radio_gen = 0;
+        set_accepting(b);
+        hal->unlock(hal->ctx);
+    }
+    b->job_r = r;
+}
+
+/* The stop job (helper): no event of this session is taken from here on. */
+static void job_stop(IoJob *j) {
+    BleBoard *b = (BleBoard *)(void *)((char *)j - offsetof(BleBoard, job));
+    const BleHal *hal = b->hal;
+    hal->lock(hal->ctx);
+    b->radio_gen = 0;
+    set_accepting(b);
+    hal->unlock(hal->ctx);
+    hal->stop(hal->ctx);
+    b->job_r = 0;
+}
+
+/* port.Closed{From: p, Reason: reason} to p's owner; false if it did not
+ * fit (tried again). */
+static bool post_closed(struct Vm *vm, Port *p, int32_t reason) {
+    if (!port_owner(vm, p)) return true;
+    int32_t v[2] = { (int32_t)p->id, reason };
+    return port_deliver_ints(vm, p, TYPE_CLOSED, v, 2, PORT_RAW(0));
+}
+
+static void submit(struct Vm *vm, BleBoard *b, uint8_t op) {
+    b->job_op = op;
+    b->job_r = 0;
+    io_job_init(&b->job, op == BLE_JOB_START ? job_start : job_stop);
+    io_submit(vm->board ? vm->board->io : NULL, &b->job);   /* without a running helper: here, now */
+}
+
+/* Brings the radio where the open port wants it, one job at a time (VM
+ * thread): takes a finished job's result, then starts or stops. The
+ * source is registered while there is a port or a job; with neither it
+ * goes. */
+static void kick(struct Vm *vm, const BleHal *hal) {
+    BleBoard *b = hal->board;
+    for (int k = 0; k < 4; k++) {               /* inline jobs finish at once: take them too */
+        if (b->job_op) {
+            if (!io_job_done(&b->job)) return;  /* its completion comes back here */
+            uint8_t op = b->job_op;
+            b->job_op = 0;
+            if (op == BLE_JOB_STOP) {
+                b->radio = BLE_RADIO_OFF;
+            } else if (!b->job_r) {
+                b->radio = BLE_RADIO_ON;
+                b->on_gen = b->job_gen;
+            } else {
+                b->radio = BLE_RADIO_OFF;
+                if (b->port && b->port_gen == b->job_gen && !b->failed) {   /* its own start: tell it */
+                    b->failed = true;
+                    b->closed_reason = b->job_r > 0 ? b->job_r : GOGO_E_IO;
+                    /* Ran inline in Open (no helper): Open returns it, as before. */
+                    if (!b->opening) b->closed_owed = !post_closed(vm, b->port, b->closed_reason);
+                }
+            }
+        }
+        bool up = b->port && b->want && !b->failed;
+        if (b->radio == BLE_RADIO_ON && (!up || b->on_gen != b->port_gen)) {
+            submit(vm, b, BLE_JOB_STOP);
+        } else if (b->radio == BLE_RADIO_OFF && up) {
+            b->job_cfg = b->cfg;                /* the job's own copy: the next Open rewrites b->cfg */
+            b->job_gen = b->port_gen;
+            submit(vm, b, BLE_JOB_START);
+        } else {
+            break;
+        }
+    }
+    if (!b->job_op && !b->port && b->src) {
+        port_remove_source(vm, &ble_source);
+        b->src = false;
+    }
+}
 
 /* ---- the driver ---- */
 
@@ -356,24 +461,28 @@ int ble_open(struct Vm *vm, const struct Actor *owner, Port *p, uint16_t index, 
         fmt != BLE_CFG_FORMAT)
         return GOGO_E_BADARG;
     if (b->port) return GOGO_E_BUSY;      /* one port per board */
-    BleConfig *c = &b->cfg;
-    int r = ble_config_decode(d, len, c);
+    BleConfig c;
+    int r = ble_config_decode(d, len, &c);
     if (r) return r;
-    if (!port_add_source(vm, &ble_source, p)) return GOGO_E_BUSY;
+    r = hal->check(hal->ctx, b->job_op != 0 || b->radio != BLE_RADIO_OFF);
+    if (r) return r > 0 ? r : GOGO_E_IO;
+    if (!b->src) {
+        if (!port_add_source(vm, &ble_source, (void *)(uintptr_t)hal)) return GOGO_E_BUSY;
+        b->src = true;
+    }
+    (void)io_start(vm->board ? vm->board->io : NULL);   /* the helper, before the stack's memory is taken */
+    if (b->hal != hal) b->hal = hal;      /* once (a job may be reading it) */
+    b->cfg = c;
+    hal->clear(hal->ctx);
     hal->lock(hal->ctx);
     b->head = b->tail = 0;
     b->posted = b->applied = 0;
-    b->accepting = true;
+    if (!++b->next_gen) b->next_gen = 1;
+    b->port_gen = b->next_gen;
+    set_accepting(b);
     hal->unlock(hal->ctx);
-    r = hal->start(hal->ctx, c);
-    if (r) {
-        hal->lock(hal->ctx);
-        b->accepting = false;
-        b->head = b->tail = 0;
-        hal->unlock(hal->ctx);
-        port_remove_source(vm, &ble_source);
-        return r > 0 ? r : GOGO_E_IO;
-    }
+    b->want = true;
+    b->failed = b->closed_owed = false;
     b->port = p;
     b->mtu = BLE_MTU_MIN;
     b->subs = 0;
@@ -382,6 +491,14 @@ int ble_open(struct Vm *vm, const struct Actor *owner, Port *p, uint16_t index, 
     memset(out_of(p), 0, sizeof(StreamOut));
     /* The largest event, a Written of BLE_VALUE_MAX bytes, must fit. */
     p->room_64w = (uint8_t)((5u + pid_msg_words(vm, p->id) + 2u + 2u + BLE_VALUE_MAX / 4u + 63u) / 64u);
+    b->opening = true;
+    kick(vm, hal);                        /* the start job (behind a pending stop) */
+    b->opening = false;
+    if (b->failed) {                      /* it ran here and failed: Open's error, as without a helper */
+        int why = b->closed_reason;
+        ble_close(vm, p);
+        return why;
+    }
     return 0;
 }
 
@@ -422,17 +539,20 @@ void ble_close(struct Vm *vm, Port *p) {
     const BleHal *hal = hal_of(p);
     BleBoard *b = hal->board;
     if (b->port != p) return;
-    hal->stop(hal->ctx);
     hal->lock(hal->ctx);
-    b->accepting = false;
+    b->port_gen = 0;
+    set_accepting(b);
     b->head = b->tail = 0;
     b->posted = b->applied = 0;
     hal->unlock(hal->ctx);
+    hal->clear(hal->ctx);
     stream_out_close(vm, p, out_of(p));
-    port_remove_source(vm, &ble_source);
     b->port = NULL;
+    b->want = false;
     b->connected = false;
     b->retry_at = 0;
+    b->closed_owed = false;
+    kick(vm, hal);                        /* the stop job; the source goes when it is done */
 }
 
 bool ble_can_event(const struct Vm *vm, const Port *p) {

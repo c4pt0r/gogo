@@ -124,7 +124,6 @@ Rulings:
   CPU-bound job (the first exFAT `Usage`'s bitmap scan) passes through
   often; other jobs block on DMA or semaphores.
 
-
 ## Phase 3: the TLS key exchange on the helper
 
 What was built (`runtime/net/tls/tls.c`):
@@ -178,3 +177,100 @@ gogovm, `make test-io-tsan` on a TSan one):
 | `TestTLSOffloadCloseThenDial` | the port closed during the step, a new dial at once: refused (the zombie is the one connection) |
 | `TestTLSOffloadPeerClosesDuringStep` | the server closes during the step: the FIN waits for it, the handshake ends with a Closed, no spinning (step count) |
 
+## Phase 4: BLE open and close driven by events
+
+What was built (`runtime/ble/ble.c`, `ble.h`; the HALs):
+
+- The radio's start and stop are helper jobs (`job_start`, `job_stop`)
+  driven by `kick` on the VM thread from Open, Close and the ble event
+  source (now registered with the `BleHal` as its context, from the first
+  Open until no port and no job are left).
+- `BleHal.check` (Open's quick checks, `stopping` when a stop is pending)
+  and `BleHal.clear` (values dropped, VM thread only, at Open and Close);
+  `start` and `stop` no longer touch the values.
+- Sessions: `port_gen` (VM) and `radio_gen` (jobs) under the HAL's lock;
+  `ble_post` queues only while they match (`accepting`).
+- The start job works on `job_cfg`, a copy taken at submit.
+- A start that fails in a job: `port.Closed{Reason}` to the owner, the
+  port inert. Without a helper (the job runs inside Open) the failure is
+  still Open's error, as before.
+- ESP: `hal_check` (provisioning, the RAM floor unless stopping),
+  `hal_clear`, the start keeps its own floor check; the lock is created
+  once by compare-and-swap (any task may lock first now). Unix and
+  Windows: the same split (the unix socket path is checked in `check`).
+- Docs: known issues (BLE), book 23 (Bluetooth), `lib/ble/ble.gg`.
+
+Rulings:
+
+- **Ruling: a desired-state loop, not a queue of commands.** `kick`
+  compares what the open port wants (up, its session) with what the radio
+  runs and submits at most one job; a finished job's result is taken
+  first. — why: Close → Open → Close sequences need no bookkeeping beyond
+  one job, and a stale session is stopped before the new one starts.
+- **Ruling: no second lane for BLE.** One FIFO; the head-of-line delay is
+  documented (known issues).
+
+Tests:
+
+| Target | What |
+|---|---|
+| `make test-ble` | the fake HAL with a helper run by hand: Open returns before the start job, SetValue kept, no events before the session; Close → Open → SetValue with the old stop pending keeps the value; a Disconnected of the old session posted during its stop never reaches the new port; the start job's config copy survives the next Open; a failed start is Open's error without a helper and a `port.Closed{IO}` with one |
+| `tests/ble` | the socket phone, also with `--io-helper thread --io-delay-ms 50` (`make test-io-thread`, `test-io-tsan`) |
+
+## Verification (macOS)
+
+- `make -k test`: all targets pass (including the new `test-vfs-board`,
+  `test-sim-async`, `test-io-thread`).
+- Sanitizers: `make test-vfs-board-san`, `test-vfs-async-san`,
+  `CC=clang test-vfs-board-tsan`, `test-vfs-async-tsan`,
+  `test-tls-asan` (tests/net and tests/dist on an ASan gogovm, the offload
+  tests among them), `test-io-tsan` (the TLS and BLE suites and the goldens
+  with files on a TSan gogovm with a helper thread: the owner's CI gate).
+- Firmware (ESP-IDF v6.1.1 on this Mac, fresh build directories, both
+  boards, `gogo.bin` bytes / VM core bytes from `platform/esp32s3/vmsize.sh`):
+
+  | build | StickS3 | Cardputer ADV |
+  |---|---|---|
+  | origin/main b2ca3baa | 1301568 / 33995 | 1337408 / 33995 |
+  | this work, helper off (default) | 1303200 / 33999 | 1339040 / 33999 |
+  | `CONFIG_GOGO_IO_HELPER=y` | 1304000 / 33999 | 1352144 / 33995 |
+  | helper + `GOGO_FLASH_ASYNC` + `sdkconfig.flash-suspend` (the experiment) | 1316480 / 33995 | — |
+
+  The VM core moves by 4 bytes or not at all (target ≈ 0). The Cardputer
+  with the helper is 13 KB larger: the non-blocking `B_FS` and the board
+  executor. `tools/vmsize.sh` (the script's own measure): 34423 → 34427,
+  see the phase 1 ruling.
+
+## TODO: needs a board
+
+- [board] B0 baselines on both boards: ECDHE ms, handshake total,
+  `heap_min` with Wi-Fi + TLS (+ BLE open), BLE open/close ms with and
+  without a phone, `/sd` call latencies (2 KB, 64 KB, WriteFile, exFAT
+  Usage), stall-probe gaps during each, flash JEDEC IDs, `gogo_vm` stack
+  high-water.
+- [board] A firmware with `CONFIG_GOGO_IO_HELPER=y` boots on both boards;
+  `io_stack_free` after every kind of job (FatFs with LFN and exFAT, PSA
+  X25519 and P-256, `nimble_port_init`, the log lines); trim the 6144-byte
+  stack only to high-water + 1 KB.
+- [board] Cardputer `/sd`: the full `examples/sddemo` checklist with the
+  helper; a ticker's max gap <= 10 ms during 64 KB writes and WriteFile;
+  card pulled during a write; first exFAT `Usage` on a large card without
+  a watchdog reset; 1 h write-Sync-read-back soak; helper round trip per
+  piece.
+- [board] TLS on both boards: https GET (X25519 and a P-256-only server);
+  max gap during the handshake <= 60 ms; `offload_max_us` close to B0's
+  ECDHE; handshake total within +10 %; 200 handshakes: `tls_mem` back to
+  0, `heap_min` stable.
+- [board] BLE: open and close with a phone connected: max gap <= 10 ms; 100
+  open/close cycles without heap loss; the floor still refuses an open
+  under pressure; `bleprov` unaffected.
+- [board] Memory (design section 10): A/B firmware from one commit, the
+  10-minute scenario on the Cardputer; `heap_min` within 12 KB of the
+  switch off; largest free block stable.
+- [board] Phase 5, `/flash`: the auto-suspend experiment of design section
+  9 (chip IDs first; app-only flashing), with the pieces built for it:
+  `platform/esp32s3/examples/stallprobe`, `sdkconfig.flash-suspend`,
+  `CONFIG_GOGO_FLASH_ASYNC`; the task-level probe (`CONFIG_GOGO_STALL_PROBE`)
+  is not written yet; then its outcome's action.
+- Then: turn `CONFIG_GOGO_IO_HELPER` on by default and update the known
+  issues.

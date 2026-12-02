@@ -378,6 +378,45 @@ static int clear_path(const struct sockaddr_un *a) {
     return unlink(a->sun_path) == 0 || errno == ENOENT ? 0 : GOGO_E_IO;
 }
 
+/* The phone's socket path into a (BadPath if too long). */
+static int sock_path(struct sockaddr_un *a, bool *named) {
+    const char *path = getenv("GOGO_BLE");
+    char def[sizeof u.path + 32u];
+    *named = path && *path;
+    if (!*named) {
+        const char *tmp = getenv("TMPDIR");
+        size_t tl = tmp ? strlen(tmp) : 0;
+        while (tl > 1u && tmp[tl - 1u] == '/') tl--;
+        snprintf(def, sizeof def, "%.*s/gogo-ble-%ld.sock", tl ? (int)tl : 4, tl ? tmp : "/tmp", (long)getpid());
+        path = def;
+    }
+    if (strlen(path) >= sizeof a->sun_path) return GOGO_E_BADPATH;
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    memcpy(a->sun_path, path, strlen(path) + 1u);
+    return 0;
+}
+
+/* port.Open's quick checks (VM thread): the path (someone's file:
+ * BadPath; another VM listening: Busy). While a stop of our own earlier
+ * session is pending its socket still listens: left to start. */
+static int hal_check(void *ctx, bool stopping) {
+    (void)ctx;
+    struct sockaddr_un a;
+    bool named;
+    int r = sock_path(&a, &named);
+    return r || stopping ? r : clear_path(&a);
+}
+
+/* The values go only at open and close, on the VM thread (ble.h). */
+static void hal_clear(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&mu);
+    drop_values();
+    pthread_mutex_unlock(&mu);
+}
+
+/* On the I/O helper (or the VM thread without one). */
 static int hal_start(void *ctx, const BleConfig *cfg) {
     (void)ctx;
     const char *path = getenv("GOGO_BLE");
@@ -414,7 +453,6 @@ static int hal_start(void *ctx, const BleConfig *cfg) {
     u.ino = st.st_ino;
     pthread_mutex_lock(&mu);
     u.cfg = *cfg;
-    drop_values();
     u.lfd = fd;
     u.cfd = -1;
     u.connected = false;
@@ -450,7 +488,6 @@ static void hal_stop(void *ctx) {
     if (u.cfd >= 0) close(u.cfd);
     u.cfd = -1;
     u.connected = false;
-    drop_values();
     pthread_mutex_unlock(&mu);
     close(u.lfd);
     close(u.stop[0]);
@@ -509,6 +546,7 @@ static int hal_notify(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
 
 const BleHal ble_unix_hal = {
     .ctx = NULL, .board = &board,
-    .start = hal_start, .stop = hal_stop, .set_value = hal_set_value, .notify = hal_notify,
+    .check = hal_check, .start = hal_start, .stop = hal_stop, .clear = hal_clear,
+    .set_value = hal_set_value, .notify = hal_notify,
     .lock = hal_lock, .unlock = hal_unlock,
 };

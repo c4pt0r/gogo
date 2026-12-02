@@ -73,12 +73,22 @@ static bool fast_asked;                  /* on this connection (host task only) 
 #define FAST_AFTER_MS 1000               /* after the connect, if no data length change came */
 #define ADV_RETRY_MS  1000
 
-/* The driver's first lock (in port.Open, on the VM task, before any
- * start) creates mu: only the VM task calls this before the host task
- * can post, so there is no race to create it. */
+/* mu is created once, by whichever task locks first: port.Open on the VM
+ * task normally, but the start and stop now run on the I/O helper
+ * (iohelper_esp.c), so the creation is a compare-and-swap, as
+ * ble_host.c's init_once (the others wait for it). */
+static int mu_state;   /* 0, 1 (being created), 2 (mu exists) */
+static void mu_once(void) {
+    int z = 0;
+    if (__atomic_compare_exchange_n(&mu_state, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        mu = xSemaphoreCreateMutexStatic(&mu_buf);
+        __atomic_store_n(&mu_state, 2, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&mu_state, __ATOMIC_ACQUIRE) != 2) vTaskDelay(1);
+}
 static void hal_lock(void *ctx) {
     (void)ctx;
-    if (!mu) mu = xSemaphoreCreateMutexStatic(&mu_buf);
+    mu_once();
     xSemaphoreTake(mu, portMAX_DELAY);
 }
 static void hal_unlock(void *ctx) { (void)ctx; xSemaphoreGive(mu); }
@@ -322,19 +332,43 @@ static void drop_values(void) {
     }
 }
 
+/* NimBLE asserts (a panic, then a reboot that may loop) on some failed
+ * allocations instead of returning an error: start only with the
+ * internal RAM the start was measured to need, and a margin. */
+static int ram_check(size_t *before, size_t *largest) {
+    *before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    *largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (*before >= BLE_OPEN_MIN_FREE && *largest >= BLE_OPEN_MIN_BLOCK) return 0;
+    platform_esp_log("gogo: ble: not enough internal RAM to start (free %u, largest %u; needs %u, %u)",
+                     (unsigned)*before, (unsigned)*largest, (unsigned)BLE_OPEN_MIN_FREE, (unsigned)BLE_OPEN_MIN_BLOCK);
+    return GOGO_E_NOMEMORY;
+}
+
+/* port.Open's quick checks (VM task): the radio taken by provisioning,
+ * too little RAM (unless an earlier session's stop is pending: its
+ * memory comes back before this start, which checks again). */
+static int hal_check(void *ctx, bool stopping) {
+    (void)ctx;
+    if (ble_prov_active()) return GOGO_E_BUSY;
+    size_t before, largest;
+    return stopping ? 0 : ram_check(&before, &largest);
+}
+
+/* The values go only at open and close, on the VM task (ble.h). */
+static void hal_clear(void *ctx) {
+    (void)ctx;
+    mu_once();
+    xSemaphoreTake(mu, portMAX_DELAY);
+    drop_values();
+    xSemaphoreGive(mu);
+}
+
+/* On the I/O helper (or the VM task without one). */
 static int hal_start(void *ctx, const BleConfig *c) {
     (void)ctx;
     if (ble_prov_active()) return GOGO_E_BUSY;
-    /* NimBLE asserts (a panic, then a reboot that may loop) on some failed
-     * allocations instead of returning an error: open only with the
-     * internal RAM the start was measured to need, and a margin. */
-    size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (before < BLE_OPEN_MIN_FREE || largest < BLE_OPEN_MIN_BLOCK) {
-        platform_esp_log("gogo: ble: not enough internal RAM to start (free %u, largest %u; needs %u, %u)",
-                         (unsigned)before, (unsigned)largest, (unsigned)BLE_OPEN_MIN_FREE, (unsigned)BLE_OPEN_MIN_BLOCK);
-        return GOGO_E_NOMEMORY;
-    }
+    size_t before, largest;
+    if (ram_check(&before, &largest)) return GOGO_E_NOMEMORY;
     bool watching = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
     if (ble_host_acquire() != 0) {
         if (watching) (void)heap_caps_monitor_local_minimum_free_size_stop();
@@ -351,7 +385,6 @@ static int hal_start(void *ctx, const BleConfig *c) {
     int rc = build_gatt();
     if (rc == 0) rc = ble_hs_id_infer_auto(0, &own_addr);
     xSemaphoreTake(mu, portMAX_DELAY);
-    drop_values();
     conn = BLE_HS_CONN_HANDLE_NONE;
     running = rc == 0;
     xSemaphoreGive(mu);
@@ -384,7 +417,6 @@ static void hal_stop(void *ctx) {
     ble_host_release();              /* ends the connection (waits up to 2 s) */
     xSemaphoreTake(mu, portMAX_DELAY);
     conn = BLE_HS_CONN_HANDLE_NONE;
-    drop_values();
     xSemaphoreGive(mu);
 }
 
@@ -442,7 +474,8 @@ static int hal_notify(void *ctx, uint32_t k, const uint8_t *d, uint32_t len) {
 
 static const BleHal esp_ble_hal = {
     .ctx = NULL, .board = &board,
-    .start = hal_start, .stop = hal_stop, .set_value = hal_set_value, .notify = hal_notify,
+    .check = hal_check, .start = hal_start, .stop = hal_stop, .clear = hal_clear,
+    .set_value = hal_set_value, .notify = hal_notify,
     .lock = hal_lock, .unlock = hal_unlock,
 };
 

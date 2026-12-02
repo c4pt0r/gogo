@@ -1347,7 +1347,14 @@ rebuilt:
 - **Open and close block.** `ble.Open` waits on a board while the
   controller and the NimBLE host start, and closing the port while they
   stop: with a phone connected, up to 2 s for it to acknowledge the
-  disconnect. No actor runs meanwhile.
+  disconnect. No actor runs meanwhile. With the I/O helper
+  (`CONFIG_GOGO_IO_HELPER`, off by default, not yet run on a board; and
+  in gogo-sim with `--io-helper thread`) both return at once:
+  advertising begins a moment after `Open` (to the program: no phone
+  yet), a start that fails then is a `port.Closed{Reason}` to the owner
+  (the port stays inert until closed) instead of `Open`'s error, and the
+  memory a closed port held comes back when the stop is done, not when
+  the close returns.
 - **Writes without a response can be lost, and so can state events.**
   The driver holds events the owner has no mailbox room for, in a 2 KB
   queue; a write with a response that finds the queue full is refused to

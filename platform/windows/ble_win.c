@@ -356,6 +356,21 @@ static SOCKET wake_new(void) {
     return s;
 }
 
+/* port.Open's quick checks: none here (start makes them; ble.h). */
+static int hal_check(void *ctx, bool stopping) {
+    (void)ctx;
+    (void)stopping;
+    return 0;
+}
+
+/* The values go only at open and close, on the VM thread (ble.h). */
+static void hal_clear(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&mu);
+    drop_values();
+    pthread_mutex_unlock(&mu);
+}
+
 static int hal_start(void *ctx, const BleConfig *cfg) {
     (void)ctx;
     const char *path = getenv("GOGO_BLE");
@@ -383,7 +398,6 @@ static int hal_start(void *ctx, const BleConfig *cfg) {
     }
     pthread_mutex_lock(&mu);
     u.cfg = *cfg;
-    drop_values();
     u.lfd = fd;
     u.cfd = INVALID_SOCKET;
     u.wake = wake;
@@ -424,7 +438,6 @@ static void hal_stop(void *ctx) {
     if (u.cfd != INVALID_SOCKET) closesocket(u.cfd);
     u.cfd = INVALID_SOCKET;
     u.connected = false;
-    drop_values();
     pthread_mutex_unlock(&mu);
     if (u.lfd != INVALID_SOCKET) closesocket(u.lfd);
     if (u.wake != INVALID_SOCKET) closesocket(u.wake);
@@ -483,6 +496,7 @@ static int hal_notify(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
 
 const BleHal ble_unix_hal = {
     .ctx = NULL, .board = &board,
-    .start = hal_start, .stop = hal_stop, .set_value = hal_set_value, .notify = hal_notify,
+    .check = hal_check, .start = hal_start, .stop = hal_stop, .clear = hal_clear,
+    .set_value = hal_set_value, .notify = hal_notify,
     .lock = hal_lock, .unlock = hal_unlock,
 };

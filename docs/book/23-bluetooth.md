@@ -411,6 +411,13 @@ disconnect.
   nothing, rather than letting the Bluetooth stack run out halfway (which
   would crash the board). On the Cardputer (no PSRAM) open the port before
   a TLS connection, or close the connection first.
+- **Open and close wait for the radio**, up to 2 s, and no actor runs
+  meanwhile. A firmware built with the I/O helper (`CONFIG_GOGO_IO_HELPER`,
+  off by default until tested on the boards) starts and stops the radio
+  on another task instead: `ble.Open` returns at once, advertising begins
+  a moment later, and a start that fails then comes as a `port.Closed`
+  to the port's owner (receive it beside the events if the program must
+  know).
   The driver's own state is fixed (about 3 KB). A firmware for a program
   that never uses Bluetooth can leave it out: `gogo firmware -without ble`
   (chapter 12).

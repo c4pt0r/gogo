@@ -18,7 +18,21 @@
  * ble_post, under the HAL's lock, and wakes the VM; it reads the values
  * that a phone's read returns from its own store (BleHal.set_value), so a
  * read never wakes the VM. One port per board: the radio is the board's
- * (BleBoard, board storage), not a VM's. */
+ * (BleBoard, board storage), not a VM's.
+ *
+ * Open and close do not wait for the radio (docs/plans/2026-12-02-board-
+ * async-design.md 8.6): the radio's start and stop run on the board's I/O
+ * helper (VmBoard.io; without one, on the VM thread as before). Open makes
+ * the quick checks (BleHal.check) and returns; advertising begins when the
+ * start job is done (to the program: no phone yet). Close returns at once;
+ * the stop runs after. An Open while a stop is pending starts after it (one
+ * FIFO). A start that fails in its job is told to the port's owner as
+ * port.Closed{Reason} (IO, NoMemory, Busy...), and the port stays inert
+ * until closed. Each start is a session: events are queued only while the
+ * radio's session is the open port's (BleBoard.accepting), so an event of
+ * an earlier session (a Disconnected during its stop) never reaches a new
+ * port. Values (SetValue's store) are dropped only on the VM thread, at
+ * open and close, never by a job. */
 #ifndef GOGO_BLE_H
 #define GOGO_BLE_H
 
@@ -27,6 +41,7 @@
 #include "port.h"
 #include "opcodes.h"
 #include "stream.h"
+#include "iohelper.h"
 
 /* ---- limits (gogo/ble documents them) ---- */
 #define BLE_MAX_SERVICES  4u
@@ -103,7 +118,9 @@ typedef struct BleBoard {
     uint8_t ring[BLE_QUEUE_BYTES];
     uint32_t head, tail;        /* byte offsets; head == tail: empty */
     uint32_t lost;              /* events the radio side could not queue */
-    bool accepting;             /* a port is open: ble_post queues, else it drops */
+    bool accepting;             /* radio_gen == port_gen != 0: ble_post queues, else it drops */
+    uint32_t port_gen;          /* the open port's session (0: none); set by the VM thread */
+    uint32_t radio_gen;         /* the session the radio runs (0: none); set by the jobs */
     uint32_t posted;            /* records queued that change the connection's state */
     /* the driver's (VM thread only) */
     Port *port;                 /* the open port, NULL: none; its StreamOut is port->state */
@@ -115,7 +132,26 @@ typedef struct BleBoard {
     uint32_t applied;           /* of posted, how many have updated it: a Notify waits while they differ */
     uint8_t chr[STREAM_OUT_MAX];   /* the characteristic of each Notify in flight */
     uint64_t retry_at;          /* vm_now: the next try of a held event, notify or owed Done (0: none) */
+    /* the radio's start and stop (VM thread, but job_cfg / job_gen / job_r,
+     * which the job reads or writes while it runs) */
+    IoJob job;
+    const struct BleHal *hal;   /* the job's */
+    BleConfig job_cfg;          /* the start job's own copy of the config */
+    uint32_t job_gen;           /* the session it starts */
+    int job_r;                  /* its result */
+    uint8_t job_op;             /* BLE_JOB_*: the job submitted, 0 none */
+    uint8_t radio;              /* BLE_RADIO_* as the VM side knows it */
+    uint32_t on_gen;            /* the session the radio runs (BLE_RADIO_ON) */
+    uint32_t next_gen;
+    bool want;                  /* the open port wants the radio up */
+    bool failed;                /* its start failed: inert */
+    bool closed_owed;           /* its port.Closed did not fit the owner's mailbox yet */
+    bool opening;               /* in ble_open: a start that fails at once is Open's error */
+    int32_t closed_reason;
+    bool src;                   /* the event source is registered (ctx: the BleHal) */
 } BleBoard;
+enum { BLE_JOB_START = 1, BLE_JOB_STOP = 2 };
+enum { BLE_RADIO_OFF = 0, BLE_RADIO_ON = 1 };
 
 /* Bytes a record of len data bytes takes. */
 #define BLE_REC_BYTES(len) (8u + (((uint32_t)(len) + 3u) & ~3u))
@@ -137,18 +173,28 @@ bool ble_post(BleBoard *b, uint32_t ev, uint32_t arg, const uint8_t *data, uint3
 #define BLE_AGAIN (-1)
 
 /* A board's radio. Every hook runs on the VM's thread, except where said.
- * One port at a time: start and stop pair up. */
+ * start and stop pair up and run one at a time, in order, on the board's
+ * I/O helper (or on the VM thread without one). */
 typedef struct BleHal {
     void *ctx;
     BleBoard *board;           /* the board's state */
-    /* Starts the GATT server built from cfg (copied: cfg goes away after
-     * the call) and advertising; values all empty. 0, or a GOGO_E_* code
-     * (> 0): BUSY (the radio is taken: Wi-Fi provisioning is running),
-     * NOMEMORY, IO (the stack did not start). */
+    /* VM thread, at Open: the quick checks, nothing started. 0, or a
+     * GOGO_E_* code (> 0) Open returns: BUSY (the radio is taken: Wi-Fi
+     * provisioning is running), NOMEMORY, BADPATH... stopping: a stop of
+     * an earlier session is still pending (whose resources come back
+     * before this start runs: checks that it would fail are skipped and
+     * left to start). */
+    int  (*check)(void *ctx, bool stopping);
+    /* Helper: starts the GATT server built from cfg (copied: cfg goes away
+     * after the call) and advertising. 0, or a GOGO_E_* code (> 0):
+     * BUSY, NOMEMORY, IO (the stack did not start). Never touches the
+     * values. */
     int  (*start)(void *ctx, const BleConfig *cfg);
-    /* Ends any connection, stops advertising and the stack; drops the
-     * values. After it no ble_post comes until the next start. */
+    /* Helper: ends any connection, stops advertising and the stack. After
+     * it no ble_post comes until the next start. Never touches the values. */
     void (*stop)(void *ctx);
+    /* VM thread: drops every value (at open and close). */
+    void (*clear)(void *ctx);
     /* The value a phone's read of characteristic chr returns from now on
      * (copied; len <= BLE_VALUE_MAX). 0 or GOGO_E_NOMEMORY. */
     int  (*set_value)(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len);

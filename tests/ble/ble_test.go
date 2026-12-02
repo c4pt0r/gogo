@@ -121,6 +121,12 @@ func start(t *testing.T, img string, flags ...string) *vm {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	v := &vm{t: t, sock: filepath.Join(dir, "b.sock"), stdout: newLines(), done: make(chan error, 1)}
+	// $GOGO_BLE_VMARGS: extra VM flags for every start (make test-ble-async:
+	// --io-helper thread, with a delay: the radio's start and stop on a
+	// helper thread), before the test's own.
+	if x := os.Getenv("GOGO_BLE_VMARGS"); x != "" {
+		flags = append(strings.Fields(x), flags...)
+	}
 	v.cmd = exec.Command(vmPath(t), append(flags, img)...)
 	v.cmd.Env = append(os.Environ(), "GOGO_BLE="+v.sock, "GOGO_CONFIG="+filepath.Join(dir, "no-config"))
 	v.cmd.Stderr = &v.stderr
@@ -655,7 +661,15 @@ func TestCloseWhilePhoneDoesNotRead(t *testing.T) {
 	if s := v.stdout.wait(t); s != "open" {
 		t.Fatalf("got %q", s)
 	}
-	c, err := net.Dial("unix", v.sock)
+	// The radio starts after Open returns (on the I/O helper): the socket
+	// may come a moment later.
+	var c net.Conn
+	var err error
+	for deadline := time.Now().Add(timeout); ; time.Sleep(10 * time.Millisecond) {
+		if c, err = net.Dial("unix", v.sock); err == nil || time.Now().After(deadline) {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

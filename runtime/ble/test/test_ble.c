@@ -26,7 +26,9 @@ static Vm vm;
 
 /* ---- the fake radio ---- */
 static BleBoard board;
-static int start_rc, starts, stops, locks;
+static int start_rc, check_rc, starts, stops, locks, clears, checks_stopping;
+static uint8_t vals[BLE_MAX_CHARS][8];   /* the radio side's value store (first 8 bytes) */
+static uint32_t vlens[BLE_MAX_CHARS];
 static BleConfig started;
 static int notify_rc[8], notify_n, notify_calls;   /* scripted results, then 0 */
 static bool always_again;                           /* every notify: BLE_AGAIN */
@@ -35,13 +37,17 @@ static uint8_t last_data[BLE_VALUE_MAX];
 static uint32_t set_chr, set_len;
 static uint8_t set_data[BLE_VALUE_MAX];
 
+static int f_check(void *ctx, bool stopping) { (void)ctx; checks_stopping += stopping; return check_rc; }
 static int f_start(void *ctx, const BleConfig *c) { (void)ctx; starts++; started = *c; return start_rc; }
 static void f_stop(void *ctx) { (void)ctx; stops++; }
+static void f_clear(void *ctx) { (void)ctx; clears++; memset(vlens, 0, sizeof vlens); }
 static int f_set(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
     (void)ctx;
     set_chr = chr;
     set_len = len;
     if (len) memcpy(set_data, d, len);
+    vlens[chr] = len;
+    memcpy(vals[chr], d, len < 8u ? len : 8u);
     return 0;
 }
 static int f_notify(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
@@ -56,7 +62,31 @@ static int f_notify(void *ctx, uint32_t chr, const uint8_t *d, uint32_t len) {
 static void f_lock(void *ctx) { (void)ctx; CHECK_EQ(locks, 0); locks++; }
 static void f_unlock(void *ctx) { (void)ctx; CHECK_EQ(locks, 1); locks--; }
 
-static const BleHal hal = { NULL, &board, f_start, f_stop, f_set, f_notify, f_lock, f_unlock };
+static const BleHal hal = { NULL, &board, f_check, f_start, f_stop, f_clear, f_set, f_notify, f_lock, f_unlock };
+
+/* A helper the test runs by hand: jobs queue until run_jobs (none: every
+ * job runs inline, as without a helper). */
+static IoJob *jq[8];
+static int jn;
+static int m_start(void *ctx) { (void)ctx; return 0; }
+static int m_submit(void *ctx, IoJob *j) { (void)ctx; CHECK(jn < 8); jq[jn++] = j; return 0; }
+static const IoHelper manual = { NULL, m_start, m_submit, NULL };
+static VmBoard manual_board;
+static void use_manual(void) {
+    manual_board = *vm.board;
+    manual_board.io = &manual;
+    vm.board = &manual_board;
+    jn = 0;
+}
+static void run_jobs(void) {
+    while (jn) {
+        IoJob *j = jq[0];
+        for (int i = 1; i < jn; i++) jq[i - 1] = jq[i];
+        jn--;
+        if (!j->cancel) j->run(j);
+        __atomic_store_n(&j->state, (uint32_t)IOJ_DONE, __ATOMIC_RELEASE);
+    }
+}
 static const PortDriver ble_drv = BLE_DRIVER(&hal);
 static const PortDriver *const drivers[] = { &ble_drv, NULL };
 
@@ -128,7 +158,8 @@ static void setup(void) {
     CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
     port_set_drivers(&vm, drivers);
     memset(&board, 0, sizeof board);
-    start_rc = starts = stops = locks = 0;
+    start_rc = check_rc = starts = stops = locks = clears = checks_stopping = 0;
+    jn = 0;
     notify_n = notify_calls = 0;
     always_again = false;
     set_len = set_chr = 0;
@@ -222,6 +253,17 @@ static void want_done(int32_t seq) {
 static void want_failed(uint32_t c, uint32_t reason) {
     want_post((int32_t)(BLE_EV_NOTIFY_FAILED | c << 8 | reason << 16), NULL, 0);
     want_done(-1);
+}
+
+/* port.Closed{From: the port, Reason: reason}. */
+static void want_closed(int32_t reason) {
+    Msg *m = pop(owner);
+    CHECK(m != NULL);
+    if (!m) return;
+    CHECK_EQ(m->data[1], TYPE_CLOSED);
+    CHECK_EQ(m->data[2], bp);
+    CHECK_EQ(word_int(m, m->data[3]), reason);
+    msg_free(&vm, m);
 }
 
 static void want_none(void) {
@@ -325,18 +367,123 @@ TEST(ble_open_refusals) {
     CHECK_EQ(vm.open_err, GOGO_E_BADARG);
     CHECK(open_with(owner, BLE_CFG_FORMAT, CFG, 5) == T_NIL);
     CHECK_EQ(vm.open_err, GOGO_E_BADARG);
-    start_rc = GOGO_E_BUSY;                                       /* provisioning has the radio */
+    check_rc = GOGO_E_BUSY;                                       /* provisioning has the radio */
     CHECK(open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG) == T_NIL);
     CHECK_EQ(vm.open_err, GOGO_E_BUSY);
+    check_rc = 0;
+    /* Without a helper the start runs in Open: its failure is Open's
+     * error, as before. */
     start_rc = GOGO_E_IO;
     CHECK(open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG) == T_NIL);
     CHECK_EQ(vm.open_err, GOGO_E_IO);
-    CHECK_EQ(stops, 1);                                           /* refused starts need no stop */
+    CHECK_EQ(stops, 1);                                           /* a failed start needs no stop */
     CHECK(!radio(BLE_EV_CONNECTED, 23, "x", 1));
+    /* With one, it fails after Open returned: port.Closed{IO} to the
+     * owner, the port inert (the radio side's posts drop) until closed. */
+    use_manual();
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);
+    CHECK(bp != T_NIL);
+    run_jobs();
+    drain();
+    want_closed(GOGO_E_IO);
+    CHECK(!radio(BLE_EV_CONNECTED, 23, "x", 1));
+    port_close(&vm, bp);
+    CHECK_EQ(stops, 1);
     start_rc = 0;
     bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* the source slot came back */
     CHECK(bp != T_NIL);
     teardown();
+}
+
+/* ---- open and close do not wait for the radio (a helper) ---- */
+
+/* Open returns before the start job; values set meanwhile are kept;
+ * events come only once the radio runs this session. */
+TEST(ble_async_open_then_start) {
+    setup();
+    port_close(&vm, bp);
+    use_manual();
+    int s0 = starts;
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);
+    CHECK(bp != T_NIL);
+    CHECK_EQ(starts, s0);                                         /* queued, not run */
+    CHECK(!radio(BLE_EV_CONNECTED, 23, "x", 1));                  /* no session yet */
+    command(owner, BLE_CMD_SET_VALUE | 0 << 8, "v1", 2);
+    command(owner, BLE_CMD_NOTIFY | 0 << 8, "n", 1);              /* no phone: fails */
+    want_failed(0, GOGO_E_CLOSED);
+    run_jobs();
+    drain();
+    CHECK_EQ(starts, s0 + 1);
+    CHECK_EQ(vlens[0], 2u);
+    connect_sub();
+    port_close(&vm, bp);
+    CHECK_EQ(stops, 1 - 0);                                       /* the first close ran inline */
+    run_jobs();
+    CHECK_EQ(stops, 2);
+    drain();
+    CHECK(!board.src);                                            /* nothing left: the source went */
+    teardown();
+}
+
+/* Close, Open and SetValue while the old stop job is still pending: the
+ * stop never drops the new value; a Disconnected of the old session
+ * (posted during its stop) never reaches the new port; the new start runs
+ * after the stop, on the config of its own Open. */
+TEST(ble_async_close_open_race) {
+    setup();
+    port_close(&vm, bp);
+    use_manual();
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);
+    run_jobs();
+    drain();
+    connect_sub();
+    port_close(&vm, bp);                                          /* stop job queued */
+    CHECK_EQ(jn, 1);
+    static const uint8_t CFG2[] = { 3, 'n', 'e', 'w', 1, 2, 0x0f, 0x18, 1, 2, 0x19, 0x2a, BLE_F_READ | BLE_F_NOTIFY };
+    int cs = checks_stopping;
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG2, sizeof CFG2);
+    CHECK(bp != T_NIL);
+    CHECK_EQ(checks_stopping, cs + 1);                            /* the check knew a stop was pending */
+    command(owner, BLE_CMD_SET_VALUE | 0 << 8, "new", 3);
+    CHECK(!radio(BLE_EV_DISCONNECTED, 0x13, NULL, 0));            /* the old phone, during the stop */
+    run_jobs();                                                   /* the stop */
+    drain();                                                      /* then the start */
+    run_jobs();
+    drain();
+    CHECK(!strcmp(started.name, "new"));
+    CHECK_EQ(vlens[0], 3u);
+    CHECK(!memcmp(vals[0], "new", 3));
+    want_none();                                                  /* no stale Disconnected */
+    CHECK(radio(BLE_EV_CONNECTED, 23, "p2", 2));
+    drain();
+    want_post(BLE_EV_CONNECTED | 23 << 8, "p2", 2);
+    teardown();
+    run_jobs();
+}
+
+/* A start job takes its own copy of the config: an Open of another port
+ * (after a Close) while it waits does not change what it starts. */
+TEST(ble_async_start_keeps_its_config) {
+    setup();
+    port_close(&vm, bp);
+    use_manual();
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* start 1 queued */
+    port_close(&vm, bp);
+    static const uint8_t CFG3[] = { 2, 'z', 'z', 1, 2, 0x0f, 0x18, 1, 2, 0x19, 0x2a, BLE_F_READ };
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG3, sizeof CFG3);
+    run_jobs();
+    CHECK(!strcmp(started.name, "gogo-t"));
+    drain();                                                      /* stop the stale session, start 2 */
+    run_jobs();
+    drain();
+    run_jobs();
+    drain();
+    CHECK(!strcmp(started.name, "zz"));
+    CHECK(radio(BLE_EV_CONNECTED, 23, "p", 1));
+    drain();
+    want_post(BLE_EV_CONNECTED | 23 << 8, "p", 1);
+    teardown();
+    run_jobs();
 }
 
 /* ---- events ---- */

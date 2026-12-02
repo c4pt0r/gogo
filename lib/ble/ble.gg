@@ -182,6 +182,14 @@ const (
 // port.Open does. On gogovm also errors.BadPath (the socket's path is
 // over 103 bytes, or $GOGO_BLE names a file that is not a socket) and
 // errors.IO (its directory does not exist).
+//
+// Where the board has an I/O helper (a firmware built with
+// CONFIG_GOGO_IO_HELPER; gogo-sim --io-helper thread) Open returns once
+// those checks pass and the radio starts a moment later (advertising
+// begins then: to the program, no phone yet); a start that fails then is
+// a port.Closed{From: the port, Reason} (errors.IO, errors.NoMemory, ...),
+// after which the port is inert until it is closed. Closing returns at
+// once and the radio stops after.
 func Open(cfg Config) (actor.PID, error) {
 	b := bytes.NewBuffer(64)
 	if err := encode(b, cfg); err != nil {
