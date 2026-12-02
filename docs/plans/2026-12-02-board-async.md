@@ -242,10 +242,17 @@ Tests:
   `io_start` on every request (`board_start_retried`).
 - **No close on the VM thread for want of memory**: the ruling above,
   revised (`board_close_owed_without_memory`).
-- **The ble source is not removed inside its own drain.** `port_drain`
-  iterates the sources and the swap-remove would skip one for that pass;
-  `kick` leaves an idle source registered there (nothing pending) until a
-  later Open reuses it or a Close outside the drain removes it.
+- **The ble source is not removed inside its own drain**, and is not
+  kept longer than needed (re-review). It is needed while a port is open
+  or a start job runs (that radio must be stopped when it is done); a
+  stop needs no one to take its completion (the next Open's kick does,
+  the VM's exit drains the helper). So Close removes it at once, a stop
+  queued or not; only when a start job's stop is sent from inside the
+  drain is it marked (`src_drop`) and removed at the next kick outside a
+  drain. Open registers it when it is not on this Vm's source list
+  (checked on the list, not by a flag: `BleBoard` is board storage, and a
+  later Vm of the process, even at the same address, starts with an empty
+  list). Tests: `ble_async_source_freed`, `ble_async_source_second_vm`.
 
 ## Verification (macOS)
 

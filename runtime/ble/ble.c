@@ -357,6 +357,14 @@ static bool src_deadline(const struct Vm *vm, void *ctx, uint64_t *d) {
 
 static const PortSource ble_source = { src_pending, src_drain, src_any_live, src_deadline, NULL };
 
+/* The source is really on vm's list (BleBoard is board storage: its flags
+ * may be an earlier Vm's, even one at the same address). */
+static bool src_on(const struct Vm *vm, const BleHal *hal) {
+    for (const PortSrcSlot *q = vm->sources; q->s; q++)
+        if (q->s == &ble_source && q->ctx == (const void *)hal) return true;
+    return false;
+}
+
 /* ---- the radio's start and stop (jobs on the I/O helper) ---- */
 
 /* Under the lock: events are taken only for the open port's session. */
@@ -416,7 +424,7 @@ static void kick(struct Vm *vm, const BleHal *hal) {
     BleBoard *b = hal->board;
     for (int k = 0; k < 4; k++) {               /* inline jobs finish at once: take them too */
         if (b->job_op) {
-            if (!io_job_done(&b->job)) return;  /* its completion comes back here */
+            if (!io_job_done(&b->job)) break;   /* its completion comes back here (or at the next Open) */
             uint8_t op = b->job_op;
             b->job_op = 0;
             if (op == BLE_JOB_STOP) {
@@ -445,13 +453,22 @@ static void kick(struct Vm *vm, const BleHal *hal) {
             break;
         }
     }
-    /* Never from inside the source's own drain: port_drain iterates the
-     * sources, and a removal there (the last moved into this place) would
-     * skip one for that pass. There the idle source stays (nothing
-     * pending) until a later Open reuses it or a Close removes it. */
-    if (!b->job_op && !b->port && b->src && !b->draining) {
-        port_remove_source(vm, &ble_source);
-        b->src = false;
+    /* The source is needed while a port is open, or while a start job
+     * runs (its radio must be stopped when it is done). A stop needs no
+     * one to take its completion: the next Open's kick takes it, the VM's
+     * exit drains the helper. So with no port and at most a stop left the
+     * source goes, but never from inside its own drain (port_drain iterates
+     * the sources, and a removal there would skip one for that pass): then
+     * it is marked and goes at the next kick outside a drain (an Open
+     * reuses it). */
+    if (b->src && b->src_vm == vm && src_on(vm, hal) && !b->port && (!b->job_op || b->job_op == BLE_JOB_STOP)) {
+        if (b->draining) {
+            b->src_drop = true;
+        } else {
+            port_remove_source(vm, &ble_source);
+            b->src = b->src_drop = false;
+            b->src_vm = NULL;
+        }
     }
 }
 
@@ -474,10 +491,14 @@ int ble_open(struct Vm *vm, const struct Actor *owner, Port *p, uint16_t index, 
     if (r) return r;
     r = hal->check(hal->ctx, b->job_op != 0 || b->radio != BLE_RADIO_OFF);
     if (r) return r > 0 ? r : GOGO_E_IO;
-    if (!b->src) {
+    /* Registered on this Vm (b is board storage: a source left marked by
+     * an earlier Vm of this process is not this Vm's). */
+    if (!b->src || b->src_vm != vm || !src_on(vm, hal)) {
         if (!port_add_source(vm, &ble_source, (void *)(uintptr_t)hal)) return GOGO_E_BUSY;
         b->src = true;
+        b->src_vm = vm;
     }
+    b->src_drop = false;
     (void)io_start(vm->board ? vm->board->io : NULL);   /* the helper, before the stack's memory is taken */
     if (b->hal != hal) b->hal = hal;      /* once (a job may be reading it) */
     b->cfg = c;

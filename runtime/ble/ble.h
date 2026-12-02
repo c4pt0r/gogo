@@ -148,8 +148,10 @@ typedef struct BleBoard {
     bool closed_owed;           /* its port.Closed did not fit the owner's mailbox yet */
     bool opening;               /* in ble_open: a start that fails at once is Open's error */
     int32_t closed_reason;
-    bool src;                   /* the event source is registered (ctx: the BleHal) */
-    bool draining;              /* inside its drain: kick leaves the source registered */
+    bool src;                   /* the event source is registered (ctx: the BleHal) on src_vm */
+    struct Vm *src_vm;          /* the Vm it was registered on (checked against its sources) */
+    bool draining;              /* inside its drain: kick does not remove the source */
+    bool src_drop;              /* idle, to be removed at the next kick outside a drain */
 } BleBoard;
 enum { BLE_JOB_START = 1, BLE_JOB_STOP = 2 };
 enum { BLE_RADIO_OFF = 0, BLE_RADIO_ON = 1 };

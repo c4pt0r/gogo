@@ -421,14 +421,84 @@ TEST(ble_async_open_then_start) {
     run_jobs();
     CHECK_EQ(stops, 2);
     drain();
-    CHECK(board.src);                                             /* not removed inside its own drain */
-    CHECK(!board.port && !board.job_op);                          /* idle: nothing pending */
-    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* reused */
-    CHECK(bp != T_NIL);
-    port_close(&vm, bp);
+    teardown();
+}
+
+/* The source is on vm's list (ble.c's static source, ctx the HAL). */
+static bool registered(const Vm *v) {
+    for (const PortSrcSlot *q = v->sources; q->s; q++)
+        if (q->ctx == (const void *)&hal) return true;
+    return false;
+}
+
+/* Open, Close and the stop done: the source slot is free again, with a
+ * helper (the stop still queued at the close) and without one; reopening
+ * works and its events come. */
+TEST(ble_async_source_freed) {
+    setup();
+    CHECK(registered(&vm));
+    port_close(&vm, bp);                                          /* no helper: the stop ran inline */
+    CHECK(!registered(&vm) && !board.src);
+    use_manual();
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);
+    CHECK(bp != T_NIL && registered(&vm));
     run_jobs();
     drain();
+    port_close(&vm, bp);                                          /* the stop is queued */
+    CHECK_EQ(jn, 1);
+    CHECK(!registered(&vm));                                      /* not needed for a stop */
+    run_jobs();
+    drain();
+    CHECK(!registered(&vm));
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* the stop's result taken here */
+    CHECK(bp != T_NIL && registered(&vm));
+    run_jobs();
+    drain();
+    CHECK(radio(BLE_EV_CONNECTED, 23, "r", 1));
+    drain();
+    want_post(BLE_EV_CONNECTED | 23 << 8, "r", 1);
     teardown();
+    run_jobs();
+}
+
+/* A Close while the start job still runs keeps the source (the radio must
+ * be stopped when that job is done); the stop it then sends from inside
+ * the drain leaves the source marked, not removed. A later Vm of the same
+ * process (here even at the same address) registers it anew on Open and
+ * gets its events. */
+TEST(ble_async_source_second_vm) {
+    setup();
+    port_close(&vm, bp);
+    use_manual();
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);       /* start queued */
+    port_close(&vm, bp);
+    CHECK(registered(&vm));                                       /* kept: the start runs */
+    run_jobs();
+    drain();                                                      /* start done: stop sent in the drain */
+    CHECK(registered(&vm) && board.src_drop);
+    run_jobs();
+    /* The Vm ends; a new one boots (test_vm_init: its source list empty). */
+    teardown();
+    test_host_arena_forget();
+    va_reset(&vm);
+    bytes_reset(&vm);
+    CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
+    port_set_drivers(&vm, drivers);
+    owner = actor_new(&vm, 256);
+    CHECK(owner != NULL);
+    owner->state = A_WAITING;
+    CHECK(board.src);                                             /* the old Vm's flag */
+    CHECK(!registered(&vm));
+    bp = open_with(owner, BLE_CFG_FORMAT, CFG, sizeof CFG);
+    CHECK(bp != T_NIL);
+    CHECK(registered(&vm));                                       /* registered on the new Vm */
+    run_jobs();
+    drain();
+    CHECK(radio(BLE_EV_CONNECTED, 23, "v2", 2));
+    drain();
+    want_post(BLE_EV_CONNECTED | 23 << 8, "v2", 2);
+    teardown();
+    run_jobs();
 }
 
 /* Close, Open and SetValue while the old stop job is still pending: the
