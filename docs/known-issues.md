@@ -399,8 +399,8 @@ rebuilt:
   `one_for_one` strategy. *Workaround:* one supervisor per child.
 - **`gogo/supervisor` starts its child with the default memory limit**
   (16 KB on a board): `Spec` has no `MaxMemory`. *Workaround:* supervise
-  by hand (`actor.SpawnOpt` and `actor.Monitor`, start again on the
-  `DownMsg`), as `examples/agents` does, or have the child spawn the
+  by hand (trap exits, `actor.SpawnOpt` and a link, start again on the
+  `ExitMsg`), as `examples/agents` does, or have the child spawn the
   worker with `SpawnOpt` and link to it.
 - **Small costs on hot paths.** Sending to a dead or stale PID walks the
   message once (to check it).

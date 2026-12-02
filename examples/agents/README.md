@@ -39,14 +39,18 @@ agents> done: 7 calls, 5187 tokens
   its earlier draft. Nobody else can touch it. It is cut, oldest turns
   first, to `agents.history` bytes.
 - **Supervision.** The coordinator spawns each agent with the memory it
-  needs (`actor.SpawnOpt`) and monitors it. An agent that gets a reply
-  breaking the API's contract (status 200 without
+  needs (`actor.SpawnOpt`); the agent links itself to the coordinator,
+  which traps exits. An agent that gets a reply breaking the API's
+  contract (status 200 with a body that is not JSON or has no
   `choices[0].message`) crashes on purpose, `actor.Fail(errors.BadFormat)`
-  (reason 90); the coordinator restarts it (with an empty conversation,
-  at most 3 times) and asks it again. An API error (401, 429, 500...) or a
+  (reason 90); the coordinator gets its `ExitMsg`, restarts it (with an
+  empty conversation, at most 3 times) and asks it again, with the draft
+  it lost. An API error (401, 429, 500...) or a
   timeout is not a crash: the agent answers with the error, the
   coordinator prints it and carries on with the others (a round without
-  any draft stops the run).
+  any draft stops the run). The links work the other way too: if the
+  coordinator crashes, its agents, the gate and the waiters end with it,
+  so a crash and a new run on a Cardputer leave nothing behind.
 - **Bounds.** At most `agents.rounds` rounds (1 to 5), `max_tokens` per
   reply (`agents.tokens`), a token budget for the run (`agents.budget`,
   from the replies' `usage.total_tokens`), and a timeout per call
@@ -99,12 +103,20 @@ stays (NVS) across reflashing:
 gogo config set agents.key -        # reads the key from standard input
 ```
 
-The program never prints it, and an error message from the server that
-quotes it (some APIs do) has it replaced by `[redacted]`. It is sent only
+Only the coordinator reads it (not the screen actor), the program never
+prints it, and errors from the server are shown carefully: a JSON error
+message (some quote the key) has every occurrence of the key replaced by
+`[redacted]` before it is cut to a line, and a body that is not JSON is
+not shown at all, only its size. It is sent only
 over https (`http.DoAuth` refuses a token with an `http://` URL), so a
 local server on plain http gets no key. Note that `gogo config get
 agents.key` shows it, as it does any key of a program's own (only
 `wifi.password` and `node.token` are masked).
+
+On a computer, `key=...` as an argument shows in `ps` and in your
+shell's history. Prefer the local store, which `gogo-sim` reads
+(`$GOGO_CONFIG`, default `~/.gogo/config`, a file only you can read):
+`gogo config -local set agents.key -`.
 
 ## On a Cardputer (or a StickS3)
 
@@ -137,7 +149,9 @@ gogo config set agents.model llama-3.1-8b-instruct
 default, so the program raises the limit only where it is needed: each
 agent gets room for one reply (`agents.tokens` decides how large it can
 be: 4 KB plus 12 bytes a token, 11 KB for 600) plus its conversation
-(about 47 KB for the defaults), the coordinator 48 KB, the screen 40 KB.
+(45.8 KiB for the defaults), the coordinator four replies and 16 KB
+(about 60 KiB), the screen 40 KB. `agents.tokens` is at most 1500 on a
+board (an agent's limit is then about 67 KiB, the coordinator's 102 KiB).
 These are limits, not reservations: what is used is the replies and
 conversations of the moment, a few KB each. An https call adds the TLS
 connection (about 23 KB, in the request's own actor; on the StickS3 it
@@ -183,5 +197,8 @@ host's limits and under `--board cardputer`: a normal two-round run (the
 researcher's and the skeptic's calls overlap; each agent remembers its
 conversation), a 401 whose message quotes the key (redacted), a hung API
 (timeouts reported, the run goes on), a reply without `choices` (the
-agent crashes and is restarted) and the bounds (rounds, token budget).
-Every test checks that the key never shows in the output.
+agent crashes and is restarted), the bounds (rounds, token budget), a
+crash of the coordinator (`agents.crash`, a setting for the tests: none
+of its actors may be left) and typing the task. Error bodies that are not
+JSON, long messages and short keys are covered too; every test checks
+that no 8-byte part of the key shows in the output.

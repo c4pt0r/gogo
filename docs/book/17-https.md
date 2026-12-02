@@ -496,8 +496,10 @@ What the board's limits mean for such a program:
   agent, so each agent is spawned with room for one reply and its
   conversation (`actor.SpawnOpt`), not more.
 - **The key** is read from the store (`gogo config set agents.key -`), sent
-  over https only, never printed, and cut out of the server's error
-  messages before they are shown.
+  over https only and never printed. A server's error message is shown
+  only if the body is JSON, with every occurrence of the key replaced by
+  `[redacted]` before the message is cut to a line; a body that is not
+  JSON is shown as its size alone.
 
 On a computer the example runs in `gogo-sim --board cardputer` against a
 local server over plain http (`gogo-sim`'s host network has no TLS or

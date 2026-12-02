@@ -661,8 +661,12 @@ independent workers, give each its own supervisor; for workers that must
 restart together, start them from one child function and link them.
 
 A supervisor starts its child with the default memory limit (16 KB on a
-board). For workers that need more, supervise by hand: spawn each with
-`actor.SpawnOpt`, monitor it, and start it again on its `DownMsg`.
+board). For workers that need more, supervise by hand: trap exits, spawn
+each worker with `actor.SpawnOpt` and link it (the worker can call
+`actor.Link` on its supervisor first thing, which also ends it at once if
+the supervisor is already gone), and start it again on its `ExitMsg`.
+Linking, not only monitoring, matters: if the supervisor itself crashes,
+linked workers end with it instead of being left running.
 [`examples/agents`](../../examples/agents/README.md) does that for three
 LLM agents: an agent that gets a reply breaking the API's contract exits
 with `actor.Fail(errors.BadFormat)`, and the coordinator restarts it (at
