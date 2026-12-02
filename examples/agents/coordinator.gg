@@ -1,0 +1,263 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/strconv"
+	"gogo/strings"
+)
+
+// maxRestarts is how often the coordinator restarts one agent before it
+// gives up on it.
+const maxRestarts = 3
+
+// line is a line of the transcript, for the ui actor.
+type line struct {
+	Who, Text string
+}
+
+// finished tells the ui actor the run is over.
+type finished struct{}
+
+// slot is a supervised agent: its role, its actor and how often it was
+// restarted.
+type slot struct {
+	R        Role
+	PID      actor.PID
+	Restarts int
+	Gone     bool // restarted too often: no more calls
+}
+
+// answer is a waiter's report: the reply of agent Name to the ask of
+// sequence Seq.
+type answer struct {
+	Seq  int
+	Name string
+	Rep  Reply
+}
+
+// Coord is the coordinator's state.
+type Coord struct {
+	C      Settings
+	UI     actor.PID
+	Gate   actor.PID
+	Agents []*slot
+	Seq    int // the current ask's sequence: answers of an older one are late
+	Calls  int
+	Tokens int
+	Spent  bool // the token budget is spent
+}
+
+func (co *Coord) say(who, text string) { actor.Send(co.UI, line{who, text}) }
+
+func (co *Coord) find(name string) *slot {
+	for _, s := range co.Agents {
+		if s.R.Name == name {
+			return s
+		}
+	}
+	return nil
+}
+
+// start spawns s's actor with its memory limit and monitors it.
+func (co *Coord) start(s *slot) {
+	r, c, g := s.R, co.C, co.Gate
+	s.PID = actor.SpawnOpt(func() { agent(r, c, g) }, actor.Options{MaxMemory: c.agentMemory()})
+	actor.Monitor(s.PID)
+}
+
+// down handles an agent's exit: it is restarted (with an empty history),
+// up to maxRestarts times. It reports whether pid was one of the agents.
+func (co *Coord) down(m actor.DownMsg) (*slot, bool) {
+	for _, s := range co.Agents {
+		if s.PID != m.From || s.Gone {
+			continue
+		}
+		s.Restarts++
+		if s.Restarts > maxRestarts {
+			s.Gone = true
+			co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(m.Reason.Code)+"), not restarted: too many crashes")
+			return s, true
+		}
+		co.say("agents", s.R.Name+" crashed (reason "+strconv.Itoa(m.Reason.Code)+"), restarted "+
+			strconv.Itoa(s.Restarts)+"/"+strconv.Itoa(maxRestarts))
+		co.start(s)
+		return s, true
+	}
+	return nil, false
+}
+
+// ask sends each prompt to its agent (prompts[name]) at once and gathers
+// the replies. Each Call runs in a waiter actor of its own, so the calls
+// (and the agents' HTTP requests) are in flight together; the
+// coordinator meanwhile watches its agents, and an agent that crashes
+// mid-call answers "crashed" at once instead of after the Call's timeout.
+func (co *Coord) ask(names, prompts []string) map[string]Reply {
+	co.Seq++
+	seq := co.Seq
+	got := map[string]Reply{}
+	waiting := map[string]actor.PID{}
+	me := actor.Self()
+	wait := 3*co.C.TimeoutMs + 2000 // the gate (2 calls ahead at most), the call, slack
+	for i, name := range names {
+		s := co.find(name)
+		if s == nil || s.Gone {
+			got[name] = Reply{Err: "gone"}
+			continue
+		}
+		pid, prompt := s.PID, prompts[i]
+		co.Calls++
+		waiting[name] = actor.SpawnOpt(func() {
+			r, err := actor.Call(pid, Ask{prompt}, wait)
+			rep, ok := r.(Reply)
+			if err != nil || !ok {
+				rep = Reply{Err: "no answer in " + strconv.Itoa(wait) + " ms"}
+			}
+			actor.Send(me, answer{seq, name, rep})
+		}, actor.Options{MaxMemory: co.C.maxBody() + 8192})
+	}
+	for len(waiting) > 0 {
+		switch m := actor.Receive().(type) {
+		case answer:
+			if m.Seq != seq {
+				continue // a late answer to an earlier ask
+			}
+			if _, ok := waiting[m.Name]; ok {
+				delete(waiting, m.Name)
+				got[m.Name] = m.Rep
+			}
+		case actor.DownMsg:
+			s, ok := co.down(m)
+			if !ok {
+				continue // a waiter's end is no news
+			}
+			if w, busy := waiting[s.R.Name]; busy {
+				actor.Kill(w, actor.Shutdown)
+				delete(waiting, s.R.Name)
+				got[s.R.Name] = Reply{Err: "crashed"}
+			}
+		}
+	}
+	for _, name := range names {
+		r := got[name]
+		co.Tokens += r.Tokens
+		if r.Err != "" {
+			co.say(name, "(no reply: "+r.Err+")")
+		} else {
+			co.say(name, r.Text)
+		}
+	}
+	return got
+}
+
+// ask1 is ask with one agent.
+func (co *Coord) ask1(name, prompt string) Reply {
+	return co.ask([]string{name}, []string{prompt})[name]
+}
+
+// overBudget reports whether the token budget is spent, and says so the
+// first time.
+func (co *Coord) overBudget() bool {
+	if co.Tokens < co.C.Budget {
+		return false
+	}
+	if !co.Spent {
+		co.Spent = true
+		co.say("agents", "token budget spent ("+strconv.Itoa(co.Tokens)+" of "+strconv.Itoa(co.C.Budget)+")")
+	}
+	return true
+}
+
+// coordinate runs the task through the agents: at most c.Rounds rounds
+// of researcher and skeptic (at once), then the editor. It tells ui each
+// line and, at the end, finished.
+func coordinate(c Settings, task string, ui actor.PID) {
+	co := &Coord{C: c, UI: ui}
+	n := 1
+	if !c.secure() {
+		n = c.Parallel
+	} else if c.Key == "" {
+		co.say("agents", "no key: set agents.key (gogo config set agents.key -)")
+	}
+	if c.Key != "" && !c.secure() {
+		co.say("agents", "the key is not sent over http:// (https only)")
+	}
+	co.Gate = actor.Spawn(func() { gate(n) })
+	for _, r := range roles {
+		s := &slot{R: r}
+		co.Agents = append(co.Agents, s)
+		co.start(s)
+	}
+	co.say("task", task)
+	draft, notes, final := "", "", ""
+	for round := 1; round <= c.Rounds && final == ""; round++ {
+		co.say("agents", "round "+strconv.Itoa(round)+" of "+strconv.Itoa(c.Rounds))
+		rp, sp := "Task: "+task, "Task: "+task
+		if draft != "" {
+			rp = "Editor's notes on your answer:\n" + notes + "\nRewrite your answer."
+			sp = "Current draft:\n" + draft + "\nWhat is still weak?"
+		}
+		got := co.ask([]string{"researcher", "skeptic"}, []string{rp, sp})
+		if got["researcher"].Err == "crashed" { // restarted: one more try, alone
+			got["researcher"] = co.ask1("researcher", "Task: "+task)
+		}
+		r := got["researcher"]
+		if r.Err != "" {
+			if draft == "" {
+				co.say("agents", "stopping: researcher: "+r.Err)
+				co.end()
+				return
+			}
+		} else {
+			draft = r.Text
+		}
+		if co.overBudget() {
+			break
+		}
+		objections := got["skeptic"].Text
+		if objections == "" {
+			objections = "(none)"
+		}
+		e := co.ask1("editor", "Task: "+task+"\n\nDraft:\n"+draft+"\n\nObjections:\n"+objections)
+		text := strings.TrimSpace(e.Text)
+		if strings.HasPrefix(text, "FINAL:") {
+			final = strings.TrimSpace(text[len("FINAL:"):])
+		} else if e.Err == "" {
+			if strings.HasPrefix(text, "REVISE:") {
+				text = text[len("REVISE:"):]
+			}
+			notes = strings.TrimSpace(text)
+		} else {
+			notes = objections
+		}
+		if co.overBudget() {
+			break
+		}
+	}
+	if final == "" && draft != "" && !co.overBudget() {
+		e := co.ask1("editor", "The rounds are over. Reply with FINAL: and the best final answer you can make from:\n"+draft)
+		text := strings.TrimSpace(e.Text)
+		if strings.HasPrefix(text, "FINAL:") {
+			final = strings.TrimSpace(text[len("FINAL:"):])
+		} else if text != "" {
+			final = text
+		}
+	}
+	if final == "" {
+		final = draft
+	}
+	co.say("final", final)
+	co.end()
+}
+
+// end reports the totals and tells the ui the run is over; the agents and
+// the gate end with the coordinator (they are killed: nothing links them).
+func (co *Coord) end() {
+	co.say("agents", "done: "+strconv.Itoa(co.Calls)+" calls, "+strconv.Itoa(co.Tokens)+" tokens")
+	for _, s := range co.Agents {
+		if !s.Gone {
+			actor.Kill(s.PID, actor.Shutdown)
+		}
+	}
+	actor.Kill(co.Gate, actor.Shutdown)
+	actor.Send(co.UI, finished{})
+}

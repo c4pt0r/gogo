@@ -112,7 +112,7 @@ the boards, in the host VM, and inside other programs through
 | `platform/esp32s3/` | the ESP-IDF firmware for both boards ([README](platform/esp32s3/README.md)) |
 | `compiler/`, `cmd/gogo/` | the compiler and the `gogo` command (Go module `gogotools`, the repository root) |
 | `lib/` | the standard library, `gogo/...`, as `.gg` sources embedded into the compiler ([package table](lib/README.md)) |
-| `examples/` | demo programs, most of them for a board |
+| `examples/` | demo programs, most of them for a board ([list](examples/README.md)) |
 | `tests/` | golden output tests, network simulator tests, the memory footprint test |
 | `docs/` | the book, the design document, known issues |
 

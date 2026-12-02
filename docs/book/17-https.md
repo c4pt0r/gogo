@@ -130,7 +130,7 @@ As with `http.Upload` (17.4), the token goes over **https only**: with an
 once with `http.BadURL` and nothing is sent, so a mistyped URL cannot put
 the key on the network in the clear. Keep the key out of the source: store
 it with `gogo config set` and read it with `sys.Config`; `gogo/http` never
-prints it.
+prints it. Section 17.9 calls a chat API this way.
 
 ## 17.3 Keep-alive: `http.Client`
 
@@ -460,3 +460,45 @@ board keeps the trust anchors in flash: ESP-IDF's certificate bundle.
 
 Responses are still read into memory whole, up to the body limit;
 downloading a large file to storage in a stream is not there yet.
+
+## 17.9 Example: calling an LLM API
+
+[`examples/agents`](../../examples/agents/README.md) puts this chapter and
+`gogo/json` (section 3.7) together: three LLM agents, each an actor, call
+an OpenAI-compatible chat completions API from a Cardputer. One call is a
+JSON body built with `json.Encode`, a POST with the key, and a path into
+the reply:
+
+```go
+body, _ := json.Encode(json.Obj(
+	json.Field{"model", c.Model},
+	json.Field{"max_tokens", c.Tokens},
+	json.Field{"messages", msgs},
+))
+// key is c.Key over https, "" over http (DoAuth refuses a token there)
+r, err := http.DoAuth("POST", c.Base+"/chat/completions", "application/json", key, body, c.maxBody(), c.TimeoutMs)
+// ... r.Status, then:
+v, err := json.Parse(r.Body)
+content, err := v.Get("choices", 0, "message", "content")
+text, err := content.Str()
+```
+
+What the board's limits mean for such a program:
+
+- **One call at a time over https.** The agents' calls go through a
+  *gate* actor with one slot for https (the one TLS connection), so they
+  queue instead of failing; over plain http (a server on the LAN) they run
+  at once. Each call pays a handshake: about 2.5 s, 200 to 300 ms of it in
+  one step when nothing else runs.
+- **Bounded replies.** `max_tokens` bounds the reply, and the body limit
+  of `DoAuth` (4 KB plus 12 bytes a token) bounds what is read; a longer
+  body is `Truncated`, reported, not read. The reply is charged to the
+  agent, so each agent is spawned with room for one reply and its
+  conversation (`actor.SpawnOpt`), not more.
+- **The key** is read from the store (`gogo config set agents.key -`), sent
+  over https only, never printed, and cut out of the server's error
+  messages before they are shown.
+
+On a computer the example runs in `gogo-sim --board cardputer` against a
+local server over plain http (`gogo-sim`'s host network has no TLS or
+DNS); its README has both ways.

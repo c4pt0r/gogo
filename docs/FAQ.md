@@ -644,6 +644,17 @@ a `Writer` or `json.Encode(json.Obj(...))`. No floats are needed (numbers
 are read as integers or raw text), and no struct tags (gogo has no
 reflection). See [section 3.7](book/03-language-basics.md#data-gogojson).
 
+### Can gogo call an LLM API?
+Yes, from a board over Wi-Fi: `http.DoAuth` sends an HTTPS POST with
+`Authorization: Bearer <key>`, and `gogo/json` builds the request and
+reads `choices[0].message.content` from the reply.
+[`examples/agents`](../examples/agents/README.md) runs three LLM agents as
+actors on a Cardputer against any OpenAI-compatible chat completions API
+(OpenAI, or llama.cpp, oMLX, vLLM on your LAN), with the key kept in the
+board's config store. On a computer it runs in `gogo-sim` against a local
+server over plain http (the simulator's host network has no TLS yet). See
+[section 17.9](book/17-https.md#179-example-calling-an-llm-api).
+
 ### Is there a UI library?
 Yes: `gogo/tui`, a small ncurses-like text UI (frames, windows, boxes,
 lists, progress bars, a status line, a line editor) on the `screen` port.

@@ -397,6 +397,11 @@ rebuilt:
   firmware before 15.8.
 - **`gogo/supervisor` supervises one child.** There is no multi-child
   `one_for_one` strategy. *Workaround:* one supervisor per child.
+- **`gogo/supervisor` starts its child with the default memory limit**
+  (16 KB on a board): `Spec` has no `MaxMemory`. *Workaround:* supervise
+  by hand (`actor.SpawnOpt` and `actor.Monitor`, start again on the
+  `DownMsg`), as `examples/agents` does, or have the child spawn the
+  worker with `SpawnOpt` and link to it.
 - **Small costs on hot paths.** Sending to a dead or stale PID walks the
   message once (to check it).
 - **Values with heavily shared parts.** `println`, every port command and
@@ -870,6 +875,19 @@ rebuilt:
   has no error result: if it cannot listen it kills the linked caller
   with exit code 69, `http.ListenFailed` (`actor.Fail(errors.Busy)`),
   whatever the cause.
+- **Request headers are fixed.** The client sends `Host`, `Connection`,
+  `Content-Type`, `Content-Length` and, with `http.DoAuth` or `Upload`,
+  `Authorization: Bearer`; there is no way to add another header (an API
+  that wants `x-api-key` or a version header cannot be called yet).
+- **A Bearer token goes over https only** (`http.DoAuth`, `Upload`: an
+  `http://` URL with a token is `BadURL`). A LAN server that wants a key
+  over plain http cannot be given one; `examples/agents` sends none over
+  http.
+- **No https or DNS in `gogo-sim` on a computer's network.** Under
+  `GOGO_NET=host` the simulator has the host's TCP only, so a board program
+  that calls a web API (`examples/agents`) can be tried on a computer only
+  against a plain-http server at a numeric address, and an https
+  service only from a board.
 - **TLS is 1.2 only.** mbedTLS's TLS 1.3 key exchange cannot be sliced.
   A server that requires 1.3 gives `Closed{TLS}`.
 - **One TLS connection at a time** (`GOGO_TLS_MAX` is 1). An
@@ -1666,6 +1684,11 @@ LE".
   its screen size.
 - **No `gogo run` on host on Windows.** `gogo-server` is built for Linux
   and macOS only; on Windows `gogo run` works for a board target.
+- **`gogo config get` and `list` show a program's own secrets.** Only
+  `wifi.password` and `node.token` are masked (`(set)`); an API key a
+  program keeps in the store (`agents.key` of `examples/agents`) is shown
+  like any other key. *Workaround:* set it with `gogo config set KEY -`
+  and do not `get` it where others can read the screen.
 - **`gogo/json` has no floats and no maps.** Numbers are read as integers
   (`Int`, `Int64`) or as text (`Raw`, for `strconv.ParseFloat`) and written
   as integers or `Raw` text; objects to write are `json.Obj` (ordered),

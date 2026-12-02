@@ -1974,7 +1974,8 @@ so there are no struct tags: build the object you want to send.
 
 Anything that is not JSON, a wrong kind or a missing member is an error
 (`errors.BadFormat`, `errors.NotFound`), never a crash, and nesting
-deeper than `json.MaxDepth` (64) is `errors.Overflow`.
+deeper than `json.MaxDepth` (64) is `errors.Overflow`. Section 17.9
+uses it to call a chat API from a board.
 
 ```go
 // gogo/json: build a request body with Obj and Arr, read a reply with a

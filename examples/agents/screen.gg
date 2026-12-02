@@ -1,0 +1,263 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/dhcp"
+	"gogo/screen"
+	"gogo/sntp"
+	"gogo/strings"
+	"gogo/sys"
+	"gogo/tui"
+)
+
+// keepRows is how many wrapped transcript rows the screen keeps.
+const keepRows = 80
+
+// coordMemory is the coordinator's limit: the task, the draft, the notes
+// and the replies of one round.
+const coordMemory = 48 * 1024
+
+// row is one screen row of the transcript, in its colour.
+type row struct {
+	Text  string
+	Color int
+}
+
+// View is the ui actor's state.
+type View struct {
+	C       Settings
+	S       tui.Screen
+	K       tui.Keys
+	UI      bool // a screen is open
+	Keys    bool // and keys to type with: type tasks, run again
+	Log     bool // print the transcript to the console
+	Rows    []row
+	Back    int // rows scrolled back from the end
+	Status  string
+	Editing bool
+	Edit    tui.Edit
+	Running bool
+}
+
+// screenMain is the ui actor: it brings the network up, gets the task
+// (typed on a Cardputer, else agents.task or the canned one), runs a
+// coordinator and shows its transcript on the screen and/or the console.
+func screenMain(c Settings) {
+	v := &View{C: c}
+	v.S, v.UI = tui.Open(screen.Config{})
+	// A run with arguments (on a computer: a board has none) runs once,
+	// prints its transcript and ends.
+	once := len(sys.Args()) > 0
+	if v.UI && !once {
+		v.K, v.Keys = tui.OpenKeys(tui.Buttons{A: tui.ButtonA, B: tui.ButtonB})
+	}
+	v.Log = c.Log || !v.UI || once
+	v.status("starting the network")
+	if dhcp.Start(dhcp.Config{TimeoutMs: 15000}) == nil { // a host VM has its address already
+		if c.secure() && sys.Time() == 0 && c.NTP != "" { // TLS checks certificate dates
+			v.status("setting the clock")
+			if err := sntp.Sync(c.NTP, 5000); err != nil {
+				v.add("agents", "ntp: "+err.Error())
+			}
+		}
+	}
+	if c.Task == "" && v.K.HasKbd {
+		v.edit()
+	} else {
+		v.run(c.Task)
+	}
+	for {
+		msg := actor.Receive()
+		if v.UI {
+			k2, k, ui := tui.Event(v.S, v.K, msg)
+			v.K = k2
+			if ui {
+				if k.Code != tui.KeyNone {
+					v.key(k)
+				}
+				continue
+			}
+		}
+		switch m := msg.(type) {
+		case line:
+			v.add(m.Who, m.Text)
+		case finished:
+			v.Running = false
+			if !v.Keys {
+				return
+			}
+			if v.K.HasKbd {
+				v.status("Enter: new task, up/down: scroll")
+			} else {
+				v.status("A: again, B: scroll back")
+			}
+		case actor.DownMsg:
+			if v.Running { // the coordinator crashed: finished never came
+				v.Running = false
+				v.add("agents", "the coordinator crashed")
+				if !v.Keys {
+					return
+				}
+			}
+		}
+	}
+}
+
+// run starts a coordinator for task (the canned one if empty).
+func (v *View) run(task string) {
+	if strings.TrimSpace(task) == "" {
+		task = cannedTask
+	}
+	v.Editing, v.Running, v.Back = false, true, 0
+	c, me := v.C, actor.Self()
+	actor.Monitor(actor.SpawnOpt(func() { coordinate(c, task, me) }, actor.Options{MaxMemory: coordMemory}))
+	v.status("working: " + c.Model)
+}
+
+// edit shows the task editor.
+func (v *View) edit() {
+	v.Editing = true
+	v.Edit = tui.NewEdit("", 200)
+	v.status("type the task, Enter (empty: an example)")
+}
+
+func (v *View) key(k tui.Key) {
+	if v.Editing {
+		e, what := tui.EditKey(v.Edit, k)
+		v.Edit = e
+		switch what {
+		case tui.EditDone:
+			v.run(e.Text)
+		case tui.EditCancel:
+			v.run("")
+		default:
+			v.draw()
+		}
+		return
+	}
+	switch k.Code {
+	case tui.KeyUp:
+		v.Back++
+	case tui.KeyDown: // button B on a StickS3: a screen further back, then the end again
+		if !v.K.HasKbd {
+			if v.Back >= len(v.Rows)-(v.S.Rows-2) {
+				v.Back = 0
+			} else {
+				v.Back += v.S.Rows - 2
+			}
+		} else if v.Back > 0 {
+			v.Back--
+		}
+	case tui.KeyEnter: // button A on a StickS3
+		if !v.Running {
+			v.Rows = nil
+			if v.K.HasKbd {
+				v.edit()
+			} else {
+				v.run(v.C.Task) // buttons: the same task again
+			}
+			return
+		}
+	}
+	v.draw()
+}
+
+// status sets the status line (the screen only).
+func (v *View) status(s string) {
+	v.Status = s
+	v.draw()
+}
+
+// colorOf is the colour of who's lines.
+func colorOf(who string) int {
+	switch who {
+	case "researcher":
+		return screen.Green
+	case "skeptic":
+		return screen.Yellow
+	case "editor":
+		return screen.Cyan
+	case "final":
+		return screen.White
+	}
+	return screen.Gray
+}
+
+// add puts who's text in the transcript: on the console one line each,
+// "who> text"; on the screen wrapped to its width.
+func (v *View) add(who, text string) {
+	lines := strings.Split(text, "\n")
+	if v.Log {
+		for _, l := range lines {
+			if strings.TrimSpace(l) != "" {
+				println(who + "> " + l)
+			}
+		}
+	}
+	if !v.UI {
+		return
+	}
+	cols := v.S.Cols
+	first := true
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if first {
+			l = who + "> " + l
+			first = false
+		}
+		for l != "" {
+			piece := tui.Cut(l, cols)
+			if piece == "" { // a character wider than the screen
+				piece = l[:1]
+			}
+			v.Rows = append(v.Rows, row{piece, colorOf(who)})
+			l = l[len(piece):]
+		}
+	}
+	if len(v.Rows) > keepRows {
+		v.Rows = v.Rows[len(v.Rows)-keepRows:]
+	}
+	v.draw()
+}
+
+// draw shows the title, the transcript's last rows (or the task editor)
+// and the status line.
+func (v *View) draw() {
+	if !v.UI {
+		return
+	}
+	f := tui.NewFrame(v.S)
+	cols, rows := v.S.Cols, v.S.Rows
+	tui.Style(f, screen.White, screen.Black, 0)
+	tui.Clear(f)
+	tui.Style(f, screen.Black, screen.Cyan, 0)
+	tui.Label(f, 0, 0, cols, " agents", tui.Left)
+	tui.Style(f, screen.White, screen.Black, 0)
+	body := rows - 2
+	if v.Editing {
+		tui.PrintAt(f, 0, 1, "Task:")
+		v.Edit = tui.DrawEdit(f, v.Edit, 0, 2, cols, true)
+	} else {
+		if v.Back > len(v.Rows)-body {
+			v.Back = len(v.Rows) - body
+		}
+		if v.Back < 0 {
+			v.Back = 0
+		}
+		end := len(v.Rows) - v.Back
+		start := end - body
+		if start < 0 {
+			start = 0
+		}
+		for i := start; i < end; i++ {
+			tui.Style(f, v.Rows[i].Color, screen.Black, 0)
+			tui.PrintAt(f, 0, 1+i-start, v.Rows[i].Text)
+		}
+	}
+	tui.Style(f, screen.White, screen.Black, 0)
+	tui.DrawStatus(f, v.Status, "")
+	tui.Flush(v.S)
+}

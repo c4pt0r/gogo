@@ -1,0 +1,7 @@
+# This example runs on the M5Cardputer (type the task) and the M5StickS3
+# (a configured or canned task): gogo run installs it on the board
+# connected. To run it on this computer, in the board simulator, against
+# a local OpenAI-compatible server (plain http, a numeric address: the
+# simulator's host network has no DNS or TLS; see README.md):
+# gogo build --target cardputer -o agents.ggb examples/agents && GOGO_NET=host gogo-sim --board cardputer --screen none agents.ggb base=http://127.0.0.1:8000/v1 model=MODEL
+target = "cardputer"

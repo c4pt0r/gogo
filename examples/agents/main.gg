@@ -1,0 +1,169 @@
+// agents: three LLM agents, each a gogo actor, work on one task together
+// through actor messages; each calls an OpenAI-compatible chat
+// completions API (POST {base}/chat/completions) with gogo/http and
+// gogo/json.
+//
+// A coordinator sends the task to a researcher (who drafts an answer) and
+// a skeptic (who lists objections) at the same time, then an editor reads
+// both and answers FINAL (done) or REVISE with notes for the next round.
+// Each agent keeps its own conversation in its actor; the coordinator
+// supervises them (a crashed agent is restarted, a timed-out call is
+// reported) and bounds the work: at most agents.rounds rounds and
+// agents.budget tokens. See README.md.
+//
+// The config keys (gogo config set KEY VALUE; on the host also as
+// arguments KEY=VALUE after the program, without "agents."):
+//
+//	agents.key       the API key (required by hosted APIs; typed with
+//	                 gogo config set agents.key -, never in a file of the
+//	                 repository). Sent over https only.
+//	agents.base      the API's base URL (default https://api.openai.com/v1)
+//	agents.model     the model (default gpt-4o-mini)
+//	agents.task      the task (default: typed on a Cardputer, else a canned one)
+//	agents.rounds    rounds at most, 1 to 5 (default 2)
+//	agents.tokens    max_tokens of each reply (default 600)
+//	agents.budget    total tokens for the run (default 20000)
+//	agents.timeout   ms for one API call (default 60000)
+//	agents.parallel  calls at once over http:// (default 3; https: 1)
+//	agents.history   bytes of conversation an agent keeps (default 3000)
+//	agents.log       1: print to the console also while the screen is open
+//	agents.ntp       the NTP server that sets the clock for TLS (default pool.ntp.org)
+package main
+
+import (
+	"gogo/actor"
+	"gogo/strconv"
+	"gogo/strings"
+	"gogo/sys"
+)
+
+// Settings is what the config keys and arguments say. The key is kept
+// here and in the agents' memory only: it is never printed.
+type Settings struct {
+	Key, Base, Model, Task string
+	Rounds, Tokens, Budget int
+	TimeoutMs, Parallel    int
+	History                int
+	Log                    bool
+	NTP                    string
+}
+
+// cannedTask is the task when none is configured or typed.
+const cannedTask = "Explain in three short points when a microcontroller program should use actors instead of a main loop."
+
+// uiMemory is the screen actor's limit: the screen grid, the transcript
+// it keeps and the task editor (a board's default is 16 KB).
+const uiMemory = 40 * 1024
+
+func main() {
+	c := settings()
+	ui := actor.SpawnOpt(func() { screenMain(c) }, actor.Options{MaxMemory: uiMemory})
+	actor.Monitor(ui)
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.DownMsg:
+			if m.Reason.Code != 0 {
+				println("agents: ui ended, reason", m.Reason.Code)
+			}
+			return
+		}
+	}
+}
+
+func atoiIn(v string, lo, hi, def int) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		return def
+	}
+	return n
+}
+
+// settings reads the config keys agents.*, then the arguments KEY=VALUE.
+func settings() Settings {
+	c := Settings{Base: "https://api.openai.com/v1", Model: "gpt-4o-mini", Rounds: 2, Tokens: 600,
+		Budget: 20000, TimeoutMs: 60000, Parallel: 3, History: 3000, NTP: "pool.ntp.org"}
+	set := func(k, v string) {
+		switch k {
+		case "key":
+			c.Key = strings.TrimSpace(v)
+		case "base":
+			c.Base = strings.TrimSpace(v)
+			for strings.HasSuffix(c.Base, "/") {
+				c.Base = c.Base[:len(c.Base)-1]
+			}
+		case "model":
+			c.Model = v
+		case "task":
+			c.Task = v
+		case "rounds":
+			c.Rounds = atoiIn(v, 1, 5, c.Rounds)
+		case "tokens":
+			c.Tokens = atoiIn(v, 16, 4000, c.Tokens)
+		case "budget":
+			c.Budget = atoiIn(v, 10, 10000000, c.Budget)
+		case "timeout":
+			c.TimeoutMs = atoiIn(v, 100, 600000, c.TimeoutMs)
+		case "parallel":
+			c.Parallel = atoiIn(v, 1, 8, c.Parallel)
+		case "history":
+			c.History = atoiIn(v, 0, 32000, c.History)
+		case "log":
+			c.Log = v == "1"
+		case "ntp":
+			c.NTP = v
+		default:
+			println("agents: unknown setting", k)
+		}
+	}
+	for _, k := range []string{"key", "base", "model", "task", "rounds", "tokens", "budget", "timeout", "parallel", "history", "log", "ntp"} {
+		if v, ok := sys.Config("agents." + k); ok && v != "" {
+			set(k, v)
+		}
+	}
+	for _, a := range sys.Args() {
+		k, v, ok := strings.Cut(a, "=")
+		if !ok {
+			println("agents: argument", a, "is not KEY=VALUE")
+			continue
+		}
+		set(k, v)
+	}
+	return c
+}
+
+// secure reports whether calls go over https (and so may carry the key).
+func (c Settings) secure() bool { return strings.HasPrefix(c.Base, "https://") }
+
+// maxBody is the largest reply read: room for max_tokens of text (a few
+// bytes a token, more with escapes and a reasoning model's
+// reasoning_content) and the JSON around it.
+func (c Settings) maxBody() int {
+	n := 4096 + c.Tokens*12
+	if n > 65536 {
+		n = 65536
+	}
+	return n
+}
+
+// agentMemory is an agent's memory limit: the reply (charged in full to
+// the agent), the text taken out of it, the request it builds and its
+// history.
+func (c Settings) agentMemory() int { return 2*c.maxBody() + 4*c.History + 12*1024 }
+
+// redact removes the key from s (an error message from the server, which
+// may quote it) and cuts s to a line.
+func (c Settings) redact(s string) string {
+	if len(c.Key) >= 4 {
+		for {
+			i := strings.Index(s, c.Key)
+			if i < 0 {
+				break
+			}
+			s = s[:i] + "[redacted]" + s[i+len(c.Key):]
+		}
+	}
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}

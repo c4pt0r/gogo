@@ -660,6 +660,15 @@ The current supervisor handles **one child**. To supervise several
 independent workers, give each its own supervisor; for workers that must
 restart together, start them from one child function and link them.
 
+A supervisor starts its child with the default memory limit (16 KB on a
+board). For workers that need more, supervise by hand: spawn each with
+`actor.SpawnOpt`, monitor it, and start it again on its `DownMsg`.
+[`examples/agents`](../../examples/agents/README.md) does that for three
+LLM agents: an agent that gets a reply breaking the API's contract exits
+with `actor.Fail(errors.BadFormat)`, and the coordinator restarts it (at
+most three times) and asks again, while an API error or a timeout is an
+ordinary answer, not a crash.
+
 `examples/sticks3_demo` in the gogo tree runs this on a real M5StickS3
 (`gogo run examples/sticks3_demo`: its `gogo.toml` names the board):
 pressing KEY1 makes a worker divide by zero, the supervisor restarts it, and

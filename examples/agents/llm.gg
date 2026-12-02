@@ -1,0 +1,155 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/http"
+	"gogo/json"
+	"gogo/strconv"
+)
+
+// The gate: an actor that lets at most n API calls run at once. Over
+// https n is 1 (a board has one TLS connection), over http
+// agents.parallel. An agent takes a slot with an actor.Call (answered when
+// one is free) and gives it back with a Send; the gate monitors the
+// holders, so a slot held by an agent that crashed comes back by itself.
+
+// take asks the gate for a slot (the Call's reply grants it).
+type take struct{}
+
+// give returns From's slot, or withdraws its waiting take.
+type give struct{ From actor.PID }
+
+func gate(n int) {
+	var holders []actor.PID
+	var waiting []actor.Request
+	drop := func(p actor.PID) {
+		for i, h := range holders {
+			if h == p {
+				holders = append(holders[:i], holders[i+1:]...)
+				break
+			}
+		}
+		for i, r := range waiting {
+			if r.From == p {
+				waiting = append(waiting[:i], waiting[i+1:]...)
+				break
+			}
+		}
+		for len(holders) < n && len(waiting) > 0 {
+			r := waiting[0]
+			waiting = waiting[1:]
+			holders = append(holders, r.From)
+			actor.Reply(r, true)
+		}
+	}
+	for {
+		switch m := actor.Receive().(type) {
+		case actor.Request:
+			actor.Monitor(m.From)
+			if len(holders) < n {
+				holders = append(holders, m.From)
+				actor.Reply(m, true)
+			} else {
+				waiting = append(waiting, m)
+			}
+		case give:
+			drop(m.From)
+		case actor.DownMsg:
+			drop(m.From)
+		}
+	}
+}
+
+// Reply is what one API call gave: the text, or why not. Bad marks a
+// reply that is not what the API promises (status 200 without
+// choices[0].message.content): the agent lets that crash it.
+type Reply struct {
+	Text   string
+	Tokens int
+	Err    string
+	Bad    bool
+}
+
+// complete sends msgs (an array of {role, content}) to the chat
+// completions API and returns the reply. It waits for a slot of the gate
+// first, at most 2*c.TimeoutMs (two calls may be ahead of it), then at
+// most c.TimeoutMs for the reply.
+func complete(c Settings, g actor.PID, msgs json.Array) Reply {
+	body, err := json.Encode(json.Obj(
+		json.Field{"model", c.Model},
+		json.Field{"max_tokens", c.Tokens},
+		json.Field{"stream", false},
+		json.Field{"messages", msgs},
+	))
+	if err != nil {
+		return Reply{Err: "request: " + err.Error()}
+	}
+	key := ""
+	if c.secure() {
+		key = c.Key // never over plain http (http.DoAuth would refuse it)
+	}
+	self := actor.Self()
+	if _, err := actor.Call(g, take{}, 2*c.TimeoutMs); err != nil {
+		actor.Send(g, give{self}) // withdraw (or return a slot granted just now)
+		return Reply{Err: "no free connection in " + strconv.Itoa(2*c.TimeoutMs) + " ms"}
+	}
+	r, err := http.DoAuth("POST", c.Base+"/chat/completions", "application/json", key, body, c.maxBody(), c.TimeoutMs)
+	actor.Send(g, give{self})
+	if err == errors.Timeout {
+		return Reply{Err: "timed out after " + strconv.Itoa(c.TimeoutMs) + " ms"}
+	}
+	if err != nil {
+		return Reply{Err: "request failed: " + err.Error()}
+	}
+	if r.Status != 200 {
+		return Reply{Err: "HTTP " + strconv.Itoa(r.Status) + ": " + c.redact(apiError(r))}
+	}
+	if r.Truncated {
+		return Reply{Err: "reply over " + strconv.Itoa(c.maxBody()) + " bytes"}
+	}
+	v, err := json.Parse(r.Body)
+	if err != nil {
+		return Reply{Err: "reply is not JSON: " + err.Error(), Bad: true}
+	}
+	msg, err := v.Get("choices", 0, "message")
+	if err != nil || msg.Kind() != json.KindObject {
+		return Reply{Err: "reply has no choices[0].message", Bad: true}
+	}
+	n, _ := v.Get("usage", "total_tokens")
+	tokens, _ := n.Int()
+	reason, _ := v.Get("choices", 0, "finish_reason")
+	why, _ := reason.Str()
+	content, _ := msg.Key("content") // null when a reasoning model spent max_tokens thinking
+	text, _ := content.Str()
+	if text == "" {
+		return Reply{Err: "empty reply (finish_reason " + why + ": raise agents.tokens)", Tokens: tokens}
+	}
+	if why == "length" {
+		text = text + " [cut at max_tokens]"
+	}
+	return Reply{Text: text, Tokens: tokens}
+}
+
+// apiError is the message of an error response: OpenAI's
+// {"error": {"message": ...}}, a string "error", or the body's start.
+func apiError(r http.Response) string {
+	v, err := json.Parse(r.Body)
+	if err == nil {
+		if m, err := v.Get("error", "message"); err == nil {
+			if s, err := m.Str(); err == nil {
+				return s
+			}
+		}
+		if m, err := v.Get("error"); err == nil {
+			if s, err := m.Str(); err == nil {
+				return s
+			}
+		}
+	}
+	n := r.Body.Len()
+	if n > 120 {
+		n = 120
+	}
+	return r.Body.Slice(0, n).String()
+}

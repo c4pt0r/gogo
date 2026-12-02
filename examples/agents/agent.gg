@@ -1,0 +1,82 @@
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/json"
+)
+
+// Role is an agent's name and system prompt.
+type Role struct {
+	Name, Prompt string
+}
+
+var roles = []Role{
+	{"researcher", "You are the researcher in a team of three. Answer the task directly, concretely and briefly " +
+		"(at most 120 words). When you get notes, rewrite your whole answer to address them."},
+	{"skeptic", "You are the skeptic in a team of three. List the two or three strongest objections, risks " +
+		"or missing points for the task or draft you are given, one line each (at most 80 words). Do not write the answer."},
+	{"editor", "You are the editor in a team of three. You get a draft answer and a skeptic's objections. " +
+		"If the draft is good enough, reply with FINAL: followed by the final answer (you may polish it, at most 150 words). " +
+		"Otherwise reply with REVISE: followed by at most three concrete changes."},
+}
+
+// Ask is a coordinator's request to an agent (an actor.Call); the reply
+// is a Reply.
+type Ask struct {
+	Prompt string
+}
+
+// turn is one exchange an agent remembers.
+type turn struct {
+	User, Assistant string
+}
+
+// agent is one agent's actor: it answers each Ask with one API call,
+// sending its system prompt, the turns it remembers and the new prompt,
+// and remembers the new turn. The history is its own state: nobody else
+// can touch it, and it is cut (oldest turns first) to c.History bytes.
+// A reply that breaks the API's contract crashes the agent ("let it
+// crash"): its supervisor, the coordinator, restarts it with an empty
+// history.
+func agent(r Role, c Settings, g actor.PID) {
+	var hist []turn
+	for {
+		m, ok := actor.Receive().(actor.Request)
+		if !ok {
+			continue
+		}
+		ask, ok := m.Body.(Ask)
+		if !ok {
+			continue
+		}
+		hist = trim(hist, c.History-len(ask.Prompt))
+		msgs := json.Arr(json.Obj(json.Field{"role", "system"}, json.Field{"content", r.Prompt}))
+		for _, t := range hist {
+			msgs = msgs.Append(json.Obj(json.Field{"role", "user"}, json.Field{"content", t.User}))
+			msgs = msgs.Append(json.Obj(json.Field{"role", "assistant"}, json.Field{"content", t.Assistant}))
+		}
+		msgs = msgs.Append(json.Obj(json.Field{"role", "user"}, json.Field{"content", ask.Prompt}))
+		rep := complete(c, g, msgs)
+		if rep.Bad {
+			actor.Exit(actor.Fail(errors.BadFormat))
+		}
+		if rep.Err == "" {
+			hist = append(hist, turn{ask.Prompt, rep.Text})
+		}
+		actor.Reply(m, rep)
+	}
+}
+
+// trim drops the oldest turns until the rest fit in budget bytes.
+func trim(hist []turn, budget int) []turn {
+	n := 0
+	for _, t := range hist {
+		n += len(t.User) + len(t.Assistant)
+	}
+	for len(hist) > 0 && n > budget {
+		n -= len(hist[0].User) + len(hist[0].Assistant)
+		hist = hist[1:]
+	}
+	return hist
+}
