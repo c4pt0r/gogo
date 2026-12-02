@@ -1,3 +1,4 @@
+#include <poll.h>
 #include "peer_tls_fixture.h"
 #include <pthread.h>
 
@@ -360,10 +361,49 @@ static void independent_owners(void) {
     for (unsigned i = 0; i < 3; i++) CHECK(!pthread_join(threads[i], NULL));
 }
 
+/* 1.7: with read-ahead, one recv can buffer several records. A record left
+ * as ciphertext behind the one just read is reported pending although the
+ * socket has nothing new to say (no edge), so a reactor does not stall; a
+ * buffered partial record is not pending (wait for the socket, no spin). */
+static bool socket_readable(int fd) { struct pollfd p = {.fd = fd, .events = POLLIN}; return poll(&p, 1, 0) == 1; }
+static ssize_t read_wait(ServerPeerTLSConnection *c, void *data, size_t size) {
+    uint64_t until = now_ms()+5000; ssize_t n;
+    while ((n = server_peer_tls_read(c, data, size)) < 0) { CHECK(errno == EAGAIN && now_ms() < until); }
+    return n;
+}
+static void read_ahead_buffered(void) {
+    TLSFixture f; fixture_new(&f); int fd[2]; tcp_pair(fd);
+    TLSFault fault = {0}; ServerSocketOps raw = { .ctx=&fault, .write=fault_write };
+    ServerPeerTLSConnection *a, *b;
+    CHECK(server_peer_tls_connection_new(f.tls[0], fd[0], true, &f.id[1], &raw, &a) == SERVER_OK);
+    CHECK(server_peer_tls_connection_new(f.tls[1], fd[1], false, NULL, NULL, &b) == SERVER_OK);
+    handshake(a, b, true);
+    unsigned char one[100], two[100], three[300], got[300];
+    memset(one, 1, sizeof one); memset(two, 2, sizeof two); memset(three, 3, sizeof three);
+    CHECK(server_peer_tls_write(a, one, sizeof one) == sizeof one && server_peer_tls_write(a, two, sizeof two) == sizeof two);
+    struct timespec settle = {.tv_nsec = 50000000}; nanosleep(&settle, NULL); /* both records reach b's socket */
+    CHECK(read_wait(b, got, sizeof got) == sizeof one && !memcmp(got, one, sizeof one));
+    /* Record two was read ahead: no socket edge is left, it is still pending. */
+    CHECK(!socket_readable(fd[1]) && server_peer_tls_pending(b));
+    CHECK(server_peer_tls_read(b, got, sizeof got) == sizeof two && !memcmp(got, two, sizeof two));
+    CHECK(!server_peer_tls_pending(b) && server_peer_tls_read(b, got, sizeof got) == -1 && errno == EAGAIN);
+    /* Part of a record: buffered, yet not pending until the socket brings the rest. */
+    fault.chunk = 16; fault.alternate = true; fault.writes = 1; /* next write passes 16 bytes, the one after stalls */
+    CHECK(server_peer_tls_write(a, three, sizeof three) == -1 && errno == EAGAIN);
+    nanosleep(&settle, NULL);
+    CHECK(server_peer_tls_read(b, got, sizeof got) == -1 && errno == EAGAIN);
+    CHECK(!server_peer_tls_pending(b) && !socket_readable(fd[1]));
+    fault.chunk = 0; fault.alternate = false; uint64_t until = now_ms()+5000; ssize_t n;
+    while ((n = server_peer_tls_write(a, three, sizeof three)) < 0) CHECK(errno == EAGAIN && now_ms() < until);
+    CHECK(n == sizeof three && read_wait(b, got, sizeof got) == sizeof three && !memcmp(got, three, sizeof three));
+    server_peer_tls_connection_free(a); server_peer_tls_connection_free(b);
+    close(fd[0]); close(fd[1]); fixture_free(&f);
+}
 int main(void) {
     startup(); certificates_rejected(); basic_and_retry(); wrong_identity(false); limits_and_eof();
     wire_policy(false); reactor_transport(SERVER_POLL_PORTABLE, false); reactor_transport(SERVER_POLL_AUTO, false);
     discovery_channels(); wrong_identity(true); wire_policy(true);
     reactor_transport(SERVER_POLL_PORTABLE, true); reactor_transport(SERVER_POLL_AUTO, true); independent_owners();
-    puts("peer TLS: 14 passed, 0 failed"); return 0;
+    read_ahead_buffered();
+    puts("peer TLS: 15 passed, 0 failed"); return 0;
 }

@@ -36,6 +36,9 @@ struct ServerPeerTLSConnection {
     int fd;
     Peer128 expected, remote;
     bool check_peer, ready, failed, eof;
+    /* The last SSL_read wanted socket bytes: what read-ahead buffered is
+     * an incomplete record, so only a socket edge can make progress. */
+    bool starved;
     ServerPeerTLSMode requested, negotiated;
     uint32_t handshake_want, read_want, write_want;
     const void *write_data;
@@ -254,7 +257,10 @@ ServerResult server_peer_tls_new(const ServerPeerTLSConfig *config, ServerPeerTL
     SSL_CTX_set_options(tls->ssl, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET);
     SSL_CTX_set_session_cache_mode(tls->ssl, SSL_SESS_CACHE_OFF);
     if (!SSL_CTX_set_num_tickets(tls->ssl, 0) || !SSL_CTX_set_max_early_data(tls->ssl, 0)) goto failed;
-    SSL_CTX_set_read_ahead(tls->ssl, 0);
+    /* Read-ahead: one recv takes the header and body of a record (and any
+     * following records) instead of two. Buffered ciphertext is not counted
+     * by SSL_pending, so server_peer_tls_pending uses SSL_has_pending. */
+    SSL_CTX_set_read_ahead(tls->ssl, 1);
     SSL_CTX_set_mode(tls->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_AUTO_RETRY);
     SSL_CTX_set_alpn_select_cb(tls->ssl, select_alpn, tls);
     if (SSL_CTX_set_alpn_protos(tls->ssl, alpn, sizeof alpn-1)) goto failed;
@@ -398,8 +404,9 @@ ssize_t server_peer_tls_read(ServerPeerTLSConnection *c, void *data, size_t size
     if (c->write_data && c->write_want == SERVER_WRITE) { errno = EAGAIN; return -1; }
     ERR_clear_error(); errno = 0;
     int n = SSL_read(c->ssl, data, (int)size);
-    if (n > 0) { c->read_want = SERVER_READ; return n; }
+    if (n > 0) { c->read_want = SERVER_READ; c->starved = false; return n; }
     c->read_want = io_error(c, n, true, "read");
+    c->starved = c->read_want == SERVER_READ;
     if (c->eof) return 0;
     errno = c->failed ? EIO : EAGAIN; return -1;
 }
@@ -430,9 +437,14 @@ uint32_t server_peer_tls_ready(const ServerPeerTLSConnection *c, uint32_t fd) {
     if (c->read_want == SERVER_WRITE) return (fd & SERVER_WRITE) ? SERVER_READ : 0;
     return ((fd & c->read_want) ? SERVER_READ : 0) | ((fd & c->write_want) ? SERVER_WRITE : 0);
 }
+/* Decrypted bytes, or buffered ciphertext that may hold a whole record
+ * (read-ahead fills the buffer past the record SSL_read returned; no socket
+ * edge will announce it). After a read that wanted more socket bytes, the
+ * buffer holds only part of a record: wait for the socket, never spin. */
 bool server_peer_tls_pending(const ServerPeerTLSConnection *c) {
     return c && c->ready && !c->failed && !c->eof &&
-        !(c->write_data && c->write_want == SERVER_WRITE) && SSL_pending(c->ssl) > 0;
+        !(c->write_data && c->write_want == SERVER_WRITE) &&
+        (SSL_pending(c->ssl) > 0 || (!c->starved && SSL_has_pending(c->ssl)));
 }
 void server_peer_tls_error(const ServerPeerTLSConnection *c, ServerPeerTLSError *out) {
     if (out) *out = c ? c->error : (ServerPeerTLSError){ .field = "connection" };
