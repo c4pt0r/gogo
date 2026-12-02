@@ -53,6 +53,14 @@ struct ServerReactor {
      * max_connections. */
     uint32_t *active, *active_pos, active_count;
     uint32_t *scan, scan_count;
+    /* Inboxes the polling thread consumes and also publishes into: its own
+     * TX commands plus up to two the owner adds (server_reactor_own_inbox).
+     * They are bound to the polling thread, so its own publications write
+     * no wake pipe; poll_once checks them before it blocks. */
+    ServerInbox *own[3];
+    uint32_t own_count;
+    pthread_t bound_thread;
+    bool bound;
 };
 
 #define COUNT(r, key, n) ((void)__atomic_fetch_add(&(r)->stats.key, (uint64_t)(n), __ATOMIC_RELAXED))
@@ -547,6 +555,10 @@ static void write_ready(ServerReactor *r, uint32_t slot) {
 
 static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent *events, uint32_t *count) {
     *count = 0;
+    if (!r->bound || !pthread_equal(r->bound_thread, pthread_self())) {
+        for (uint32_t i = 0; i < r->own_count; i++) server_inbox_bind(r->own[i]);
+        r->bound_thread = pthread_self(); r->bound = true;
+    }
     /* Consume the external-work latch BEFORE checking control state.
      * A resume/attach/credit wake after this point survives until poll. */
     server_inbox_ack(r->commands);
@@ -577,6 +589,10 @@ static ServerResult poll_once(ServerReactor *r, int timeout_ms, ServerPollEvent 
     bool stopping = r->stopping;
     pthread_mutex_unlock(&r->mu);
     if (stopping) return SERVER_CLOSED;
+    /* This thread's own publications (an RX frame read from a seed or TLS
+     * buffer above, a TX commit, a terminal) wrote no wake pipe: never
+     * block while one of them is queued. */
+    for (uint32_t i = 0; timeout_ms && i < r->own_count; i++) if (server_inbox_ready(r->own[i])) timeout_ms = 0;
     int n = server_poller_wait(r->poller, r->ready, r->config.max_connections + 1 + r->watches, timeout_ms);
     if (n < 0) { server_reactor_stop(r); return SERVER_IO; }
     for (int i = 0; i < n; i++) {
@@ -634,6 +650,10 @@ static void *run(void *ctx) {
     return NULL;
 }
 
+ServerResult server_reactor_own_inbox(ServerReactor *r, ServerInbox *in) {
+    if (!r || !in || !r->owned || r->bound || r->own_count == sizeof r->own/sizeof *r->own) return SERVER_INVALID;
+    r->own[r->own_count++] = in; return SERVER_OK;
+}
 ServerResult server_reactor_watch(ServerReactor *r, uint32_t slot, int fd, uint64_t generation, uint32_t events) {
     if (!r || !r->owned || slot >= r->watches) return SERVER_INVALID;
     return server_poller_set(r->poller, r->config.max_connections + 1 + slot, fd, generation, events);
@@ -692,6 +712,7 @@ static ServerResult create(const ServerReactorConfig *config, uint32_t watches, 
     if (result != SERVER_OK) goto fail;
     result = server_producer_new(r->commands, 1, &r->submit);
     if (result != SERVER_OK) goto fail;
+    r->own[r->own_count++] = r->commands;
     result = server_poller_new(config->max_connections + 1 + watches, config->backend, &r->poller);
     if (result != SERVER_OK) goto fail;
     result = server_poller_set(r->poller, 0, server_inbox_fd(r->commands), 1, SERVER_READ);

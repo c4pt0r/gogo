@@ -45,6 +45,11 @@ struct ServerInbox {
     int pipe[2];
     uint32_t terminal_cursor, channel_cursor;
     bool latched;
+    /* server_inbox_bind: wakes made by the bound consumer thread itself
+     * set self_wake instead of writing the pipe (it polls
+     * server_inbox_ready before it blocks). */
+    bool bound, self_wake;
+    pthread_t consumer;
     Session sessions[];
 };
 
@@ -71,6 +76,7 @@ size_t server_message_cost(size_t payload) {
  * Allocation/free and application callbacks never run under the lock. */
 static void wake_locked(ServerInbox *in) {
     if (in->latched) return;
+    if (in->bound && pthread_equal(in->consumer, pthread_self())) { in->self_wake = true; return; }
     in->latched = true;
     char byte = 1;
     ssize_t n;
@@ -598,6 +604,7 @@ void server_inbox_ack(ServerInbox *in) {
         if (!n || (n < 0 && errno != EAGAIN)) abort();
         in->latched = false;
     }
+    in->self_wake = false;
     if (in->stats.queued || in->stats.pending_terminals || in->stats.closed) wake_locked(in);
     pthread_mutex_unlock(&in->mu);
 }
@@ -611,7 +618,24 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 
+void server_inbox_bind(ServerInbox *in) {
+    pthread_mutex_lock(&in->mu);
+    in->consumer = pthread_self(); in->bound = true;
+    pthread_mutex_unlock(&in->mu);
+}
+
+bool server_inbox_ready(ServerInbox *in) {
+    pthread_mutex_lock(&in->mu);
+    bool ready = in->self_wake || in->stats.queued || in->stats.pending_terminals || in->stats.closed;
+    pthread_mutex_unlock(&in->mu);
+    return ready;
+}
+
 ServerResult server_inbox_wait(ServerInbox *in, int timeout_ms) {
+    pthread_mutex_lock(&in->mu);
+    bool self = in->self_wake;
+    pthread_mutex_unlock(&in->mu);
+    if (self) return SERVER_OK; /* a bound consumer's own wake has no pipe byte */
     struct pollfd p = { .fd = in->pipe[0], .events = POLLIN };
     uint64_t until = timeout_ms < 0 ? 0 : monotonic_ms() + (unsigned)timeout_ms;
     for (;;) {

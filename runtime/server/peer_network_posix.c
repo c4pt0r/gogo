@@ -1559,6 +1559,7 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     }
 #endif
     r = server_reactor_new_owned(&rc, n->watch_count, &n->reactor); if (r != SERVER_OK) goto fail;
+    r = server_reactor_own_inbox(n->reactor, n->rx); if (r != SERVER_OK) goto fail;
     r = SERVER_IO; n->listener = new_socket(); if (n->listener < 0) goto fail;
     int one = 1; struct sockaddr_in addr = address(&n->peers->listen);
     if (setsockopt(n->listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||

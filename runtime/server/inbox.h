@@ -170,5 +170,13 @@ struct ServerBudget *server_inbox_budget(ServerInbox *in);
 void server_inbox_wake(ServerInbox *in);
 void server_inbox_ack(ServerInbox *in);
 ServerResult server_inbox_wait(ServerInbox *in, int timeout_ms);
+/* Opt-in for a consumer that also publishes into its own inbox (a reactor
+ * thread's TX and RX inboxes): after bind, wakes made BY the calling thread
+ * write no pipe byte; they are remembered instead, and that thread must
+ * call server_inbox_ready before it blocks on the fd and not block while it
+ * returns true. Wakes from other threads still write the pipe. ready is
+ * also true while frames, terminals or close are pending. Consumer only. */
+void server_inbox_bind(ServerInbox *in);
+bool server_inbox_ready(ServerInbox *in);
 
 #endif

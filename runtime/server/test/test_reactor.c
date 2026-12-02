@@ -479,6 +479,52 @@ static void owned_reactor(ServerPollBackend backend) {
     server_inbox_free(f.in); close(data[1]); close(watch[0]); close(watch[1]);
 }
 
+/* 1.4: the polling thread's own publications write no wake pipe, yet a
+ * frame it published is never left waiting for the poll timeout. A seed
+ * frame is published into the RX inbox before the poll blocks (as a frame
+ * left in a TLS buffer is); a post by the polling thread itself; a post by
+ * another thread still wakes through the pipe. */
+static bool pipe_readable(ServerInbox *in) {
+    struct pollfd p = { .fd = server_inbox_fd(in), .events = POLLIN }; return poll(&p, 1, 0) == 1;
+}
+static void *post_other(void *ctx) {
+    ServerProducer *p = ctx; ServerTag tag = { .session_slot = SERVER_NO_SESSION };
+    CHECK(server_inbox_post(p, &tag, "o", 1) == SERVER_OK); return NULL;
+}
+static void own_publications(ServerPollBackend backend) {
+    ServerInboxLimits limits = {.generation = 7, .max_items = 8, .max_bytes = 65536,
+        .max_payload = 4096, .max_producers = 8, .max_sessions = 8};
+    Fixture f; CHECK(server_inbox_new(&limits, NULL, &f.in) == SERVER_OK);
+    ServerReactorConfig config; server_reactor_defaults(&config); config.max_connections = 2; config.backend = backend;
+    CHECK(server_reactor_new_owned(&config, 1, &f.r) == SERVER_OK);
+    CHECK(server_reactor_own_inbox(f.r, f.in) == SERVER_OK);
+    int data[2]; pair(data); uint32_t count; ServerPollEvent events[1];
+    ServerConnection c = attach(&f, data[0], 0, 1);
+    CHECK(server_reactor_resume_prefix(f.r, c, "\003\000abc", 5) == SERVER_OK);
+    /* No socket byte and no foreign wake: only the seed frame is pending. */
+    uint64_t start = now_ms();
+    CHECK(server_reactor_poll(f.r, 3000, events, 1, &count) == SERVER_OK);
+    ServerMessage *m = server_inbox_take(f.in, 4, SIZE_MAX);
+    CHECK(m && !memcmp(server_message_data(m), "\003\000abc", 5) && !server_message_next(m));
+    server_message_release(m);
+    CHECK(!pipe_readable(f.in)); /* published by the polling thread: no pipe byte */
+    server_inbox_ack(f.in);
+    for (int i = 0; i < 3; i++) CHECK(server_reactor_poll(f.r, 0, events, 1, &count) == SERVER_OK);
+    ServerProducer *p; CHECK(server_producer_new(f.in, 7, &p) == SERVER_OK);
+    ServerTag tag = { .session_slot = SERVER_NO_SESSION };
+    CHECK(server_inbox_post(p, &tag, "s", 1) == SERVER_OK && !pipe_readable(f.in) && server_inbox_ready(f.in));
+    CHECK(server_reactor_poll(f.r, 3000, events, 1, &count) == SERVER_OK);
+    CHECK(now_ms()-start < 1500); /* neither poll waited for its timeout */
+    m = server_inbox_take(f.in, 4, SIZE_MAX); CHECK(m); server_message_release(m);
+    server_inbox_ack(f.in); CHECK(!server_inbox_ready(f.in));
+    pthread_t t; CHECK(!pthread_create(&t, NULL, post_other, p)); CHECK(!pthread_join(t, NULL));
+    CHECK(pipe_readable(f.in)); /* another thread's publication wakes as before */
+    m = server_inbox_take(f.in, 4, SIZE_MAX); CHECK(m); server_message_release(m); server_inbox_ack(f.in);
+    CHECK(!pipe_readable(f.in));
+    server_producer_free(p);
+    server_reactor_free(f.r); server_inbox_free(f.in); close(data[1]);
+}
+
 /* The reactor charges a process budget as well as its own limits: data
  * reservations stop at the process control headroom, control traffic may
  * use it, and a refused write ends the connection with SERVER_END_FULL. */
@@ -634,9 +680,10 @@ int main(void) {
     close_during_submission();
     attach_refusal_keeps_ownership();
     owned_reactor(SERVER_POLL_PORTABLE); owned_reactor(SERVER_POLL_AUTO);
+    own_publications(SERVER_POLL_PORTABLE); own_publications(SERVER_POLL_AUTO);
     process_budget();
     rx_classes();
     sparse_slots();
-    puts("server reactor: 18 passed, 0 failed");
+    puts("server reactor: 20 passed, 0 failed");
     return 0;
 }

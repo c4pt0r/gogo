@@ -75,6 +75,12 @@ ServerResult server_reactor_new(const ServerReactorConfig *config, ServerReactor
  * watch_capacity event entries are required; no readiness is truncated. */
 ServerResult server_reactor_new_owned(const ServerReactorConfig *config, uint32_t watch_capacity, ServerReactor **out);
 ServerResult server_reactor_watch(ServerReactor *reactor, uint32_t slot, int fd, uint64_t generation, uint32_t events);
+/* Owned reactors, before the first poll: an inbox the polling thread
+ * consumes and that this reactor publishes into (the owner's RX inbox, at
+ * most two). Like the reactor's own TX inbox it is bound to the polling
+ * thread (server_inbox_bind): frames the reactor publishes into it on that
+ * thread write no wake pipe, and poll does not block while it holds work. */
+ServerResult server_reactor_own_inbox(ServerReactor *reactor, ServerInbox *in);
 ServerResult server_reactor_poll(ServerReactor *reactor, int timeout_ms,
                                  ServerPollEvent *events, uint32_t capacity, uint32_t *count);
 /* True once the exact connection no longer owns a socket or reactor-owned
