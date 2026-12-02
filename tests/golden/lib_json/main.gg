@@ -1,0 +1,275 @@
+// gogo/json: parsing and path lookups (from a string and from Bytes),
+// escapes and \u with surrogates, malformed input, the depth limit, the
+// Writer and Encode (with round trips through Parse), Quote with invalid
+// UTF-8, and a response of 12 KB read in an actor of 24 KB.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/json"
+	"gogo/strconv"
+)
+
+func repeat(s string, n int) string {
+	b := bytes.NewBuffer(len(s) * n)
+	for i := 0; i < n; i++ {
+		b.WriteString(s)
+	}
+	return b.Freeze().String()
+}
+
+func code(err error) int {
+	if err == nil {
+		return 0
+	}
+	return int(err.(errors.Code))
+}
+
+func show(label string, v json.Value, err error) {
+	println(label, int(v.Kind()), code(err), v.Raw())
+}
+
+const resp = `{
+  "id": "chatcmpl-1", "object": "chat.completion", "created": 1733100000,
+  "choices": [ { "index": 0,
+      "message": {"role": "assistant", "content": "Hello, \"world\"\n\u00e9\u4e2d\ud83d\ude00 \/ end"},
+      "finish_reason": "stop" } ],
+  "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
+  "flags": [true, false, null, -0.5e+3, 0, 9223372036854775807, 3000000000],
+  "k\u0065y": 1, "empty": {}, "none": []
+}`
+
+func parsing() {
+	for _, src := range []int{0, 1} {
+		var v json.Value
+		var err error
+		if src == 0 {
+			v, err = json.ParseString(resp)
+		} else {
+			v, err = json.Parse(bytes.FromString(resp))
+		}
+		println("parse", src, int(v.Kind()), code(err), v.Len())
+		c, err := v.Get("choices", 0, "message", "content")
+		s, err2 := c.Str()
+		println("content", code(err), code(err2), len(s), s)
+		hi := ""
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				hi += " " + strconv.Itoa(int(s[i]))
+			}
+		}
+		println("high bytes" + hi)
+		n, err := v.Get("usage", "total_tokens")
+		t, err2 := n.Int()
+		println("total", code(err), t, code(err2))
+		f, _ := v.Key("flags")
+		f.Elems(func(i int, e json.Value) bool {
+			b, berr := e.Bool()
+			k, kerr := e.Int()
+			l, lerr := e.Int64()
+			println(" flag", i, int(e.Kind()), e.Raw(), b, code(berr), k, code(kerr), l, code(lerr), e.IsNull())
+			return true
+		})
+		k, err := v.Key("key") // an escaped key matches its decoded name
+		println("escaped key", code(err), k.Raw())
+		_, err = v.Get("choices", 1)
+		println("missing index", code(err))
+		_, err = v.Get("nope")
+		println("missing key", code(err))
+		_, err = v.Get("usage", 0)
+		println("index of object", code(err))
+		_, err = v.Get(true)
+		println("bad path", code(err))
+		e, _ := v.Key("empty")
+		ea, _ := v.Key("none")
+		println("empty", e.Len(), e.Raw(), ea.Len(), ea.Raw())
+		count, names := 0, ""
+		v.Members(func(name string, m json.Value) bool {
+			count++
+			names += " " + name
+			return count < 4
+		})
+		println("members" + names)
+	}
+}
+
+func unicode() {
+	for _, s := range []string{`"\ud83d\ude00"`, `"\ud83d"`, `"\ude00x"`, `"\ud83d\u0041"`, `"\u0000\u001f\u007f"`, `"a\/b\\c"`, `"\uD83D\uDE00"`} {
+		v, err := json.ParseString(s)
+		t, _ := v.Str()
+		line := s + " " + strconv.Itoa(code(err)) + " " + strconv.Itoa(len(t)) + ":"
+		for i := 0; i < len(t); i++ {
+			line += " " + strconv.Itoa(int(t[i]))
+		}
+		println(line)
+	}
+}
+
+func malformed() {
+	bad := []string{``, ` `, `{`, `}`, `[1,]`, `[1 2]`, `{"a"}`, `{"a":}`, `{"a":1,}`, `{a:1}`, `01`, `-`, `1.`, `.5`,
+		`1e`, `+1`, `tru`, `nul`, `"abc`, `"a` + "\n" + `b"`, `"\x"`, `"\u12g4"`, `"\u12"`, `[1]]`, `[1] x`, `{"a":1}}`,
+		`[`, `["a",`, `NaN`, `'a'`, `[1,,2]`, `{,}`, `{"a" 1}`}
+	for _, s := range bad {
+		_, err := json.ParseString(s)
+		if code(err) != int(errors.BadFormat) {
+			println("not BadFormat:", s, code(err))
+		}
+	}
+	println("malformed", len(bad))
+	good := []string{`0`, `-0`, `1.5e-7`, `1E+2`, ` true `, `"\u00e9"`, `[[]]`, `{"":""}`, `[1,{"a":[2,{"b":null}]}]`}
+	for _, s := range good {
+		v, err := json.ParseString(s)
+		println("ok", code(err), v.Raw())
+	}
+}
+
+func depth() {
+	deep := repeat("[", json.MaxDepth) + repeat("]", json.MaxDepth)
+	_, err := json.ParseString(deep)
+	println("depth 64", code(err))
+	deeper := repeat("[", json.MaxDepth+1) + repeat("]", json.MaxDepth+1)
+	_, err = json.ParseString(deeper)
+	println("depth 65", code(err))
+	_, err = json.ParseString(repeat("[", 5000))
+	println("depth 5000", code(err))
+	_, err = json.ParseString(repeat(`{"a":`, 70) + "1" + repeat("}", 70))
+	println("objects 70", code(err))
+	w := json.NewWriter(16)
+	for i := 0; i < json.MaxDepth+1; i++ {
+		w.BeginArray()
+	}
+	_, err = w.Bytes()
+	println("writer depth", code(err))
+}
+
+func writing() {
+	w := json.NewWriter(64)
+	w.BeginObject()
+	w.Key("model")
+	w.Str("gpt-4o-mini")
+	w.Key("max_tokens")
+	w.Int(300)
+	w.Key("stream")
+	w.Bool(false)
+	w.Key("stop")
+	w.Null()
+	w.Key("big")
+	w.Int64(-9223372036854775807)
+	w.Key("messages")
+	w.BeginArray()
+	w.BeginObject()
+	w.Key("role")
+	w.Str("user")
+	w.Key("content")
+	w.Str("say \"hi\"\n\ttab\\ \x01 \u00e9 \u4e2d \u2028")
+	w.EndObject()
+	w.EndArray()
+	w.Key("t")
+	w.Raw("0.7")
+	w.EndObject()
+	b, err := w.Bytes()
+	println(code(err), b.String())
+	// round trip
+	v, err := json.Parse(b)
+	c, _ := v.Get("messages", 0, "content")
+	s, _ := c.Str()
+	println("round trip", code(err), s == "say \"hi\"\n\ttab\\ \x01 \u00e9 \u4e2d \u2028")
+
+	// Encode with the literal types; a parsed Value is copied as it is.
+	usage, _ := json.ParseString(`{"total_tokens": 19}`)
+	arr := json.Arr(1, int64(2), "x", nil, true, json.Arr("p", "q"), json.Obj())
+	arr = arr.Append(json.Arr())
+	b, err = json.Encode(json.Obj(
+		json.Field{"a", arr},
+		json.Field{"u", usage},
+	).With("b", bytes.FromString("by\"tes")))
+	println(code(err), b.String())
+
+	// Misuse.
+	w.Key("k")
+	_, err = w.Bytes()
+	println("key at root", code(err))
+	w.BeginObject()
+	w.Str("v")
+	w.EndObject()
+	_, err = w.Bytes()
+	println("value without key", code(err))
+	w.BeginArray()
+	w.EndObject()
+	_, err = w.Bytes()
+	println("wrong end", code(err))
+	w.BeginArray()
+	_, err = w.Bytes()
+	println("open", code(err))
+	w.Int(1)
+	w.Int(2)
+	_, err = w.Bytes()
+	println("two roots", code(err))
+	_, err = json.Encode(json.Obj(json.Field{"f", actor.Self()}))
+	println("bad type", code(err))
+	b, err = w.Bytes()
+	println("nothing", code(err), b.Len())
+
+	// Quote: invalid UTF-8 (a stray continuation byte, an overlong form, a
+	// surrogate, a cut-short sequence) becomes U+FFFD.
+	println(json.Quote("ok\x80\xc0\xaf\xed\xa0\x80\xe4\xb8"))
+	println(json.Quote("\u00fcn\u00efc\u00f6d\u00e9 \U0001F600 \u2029"))
+}
+
+// big builds a response of about 12 KB (a long content with escapes) and
+// reads it in actors with small limits: Parse and Get allocate nothing, so
+// they fit in a board's default 16 KB with the 12 KB response charged to
+// it; Str needs room for the decoded content twice while it makes it.
+func big() {
+	w := json.NewWriter(13000)
+	w.BeginObject()
+	w.Key("choices")
+	w.BeginArray()
+	w.BeginObject()
+	w.Key("message")
+	w.BeginObject()
+	w.Key("content")
+	w.Str(repeat("line \"quoted\"\n", 700))
+	w.EndObject()
+	w.EndObject()
+	w.EndArray()
+	w.EndObject()
+	b, _ := w.Bytes()
+	println("big", b.Len())
+	me := actor.Self()
+	for _, decode := range []bool{false, true} {
+		limit := 16 << 10
+		if decode {
+			limit = 36 << 10
+		}
+		r := actor.SpawnOpt(func() {
+			v, err := json.Get(b, "choices", 0, "message", "content")
+			n := int(v.Kind())*1000 + code(err)
+			if decode {
+				s, err2 := v.Str()
+				n = len(s) + code(err2)
+			}
+			actor.Send(me, n)
+		}, actor.Options{MaxMemory: limit})
+		actor.Monitor(r)
+		for i := 0; i < 2; i++ {
+			switch m := actor.Receive().(type) {
+			case int:
+				println("big", limit>>10, "KB:", m)
+			case actor.DownMsg:
+				println("big reader exit", m.Reason.Code)
+			}
+		}
+	}
+}
+
+func main() {
+	parsing()
+	unicode()
+	malformed()
+	depth()
+	writing()
+	big()
+}

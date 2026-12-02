@@ -1,0 +1,7 @@
+{"model":"small","max_tokens":100,"messages":[{"role":"user","content":"say \"hi\"\n"}]} true
+Hello, 世界! true
+tokens 42
+ tag 0 a
+ tag 1 b
+not found
+bad format

@@ -1948,6 +1948,90 @@ call are compiled into the image, but `Sprintf` alone brings the whole
 formatter, about 19 KB of image: use `println` and `strconv` where image
 size matters.
 
+### Data: gogo/json
+
+`gogo/json` reads and writes JSON, the format of nearly every web API. It
+is a library written in gogo (no VM support, no float support needed),
+compiled into the image only when you import it.
+
+**Reading** does not build a tree. `json.Parse` (a `bytes.Bytes`, such as
+an HTTP response body) or `json.ParseString` checks the whole text once
+and returns a `json.Value`, a view into it: its kind and where it is.
+`Get` follows a path of member names (strings) and array indexes (ints);
+`Key`, `Index`, `Elems` and `Members` take one step at a time; `Str`,
+`Int`, `Int64` and `Bool` read a scalar, and `Raw` returns a value's text
+(a number for `strconv.ParseFloat`, say). Navigating allocates nothing,
+so an actor needs room for the text itself and for the strings it takes
+out of it (`Str` makes a decoded string; it needs that much room twice
+while it does). `\uXXXX` escapes become UTF-8, a surrogate pair one code
+point, a lone surrogate U+FFFD.
+
+**Writing** goes through a `json.Writer` (`BeginObject`, `Key`, `Str`,
+`Int`, ..., `EndObject`: the commas and colons are put in for you) or,
+shorter, `json.Encode` of a value made with `json.Obj`, `json.Arr` and
+`json.Field`, which keep their members in order. gogo has no reflection,
+so there are no struct tags: build the object you want to send.
+
+Anything that is not JSON, a wrong kind or a missing member is an error
+(`errors.BadFormat`, `errors.NotFound`), never a crash, and nesting
+deeper than `json.MaxDepth` (64) is `errors.Overflow`.
+
+```go
+// gogo/json: build a request body with Obj and Arr, read a reply with a
+// path, walk an array, and see what malformed input gives.
+package main
+
+import (
+	"gogo/bytes"
+	"gogo/json"
+)
+
+func main() {
+	// Writing: Obj and Arr keep the members in order; strings are escaped.
+	msg := json.Obj(json.Field{"role", "user"}, json.Field{"content", "say \"hi\"\n"})
+	body, err := json.Encode(json.Obj(
+		json.Field{"model", "small"},
+		json.Field{"max_tokens", 100},
+		json.Field{"messages", json.Arr(msg)},
+	))
+	println(body.String(), err == nil)
+
+	// Reading: Parse checks the whole text once; Get follows a path of
+	// member names and array indexes; Str unescapes.
+	reply := bytes.FromString(`{"choices":[{"message":{"content":"Hello, \u4e16\u754c!"}}],
+		"usage":{"total_tokens":42},"tags":["a","b"]}`)
+	v, err := json.Parse(reply)
+	c, err := v.Get("choices", 0, "message", "content")
+	text, _ := c.Str()
+	println(text, err == nil)
+	n, _ := v.Get("usage", "total_tokens")
+	total, _ := n.Int()
+	println("tokens", total)
+	tags, _ := v.Key("tags")
+	tags.Elems(func(i int, e json.Value) bool {
+		s, _ := e.Str()
+		println(" tag", i, s)
+		return true
+	})
+
+	// Errors, never a crash: a missing member, and text that is not JSON.
+	_, err = v.Get("choices", 0, "logprobs")
+	println(err.Error())
+	_, err = json.ParseString(`{"a": [1, 2,]}`)
+	println(err.Error())
+}
+```
+
+```text
+{"model":"small","max_tokens":100,"messages":[{"role":"user","content":"say \"hi\"\n"}]} true
+Hello, 世界! true
+tokens 42
+ tag 0 a
+ tag 1 b
+not found
+bad format
+```
+
 ## 3.8 Bit operations
 
 `&`, `|`, `^`, `&^`, `<<`, `>>`, unary `^` and their assignment forms work on

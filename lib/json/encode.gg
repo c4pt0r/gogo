@@ -1,0 +1,393 @@
+package json
+
+import (
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/strconv"
+)
+
+// Field is one member of an Object.
+type Field struct {
+	Name  string
+	Value any
+}
+
+// Object is a JSON object to write, its members in order. (A struct, not
+// a named slice: gogo has no named slice types, and a type switch cannot
+// match a slice.) Build one with Obj and With.
+type Object struct{ Fields []Field }
+
+// Array is a JSON array to write. Build one with Arr and Append.
+type Array struct{ Elems []any }
+
+// Obj returns an Object of fields.
+func Obj(fields ...Field) Object { return Object{fields} }
+
+// With returns o with one more member (o's own slice may grow in place, as
+// with append).
+func (o Object) With(name string, v any) Object {
+	o.Fields = append(o.Fields, Field{name, v})
+	return o
+}
+
+// Arr returns an Array of elems.
+func Arr(elems ...any) Array { return Array{elems} }
+
+// Append returns a with one more element (as With).
+func (a Array) Append(v any) Array {
+	a.Elems = append(a.Elems, v)
+	return a
+}
+
+// Writer builds a JSON document into a buffer. Make one with NewWriter;
+// the zero Writer is not usable. A misuse (a Key outside an object, a value
+// where a key is due, an End that does not match, nesting deeper than
+// MaxDepth, a second root value, a type Value cannot write) is remembered:
+// it is the error of Bytes, and what was written is not JSON.
+type Writer struct {
+	buf  bytes.Buffer
+	open []byte // per open container: '[' or '{' while empty, ']' or '}' after the first element
+	key  bool   // a Key was written; its value is due
+	done bool   // the root value is complete
+	err  errors.Code
+}
+
+// NewWriter returns a Writer with room for capacity bytes (it grows).
+func NewWriter(capacity int) *Writer {
+	return &Writer{buf: bytes.NewBuffer(capacity)}
+}
+
+func (w *Writer) fail(e errors.Code) {
+	if w.err == errors.OK {
+		w.err = e
+	}
+}
+
+// value prepares for a value: the comma before it, or the check that a
+// key came first.
+func (w *Writer) value() {
+	n := len(w.open)
+	if n == 0 {
+		if w.done {
+			w.fail(errors.BadArg)
+		}
+		return
+	}
+	switch w.open[n-1] {
+	case '{', '}':
+		if !w.key {
+			w.fail(errors.BadArg)
+		}
+		w.key = false
+	case ']':
+		w.buf.WriteByte(',')
+	case '[':
+		w.open[n-1] = ']'
+	}
+}
+
+// ended marks a value complete (the root, if no container is open).
+func (w *Writer) ended() {
+	if len(w.open) == 0 {
+		w.done = true
+	}
+}
+
+// Key writes the name of the next member of the open object.
+func (w *Writer) Key(name string) {
+	n := len(w.open)
+	if n == 0 || w.key || (w.open[n-1] != '{' && w.open[n-1] != '}') {
+		w.fail(errors.BadArg)
+		return
+	}
+	if w.open[n-1] == '}' {
+		w.buf.WriteByte(',')
+	}
+	w.open[n-1] = '}'
+	writeQuoted(w.buf, name)
+	w.buf.WriteByte(':')
+	w.key = true
+}
+
+func (w *Writer) begin(c byte) {
+	w.value()
+	if len(w.open) >= MaxDepth {
+		w.fail(errors.Overflow)
+		return
+	}
+	w.buf.WriteByte(c)
+	w.open = append(w.open, c)
+}
+
+func (w *Writer) end(c byte) {
+	n := len(w.open)
+	if n == 0 || w.key || (w.open[n-1] != c && w.open[n-1] != c-2) {
+		w.fail(errors.BadArg)
+		return
+	}
+	w.buf.WriteByte(c)
+	w.open = w.open[:n-1]
+	w.ended()
+}
+
+// BeginObject starts an object; Key and a value for each member, then
+// EndObject.
+func (w *Writer) BeginObject() { w.begin('{') }
+
+// EndObject ends the open object.
+func (w *Writer) EndObject() { w.end('}') }
+
+// BeginArray starts an array; its elements, then EndArray.
+func (w *Writer) BeginArray() { w.begin('[') }
+
+// EndArray ends the open array.
+func (w *Writer) EndArray() { w.end(']') }
+
+// Str writes s as a JSON string (see Quote).
+func (w *Writer) Str(s string) {
+	w.value()
+	writeQuoted(w.buf, s)
+	w.ended()
+}
+
+// Int writes n.
+func (w *Writer) Int(n int) {
+	w.value()
+	w.buf.WriteString(strconv.Itoa(n))
+	w.ended()
+}
+
+// Int64 writes n.
+func (w *Writer) Int64(n int64) {
+	w.value()
+	w.buf.WriteString(strconv.FormatInt64(n, 10))
+	w.ended()
+}
+
+// Bool writes true or false.
+func (w *Writer) Bool(b bool) {
+	w.value()
+	if b {
+		w.buf.WriteString("true")
+	} else {
+		w.buf.WriteString("false")
+	}
+	w.ended()
+}
+
+// Null writes null.
+func (w *Writer) Null() {
+	w.value()
+	w.buf.WriteString("null")
+	w.ended()
+}
+
+// Raw writes text as it is, as one value: JSON the caller has made (a
+// float formatted with strconv.FormatFloat, say). It is not checked.
+func (w *Writer) Raw(text string) {
+	w.value()
+	w.buf.WriteString(text)
+	w.ended()
+}
+
+// Value writes v: nil (null), bool, int, int64, string, bytes.Bytes (a
+// string), a parsed Value (its text), Object or Array, their members and
+// elements written by Value in turn. Any other type is errors.BadArg (a
+// slice cannot be held in an any: wrap it in an Array).
+func (w *Writer) Value(v any) {
+	switch x := v.(type) {
+	case nil:
+		w.Null()
+	case bool:
+		w.Bool(x)
+	case int:
+		w.Int(x)
+	case int64:
+		w.Int64(x)
+	case string:
+		w.Str(x)
+	case bytes.Bytes:
+		w.value()
+		writeQuotedBytes(w.buf, x)
+		w.ended()
+	case Value:
+		if x.kind == KindInvalid {
+			w.fail(errors.BadArg)
+			return
+		}
+		w.Raw(x.Raw())
+	case Object:
+		w.BeginObject()
+		for _, f := range x.Fields {
+			w.Key(f.Name)
+			w.Value(f.Value)
+		}
+		w.EndObject()
+	case Array:
+		w.BeginArray()
+		for _, e := range x.Elems {
+			w.Value(e)
+		}
+		w.EndArray()
+	default:
+		w.fail(errors.BadArg)
+	}
+}
+
+// Len returns the number of bytes written so far.
+func (w *Writer) Len() int { return w.buf.Len() }
+
+// Bytes returns the document and empties the Writer for another one. err
+// is the first misuse (see Writer), or errors.BadFormat if the document is
+// not complete (a container still open, or nothing written).
+func (w *Writer) Bytes() (bytes.Bytes, error) {
+	e := w.err
+	if e == errors.OK && (!w.done || len(w.open) > 0) {
+		e = errors.BadFormat
+	}
+	b := w.buf.Freeze()
+	w.open, w.key, w.done, w.err = w.open[:0], false, false, errors.OK
+	if e != errors.OK {
+		var none bytes.Bytes
+		return none, e
+	}
+	return b, nil
+}
+
+// Encode returns v as JSON, written by Writer.Value.
+func Encode(v any) (bytes.Bytes, error) {
+	w := NewWriter(128)
+	w.Value(v)
+	return w.Bytes()
+}
+
+// Quote returns s as a JSON string, quotes included: '"', '\\' and the
+// control bytes escaped (\n, \r, \t, \b, \f or \u00XX), U+2028 and U+2029
+// as \u2028 and \u2029, and each byte of invalid UTF-8 replaced by U+FFFD.
+func Quote(s string) string {
+	b := bytes.NewBuffer(len(s) + 2)
+	writeQuoted(b, s)
+	return b.Freeze().String()
+}
+
+const hexDigits = "0123456789abcdef"
+
+// escape writes the escape for the byte c (< 0x20, '"' or '\\') to b.
+func escape(b bytes.Buffer, c byte) {
+	switch c {
+	case '"':
+		b.WriteString("\\\"")
+	case '\\':
+		b.WriteString("\\\\")
+	case '\n':
+		b.WriteString("\\n")
+	case '\r':
+		b.WriteString("\\r")
+	case '\t':
+		b.WriteString("\\t")
+	case '\b':
+		b.WriteString("\\b")
+	case '\f':
+		b.WriteString("\\f")
+	default:
+		b.WriteString("\\u00")
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&15])
+	}
+}
+
+// utf8Len returns the length of the valid UTF-8 sequence at d[i] (its
+// first byte >= 0x80), or 0 if it is invalid (overlong, a surrogate, over
+// U+10FFFF, cut short).
+func utf8Len(d doc, i int) int {
+	c0 := d.at(i)
+	n := 0
+	lo, hi := byte(0x80), byte(0xBF) // the second byte's range
+	switch {
+	case c0 >= 0xC2 && c0 <= 0xDF:
+		n = 2
+	case c0 == 0xE0:
+		n, lo = 3, 0xA0
+	case c0 == 0xED:
+		n, hi = 3, 0x9F
+	case c0 >= 0xE1 && c0 <= 0xEF:
+		n = 3
+	case c0 == 0xF0:
+		n, lo = 4, 0x90
+	case c0 == 0xF4:
+		n, hi = 4, 0x8F
+	case c0 >= 0xF1 && c0 <= 0xF3:
+		n = 4
+	default:
+		return 0
+	}
+	if d.n-i < n {
+		return 0
+	}
+	if c := d.at(i + 1); c < lo || c > hi {
+		return 0
+	}
+	for k := 2; k < n; k++ {
+		if c := d.at(i + k); c < 0x80 || c > 0xBF {
+			return 0
+		}
+	}
+	return n
+}
+
+// flush writes d[lo:hi] to b: a substring of a string source, byte by
+// byte from a Bytes (a Slice would take one of the actor's 16 handles).
+func flush(b bytes.Buffer, d doc, lo, hi int) {
+	if !d.isB {
+		b.WriteString(d.s[lo:hi])
+		return
+	}
+	for k := lo; k < hi; k++ {
+		b.WriteByte(d.b.At(k))
+	}
+}
+
+func writeQuoted(b bytes.Buffer, s string) { writeQuotedDoc(b, doc{s: s, n: len(s)}) }
+
+func writeQuotedBytes(b bytes.Buffer, x bytes.Bytes) {
+	writeQuotedDoc(b, doc{b: x, isB: true, n: x.Len()})
+}
+
+// writeQuotedDoc writes d quoted and escaped (see Quote) to b, copying
+// runs that need no escape whole.
+func writeQuotedDoc(b bytes.Buffer, d doc) {
+	b.WriteByte('"')
+	run := 0 // start of the bytes not written yet
+	for i := 0; i < d.n; {
+		c := d.at(i)
+		if c >= 0x20 && c < 0x80 && c != '"' && c != '\\' {
+			i++
+			continue
+		}
+		n := 1
+		sep := false // U+2028 or U+2029
+		if c >= 0x80 {
+			n = utf8Len(d, i)
+			sep = n == 3 && c == 0xE2 && d.at(i+1) == 0x80 && (d.at(i+2) == 0xA8 || d.at(i+2) == 0xA9)
+			if n > 1 && !sep {
+				i += n
+				continue
+			}
+		}
+		flush(b, d, run, i)
+		switch {
+		case c < 0x80:
+			escape(b, c)
+		case sep:
+			b.WriteString("\\u202")
+			b.WriteByte(hexDigits[d.at(i+2)-0xA0])
+		default:
+			b.WriteString("\\ufffd")
+			n = 1
+		}
+		i += n
+		run = i
+	}
+	flush(b, d, run, d.n)
+	b.WriteByte('"')
+}

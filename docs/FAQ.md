@@ -635,6 +635,15 @@ board. With no board, it fails too, rather than writing your computer's
 store: pass `-local` (or set `$GOGO_CONFIG`) when you mean that file. See
 [book section 11.2](book/11-configuration-and-devices.md).
 
+### Can gogo read and write JSON?
+Yes: `gogo/json`, a library written in gogo (nothing in the VM). It reads
+without building a tree: `json.Parse` checks the text once, then
+`v.Get("choices", 0, "message", "content")` finds a value in place, so a
+response of a few KB can be read in a board's 16 KB actor. It writes with
+a `Writer` or `json.Encode(json.Obj(...))`. No floats are needed (numbers
+are read as integers or raw text), and no struct tags (gogo has no
+reflection). See [section 3.7](book/03-language-basics.md#data-gogojson).
+
 ### Is there a UI library?
 Yes: `gogo/tui`, a small ncurses-like text UI (frames, windows, boxes,
 lists, progress bars, a status line, a line editor) on the `screen` port.

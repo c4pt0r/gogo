@@ -1,0 +1,713 @@
+// Package json reads and writes JSON (RFC 8259), written in the gogo
+// subset and compiled only into images that import it: no VM builtin, no
+// C code, and no float support needed.
+//
+// Reading. Parse (a bytes.Bytes, such as an HTTP response body) or
+// ParseString checks a whole document once, without building a tree: a
+// Value is a view into the source, a kind and a span. Navigating it (Key,
+// Index, Get with a path of keys and indexes, Members, Elems) scans the
+// text again and allocates nothing; only Str (a decoded string) and Raw
+// (the text of a value) make strings, and a string without escapes taken
+// from a string source shares it. So a 16 KB response can be read in an
+// actor not much bigger than the response itself:
+//
+//	v, err := json.Parse(resp.Body)
+//	content, err := v.Get("choices", 0, "message", "content")
+//	text, err := content.Str()
+//
+// Nesting is bounded by MaxDepth; anything else that is not JSON
+// (trailing bytes, a control byte in a string, a bad escape, a leading
+// zero, a lone '-') is errors.BadFormat, never a crash. \uXXXX escapes
+// are decoded to UTF-8, a surrogate pair to its one code point and a lone
+// surrogate to U+FFFD, as Go's encoding/json does. Other bytes of a string
+// are passed through as they are (invalid UTF-8 included).
+//
+// Numbers are not converted when parsed: Int and Int64 read an integer,
+// and Raw gives the text of any number, for strconv.ParseFloat (which
+// needs the firmware's float support; this package does not).
+//
+// Writing. A Writer builds a document into a bytes.Buffer: BeginObject,
+// Key, Str, Int, ..., EndObject, with the commas and colons put in for
+// you. Value writes a gogo value: nil, bool, int, int64, string,
+// bytes.Bytes (as a string), a parsed Value (copied as it is), and
+// Object and Array, the ordered containers:
+//
+//	msg := json.Obj(json.Field{"role", "user"}, json.Field{"content", text})
+//	body, err := json.Encode(json.Obj(
+//		json.Field{"model", "gpt-4o-mini"},
+//		json.Field{"messages", json.Arr(msg)},
+//	))
+//
+// Strings are escaped as RFC 8259 requires (quote, backslash, control
+// bytes) plus U+2028 and U+2029; invalid UTF-8 becomes U+FFFD, so the
+// output is always valid JSON in UTF-8. Quote returns one escaped string.
+// There are no struct tags (gogo has no reflection) and no maps (their
+// order is not defined): use Object.
+package json
+
+import (
+	"gogo/bytes"
+	"gogo/errors"
+	"gogo/strconv"
+)
+
+// Kind is the kind of a Value.
+type Kind int
+
+// The kinds. KindInvalid is the zero Value's.
+const (
+	KindInvalid Kind = iota
+	KindNull
+	KindBool
+	KindNumber
+	KindString
+	KindArray
+	KindObject
+)
+
+// MaxDepth is how deeply arrays and objects may nest, in a parsed document
+// and in a Writer. Deeper input is errors.Overflow.
+const MaxDepth = 64
+
+// doc is the source text: a string or a Bytes, read with at.
+type doc struct {
+	s   string
+	b   bytes.Bytes
+	isB bool
+	n   int
+}
+
+func (d doc) at(i int) byte {
+	if d.isB {
+		return d.b.At(i)
+	}
+	return d.s[i]
+}
+
+// text returns d[lo:hi] as a string (a shared substring of a string
+// source).
+func (d doc) text(lo, hi int) string {
+	if d.isB {
+		return d.b.Slice(lo, hi).String()
+	}
+	return d.s[lo:hi]
+}
+
+// Value is a JSON value in a parsed document: where it is, and its kind.
+// The zero Value is KindInvalid. A Value keeps its source alive.
+type Value struct {
+	d          doc
+	start, end int
+	kind       Kind
+}
+
+// Parse checks that data is one JSON document (surrounded by optional
+// white space) and returns its root. err is errors.BadFormat if it is not
+// JSON, errors.Overflow if it nests deeper than MaxDepth.
+func Parse(data bytes.Bytes) (Value, error) {
+	return parse(doc{b: data, isB: true, n: data.Len()})
+}
+
+// ParseString is Parse for a string.
+func ParseString(s string) (Value, error) {
+	return parse(doc{s: s, n: len(s)})
+}
+
+func parse(d doc) (Value, error) {
+	i := ws(d, 0)
+	end, e := check(d, i)
+	if e != errors.OK {
+		return Value{}, e
+	}
+	if ws(d, end) != d.n {
+		return Value{}, errors.BadFormat
+	}
+	return valueAt(d, i), nil
+}
+
+// Get parses data and returns the value at path in it (see Value.Get).
+func Get(data bytes.Bytes, path ...any) (Value, error) {
+	v, err := Parse(data)
+	if err != nil {
+		return v, err
+	}
+	return v.Get(path...)
+}
+
+func ws(d doc, i int) int {
+	for i < d.n {
+		c := d.at(i)
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// check validates the value at i and returns where it ends. It is
+// iterative: stack holds the open containers ('[' or '{'), so the depth
+// costs a byte each, not a call frame.
+func check(d doc, i int) (int, errors.Code) {
+	var stack []byte
+	after := false // a value was just completed
+	e := errors.OK
+	for {
+		if after && len(stack) == 0 {
+			return i, errors.OK
+		}
+		i = ws(d, i)
+		if i >= d.n {
+			return i, errors.BadFormat
+		}
+		c := d.at(i)
+		if !after {
+			if c == '[' || c == '{' {
+				if len(stack) >= MaxDepth {
+					return i, errors.Overflow
+				}
+				i = ws(d, i+1)
+				if i < d.n && d.at(i) == c+2 { // "[]" or "{}": ']' is '['+2, '}' is '{'+2
+					i++
+					after = true
+					continue
+				}
+				stack = append(stack, c)
+				if c == '{' {
+					if i, e = member(d, i); e != errors.OK {
+						return i, e
+					}
+				}
+				continue
+			}
+			if i, e = scalar(d, i); e != errors.OK {
+				return i, e
+			}
+			after = true
+			continue
+		}
+		top := stack[len(stack)-1]
+		switch {
+		case c == ',':
+			i++
+			if top == '{' {
+				if i, e = member(d, ws(d, i)); e != errors.OK {
+					return i, e
+				}
+			}
+			after = false
+		case c == top+2:
+			stack = stack[:len(stack)-1]
+			i++
+		default:
+			return i, errors.BadFormat
+		}
+	}
+}
+
+// member checks an object member's key and colon at i, and returns where
+// its value starts (after white space).
+func member(d doc, i int) (int, errors.Code) {
+	if i >= d.n || d.at(i) != '"' {
+		return i, errors.BadFormat
+	}
+	i, e := checkString(d, i)
+	if e != errors.OK {
+		return i, e
+	}
+	i = ws(d, i)
+	if i >= d.n || d.at(i) != ':' {
+		return i, errors.BadFormat
+	}
+	return i + 1, errors.OK
+}
+
+// scalar checks a string, number, true, false or null at i.
+func scalar(d doc, i int) (int, errors.Code) {
+	switch d.at(i) {
+	case '"':
+		return checkString(d, i)
+	case 't':
+		return literal(d, i, "true")
+	case 'f':
+		return literal(d, i, "false")
+	case 'n':
+		return literal(d, i, "null")
+	}
+	return checkNumber(d, i)
+}
+
+func literal(d doc, i int, word string) (int, errors.Code) {
+	if i+len(word) > d.n {
+		return i, errors.BadFormat
+	}
+	for k := 0; k < len(word); k++ {
+		if d.at(i+k) != word[k] {
+			return i, errors.BadFormat
+		}
+	}
+	return i + len(word), errors.OK
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func hexVal(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+// checkString checks the string whose quote is at i.
+func checkString(d doc, i int) (int, errors.Code) {
+	i++
+	for i < d.n {
+		c := d.at(i)
+		switch {
+		case c == '"':
+			return i + 1, errors.OK
+		case c < 0x20:
+			return i, errors.BadFormat
+		case c == '\\':
+			if i+1 >= d.n {
+				return i, errors.BadFormat
+			}
+			switch d.at(i + 1) {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i += 2
+			case 'u':
+				if i+6 > d.n {
+					return i, errors.BadFormat
+				}
+				for k := 2; k < 6; k++ {
+					if hexVal(d.at(i+k)) < 0 {
+						return i, errors.BadFormat
+					}
+				}
+				i += 6
+			default:
+				return i, errors.BadFormat
+			}
+		default:
+			i++
+		}
+	}
+	return i, errors.BadFormat
+}
+
+// checkNumber checks -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)? at i.
+func checkNumber(d doc, i int) (int, errors.Code) {
+	if d.at(i) == '-' {
+		i++
+	}
+	if i >= d.n || !isDigit(d.at(i)) {
+		return i, errors.BadFormat
+	}
+	if d.at(i) == '0' {
+		i++
+	} else {
+		for i < d.n && isDigit(d.at(i)) {
+			i++
+		}
+	}
+	if i < d.n && d.at(i) == '.' {
+		i++
+		if i >= d.n || !isDigit(d.at(i)) {
+			return i, errors.BadFormat
+		}
+		for i < d.n && isDigit(d.at(i)) {
+			i++
+		}
+	}
+	if i < d.n && (d.at(i) == 'e' || d.at(i) == 'E') {
+		i++
+		if i < d.n && (d.at(i) == '+' || d.at(i) == '-') {
+			i++
+		}
+		if i >= d.n || !isDigit(d.at(i)) {
+			return i, errors.BadFormat
+		}
+		for i < d.n && isDigit(d.at(i)) {
+			i++
+		}
+	}
+	return i, errors.OK
+}
+
+// The functions below run on checked text only.
+
+// strEnd returns the index after the string whose quote is at i.
+func strEnd(d doc, i int) int {
+	i++
+	for {
+		c := d.at(i)
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '"' {
+			return i + 1
+		}
+		i++
+	}
+}
+
+// skip returns the index after the value at i.
+func skip(d doc, i int) int {
+	switch d.at(i) {
+	case '"':
+		return strEnd(d, i)
+	case 't', 'n':
+		return i + 4
+	case 'f':
+		return i + 5
+	case '[', '{':
+		depth := 0
+		for {
+			c := d.at(i)
+			switch c {
+			case '"':
+				i = strEnd(d, i)
+				continue
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+			i++
+		}
+	}
+	for i < d.n {
+		c := d.at(i)
+		if !isDigit(c) && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+func valueAt(d doc, i int) Value {
+	k := KindNumber
+	switch d.at(i) {
+	case '"':
+		k = KindString
+	case 't', 'f':
+		k = KindBool
+	case 'n':
+		k = KindNull
+	case '[':
+		k = KindArray
+	case '{':
+		k = KindObject
+	}
+	return Value{d: d, start: i, end: skip(d, i), kind: k}
+}
+
+// Kind returns v's kind.
+func (v Value) Kind() Kind { return v.kind }
+
+// IsNull reports whether v is null.
+func (v Value) IsNull() bool { return v.kind == KindNull }
+
+// Raw returns v's JSON text as it is in the source ("" for the zero Value).
+func (v Value) Raw() string {
+	if v.kind == KindInvalid {
+		return ""
+	}
+	return v.d.text(v.start, v.end)
+}
+
+// Str returns the string v holds, unescaped (errors.BadFormat if v is not
+// a string). A string without escapes in a string source is a substring of
+// it, not a copy.
+func (v Value) Str() (string, error) {
+	if v.kind != KindString {
+		return "", errors.BadFormat
+	}
+	return unquote(v.d, v.start, v.end), nil
+}
+
+// unquote decodes the checked string d[lo:hi] (quotes included).
+func unquote(d doc, lo, hi int) string {
+	plain := true
+	for i := lo + 1; i < hi-1; i++ {
+		if d.at(i) == '\\' {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		return d.text(lo+1, hi-1)
+	}
+	out := make([]byte, 0, unquotedLen(d, lo, hi))
+	for i := lo + 1; i < hi-1; {
+		c := d.at(i)
+		if c != '\\' {
+			out = append(out, c)
+			i++
+			continue
+		}
+		e := d.at(i + 1)
+		i += 2
+		switch e {
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'u':
+			r := hex4(d, i)
+			i += 4
+			if r >= 0xD800 && r < 0xDC00 { // a high surrogate: a low one must follow
+				if i+6 <= hi-1 && d.at(i) == '\\' && d.at(i+1) == 'u' {
+					if r2 := hex4(d, i+2); r2 >= 0xDC00 && r2 < 0xE000 {
+						r = 0x10000 + (r-0xD800)<<10 + (r2 - 0xDC00)
+						i += 6
+					} else {
+						r = 0xFFFD
+					}
+				} else {
+					r = 0xFFFD
+				}
+			} else if r >= 0xDC00 && r < 0xE000 { // a lone low surrogate
+				r = 0xFFFD
+			}
+			out = appendRune(out, r)
+		default: // '"', '\\', '/'
+			out = append(out, e)
+		}
+	}
+	return string(out)
+}
+
+// unquotedLen is at least the length of the checked string d[lo:hi]
+// decoded, so that unquote allocates once (a surrogate pair, 4 bytes, is
+// counted as two escapes of 3).
+func unquotedLen(d doc, lo, hi int) int {
+	n := 0
+	for i := lo + 1; i < hi-1; {
+		if d.at(i) != '\\' {
+			n++
+			i++
+			continue
+		}
+		if d.at(i+1) != 'u' {
+			n++
+			i += 2
+			continue
+		}
+		r := hex4(d, i+2)
+		i += 6
+		switch {
+		case r < 0x80:
+			n++
+		case r < 0x800:
+			n += 2
+		default:
+			n += 3
+		}
+	}
+	return n
+}
+
+func hex4(d doc, i int) int {
+	return hexVal(d.at(i))<<12 | hexVal(d.at(i+1))<<8 | hexVal(d.at(i+2))<<4 | hexVal(d.at(i+3))
+}
+
+// appendRune appends r (a code point that is not a surrogate) in UTF-8.
+func appendRune(b []byte, r int) []byte {
+	switch {
+	case r < 0x80:
+		return append(b, byte(r))
+	case r < 0x800:
+		return append(b, byte(0xC0|r>>6), byte(0x80|r&0x3F))
+	case r < 0x10000:
+		return append(b, byte(0xE0|r>>12), byte(0x80|(r>>6)&0x3F), byte(0x80|r&0x3F))
+	}
+	return append(b, byte(0xF0|r>>18), byte(0x80|(r>>12)&0x3F), byte(0x80|(r>>6)&0x3F), byte(0x80|r&0x3F))
+}
+
+// Bool returns the boolean v holds (errors.BadFormat if v is not one).
+func (v Value) Bool() (bool, error) {
+	if v.kind != KindBool {
+		return false, errors.BadFormat
+	}
+	return v.d.at(v.start) == 't', nil
+}
+
+// Int returns the integer v holds: errors.BadFormat if v is not a number
+// or has a fraction or exponent, errors.Overflow if it does not fit in an
+// int (32 bits).
+func (v Value) Int() (int, error) {
+	if v.kind != KindNumber {
+		return 0, errors.BadFormat
+	}
+	return strconv.Atoi(v.Raw())
+}
+
+// Int64 is Int for an int64.
+func (v Value) Int64() (int64, error) {
+	if v.kind != KindNumber {
+		return 0, errors.BadFormat
+	}
+	s := v.Raw()
+	n, ok := strconv.ParseInt64(s, 10)
+	if ok {
+		return n, nil
+	}
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) && s[i] != '-' {
+			return 0, errors.BadFormat
+		}
+	}
+	return 0, errors.Overflow
+}
+
+// Key returns the value of the member called name in the object v
+// (errors.BadFormat if v is not an object, errors.NotFound if it has no
+// such member). With duplicate names the first one counts.
+func (v Value) Key(name string) (Value, error) {
+	if v.kind != KindObject {
+		return Value{}, errors.BadFormat
+	}
+	d := v.d
+	i := ws(d, v.start+1)
+	for d.at(i) != '}' {
+		ke := strEnd(d, i)
+		vs := ws(d, ws(d, ke)+1)
+		if keyIs(d, i, ke, name) {
+			return valueAt(d, vs), nil
+		}
+		i = ws(d, skip(d, vs))
+		if d.at(i) == ',' {
+			i = ws(d, i+1)
+		}
+	}
+	return Value{}, errors.NotFound
+}
+
+// keyIs reports whether the key d[lo:hi] (quoted) is name.
+func keyIs(d doc, lo, hi int, name string) bool {
+	for k := lo + 1; k < hi-1; k++ {
+		if d.at(k) == '\\' {
+			return unquote(d, lo, hi) == name
+		}
+	}
+	if hi-lo-2 != len(name) {
+		return false
+	}
+	for k := 0; k < len(name); k++ {
+		if d.at(lo+1+k) != name[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// Index returns element n (from 0) of the array v (errors.BadFormat if v
+// is not an array, errors.NotFound if it has no element n).
+func (v Value) Index(n int) (Value, error) {
+	if v.kind != KindArray {
+		return Value{}, errors.BadFormat
+	}
+	d := v.d
+	i := ws(d, v.start+1)
+	for k := 0; d.at(i) != ']'; k++ {
+		if k == n {
+			return valueAt(d, i), nil
+		}
+		i = ws(d, skip(d, i))
+		if d.at(i) == ',' {
+			i = ws(d, i+1)
+		}
+	}
+	return Value{}, errors.NotFound
+}
+
+// Get follows path from v: a string is an object member's name (Key), an
+// int an array index (Index). It fails with the first step's error, or
+// errors.BadArg for a path element of another type.
+func (v Value) Get(path ...any) (Value, error) {
+	for _, p := range path {
+		var err error
+		switch k := p.(type) {
+		case string:
+			v, err = v.Key(k)
+		case int:
+			v, err = v.Index(k)
+		default:
+			return Value{}, errors.BadArg
+		}
+		if err != nil {
+			return Value{}, err
+		}
+	}
+	return v, nil
+}
+
+// Len returns the number of elements of an array or members of an object,
+// else 0.
+func (v Value) Len() int {
+	n := 0
+	if v.kind == KindArray {
+		v.Elems(func(_ int, _ Value) bool { n++; return true })
+	} else if v.kind == KindObject {
+		v.Members(func(_ string, _ Value) bool { n++; return true })
+	}
+	return n
+}
+
+// Elems calls f with each element of the array v and its index, in order,
+// until f returns false. It does nothing if v is not an array.
+func (v Value) Elems(f func(i int, e Value) bool) {
+	if v.kind != KindArray {
+		return
+	}
+	d := v.d
+	i := ws(d, v.start+1)
+	for k := 0; d.at(i) != ']'; k++ {
+		e := valueAt(d, i)
+		if !f(k, e) {
+			return
+		}
+		i = ws(d, e.end)
+		if d.at(i) == ',' {
+			i = ws(d, i+1)
+		}
+	}
+}
+
+// Members calls f with each member of the object v, its name unescaped,
+// in order, until f returns false. It does nothing if v is not an object.
+func (v Value) Members(f func(name string, m Value) bool) {
+	if v.kind != KindObject {
+		return
+	}
+	d := v.d
+	i := ws(d, v.start+1)
+	for d.at(i) != '}' {
+		ke := strEnd(d, i)
+		m := valueAt(d, ws(d, ws(d, ke)+1))
+		if !f(unquote(d, i, ke), m) {
+			return
+		}
+		i = ws(d, m.end)
+		if d.at(i) == ',' {
+			i = ws(d, i+1)
+		}
+	}
+}

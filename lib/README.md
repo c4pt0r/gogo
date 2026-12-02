@@ -132,6 +132,7 @@ declares `peer` (absence is returned by the API as Unsupported). Book chapter
 | `gogo/math` | system | | `float`, as any use of floats (the functions are `B_FLOAT`, `runtime/floatlib`; a constant used only as an integer, `int(math.MaxInt32)`, requires nothing) |
 | `gogo/supervisor` | library | actor, code | none |
 | `gogo/strings` | library | | none |
+| `gogo/json` | library | bytes, errors, strconv | none (JSON reading over a `bytes.Bytes` or string without a tree, and writing; no floats, so no `float` requirement) |
 | `gogo/strconv` | system | errors | none; `float` when `FormatFloat` or `ParseFloat` is called (builtins: `B_FLOAT`). `FormatUint`, `ParseUint` and `ParseInt` (`unsigned.gg`) are written with `int64` operations, so they never need the sized integers' image format 15.3 |
 | `gogo/dhcp` | library | actor, bytes, net, port, sys | `netif`, `udp` |
 | `gogo/dns` | library | actor, bytes, net, port | `udp` |

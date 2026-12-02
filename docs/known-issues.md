@@ -1666,6 +1666,12 @@ LE".
   its screen size.
 - **No `gogo run` on host on Windows.** `gogo-server` is built for Linux
   and macOS only; on Windows `gogo run` works for a board target.
+- **`gogo/json` has no floats and no maps.** Numbers are read as integers
+  (`Int`, `Int64`) or as text (`Raw`, for `strconv.ParseFloat`) and written
+  as integers or `Raw` text; objects to write are `json.Obj` (ordered),
+  not maps, and there are no struct tags (no reflection). `Str` builds the
+  decoded string once but needs its size twice while it does (the bytes
+  and the string).
 - **`gogo.toml` is a small TOML subset**: `key = "value"` lines (values
   quoted), `#` comments, and a `[vm]` section; no other sections, arrays,
   inline tables or multi-line strings.

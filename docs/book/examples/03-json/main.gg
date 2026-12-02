@@ -1,0 +1,43 @@
+// gogo/json: build a request body with Obj and Arr, read a reply with a
+// path, walk an array, and see what malformed input gives.
+package main
+
+import (
+	"gogo/bytes"
+	"gogo/json"
+)
+
+func main() {
+	// Writing: Obj and Arr keep the members in order; strings are escaped.
+	msg := json.Obj(json.Field{"role", "user"}, json.Field{"content", "say \"hi\"\n"})
+	body, err := json.Encode(json.Obj(
+		json.Field{"model", "small"},
+		json.Field{"max_tokens", 100},
+		json.Field{"messages", json.Arr(msg)},
+	))
+	println(body.String(), err == nil)
+
+	// Reading: Parse checks the whole text once; Get follows a path of
+	// member names and array indexes; Str unescapes.
+	reply := bytes.FromString(`{"choices":[{"message":{"content":"Hello, \u4e16\u754c!"}}],
+		"usage":{"total_tokens":42},"tags":["a","b"]}`)
+	v, err := json.Parse(reply)
+	c, err := v.Get("choices", 0, "message", "content")
+	text, _ := c.Str()
+	println(text, err == nil)
+	n, _ := v.Get("usage", "total_tokens")
+	total, _ := n.Int()
+	println("tokens", total)
+	tags, _ := v.Key("tags")
+	tags.Elems(func(i int, e json.Value) bool {
+		s, _ := e.Str()
+		println(" tag", i, s)
+		return true
+	})
+
+	// Errors, never a crash: a missing member, and text that is not JSON.
+	_, err = v.Get("choices", 0, "logprobs")
+	println(err.Error())
+	_, err = json.ParseString(`{"a": [1, 2,]}`)
+	println(err.Error())
+}

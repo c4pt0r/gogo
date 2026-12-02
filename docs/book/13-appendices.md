@@ -167,6 +167,46 @@ func strconv.ParseUint(s string, base, bitSize int) (n uint64, err error) // bit
 func strconv.ParseInt(s string, base, bitSize int) (n int64, err error)   // bitSize 0: 32
 ```
 
+### gogo/json
+
+```go
+type json.Kind int // KindInvalid, KindNull, KindBool, KindNumber, KindString, KindArray, KindObject
+const json.MaxDepth = 64
+func json.Parse(data bytes.Bytes) (Value, error)  // errors.BadFormat, errors.Overflow (depth)
+func json.ParseString(s string) (Value, error)
+func json.Get(data bytes.Bytes, path ...any) (Value, error) // Parse, then Value.Get
+func (v Value) Get(path ...any) (Value, error)    // string: member, int: index; errors.NotFound
+func (v Value) Key(name string) (Value, error)
+func (v Value) Index(n int) (Value, error)
+func (v Value) Elems(f func(i int, e Value) bool)
+func (v Value) Members(f func(name string, m Value) bool)
+func (v Value) Len() int
+func (v Value) Kind() Kind
+func (v Value) IsNull() bool
+func (v Value) Str() (string, error)               // unescaped
+func (v Value) Int() (int, error)                  // errors.Overflow past 32 bits
+func (v Value) Int64() (int64, error)
+func (v Value) Bool() (bool, error)
+func (v Value) Raw() string                        // the value's JSON text
+
+type json.Field struct{ Name string; Value any }
+type json.Object struct{ Fields []Field }
+type json.Array struct{ Elems []any }
+func json.Obj(fields ...Field) Object
+func (o Object) With(name string, v any) Object
+func json.Arr(elems ...any) Array
+func (a Array) Append(v any) Array
+func json.Encode(v any) (bytes.Bytes, error)       // nil, bool, int, int64, string, bytes.Bytes, Value, Object, Array
+func json.Quote(s string) string
+func json.NewWriter(capacity int) *Writer
+func (w *Writer) BeginObject() / EndObject() / BeginArray() / EndArray()
+func (w *Writer) Key(name string)
+func (w *Writer) Str(s string) / Int(n int) / Int64(n int64) / Bool(b bool) / Null() / Raw(text string)
+func (w *Writer) Value(v any)
+func (w *Writer) Len() int
+func (w *Writer) Bytes() (bytes.Bytes, error)      // errors.BadArg on misuse, BadFormat if incomplete
+```
+
 ### gogo/kbd and gogo/power
 
 ```go

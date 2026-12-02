@@ -137,7 +137,7 @@ own were also considered and rejected in favour of Go syntax.
    that imports them: `gogo/supervisor`, `gogo/strings`, `gogo/strconv`,
    `gogo/dhcp`, `gogo/dns`, `gogo/http`, `gogo/sntp`, `gogo/kv`,
    `gogo/ringlog`, `gogo/journal`, `gogo/imulog`, `gogo/wav`, `gogo/sound`,
-   `gogo/irproto`, `gogo/node`. All import paths are under `gogo/`, never a Go
+   `gogo/irproto`, `gogo/node`, `gogo/json`. All import paths are under `gogo/`, never a Go
    standard library path. `gogo/strings` and `gogo/strconv` work on bytes
    (no rune decoding). Importing a library compiles all of it into the
    image (no dead-function elimination). Libraries may import system
@@ -3044,7 +3044,7 @@ no runtime copies):
 - **Library API:** stable at v0.2: `actor`, `bytes`, `port` (its generic
   part), `fs`, `sys`, `strings`, `strconv`, `kv`. Experimental: `net`,
   `http`, `dns`, `dhcp`, `sntp`, `code`, `supervisor`, `imu`, `ir`,
-  `audio`, `sound`, `wav`, `imulog`, `ringlog`, `irproto`. A deprecated
+  `audio`, `sound`, `wav`, `imulog`, `ringlog`, `irproto`, `json`. A deprecated
   name stays for one minor release with a compiler warning.
 
 ### 5.13 Distributed actors (`gogo/node`, the `node` port)
