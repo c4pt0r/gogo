@@ -5,7 +5,7 @@
 // event with its Data in upper case. The host posts words (Kind 1), which
 // the program sends to the port and prints when they come back, and
 // ticks (Kind 2) from several goroutines, which it counts; a post of
-// Kind 0 ends it, once every word is back. On a board or under gogovm
+// Kind 0 ends it, once every word is back. On a board, in gogo-sim or under gogo run
 // there is no "upper" port, and it says so.
 package main
 

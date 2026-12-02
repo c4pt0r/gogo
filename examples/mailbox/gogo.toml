@@ -1,6 +1,7 @@
 # This example runs on the M5Cardputer (keyboard) and the M5StickS3
 # (buttons): gogo run installs it on the board connected (see gogo help
 # target; gogo run --target sticks3 examples/mailbox for a StickS3). To run
-# it on this computer instead:
-# GOGO_NET=host gogo run --target host -fs-root /tmp/alice examples/mailbox name=alice
+# it on this computer, in the board simulator (it uses gogo/node, a
+# board's port; see README.md):
+# gogo build --target cardputer -o app.ggb examples/mailbox && GOGO_NET=host gogo-sim --board cardputer --fs-root /tmp/alice app.ggb name=alice
 target = "cardputer"

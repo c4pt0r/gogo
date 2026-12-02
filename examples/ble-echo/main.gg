@@ -1,7 +1,7 @@
 // ble-echo: a Bluetooth LE peripheral that echoes what a phone writes and
 // can flood it with notifications, to see a ble port work and to measure
 // what a phone gets from a board (book chapter 23). It advertises as
-// gogo-echo. The BLE tests use it too: tests/ble (gogovm, a Go phone) and
+// gogo-echo. The BLE tests use it too: tests/ble (the board simulator, a Go phone) and
 // tools/ble_central.py (a board, a computer as the central).
 //
 // Try it with a phone: run it (gogo run examples/ble-echo on a board),

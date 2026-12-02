@@ -4,7 +4,7 @@
 // with gogo_post (runtime/include/gogo.h). examples/embed-c/post.c posts
 // names to it from its main thread and from a second thread, then closes
 // posts, and the program ends. Its output under post.c is embed.out; on a
-// board or under gogovm nothing posts, and it waits forever.
+// board, in gogo-sim or under gogo run nothing posts, and it waits forever.
 package main
 
 import (

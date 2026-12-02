@@ -6,10 +6,10 @@
 // port.Post commands (Kind is how many dice to roll) and answers with one
 // port.Post event per die (Kind is the face). Its name has a vendor
 // prefix, as every board port's must. The image requires "example.dice":
-// it runs on a gogovm or a firmware built with the component (make vm
+// it runs on a gogo-sim or a firmware built with the component (make vm
 // DRIVERS=examples/dice-driver/dice, gogo firmware -component
 // examples/dice-driver/dice) and in a host that registers the driver
-// (host.c); a plain gogovm refuses it.
+// (host.c); a plain gogo-sim or gogo-server refuses it.
 package main
 
 import (

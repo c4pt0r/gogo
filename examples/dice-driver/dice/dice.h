@@ -1,5 +1,5 @@
 /* dice: a port driver on gogo's stable driver API (gogo.h) alone. The
- * same table serves a firmware or gogovm (dice_port.c registers it with
+ * same table serves a firmware or gogo-sim (dice_port.c registers it with
  * GOGO_BOARD_PORT) and an embedding host (gogo_register_port).
  *
  *   port.Open("example.dice", port.Host{Arg: seed})  seed > 0, else errors.BadArg

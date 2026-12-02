@@ -8,7 +8,7 @@
 // the port from its side (gogo_port_close), and the owner gets a
 // port.Closed with Reason errors.IO. The embed tests (runtime/embed/test)
 // run it with such a host and compare its output with embed.out; on a
-// board or under gogovm there is no "echo" port.
+// board, in gogo-sim or under gogo run there is no "echo" port.
 //
 // The image requires "echo", so the host registers it before the load;
 // "nosuch" is opened only to show the failure, so the directive keeps it

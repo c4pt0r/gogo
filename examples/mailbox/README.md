@@ -134,7 +134,7 @@ sets it): a mail delivered and acked, a mail to a node that is not there
 yet delivered when it joins, the history across restarts and a
 compaction, a mail queued while the hub is down delivered when it is
 back, and the UI driven by keys (a keyboard) and by the two buttons
-(`gogovm --board sticks3`).
+(`gogo-sim --board sticks3`).
 
 ## Design notes
 
