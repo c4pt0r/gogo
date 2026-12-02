@@ -69,6 +69,41 @@ static void list_remove(SlotList *l, uint32_t slot) {
     uint32_t p = l->pos[slot]; if (!p) return;
     uint32_t last = l->at[--l->count]; l->at[p-1] = last; l->pos[last] = p; l->pos[slot] = 0;
 }
+/* Flow lookup without a FLOW_SLOTS scan (I/O owner only): open addressing
+ * over flow slot+1 (0: empty) and a stack of free flow slots, lowest on top
+ * as the old first-empty scan chose them. */
+enum { FLOW_INDEX = 2*FLOW_SLOTS };
+typedef struct FlowTable { uint16_t index[FLOW_INDEX], free[FLOW_SLOTS]; uint32_t free_count; } FlowTable;
+static void flow_table_init(FlowTable *t) {
+    memset(t->index, 0, sizeof t->index);
+    for (uint32_t i = 0; i < FLOW_SLOTS; i++) t->free[i] = (uint16_t)(FLOW_SLOTS-1-i);
+    t->free_count = FLOW_SLOTS;
+}
+static uint32_t flow_hash(const ServerPeerRouteToken *t, uint64_t boot, uint32_t owner) {
+    uint64_t h = ((uint64_t)t->slot << 32 | owner)*0x9E3779B97F4A7C15ull ^ t->generation*0xC2B2AE3D27D4EB4Full ^
+        boot*0x165667B19E3779F9ull;
+    h ^= h >> 31; h *= 0x94D049BB133111EBull; h ^= h >> 29;
+    return (uint32_t)h & (FLOW_INDEX-1);
+}
+/* Takes the free slot on top (the caller checked free_count). */
+static uint32_t flow_insert(FlowTable *t, uint32_t home) {
+    uint32_t slot = t->free[--t->free_count];
+    while (t->index[home]) home = (home+1) & (FLOW_INDEX-1);
+    t->index[home] = (uint16_t)(slot+1); return slot;
+}
+/* Backward-shift deletion keeps every probe chain intact; homes[] gives
+ * each stored slot's hash. */
+static void flow_remove(FlowTable *t, uint32_t slot, uint32_t home, const uint32_t homes[FLOW_SLOTS]) {
+    uint32_t i = home;
+    while (t->index[i] != slot+1) { assert(t->index[i]); i = (i+1) & (FLOW_INDEX-1); }
+    for (uint32_t j = i;;) {
+        j = (j+1) & (FLOW_INDEX-1);
+        if (!t->index[j]) break;
+        uint32_t h = homes[t->index[j]-1];
+        if (i <= j ? (h <= i || h > j) : (h <= i && h > j)) { t->index[i] = t->index[j]; i = j; }
+    }
+    t->index[i] = 0; t->free[t->free_count++] = (uint16_t)slot;
+}
 /* One terminals() item: fail a route or report it cleaned (I/O owner). */
 typedef struct TerminalWork { ServerPeerRouteToken token; PeerResult why; uint32_t slot; bool fail; } TerminalWork;
 typedef struct NamedPeer { Peer128 peer, boot; char name[32]; bool known; } NamedPeer;
@@ -96,6 +131,8 @@ typedef struct Endpoint {
     ServerInbox *rx;
     ServerProducer *rx_producer, *tx_producer;
     Ingress *ingress; /* I/O owner only, FLOW_SLOTS demand-allocated slots */
+    FlowTable *ingress_table; /* I/O owner only */
+    uint32_t *ingress_home; /* I/O owner only: flow_hash of each used slot */
     /* Shared under bridge.mu. */
     bool online, attached, dirty, business_ready;
     uint64_t boot, drain_boot;
@@ -157,6 +194,8 @@ struct ServerPeerBridge {
     ServerPeerMux *mux;
     uint64_t *announced;
     Egress egress[FLOW_SLOTS];
+    FlowTable egress_table;
+    uint32_t egress_home[FLOW_SLOTS];
     uint32_t ingress_cursor, egress_cursor;
     uint64_t credit_requests, credit_grants, credit_received;
     ServerPeerQueueStats credit_snapshot; /* shared under mu */
@@ -404,31 +443,36 @@ static bool tx_live(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken
     return e && current(b, t) && (b->draining ? e->drain_boot == boot : e->online && e->boot == boot);
 }
 static Ingress *ingress(Endpoint *e, const ServerPeerRouteToken *token, uint64_t boot, bool create) {
-    Ingress *empty = NULL;
-    for (uint32_t i = 0; i < FLOW_SLOTS; ++i) {
-        Ingress *f = &e->ingress[i];
-        if (f->used && f->boot == boot && token_equal(&f->token, token)) return f;
-        if (!f->used && !empty) empty = f;
+    FlowTable *t = e->ingress_table; uint32_t home = flow_hash(token, boot, 0);
+    for (uint32_t i = home; t->index[i]; i = (i+1) & (FLOW_INDEX-1)) {
+        Ingress *f = &e->ingress[t->index[i]-1];
+        if (f->boot == boot && token_equal(&f->token, token)) return f;
     }
-    if (!create || !empty) return NULL;
-    *empty = (Ingress){.token=*token, .boot=boot, .used=true};
-    list_add(&e->bridge->ingress_used, e->index*FLOW_SLOTS+(uint32_t)(empty-e->ingress)); return empty;
+    if (!create || !t->free_count) return NULL;
+    uint32_t slot = flow_insert(t, home); Ingress *f = &e->ingress[slot];
+    *f = (Ingress){.token=*token, .boot=boot, .used=true}; e->ingress_home[slot] = home;
+    list_add(&e->bridge->ingress_used, e->index*FLOW_SLOTS+slot); return f;
 }
 static void ingress_free(Endpoint *e, Ingress *f) {
-    f->used = false; list_remove(&e->bridge->ingress_used, e->index*FLOW_SLOTS+(uint32_t)(f-e->ingress));
+    uint32_t slot = (uint32_t)(f-e->ingress);
+    f->used = false; flow_remove(e->ingress_table, slot, e->ingress_home[slot], e->ingress_home);
+    list_remove(&e->bridge->ingress_used, e->index*FLOW_SLOTS+slot);
 }
 static Egress *egress(ServerPeerBridge *b, Endpoint *e, const ServerPeerRouteToken *token, uint64_t boot, bool create) {
-    Egress *empty = NULL;
-    for (uint32_t i = 0; i < FLOW_SLOTS; ++i) {
-        Egress *f = &b->egress[i];
-        if (f->used && f->owner == e->index && f->boot == boot && token_equal(&f->token, token)) return f;
-        if (!f->used && !empty) empty = f;
+    FlowTable *t = &b->egress_table; uint32_t home = flow_hash(token, boot, e->index);
+    for (uint32_t i = home; t->index[i]; i = (i+1) & (FLOW_INDEX-1)) {
+        Egress *f = &b->egress[t->index[i]-1];
+        if (f->owner == e->index && f->boot == boot && token_equal(&f->token, token)) return f;
     }
-    if (!create || !empty) return NULL;
-    *empty = (Egress){.token=*token, .owner=e->index, .boot=boot, .used=true};
-    list_add(&b->egress_used, (uint32_t)(empty-b->egress)); return empty;
+    if (!create || !t->free_count) return NULL;
+    uint32_t slot = flow_insert(t, home); Egress *f = &b->egress[slot];
+    *f = (Egress){.token=*token, .owner=e->index, .boot=boot, .used=true}; b->egress_home[slot] = home;
+    list_add(&b->egress_used, slot); return f;
 }
-static void egress_free(ServerPeerBridge *b, Egress *f) { f->used = false; list_remove(&b->egress_used, (uint32_t)(f-b->egress)); }
+static void egress_free(ServerPeerBridge *b, Egress *f) {
+    uint32_t slot = (uint32_t)(f-b->egress);
+    f->used = false; flow_remove(&b->egress_table, slot, b->egress_home[slot], b->egress_home); list_remove(&b->egress_used, slot);
+}
 static PeerResult mux_credit(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, const PeerFrame *f) {
     (void)mux; ServerPeerBridge *b = ctx;
     if (f->payload_bytes != 8 || !f->payload || f->payload[1] || f->payload[2] || f->payload[3]) return PEER_INVALID;
@@ -852,6 +896,7 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
     b->capacity = b->network_capacity+count*(count-1);
     b->routes = calloc(b->capacity, sizeof *b->routes); b->endpoints = calloc(count, sizeof *b->endpoints);
     b->announced = calloc(count, sizeof *b->announced);
+    flow_table_init(&b->egress_table);
     b->terminal_work = calloc(b->network_capacity, sizeof *b->terminal_work);
     b->io_scratch = calloc((size_t)count*FLOW_SLOTS, sizeof *b->io_scratch);
     if (!b->routes || !b->endpoints || !b->announced || !b->terminal_work || !b->io_scratch ||
@@ -875,7 +920,9 @@ ServerResult server_peer_bridge_new(const ServerPeerConfig *c, const ServerReact
         e->routes = calloc(b->capacity, sizeof *e->routes);
         e->ingress = calloc(FLOW_SLOTS, sizeof *e->ingress);
         e->sync_scratch = calloc(b->capacity, sizeof *e->sync_scratch);
-        if (!e->cleaned || !e->pending || !e->routes || !e->ingress || !e->sync_scratch ||
+        e->ingress_table = malloc(sizeof *e->ingress_table); e->ingress_home = calloc(FLOW_SLOTS, sizeof *e->ingress_home);
+        if (e->ingress_table) flow_table_init(e->ingress_table);
+        if (!e->cleaned || !e->pending || !e->routes || !e->ingress || !e->sync_scratch || !e->ingress_table || !e->ingress_home ||
             !list_init(&e->installed, b->capacity)) { rc = SERVER_NOMEM; goto failed; }
         limits.max_producers = 1;
         char name[SERVER_BUDGET_NAME]; snprintf(name, sizeof name, "domain.%u.rx", ids[i]); limits.budget_name = name;
@@ -946,7 +993,7 @@ void server_peer_bridge_free(ServerPeerBridge *b) {
         Endpoint *e = &b->endpoints[i];
         server_producer_free(e->rx_producer); server_producer_free(e->tx_producer); server_inbox_free(e->rx);
         free(e->routes); free(e->pending); free(e->cleaned); free(e->ingress);
-        free(e->sync_scratch); list_free(&e->installed);
+        free(e->sync_scratch); list_free(&e->installed); free(e->ingress_table); free(e->ingress_home);
     }
     list_free(&b->active); list_free(&b->retiring); list_free(&b->failing);
     list_free(&b->egress_used); list_free(&b->ingress_used); free(b->terminal_work); free(b->io_scratch);

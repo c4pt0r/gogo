@@ -643,12 +643,48 @@ static void budget_accounting(void) {
     heap_finish(&h);
 }
 
+/* Channel lookups after heavy churn of a full table: every frame goes to
+ * its own stream (FIFO per key, round robin between keys), a new key is
+ * refused exactly when every slot is taken, and slots come back. Keys share
+ * hash buckets on purpose (only 2 bits differ in the generation). */
+static void channel_index_churn(void) {
+    enum { KEYS = 96, SLOTS = 32 };
+    ServerInboxLimits l = limits(); l.max_items = 1024; l.max_bytes = 1u << 20; l.max_channels = SLOTS;
+    l.channel_items = 64; l.channel_bytes = 1u << 16;
+    ServerInbox *in = make_inbox(l); ServerProducer *p = producer(in, 10);
+    unsigned queued[KEYS] = {0}, sent[KEYS] = {0}, seen[KEYS] = {0}, live = 0;
+    uint64_t rng = 12345;
+    for (unsigned round = 0; round < 20000; ++round) {
+        rng = rng*6364136223846793005ull+1442695040888963407ull;
+        unsigned key = (unsigned)(rng >> 33) % KEYS;
+        if ((rng >> 20) % 4) {
+            ServerTag t = plain; t.channel = key/4; t.channel_generation = key%4; t.kind = sent[key];
+            ServerResult r = server_inbox_post(p, &t, &sent[key], sizeof sent[key]);
+            bool table_full = !queued[key] && live == SLOTS;
+            if (table_full || queued[key] == 64) { CHECK(r == SERVER_FULL); continue; }
+            CHECK(r == SERVER_OK); if (!queued[key]++) live++; sent[key]++;
+        } else {
+            ServerMessage *m = server_inbox_take(in, (rng >> 40) % 64 + 1, SIZE_MAX);
+            while (m) {
+                const ServerTag *t = server_message_tag(m); unsigned k = (unsigned)(t->channel*4+t->channel_generation);
+                CHECK(k < KEYS && t->kind == seen[k]++ && queued[k]);
+                ServerMessage *next = server_message_next(m); server_message_release(m); m = next;
+                if (!--queued[k]) live--;
+            }
+        }
+        CHECK(stats(in).used_channels == live);
+    }
+    release_batch(server_inbox_take(in, SIZE_MAX, SIZE_MAX));
+    CHECK(!stats(in).used_channels && !stats(in).used_items);
+    server_producer_free(p); server_inbox_free(in);
+}
+
 int main(void) {
     void (*tests[])(void) = { validation, budget_and_ownership, allocation_rollback,
         terminal_under_pressure, close_during_reservation, release_before_credit,
         detached_lifetime_and_generation, wake_latch, concurrent_fifo_and_wake, concurrent_close,
-        fair_channels, channel_credits, channel_byte_credits, budget_accounting };
+        fair_channels, channel_credits, channel_byte_credits, budget_accounting, channel_index_churn };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) tests[i]();
-    puts("server inbox: 14 passed, 0 failed");
+    puts("server inbox: 15 passed, 0 failed");
     return 0;
 }

@@ -14,6 +14,7 @@ static ServerPeerBridge *fake(void) {
     b->budget.bridge_tx_items = 64; b->budget.bridge_tx_bytes = 1u << 20;
     b->count = DOMAINS; b->network_capacity = NETWORK; b->capacity = NETWORK+DOMAINS*(DOMAINS-1);
     b->routes = calloc(b->capacity, sizeof *b->routes); b->endpoints = calloc(DOMAINS, sizeof *b->endpoints);
+    flow_table_init(&b->egress_table);
     b->terminal_work = calloc(NETWORK, sizeof *b->terminal_work); b->io_scratch = calloc(DOMAINS*FLOW_SLOTS, sizeof *b->io_scratch);
     CHECK(b->routes && b->endpoints && b->terminal_work && b->io_scratch);
     CHECK(list_init(&b->active, b->capacity) && list_init(&b->retiring, b->capacity) && list_init(&b->failing, NETWORK) &&
@@ -30,6 +31,8 @@ static ServerPeerBridge *fake(void) {
         e->cleaned = calloc(b->capacity, sizeof *e->cleaned); e->pending = calloc(b->capacity, sizeof *e->pending);
         e->routes = calloc(b->capacity, sizeof *e->routes); e->ingress = calloc(FLOW_SLOTS, sizeof *e->ingress);
         e->sync_scratch = calloc(b->capacity, sizeof *e->sync_scratch);
+        e->ingress_table = malloc(sizeof *e->ingress_table); e->ingress_home = calloc(FLOW_SLOTS, sizeof *e->ingress_home);
+        CHECK(e->ingress_table && e->ingress_home); flow_table_init(e->ingress_table);
         CHECK(e->cleaned && e->pending && e->routes && e->ingress && e->sync_scratch && list_init(&e->installed, b->capacity));
         limits.max_producers = 1;
         CHECK(server_inbox_new(&limits, NULL, &e->rx) == SERVER_OK);
@@ -43,6 +46,7 @@ static void fake_free(ServerPeerBridge *b) {
         Endpoint *e = &b->endpoints[i];
         server_producer_free(e->rx_producer); server_producer_free(e->tx_producer); server_inbox_free(e->rx);
         free(e->cleaned); free(e->pending); free(e->routes); free(e->ingress); free(e->sync_scratch); list_free(&e->installed);
+        free(e->ingress_table); free(e->ingress_home);
     }
     list_free(&b->active); list_free(&b->retiring); list_free(&b->failing); list_free(&b->egress_used); list_free(&b->ingress_used);
     free(b->terminal_work); free(b->io_scratch);
@@ -165,9 +169,38 @@ static void lists_test(void) {
     flows_clean(b); lists_match(b); CHECK(b->ingress_used.count == 2);
     fake_free(b);
 }
+/* 1.3b: flow lookups by index. Fill every egress and ingress slot with
+ * keys that share index buckets, free them in a scrambled order with
+ * lookups in between: each lookup finds exactly its own flow, a full table
+ * refuses creation, freed slots are reused. */
+static void flow_index_test(void) {
+    ServerPeerBridge *b = fake(); Endpoint *e = &b->endpoints[0];
+    for (int round = 0; round < 3; ++round) {
+        Egress *out[FLOW_SLOTS]; Ingress *in[FLOW_SLOTS];
+        for (uint32_t i = 0; i < FLOW_SLOTS; ++i) {
+            ServerPeerRouteToken t = {i % 7, 1+i/7, id128((uint8_t)(i % 3))};
+            out[i] = egress(b, e, &t, 5, true); in[i] = ingress(e, &t, 5, true);
+            CHECK(out[i] && in[i] && egress(b, e, &t, 5, false) == out[i] && ingress(e, &t, 5, false) == in[i]);
+            CHECK(!egress(b, &b->endpoints[1], &t, 5, false) && !ingress(e, &t, 6, false));
+        }
+        ServerPeerRouteToken extra = {99, 1, id128(9)};
+        CHECK(!egress(b, e, &extra, 5, true) && !ingress(e, &extra, 5, true)); lists_match(b);
+        for (uint32_t n = 0; n < FLOW_SLOTS; ++n) {
+            uint32_t i = (n*97+(uint32_t)round*31) % FLOW_SLOTS; /* 97 is odd: a permutation */
+            egress_free(b, out[i]); ingress_free(e, in[i]); out[i] = NULL; in[i] = NULL;
+            for (uint32_t j = 0; j < FLOW_SLOTS; j += 13) {
+                ServerPeerRouteToken t = {j % 7, 1+j/7, id128((uint8_t)(j % 3))};
+                CHECK(egress(b, e, &t, 5, false) == out[j] && ingress(e, &t, 5, false) == in[j]);
+            }
+        }
+        CHECK(!b->egress_used.count && !b->ingress_used.count); lists_match(b);
+    }
+    fake_free(b);
+}
 int main(void) {
     stale_token_test(); puts("peer bridge: stale or reused route slot tokens refused PASS");
     local_token_test(); puts("peer bridge: local pair tokens bound to owner and incarnation PASS");
     lists_test(); puts("peer bridge: active, retiring, failing and flow lists follow their flags PASS");
+    flow_index_test(); puts("peer bridge: indexed egress/ingress lookups through fill, collisions and frees PASS");
     return 0;
 }

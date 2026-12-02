@@ -36,6 +36,10 @@ struct ServerInbox {
     ServerInboxStats stats;
     ServerMessage *head, *tail;
     Channel *channels;
+    /* Channel lookup without a table scan: open addressing over channel
+     * index+1 (0: empty), index_mask+1 = a power of two >= 2*max_channels,
+     * and a stack of the slots with no items. */
+    uint32_t *index, index_mask, *free_slots, free_count;
     ServerBudget *budget;
     size_t refs, allocation;
     int pipe[2];
@@ -83,7 +87,39 @@ static void destroy(ServerInbox *in) {
     pthread_mutex_destroy(&in->mu);
     server_budget_free(in->budget); /* every charged buffer held a reference */
     if (in->channels) a.free(a.ctx, in->channels, (size_t)in->limits.max_channels*sizeof(Channel));
+    if (in->index) a.free(a.ctx, in->index, ((size_t)in->index_mask+1)*sizeof *in->index);
+    if (in->free_slots) a.free(a.ctx, in->free_slots, (size_t)in->limits.max_channels*sizeof *in->free_slots);
     a.free(a.ctx, in, bytes);
+}
+
+static uint32_t channel_hash(const ServerInbox *in, const ServerTag *t) {
+    uint64_t h = t->channel*0x9E3779B97F4A7C15ull ^ t->channel_generation*0xC2B2AE3D27D4EB4Full ^
+        t->source_generation*0x165667B19E3779F9ull ^ t->target_generation*0x27D4EB2F165667C5ull;
+    h ^= h >> 31; h *= 0x94D049BB133111EBull; h ^= h >> 29;
+    return (uint32_t)h & in->index_mask;
+}
+static bool channel_matches(const Channel *c, const ServerTag *t) {
+    return c->key == t->channel && c->generation == t->channel_generation &&
+        c->source_generation == t->source_generation && c->target_generation == t->target_generation;
+}
+static ServerTag channel_tag(const Channel *c) {
+    return (ServerTag){.channel = c->key, .channel_generation = c->generation,
+        .source_generation = c->source_generation, .target_generation = c->target_generation};
+}
+/* mu held. Backward-shift deletion keeps every probe chain intact. */
+static void index_remove(ServerInbox *in, uint32_t slot) {
+    ServerTag t = channel_tag(&in->channels[slot]);
+    uint32_t i = channel_hash(in, &t);
+    while (in->index[i] != slot+1) { assert(in->index[i]); i = (i+1) & in->index_mask; }
+    for (uint32_t j = i;;) {
+        j = (j+1) & in->index_mask;
+        if (!in->index[j]) break;
+        ServerTag other = channel_tag(&in->channels[in->index[j]-1]);
+        uint32_t home = channel_hash(in, &other);
+        /* Move j back to the hole at i unless its home lies in (i, j]. */
+        if (i <= j ? (home <= i || home > j) : (home <= i && home > j)) { in->index[i] = in->index[j]; i = j; }
+    }
+    in->index[i] = 0;
 }
 
 static void unref(ServerInbox *in) {
@@ -92,6 +128,13 @@ static void unref(ServerInbox *in) {
     bool last = --in->refs == 0;
     pthread_mutex_unlock(&in->mu);
     if (last) destroy(in);
+}
+
+static void tables_free(ServerInbox *in, const ServerAllocator *a) {
+    if (!in->channels) return;
+    a->free(a->ctx, in->channels, (size_t)in->limits.max_channels*sizeof(Channel));
+    a->free(a->ctx, in->index, ((size_t)in->index_mask+1)*sizeof *in->index);
+    a->free(a->ctx, in->free_slots, (size_t)in->limits.max_channels*sizeof *in->free_slots);
 }
 
 ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator *a, ServerInbox **out) {
@@ -128,19 +171,33 @@ ServerResult server_inbox_new(const ServerInboxLimits *l, const ServerAllocator 
     }
     if (l->max_channels) {
         size_t channel_bytes = (size_t)l->max_channels*sizeof(Channel);
+        uint32_t size = 1;
+        while (size < 2*l->max_channels) size <<= 1;
+        in->index_mask = size-1;
         in->channels = use.alloc(use.ctx, channel_bytes);
-        if (!in->channels) { server_budget_free(in->budget); use.free(use.ctx, in, bytes); return SERVER_NOMEM; }
+        in->index = use.alloc(use.ctx, (size_t)size*sizeof *in->index);
+        in->free_slots = use.alloc(use.ctx, (size_t)l->max_channels*sizeof *in->free_slots);
+        if (!in->channels || !in->index || !in->free_slots) {
+            if (in->channels) use.free(use.ctx, in->channels, channel_bytes);
+            if (in->index) use.free(use.ctx, in->index, (size_t)size*sizeof *in->index);
+            if (in->free_slots) use.free(use.ctx, in->free_slots, (size_t)l->max_channels*sizeof *in->free_slots);
+            server_budget_free(in->budget); use.free(use.ctx, in, bytes); return SERVER_NOMEM;
+        }
         memset(in->channels, 0, channel_bytes);
+        memset(in->index, 0, (size_t)size*sizeof *in->index);
+        /* Lowest slots on top, as the old first-empty scan chose them. */
+        for (uint32_t i = 0; i < l->max_channels; i++) in->free_slots[i] = l->max_channels-1-i;
+        in->free_count = l->max_channels;
     }
     if (pthread_mutex_init(&in->mu, NULL) != 0) {
-        if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
+        tables_free(in, &use);
         server_budget_free(in->budget);
         use.free(use.ctx, in, bytes);
         return SERVER_NOMEM;
     }
     if (pipe(in->pipe) != 0) {
         pthread_mutex_destroy(&in->mu);
-        if (in->channels) use.free(use.ctx, in->channels, (size_t)l->max_channels*sizeof(Channel));
+        tables_free(in, &use);
         server_budget_free(in->budget);
         use.free(use.ctx, in, bytes);
         return SERVER_IO;
@@ -216,7 +273,10 @@ static void uncharge(ServerInbox *in, const ServerTag *t, uint32_t channel, size
         Channel *c = &in->channels[channel];
         assert(c->items && c->bytes >= cost);
         c->items--; c->bytes -= cost;
-        if (!c->items) { assert(!c->head && !c->tail && !c->bytes); in->stats.used_channels--; }
+        if (!c->items) {
+            assert(!c->head && !c->tail && !c->bytes); in->stats.used_channels--;
+            index_remove(in, channel); in->free_slots[in->free_count++] = channel;
+        }
     }
     if (t->session_slot != SERVER_NO_SESSION) {
         Session *s = &in->sessions[t->session_slot];
@@ -228,17 +288,14 @@ static void uncharge(ServerInbox *in, const ServerTag *t, uint32_t channel, size
     unref(in);
 }
 
-/* Called under mu, before allocating payload storage. Empty slots may be
- * reused only after the last reserved or detached buffer releases them. */
+/* Called under mu, before allocating payload storage: the channel's slot,
+ * else the slot a new channel would take (the top of the free stack). Empty
+ * slots return to that stack only after the last reserved or detached
+ * buffer releases them. */
 static uint32_t channel_slot(ServerInbox *in, const ServerTag *t) {
-    uint32_t empty = UINT32_MAX;
-    for (uint32_t i = 0; i < in->limits.max_channels; ++i) {
-        Channel *c = &in->channels[i];
-        if (!c->items) { if (empty == UINT32_MAX) empty = i; }
-        else if (c->key == t->channel && c->generation == t->channel_generation &&
-            c->source_generation == t->source_generation && c->target_generation == t->target_generation) return i;
-    }
-    return empty;
+    for (uint32_t i = channel_hash(in, t); in->index[i]; i = (i+1) & in->index_mask)
+        if (channel_matches(&in->channels[in->index[i]-1], t)) return in->index[i]-1;
+    return in->free_count ? in->free_slots[in->free_count-1] : UINT32_MAX;
 }
 
 static ServerResult reserve_message(ServerProducer *p, const ServerTag *t, size_t length, int klass, ServerMessage **out);
@@ -280,6 +337,10 @@ static ServerResult reserve_message(ServerProducer *p, const ServerTag *t, size_
             if (!c->items) {
                 *c = (Channel){.key=t->channel, .generation=t->channel_generation,
                     .source_generation=t->source_generation, .target_generation=t->target_generation};
+                assert(in->free_count && in->free_slots[in->free_count-1] == channel); in->free_count--;
+                uint32_t i = channel_hash(in, t);
+                while (in->index[i]) i = (i+1) & in->index_mask;
+                in->index[i] = channel+1;
                 in->stats.used_channels++;
                 if (in->stats.used_channels > in->stats.peak_channels) in->stats.peak_channels = in->stats.used_channels;
             }

@@ -109,6 +109,12 @@ struct ServerPeerNetwork {
     uint32_t discovery_live, seed_cursor, gossip_cursor;
     bool gossip_pending;
     ServerBudget *tls_budget, *discovery_budget;
+    /* fd -> end slot of a TLS end, for the reactor's per-call callbacks:
+     * open addressing, key -1 empty, tls_mask+1 >= 4*capacity. Entries are
+     * hints checked against the end (state, tls, tls_fd), so an entry left
+     * behind by a closed fd never answers for a reused one. */
+    int *tls_keys;
+    uint32_t *tls_slots, tls_mask;
 #endif
 };
 static PeerResult write_frame(ServerPeerNetwork *, uint32_t slot, const PeerFrame *);
@@ -371,11 +377,34 @@ static void seed_retry(ServerPeerNetwork *n, PeerEnd *e) {
 }
 #endif
 #if GOGO_PEER_TLS
+static uint32_t tls_home(const ServerPeerNetwork *n, int fd) {
+    return (uint32_t)(((uint64_t)(uint32_t)fd*0x9E3779B97F4A7C15ull) >> 32) & n->tls_mask;
+}
+/* The newest TLS end for this fd (a reused fd replaces the old entry). */
+static void tls_index_put(ServerPeerNetwork *n, int fd, uint32_t slot) {
+    uint32_t i = tls_home(n, fd);
+    while (n->tls_keys[i] != -1 && n->tls_keys[i] != fd) i = (i+1) & n->tls_mask;
+    n->tls_keys[i] = fd; n->tls_slots[i] = slot;
+}
+/* Only if the entry still names this end; backward-shift deletion. */
+static void tls_index_drop(ServerPeerNetwork *n, int fd, uint32_t slot) {
+    uint32_t i = tls_home(n, fd);
+    while (n->tls_keys[i] != fd) { if (n->tls_keys[i] == -1) return; i = (i+1) & n->tls_mask; }
+    if (n->tls_slots[i] != slot) return;
+    for (uint32_t j = i;;) {
+        j = (j+1) & n->tls_mask;
+        if (n->tls_keys[j] == -1) break;
+        uint32_t h = tls_home(n, n->tls_keys[j]);
+        if (i <= j ? (h <= i || h > j) : (h <= i && h > j)) { n->tls_keys[i] = n->tls_keys[j]; n->tls_slots[i] = n->tls_slots[j]; i = j; }
+    }
+    n->tls_keys[i] = -1;
+}
 static ServerPeerTLSConnection *tls_fd(ServerPeerNetwork *n, int fd) {
-    for (uint32_t i = 0; i < n->capacity; i++) {
-        PeerEnd *e = &n->ends[i];
+    for (uint32_t i = tls_home(n, fd); n->tls_keys[i] != -1; i = (i+1) & n->tls_mask) {
+        if (n->tls_keys[i] != fd) continue;
+        PeerEnd *e = &n->ends[n->tls_slots[i]];
         /* Retiring TLS objects can outlive their fd, which may be reused. */
-        if (e->state != END_FREE && e->state != END_CLOSING && e->tls && e->tls_fd == fd) return e->tls;
+        return e->state != END_FREE && e->state != END_CLOSING && e->tls && e->tls_fd == fd ? e->tls : NULL;
     }
     return NULL;
 }
@@ -512,6 +541,7 @@ static void reap(ServerPeerNetwork *n) {
         }
         if (e->announced) { assert(n->stats.cleanup_waiting); n->stats.cleanup_waiting--; }
 #if GOGO_PEER_TLS
+        if (e->tls) tls_index_drop(n, e->tls_fd, i);
         server_peer_tls_connection_free(e->tls);
         if (e->discovery_storage) { free(e->discovery_storage); assert(n->discovery_live); --n->discovery_live; }
         end_uncharge(n, e);
@@ -629,6 +659,7 @@ static void tls_start(ServerPeerNetwork *n, uint32_t slot, int fd, bool dialer, 
     if (result != SERVER_OK) {
         end_fail(n, slot, PEER_CLOSED); return;
     }
+    tls_index_put(n, fd, slot);
     tls_progress(n, slot, now);
 }
 #endif
@@ -1425,6 +1456,9 @@ void server_peer_network_free(ServerPeerNetwork *n) {
     server_budget_free(n->tls_budget); server_budget_free(n->discovery_budget);
     free(n->member_entries); free(n->member_scratch); free(n->member_versions); free(n->member_seen);
 #endif
+#if GOGO_PEER_TLS
+    free(n->tls_keys); free(n->tls_slots);
+#endif
     free(n->ends); free(n->remote); free(n->events); free(n);
 }
 ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNetworkConfig *c,
@@ -1446,8 +1480,17 @@ ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNe
     n->peer_capacity = server_peer_capacity(n->peers);
     n->capacity = n->peer_capacity + n->peers->max_pending; n->watch_count = n->capacity+3;
     n->ends = calloc(n->capacity, sizeof *n->ends); n->remote = calloc(n->peer_capacity+1, sizeof *n->remote);
+#if GOGO_PEER_TLS
+    n->tls_mask = 1; while (n->tls_mask+1 < 4*n->capacity) n->tls_mask = n->tls_mask*2+1;
+    n->tls_keys = malloc(((size_t)n->tls_mask+1)*sizeof *n->tls_keys);
+    n->tls_slots = malloc(((size_t)n->tls_mask+1)*sizeof *n->tls_slots);
+    if (n->tls_keys) for (uint32_t i = 0; i <= n->tls_mask; i++) n->tls_keys[i] = -1;
+#endif
     n->events = calloc(n->watch_count, sizeof *n->events); ServerResult r = SERVER_NOMEM;
     if (!n->ends || !n->remote || !n->events) goto fail;
+#if GOGO_PEER_TLS
+    if (!n->tls_keys || !n->tls_slots) goto fail;
+#endif
     for (uint32_t i = 0; i < n->capacity; i++) n->ends[i].fd = -1;
     for (uint32_t i = 0; i < n->peer_capacity; i++) {
         n->remote[i].outbound = n->remote[i].active = n->remote[i].sync.outbound = UINT32_MAX;
