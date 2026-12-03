@@ -1,0 +1,253 @@
+// The Raspberry Pi board demo, for a Pi with a PiSugar Whisplay HAT: the
+// screen, the button through the standard key path, and the RGB LED, all
+// by board-neutral names (tui.OpenKeys, gpio.LedRed ...), so the same
+// source builds for the StickS3 too (two buttons, no LED).
+//
+// With the Whisplay's one button (tui's one-button mode, decided at the
+// release): a short press (Down) shows the next LED colour (red, green,
+// blue, white, off); a long press (Enter, 0.6 s) switches busy mode on
+// and off, in which a worker actor computes without pause, so the runtime
+// never idles, and the screen is redrawn as fast as the worker reports
+// (the button must still work); a very long press (Esc,
+// 1.5 s) ends the program, with the LED off. On the StickS3: A is Enter,
+// B is Down, B held is Esc.
+//
+// It also shows how the board refuses lines: the backlight's (BCM 22 on
+// the Whisplay) is Busy, a ButtonB the board lacks is NotFound.
+//
+// Run it on the Pi (gogo.toml names the target and the ssh port), or on
+// this computer with the Pi simulated:
+//
+//	gogo run examples/whisplay
+//	gogo run -simulate examples/whisplay
+//
+// In the simulation the button is line 17, active high: type "17 1" and
+// "17 0" lines, with "sleep 700" between them for a long press; the LED
+// lines (25, 24, 23, active low) show as "gpio: pin N = V" on stderr.
+//
+// The screen is optional (below): without one the demo runs on the
+// console alone.
+//
+//gogo:optional screen
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/gpio"
+	"gogo/port"
+	"gogo/screen"
+	"gogo/strconv"
+	"gogo/tui"
+)
+
+// The LED colours, in the order a short press steps through them.
+var colours = []string{"red", "green", "blue", "white", "off"}
+
+// rgb is the LED's three lines on and off for colour i.
+func rgb(i int) (int, int, int) {
+	switch colours[i] {
+	case "red":
+		return 1, 0, 0
+	case "green":
+		return 0, 1, 0
+	case "blue":
+		return 0, 0, 1
+	case "white":
+		return 1, 1, 1
+	}
+	return 0, 0, 0
+}
+
+type state struct {
+	scr     tui.Screen
+	hasScr  bool
+	leds    []actor.PID // red, green, blue; empty when the board has no RGB LED
+	colour  int         // index into colours
+	busy    bool
+	spinner actor.PID // the busy worker
+	frames  int       // redraws in busy mode
+	seconds int
+	last    string // the last key
+}
+
+type tick struct{}
+
+// frame is the busy worker's report: redraw.
+type frame struct{}
+
+// spin computes forever, telling main to redraw every so often; it keeps
+// the runtime runnable (no idle moment) until it is killed.
+func spin(main actor.PID) {
+	x := 0
+	for {
+		for i := 0; i < 20000; i++ {
+			x = x*31 + i
+		}
+		actor.Send(main, frame{})
+	}
+}
+
+func keyName(k tui.Key) string {
+	switch k.Code {
+	case tui.KeyDown:
+		return "Down"
+	case tui.KeyEnter:
+		return "Enter"
+	case tui.KeyEsc:
+		return "Esc"
+	case tui.KeyUp:
+		return "Up"
+	}
+	return "key " + strconv.Itoa(k.Code)
+}
+
+// openLeds opens the RGB LED's three lines, off; nil if the board lacks one.
+func openLeds() []actor.PID {
+	var out []actor.PID
+	for _, pin := range []int{gpio.LedRed, gpio.LedGreen, gpio.LedBlue} {
+		p, err := port.Open("gpio", gpio.Config{Pin: pin, Mode: gpio.Output})
+		if err != nil {
+			for _, q := range out {
+				port.Close(q)
+			}
+			println("whisplay: no RGB LED (" + err.Error() + ")")
+			return nil
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func setLed(st state) {
+	if len(st.leds) == 0 {
+		return
+	}
+	r, g, b := rgb(st.colour)
+	actor.Send(st.leds[0], gpio.Write{Value: r})
+	actor.Send(st.leds[1], gpio.Write{Value: g})
+	actor.Send(st.leds[2], gpio.Write{Value: b})
+}
+
+func draw(st state) {
+	if !st.hasScr {
+		return
+	}
+	f := tui.NewFrame(st.scr)
+	tui.Clear(f)
+	tui.Color(f, screen.BrightCyan, screen.Black)
+	tui.PrintAt(f, 0, 0, "gogo on a Raspberry Pi")
+	tui.Color(f, screen.White, screen.Black)
+	tui.PrintAt(f, 0, 2, "screen "+strconv.Itoa(st.scr.Cols)+"x"+strconv.Itoa(st.scr.Rows))
+	tui.PrintAt(f, 0, 3, "uptime "+strconv.Itoa(st.seconds)+" s")
+	tui.PrintAt(f, 0, 5, "LED    "+colours[st.colour])
+	tui.PrintAt(f, 0, 6, "key    "+st.last)
+	mode := "idle"
+	if st.busy {
+		mode = "busy, frame " + strconv.Itoa(st.frames)
+	}
+	tui.PrintAt(f, 0, 7, "mode   "+mode)
+	tui.Color(f, screen.Gray, screen.Black)
+	tui.PrintAt(f, 0, st.scr.Rows-3, "short: next colour")
+	tui.PrintAt(f, 0, st.scr.Rows-2, "long: busy mode on/off")
+	tui.PrintAt(f, 0, st.scr.Rows-1, "very long: quit")
+	tui.Flush(st.scr)
+}
+
+// refusals shows the board keeping its own lines.
+func refusals() {
+	_, err := port.Open("gpio", gpio.Config{Pin: 22, Mode: gpio.Output})
+	println("whisplay: pin 22 (backlight):", errName(err))
+	_, err = port.Open("gpio", gpio.Config{Pin: gpio.ButtonB, Mode: gpio.InputPullUp})
+	println("whisplay: ButtonB:", errName(err))
+}
+
+func errName(err error) string {
+	switch {
+	case err == nil:
+		return "open"
+	case errors.Is(err, errors.Busy):
+		return "Busy"
+	case errors.Is(err, errors.NotFound):
+		return "NotFound"
+	}
+	return err.Error()
+}
+
+func main() {
+	var st state
+	st.scr, st.hasScr = tui.Open(screen.Config{})
+	if st.hasScr {
+		println("whisplay: screen " + strconv.Itoa(st.scr.Cols) + "x" + strconv.Itoa(st.scr.Rows))
+	} else {
+		println("whisplay: no screen")
+	}
+	keys, ok := tui.OpenKeys(tui.Buttons{A: tui.ButtonA, B: tui.ButtonB})
+	if !ok {
+		println("whisplay: no keys")
+		return
+	}
+	if keys.One {
+		println("whisplay: one button: short = next colour, long = busy mode, very long = quit")
+	}
+	refusals()
+	st.leds = openLeds()
+	st.colour = len(colours) - 1 // off
+	st.last = "-"
+	self := actor.Self()
+	actor.SendAfter(self, tick{}, 1000)
+	draw(st)
+	for {
+		msg := actor.Receive()
+		k2, k, ui := tui.Event(st.scr, keys, msg)
+		keys = k2
+		if !ui {
+			switch msg.(type) {
+			case tick:
+				st.seconds++
+				actor.SendAfter(self, tick{}, 1000)
+				draw(st)
+			case frame:
+				if st.busy {
+					st.frames++
+					draw(st)
+				}
+			}
+			continue
+		}
+		if k.Code == tui.KeyNone {
+			continue
+		}
+		st.last = keyName(k)
+		println("whisplay: key", st.last)
+		switch k.Code {
+		case tui.KeyDown:
+			st.colour = (st.colour + 1) % len(colours)
+			setLed(st)
+			println("whisplay: LED", colours[st.colour])
+		case tui.KeyEnter:
+			st.busy = !st.busy
+			if st.busy {
+				st.frames = 0
+				st.spinner = actor.Spawn(func() { spin(self) })
+				println("whisplay: busy mode on")
+			} else {
+				actor.Kill(st.spinner, actor.Shutdown)
+				println("whisplay: busy mode off after", st.frames, "frames")
+			}
+		case tui.KeyEsc:
+			if st.busy {
+				actor.Kill(st.spinner, actor.Shutdown)
+			}
+			st.colour = len(colours) - 1
+			setLed(st)
+			println("whisplay: bye")
+			tui.CloseKeys(keys)
+			if st.hasScr {
+				tui.Close(st.scr)
+			}
+			return
+		}
+		draw(st)
+	}
+}

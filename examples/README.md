@@ -2,7 +2,8 @@
 
 Demo programs. Each directory is one program (or a host program that
 embeds gogo); its `gogo.toml` names the board it is for, so `gogo run
-examples/NAME` installs it on that board. A board program also runs on
+examples/NAME` installs it on that board (a Raspberry Pi program runs on
+the Pi, or here with `gogo run -simulate`). A board program also runs on
 this computer in `gogo-sim` (book, chapter 12); the comment at the top of
 `main.gg` (or the `README.md`) says how. `make test-examples` builds every
 one of them.
@@ -36,3 +37,4 @@ one of them.
 | [snake](snake/) | the game, on the text screen |
 | [sticks3_demo](sticks3_demo/) | a crash and the supervisor's restart, on the StickS3 |
 | [tuidemo](tuidemo/) | a menu-driven text UI with `gogo/tui` |
+| [whisplay](whisplay/README.md) | a Raspberry Pi with a Whisplay HAT as a board: the screen, the one button and the RGB LED by board-neutral names; `gogo run -simulate` on this computer |

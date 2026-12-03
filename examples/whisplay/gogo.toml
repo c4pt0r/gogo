@@ -1,0 +1,4 @@
+# A Raspberry Pi with a PiSugar Whisplay HAT (see gogo help target).
+# gogo run -simulate examples/whisplay runs it on this computer with the
+# Pi simulated.
+target = "rpi-whisplay"

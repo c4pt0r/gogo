@@ -137,6 +137,18 @@ lint:
 test-examples: vm server $(BUILD)/gogovm_mcu gogo-cmd
 	tools/examples.sh $(BUILD)
 
+# The Raspberry Pi targets on this computer (docs/plans/2026-12-02-rpi-board-design.md
+# section 16, "simulate e2e"): gogo-server --board P --simulate registers
+# exactly each profile's derived set, the Whisplay demo runs on the
+# simulated board, a program needing what a board lacks is refused at
+# build and at load, a busy program still gets its keys (the pump), and
+# local mode's key debounce runs in the VM's clock.
+.PHONY: test-rpi-sim
+test-rpi-sim: vm server gogo-cmd
+	GOGO_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_VM=$(CURDIR)/$(BUILD)/gogovm go test -count=1 \
+		-run '^(TestBoard|TestSimulatedWhisplayDemo|TestLocalKeyDebounceClock|TestTargetChecks)' ./cmd/gogo/
+	go test -count=1 ./boards/
+
 # Every example in the book runs and prints what the book shows
 # (docs/book/examples/run.sh, with this build's gogo, gogo-server, which
 # gogo run uses and chapter 24's server programs run in, and gogo-sim for

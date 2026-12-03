@@ -91,6 +91,8 @@ jobs:
           mdbook --version
       - name: make test
         run: make test
+      - name: Raspberry Pi simulation (gogo-server --board --simulate)
+        run: make test-rpi-sim
       - name: Reactor distribution regression (native epoll or kqueue)
         run: make test-dist-reactor
       - name: Distribution regression on gogo-server --star
