@@ -2,7 +2,9 @@
 # workflow), run the test suite on macOS and Linux: make test (C and Go tests, lint, the examples and the
 # book's examples, the book's website (make site-check), the size checks
 # where the ESP-IDF compiler is present, which it is not here), make
-# test-lib, make test-tls-asan and make test-board-ports-tsan.
+# test-lib, make test-tls-asan and make test-board-ports-tsan; and, in the
+# rpi-arm64 job, the Raspberry Pi board build for linux/arm64 (its tests
+# under qemu, and gpio-sim where the runner has it).
 #
 # The "tls" port is built from mbedTLS's source, which the build takes
 # from ESP-IDF (components/mbedtls/mbedtls). Rather than install ESP-IDF,
@@ -163,3 +165,49 @@ jobs:
         run: make test-tls-asan
       - name: make test-board-ports-tsan
         run: make test-board-ports-tsan
+
+  # The Raspberry Pi board build (docs/plans/2026-12-02-rpi-board-design.md
+  # section 16): gogo-server for linux/arm64 with the board platform, built
+  # with the Debian cross compiler as the release builds it; the Linux
+  # board tests (the gpio driver over a fake kernel) built for arm64 and
+  # run under qemu; the Raspberry Pi simulation tests with the arm64
+  # gogo-server under qemu; and, where the runner's kernel has the module,
+  # the gpio driver against the kernel's gpio-sim (make test-gpio-sim; it
+  # reports "skipped" otherwise).
+  rpi-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.1"
+          cache: false
+      - name: Cross compiler and qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+      - name: gogo-server for linux/arm64 (the release's way, OpenSSL built in)
+        env:
+          CC_linux_arm64: aarch64-linux-gnu-gcc
+        run: |
+          GOGO_RELEASE_WORK="$RUNNER_TEMP/work" tools/release.sh server out linux/arm64
+          file out/gogo-server-linux-arm64
+      - name: Linux board tests for arm64, under qemu
+        run: |
+          make BUILD=build-arm64 CC=aarch64-linux-gnu-gcc LINUX_BOARD=1 \
+            QEMU="qemu-aarch64-static -L /usr/aarch64-linux-gnu" test-linux-board
+      - name: Raspberry Pi simulation with the arm64 gogo-server
+        run: |
+          printf '#!/bin/sh\nexec qemu-aarch64-static -L /usr/aarch64-linux-gnu "%s" "$@"\n' \
+            "$PWD/out/gogo-server-linux-arm64" > "$RUNNER_TEMP/gogo-server"
+          chmod +x "$RUNNER_TEMP/gogo-server"
+          "$RUNNER_TEMP/gogo-server" --board rpi-whisplay --simulate --provides
+          GOGO_SERVER="$RUNNER_TEMP/gogo-server" go test -count=1 \
+            -run '^(TestBoardProvidesMatchServer|TestSimulatedWhisplayDemo|TestBoardRefusesMissing|TestBoardFlags)$' ./cmd/gogo/
+      - name: gpio-sim (the real kernel uAPI), if the runner has the module
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          make test-gpio-sim

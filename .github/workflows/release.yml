@@ -9,9 +9,12 @@
 # `gogo setup` does not see it. It downloads the assets by name
 # (cmd/gogo/setup_release.go).
 #
-# The gogo-sim and gogo-server assets are best-effort: if one fails to
-# build or to run, the release goes ahead with the firmware and gogo, and
-# the run's summary lists the missing ones. Run by hand
+# The gogo-sim and gogo-server assets are best-effort, except
+# gogo-server-linux-arm64, the runtime of the Raspberry Pi targets: if one
+# of the others fails to build or to run, the release goes ahead with the
+# firmware, gogo and gogo-server-linux-arm64, and the run's summary lists
+# the missing ones; without gogo-server-linux-arm64 there is no release.
+# Run by hand
 # (workflow_dispatch), it builds and checks everything, the summary
 # included, but creates no release.
 name: release
@@ -180,7 +183,9 @@ jobs:
     # program before it is uploaded (Rosetta for darwin-amd64 when the
     # runner has it, qemu for linux-arm64); the native one also runs
     # 'gogo run' from next to gogo and the mutual TLS smoke test, two
-    # processes and a Call between them (tools/server-smoke.sh).
+    # processes and a Call between them (tools/server-smoke.sh). The Linux
+    # ones (the Raspberry Pi targets' runtime) also run the program as a
+    # simulated rpi-whisplay board and must list its requirement names.
     strategy:
       fail-fast: false
       matrix:
@@ -251,7 +256,15 @@ jobs:
               run=(arch -x86_64 "$s") ;;
             *) run=("$s") ;;
             esac
-            if "${run[@]}" "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got" &&
+            board=ok
+            case "$s" in
+            *linux-*)
+              "${run[@]}" --board rpi-whisplay --simulate --provides | grep -qx screen &&
+                "${run[@]}" --board rpi-whisplay --simulate --screen none --fs-root "$RUNNER_TEMP/fs" \
+                  "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got-board" &&
+                diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got-board" || board=failed ;;
+            esac
+            if [ "$board" = ok ] && "${run[@]}" "$RUNNER_TEMP/pkgs.ggb" > "$RUNNER_TEMP/got" &&
               diff tests/golden/pkgs/expected.out "$RUNNER_TEMP/got"; then
               echo "ran $s"
             else
@@ -294,7 +307,8 @@ jobs:
 
   release:
     needs: [firmware, cli, vm, server]
-    # gogo-sim and gogo-server are best-effort: only the firmware and gogo must have built.
+    # gogo-sim and gogo-server are best-effort, but for gogo-server-linux-arm64
+    # (checked below): the firmware and gogo must have built.
     if: ${{ !cancelled() && needs.firmware.result == 'success' && needs.cli.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -320,6 +334,11 @@ jobs:
             [ -f "out/gogo-server-$t" ] || missing="$missing gogo-server-$t"
           done
           [ -z "$missing" ] || echo "::warning::release without$missing (see the vm and server jobs)"
+          # The Raspberry Pi targets run in it: a required asset.
+          if [ ! -f out/gogo-server-linux-arm64 ]; then
+            echo "::error::no gogo-server-linux-arm64 (the Raspberry Pi targets' runtime): no release"
+            exit 1
+          fi
           {
             if [ -n "$missing" ]; then
               echo "**Missing:**$missing. The firmware and gogo assets are complete; see the vm and server jobs."

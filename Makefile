@@ -158,6 +158,17 @@ $(BUILD)/test_gpio_linux: $(LINUX_BOARD_TEST_SRCS) $(VM_SRCS) $(wildcard runtime
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/include -Iplatform/unix -Iplatform/linux -o $@ $(LINUX_BOARD_TEST_SRCS) $(VM_SRCS)
 
+# The same driver against the kernel's uAPI on a gpio-sim chip (root:
+# tools/gpio-sim.sh loads gpio-sim and makes the chip; it says "skipped"
+# where the module is missing). Not part of make test.
+GPIO_SIM_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/linux/test/test_gpio_sim.c platform/linux/gpio_linux.c platform/linux/linux_io.c
+.PHONY: test-gpio-sim
+test-gpio-sim: $(BUILD)/test_gpio_sim
+	sudo tools/gpio-sim.sh $(BUILD)/test_gpio_sim
+$(BUILD)/test_gpio_sim: $(GPIO_SIM_TEST_SRCS) $(VM_SRCS) $(wildcard runtime/vm/*.h) $(wildcard runtime/vm/test/*.h) $(PLAT_HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/include -Iplatform/unix -Iplatform/linux -o $@ $(GPIO_SIM_TEST_SRCS) $(VM_SRCS)
+
 # The Raspberry Pi targets on this computer (docs/plans/2026-12-02-rpi-board-design.md
 # section 16, "simulate e2e"): gogo-server --board P --simulate registers
 # exactly each profile's derived set, the Whisplay demo runs on the

@@ -8,7 +8,10 @@
 # It picks the files for this OS (macOS, Linux) and CPU (amd64, arm64),
 # checks them against the release's SHA256SUMS and installs them in
 # /usr/local/bin, or ~/.local/bin when /usr/local/bin is not writable. A
-# release without gogo-server or gogo-sim for this computer only warns.
+# release without gogo-server or gogo-sim for this computer only warns,
+# except on linux/arm64: gogo-server-linux-arm64 is a required asset, the
+# runtime of the Raspberry Pi targets (on a Pi, 'gogo run' from another
+# computer runs programs in it).
 #
 #   GOGO_VERSION=v0.1.0       a release tag (default: the latest release)
 #   GOGO_INSTALL_DIR=~/bin    where to install
@@ -90,8 +93,13 @@ install_one() {
 }
 
 install_one gogo "gogo-$os-$arch" || die "the release has no gogo-$os-$arch"
-install_one gogo-server "gogo-server-$os-$arch" ||
-	say "warning: the release has no gogo-server-$os-$arch ('gogo run' on this computer needs it: build it with make server)"
+if [ "$os-$arch" = linux-arm64 ]; then
+	install_one gogo-server gogo-server-linux-arm64 ||
+		die "the release has no gogo-server-linux-arm64 (the Raspberry Pi runtime, a required asset)"
+else
+	install_one gogo-server "gogo-server-$os-$arch" ||
+		say "warning: the release has no gogo-server-$os-$arch ('gogo run' on this computer needs it: build it with make server)"
+fi
 install_one gogo-sim "gogo-sim-$os-$arch" ||
 	say "warning: the release has no gogo-sim-$os-$arch (the board simulator: build it with make vm)"
 
