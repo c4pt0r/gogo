@@ -2942,6 +2942,37 @@ can serve two devices, and the table can be a board's `static const`).
   `platform_now_ms` is absolute `CLOCK_MONOTONIC` ms, the VM's own base
   (`h_now`), because `gpio_event` subtracts the VM's `t0` from an event's
   stamp.
+- **Linux board platform (`platform/linux/`).** Built into `gogo-server`
+  when the compiler targets Linux (`LINUX_BOARD`, so a cross build for
+  linux/arm64 counts); `gogo-server --board P` without `--simulate` then
+  runs on the board's hardware (`board_local.c`). The gpio HAL
+  (`gpio_linux.c`) talks to the gpiochip character device, uAPI v2, with
+  no libgpiod: the header chip found by label and line count, one line
+  request per open pin (the mode's bias, both edges for a watched input,
+  an output's first level as an `OUTPUT_VALUES` attribute), the watched
+  requests in one epoll set that is the local `poll_fd`, read by
+  `readable` when the domain waits and by `pump` while it is busy. An
+  event's kernel timestamp is `CLOCK_MONOTONIC`, the VM's own base, so it
+  goes to `gpio_edge` as it is and debouncing measures when the edge
+  happened; kernel debounce and `ACTIVE_LOW` are not used (inversion and
+  debounce are the shared driver's). A `line_seqno` gap (queue overflow)
+  resynchronises from the line's value. Release: a raw output becomes an
+  unbiased input; an inverted output alias an input pulled to its
+  inactive level (`release = "pull"`, the default) or kept driven
+  (`"drive"`); EBUSY is logged with the holder. All system calls go
+  through a `LinuxIo` table, so `make test-linux-board` runs the driver
+  over a fake kernel (chips, requests, event queues with seqno gaps,
+  epoll) and `make test-gpio-sim` against the kernel's gpio-sim. The LCD
+  (`st7789_linux.c`, phase-2 console driver) holds DC, RST and the
+  backlight, sends the named init table (`runtime/screen/st7789_init.h`)
+  over spidev in messages of at most `bufsiz` bytes, and draws the text
+  console from a render thread at most once per `frame_ms`, taking the
+  dirty rows and a snapshot under a mutex and rendering outside it; at
+  exit (also SIGHUP, a dropped ssh session) the panel sleeps and the
+  backlight line is pulled off. The Linux build has `GOGO_MAX_SOURCES=10`
+  (the board's ports and a spare), `CONSOLE_ROWS=22` (the console's dirty
+  mask is 32 bits) and the CJK font embedded with `.incbin`
+  (`font_blob.S`).
 - **Not libgogo.** The boards do not boot through the embedding API.
   `gogo.h` is the stable surface for hosts that bring only a `gogo_host`
   and host ports; a board needs what that API hides on purpose (the

@@ -30,3 +30,4 @@
 - [22. Extending gogo with C](22-extending-with-c.md)
 - [23. Bluetooth LE](23-bluetooth.md)
 - [24. Servers: Domains and Peers](24-servers.md)
+- [25. Raspberry Pi](25-raspberry-pi.md)

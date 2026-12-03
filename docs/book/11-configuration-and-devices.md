@@ -277,7 +277,7 @@ shows what the VM runs with (section 6.2 has the table per platform).
 later; anything else is yours. A dotted prefix per program (`demo.url`,
 `fsdemo.mode`) keeps keys apart.
 
-## 11.4 The two boards
+## 11.4 The boards
 
 | | M5StickS3 | Cardputer ADV |
 |---|---|---|
@@ -297,6 +297,14 @@ your board (chapter 2).
 On both boards the VM gets 160 KB of internal RAM for actors (16 KB per
 actor by default) and runs on the second CPU core, while Wi-Fi and the
 screen run on the first.
+
+A **Raspberry Pi** target (chapter 25) has no firmware or flash layout:
+the program runs in `gogo-server` on the Pi, started over ssh by `gogo
+run`. Its console is the program's output streamed back over ssh, also
+shown on the HAT's LCD (40 x 22 cells on the Whisplay). `sys.Config`
+reads the file `$GOGO_CONFIG`, else `~/.gogo/config`, on the Pi, as
+`gogo run` on a computer does; `gogo config` for a Pi comes later.
+`/flash` is `~/.local/share/gogo/flash` on the Pi.
 
 ### Flash layout
 

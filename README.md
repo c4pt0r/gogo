@@ -27,7 +27,7 @@ third-party libraries. An idle actor costs about 150 bytes.
 |---|---|---|
 | M5StickS3 | ESP32-S3 (8 MB PSRAM) | buttons, battery, IMU, IR send and receive, mic and speaker, Wi-Fi |
 | Cardputer ADV | ESP32-S3 (no PSRAM) | 56-key keyboard, `/sd` card, IMU, IR send, mic and speaker, Wi-Fi |
-| Raspberry Pi + Whisplay HAT | Pi 5 (Linux, aarch64) | in progress: target `rpi-whisplay`, runs in `gogo-server`; screen, one button, RGB LED; simulated with `gogo run -simulate` |
+| Raspberry Pi + Whisplay HAT | Pi 5 (Linux, aarch64) | in progress: target `rpi-whisplay`, runs on a Pi 5 in `gogo-server` over ssh (one button, RGB LED, the console on the LCD); screen port next; simulated with `gogo run -simulate` |
 
 The two ESP32 boards use one ESP-IDF firmware tree (`platform/esp32s3`),
 selected with `GOGO_BOARD`; a Raspberry Pi is described by a board
@@ -162,7 +162,14 @@ imported as `gogo/<name>` (`"gogo/fmt"`, not `"fmt"`).
 
 Without building from source, `install.sh` installs `gogo`,
 `gogo-server` and `gogo-sim` from a release (macOS and Linux); `gogo run`
-finds `gogo-server` next to `gogo`.
+finds `gogo-server` next to `gogo`. `gogo-server-linux-arm64` is a
+required release asset: it is the runtime of the Raspberry Pi targets.
+
+**On a Raspberry Pi.** Put `gogo-server-linux-arm64` on the Pi as
+`~/.local/bin/gogo-server`, set `target = "rpi-whisplay"` and `port =
+"ssh://HOST"` in the program's `gogo.toml`, and `gogo run` builds the
+program, copies it over ssh and runs it on the Pi. Book chapter
+[25](docs/book/25-raspberry-pi.md) has the setup.
 
 `gogo` with no arguments (or `gogo help`) lists its commands, grouped
 as Develop (`run`, `build`, `info`, `env`), Boards (`setup`, `flash`,

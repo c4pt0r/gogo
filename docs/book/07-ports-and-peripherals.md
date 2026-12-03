@@ -226,7 +226,11 @@ button on the Cardputer ADV (active low). On a Raspberry Pi the pin
 numbers are BCM GPIO numbers, 0-27; the base profile keeps 0-1 (the HAT
 ID EEPROM), 2-3 (I2C1) and 7-11 (SPI0), and a HAT's profile adds the
 lines its parts use (the Whisplay: 4, 18-22 and 27). Opening a kept line
-fails with `errors.Busy`.
+fails with `errors.Busy`, and so does a line the Linux kernel or another
+program holds (`gogo-server` names the holder on stderr). When a Pi
+port closes, a plain output becomes an unbiased input and an active-low
+LED alias an input pulled to its off level, so it does not glow
+(chapter 25).
 
 ### Board lines: aliases
 

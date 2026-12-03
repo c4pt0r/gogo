@@ -32,6 +32,7 @@ and assumes no knowledge of embedded programming or Erlang.
 22. [Extending gogo with C](22-extending-with-c.md): why there is no FFI, port drivers in C (the driver table, events, memory, requirements, optional features, host simulation), a tested driver with generic types, host ports, pitfalls
 23. [Bluetooth LE](23-bluetooth.md): the `"ble"` port, a peripheral a phone app talks to: services and characteristics, events, values a phone reads, notifications with flow control, nRF Connect, the host simulation, memory and Wi-Fi
 24. [Servers: Domains and Peers](24-servers.md): `gogo-server`, a server process of several VMs (domains) on their own threads that connects directly to other servers: what a domain is, wide PIDs and boots, one process to several hosts, mutual TLS and discovery, readiness, drains and rebuilds, budgets, statistics, diagnostics, sizing
+25. [Raspberry Pi](25-raspberry-pi.md): a Pi with a HAT as a board: the Pi targets and their profiles, models, setting up a Pi, `gogo run` over `ssh://`, the button and the LED, lines left safe, the console on the LCD, checking a Pi
 
 [Known issues](../known-issues.md) lists gogo's open limitations, with
 workarounds.

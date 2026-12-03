@@ -1683,11 +1683,32 @@ LE".
 
 ## Raspberry Pi
 
-- **Simulation only, so far.** The Raspberry Pi targets build, and run on
-  this computer with `gogo run -simulate` (`gogo-server --board P
-  --simulate`); running on the Pi itself needs the Linux board platform
-  (gpio over the kernel's character device, the LCD), which comes next.
-- **Pi 5 only in tests.** The header chip of the Pi 4 (`pinctrl-bcm2711`,
+- **Foreground over ssh only, no service yet.** `gogo run` with `port =
+  "ssh://HOST"` runs a program on the Pi in the foreground (book chapter
+  25). Nothing starts at boot, and `gogo monitor`, `gogo push`, `gogo
+  config` and `gogo device` do not work over ssh yet; `gogo-server` is
+  installed by hand (`gogo setup` for a Pi comes later).
+- **No screen port on the Pi yet.** The HAT's LCD shows the text console
+  only; a program that opens `screen` is refused at load on the Pi (it
+  runs under `gogo run -simulate`). The screen port comes next.
+- **One domain, no peer cluster.** A Pi program runs as one domain in a
+  process of its own; `gogo/peer` reaches only domains of that process,
+  and `--board` with `--peer-config` is refused.
+- **Lines held by other software are Busy.** A line the kernel or another
+  program holds (a HAT's own status service, say) fails to open with
+  `errors.Busy`; `gogo-server` names the holder once on stderr. Stop that
+  program first.
+- **One ssh connection per step.** Each `gogo run` makes three ssh
+  connections (find `gogo-server`, copy the image, run) at about 100-300
+  ms each, and copies the image every time. An ssh `ControlMaster`
+  removes most of the cost.
+- **gpio-sim coverage only in CI.** The gpio driver's tests against the
+  kernel's gpio-sim (`make test-gpio-sim`) run in the CI job where the
+  runner's kernel has the module; they have not been run elsewhere (the
+  Pi's kernel has no gpio-sim module). The fake-kernel tests (`make
+  test-linux-board`) and the checks on a Pi 5 (`tools/rpi-acceptance.sh`)
+  cover the same driver.
+- **Pi 5 only on hardware.** The header chip of the Pi 4 (`pinctrl-bcm2711`,
   58 lines) and of the Pi 3 and Zero 2 W (`pinctrl-bcm2835`, 54 lines)
   is in the `rpi` profile from their device trees; they are expected to
   work but untested. Only 64-bit Raspberry Pi OS (aarch64) is supported.
