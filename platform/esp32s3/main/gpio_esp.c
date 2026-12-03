@@ -44,8 +44,11 @@ static void gpio_isr(void *arg) {
 static int h_config(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *debounce_ms) {
     (void)ctx;
     (void)debounce_ms;
-    /* An output's first level is latched before the pin becomes an output. */
-    if (mode == GPIO_OUTPUT && GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) gpio_set_level((gpio_num_t)pin, level != 0);
+    /* An aliased output's first level (its off level) is latched before
+     * the pin becomes an output; a raw output keeps the level its
+     * register holds, as before aliases. */
+    if (mode == GPIO_OUTPUT && pins[pin].alias && GPIO_IS_VALID_OUTPUT_GPIO((int)pin))
+        gpio_set_level((gpio_num_t)pin, level != 0);
     if (mode == GPIO_OUTPUT ? !GPIO_IS_VALID_OUTPUT_GPIO((int)pin) : !GPIO_IS_VALID_GPIO((int)pin)) return -1;
     if (watch && !isr_service) {
         esp_err_t err = gpio_install_isr_service(0);
