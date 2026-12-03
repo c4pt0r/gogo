@@ -1,7 +1,9 @@
 /* Hardware-independent text grid for the on-screen debug console.
  *
- * 40 columns x 11 rows of 6x12 pixel cells (240x132 of a 240x135 landscape
- * screen). ASCII takes one column, CJK/full-width characters two. Input is a
+ * 40 columns x CONSOLE_ROWS rows of 6x12 pixel cells: 11 rows by default
+ * (240x132 of the ESP32 boards' 240x135 landscape screen); a build may
+ * define CONSOLE_ROWS up to 32 (the Linux board build: 22, for the
+ * Whisplay's 240x280). ASCII takes one column, CJK/full-width characters two. Input is a
  * UTF-8 byte stream decoded incrementally. No allocation; not thread-safe:
  * the caller holds a lock around console_write / console_take_dirty /
  * console_render_row.
@@ -16,7 +18,9 @@
 #include "font.h"
 
 #define CONSOLE_COLS 40
+#ifndef CONSOLE_ROWS
 #define CONSOLE_ROWS 11
+#endif
 #define CONSOLE_CELL_W 6
 #define CONSOLE_CELL_H 12
 #define CONSOLE_PX_W (CONSOLE_COLS * CONSOLE_CELL_W) /* 240 */
@@ -27,7 +31,7 @@ enum { CON_WHITE = 0, CON_RED = 1 };
 
 typedef struct Console {
     uint32_t cell[CONSOLE_ROWS][CONSOLE_COLS]; /* layout in console.c; 0 = blank */
-    uint16_t dirty;                            /* bit r = row r changed */
+    uint32_t dirty;                            /* bit r = row r changed */
     uint8_t row, col;                          /* cursor; col == COLS: wrap pending */
     uint8_t need;                              /* UTF-8: continuation bytes still expected */
     uint32_t acc;                              /* UTF-8: bits decoded so far */
@@ -40,7 +44,7 @@ void console_init(Console *c); /* blank grid, all rows dirty */
 void console_write(Console *c, const char *s, size_t n, uint8_t color);
 
 /* Returns and clears the dirty mask (bit r = row r changed). */
-uint16_t console_take_dirty(Console *c);
+uint32_t console_take_dirty(Console *c);
 
 /* Number of columns (1 or 2) a code point occupies. Pure function of cp. */
 int console_cp_cols(uint32_t cp);

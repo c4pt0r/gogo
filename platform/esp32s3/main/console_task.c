@@ -188,7 +188,7 @@ static void render_main(void *arg) {
             continue;
         }
 #endif
-        uint16_t dirty = console_take_dirty(&con);
+        uint32_t dirty = console_take_dirty(&con);
         if (dirty) memcpy(&snap, &con, sizeof snap);
         taskEXIT_CRITICAL(&lock);
 
@@ -372,7 +372,7 @@ static void scr_close(void) {
     taskENTER_CRITICAL(&lock);
     scr_on = false;
     scr_dirty = 0;
-    con.dirty = (uint16_t)((1u << CONSOLE_ROWS) - 1u);   /* the console comes back whole */
+    con.dirty = (1u << CONSOLE_ROWS) - 1u;   /* the console comes back whole */
     bool kick = !kicked;
     kicked = true;
     taskEXIT_CRITICAL(&lock);

@@ -731,9 +731,15 @@ example-driver: $(BUILD)/dice-driver/gogovm $(BUILD)/dice-driver/dice-host vm se
 # Console text grid + font lookup (runtime/console), host build.
 CONSOLE_SRCS = runtime/console/console.c runtime/console/font.c
 
-test-console: $(BUILD)/test_console $(BUILD)/test_console_ascii
+test-console: $(BUILD)/test_console $(BUILD)/test_console_ascii $(BUILD)/test_console_22
 	$(BUILD)/test_console
 	$(BUILD)/test_console_ascii
+	$(BUILD)/test_console_22
+
+# The same tests with the Linux board build's 22 console rows (a 32-bit dirty mask).
+$(BUILD)/test_console_22: runtime/console/test/test_console.c runtime/vm/test/test_main.c runtime/vm/test/test.h $(CONSOLE_SRCS) $(wildcard runtime/console/*.h) runtime/console/font/gogo12.font
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DCONSOLE_ROWS=22 -Iruntime/console -Iruntime/vm/test -Iruntime/vm -o $@ runtime/console/test/test_console.c runtime/vm/test/test_main.c $(CONSOLE_SRCS)
 
 $(BUILD)/test_console: runtime/console/test/test_console.c runtime/vm/test/test_main.c runtime/vm/test/test.h $(CONSOLE_SRCS) $(wildcard runtime/console/*.h) runtime/console/font/gogo12.font
 	@mkdir -p $(BUILD)

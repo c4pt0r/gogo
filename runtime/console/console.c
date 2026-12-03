@@ -8,7 +8,9 @@
 #define F_RED (1u << 24)
 #define F_CONT (1u << 25)
 
-#define ALL_ROWS ((uint16_t)((1u << CONSOLE_ROWS) - 1u))
+/* The dirty mask has a bit per row. */
+typedef char console_rows_fit_the_mask[(CONSOLE_ROWS >= 1 && CONSOLE_ROWS <= 32) ? 1 : -1];
+#define ALL_ROWS ((uint32_t)(CONSOLE_ROWS == 32 ? 0xFFFFFFFFu : (1u << CONSOLE_ROWS) - 1u))
 #define TAB 8
 
 #define COLOR_FG_WHITE 0xFFFFu
@@ -35,8 +37,8 @@ int console_cp_cols(uint32_t cp) {
     return 2;
 }
 
-uint16_t console_take_dirty(Console *c) {
-    uint16_t d = c->dirty;
+uint32_t console_take_dirty(Console *c) {
+    uint32_t d = c->dirty;
     c->dirty = 0;
     return d;
 }
@@ -66,7 +68,7 @@ static void put_cp(Console *c, uint32_t cp, uint8_t color) {
     line[c->col] = (cp & CP_MASK) | fl;
     if (cols == 2) line[c->col + 1] = F_CONT | fl;
     c->col = (uint8_t)(c->col + cols);
-    c->dirty |= (uint16_t)(1u << c->row);
+    c->dirty |= 1u << c->row;
 }
 
 /* Feeds one byte to the UTF-8 decoder. A malformed sequence yields one box

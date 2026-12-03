@@ -143,31 +143,32 @@ TEST(con_wide_fills_line) {
 TEST(con_scroll) {
     Console c;
     fresh(&c);
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < CONSOLE_ROWS + 1; i++) {
         char line[16];
         snprintf(line, sizeof line, "line%02d\n", i);
         put(&c, line, CON_WHITE);
     }
-    /* 12 lines in 11 rows: line00 is gone, line01 is on top */
+    /* CONSOLE_ROWS + 1 lines in CONSOLE_ROWS rows: line00 is gone, line01 is on top */
+    const int last = CONSOLE_ROWS - 1;
     CHECK_EQ(console_cell_cp(&c, 0, 4), '0');
     CHECK_EQ(console_cell_cp(&c, 0, 5), '1');
-    CHECK_EQ(console_cell_cp(&c, 10, 4), '1');
-    CHECK_EQ(console_cell_cp(&c, 10, 5), '1');
-    CHECK_EQ(console_take_dirty(&c), (1 << CONSOLE_ROWS) - 1);
+    CHECK_EQ(console_cell_cp(&c, last, 4), '0' + CONSOLE_ROWS / 10);
+    CHECK_EQ(console_cell_cp(&c, last, 5), '0' + CONSOLE_ROWS % 10);
+    CHECK_EQ(console_take_dirty(&c), (1u << CONSOLE_ROWS) - 1);
     CHECK_EQ(console_take_dirty(&c), 0);
-    CHECK_EQ(row_cells(&c, 10), 6);
+    CHECK_EQ(row_cells(&c, last), 6);
 }
 
 TEST(con_scroll_by_wrap) {
     Console c;
     fresh(&c);
-    for (int i = 0; i < 10; i++) put(&c, "\n", CON_WHITE);
+    for (int i = 0; i < CONSOLE_ROWS - 1; i++) put(&c, "\n", CON_WHITE);
     put(&c, "0123456789012345678901234567890123456789", CON_WHITE);
     (void)console_take_dirty(&c);
     put(&c, "Q", CON_WHITE); /* wraps below the last row: scroll */
-    CHECK_EQ(console_cell_cp(&c, 10, 0), 'Q');
-    CHECK_EQ(console_cell_cp(&c, 9, 39), '9');
-    CHECK_EQ(console_take_dirty(&c), (1 << CONSOLE_ROWS) - 1);
+    CHECK_EQ(console_cell_cp(&c, CONSOLE_ROWS - 1, 0), 'Q');
+    CHECK_EQ(console_cell_cp(&c, CONSOLE_ROWS - 2, 39), '9');
+    CHECK_EQ(console_take_dirty(&c), (1u << CONSOLE_ROWS) - 1);
 }
 
 TEST(con_dirty_rows) {
