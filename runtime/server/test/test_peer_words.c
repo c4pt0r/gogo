@@ -18,7 +18,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 
-enum { V_EVENT_ORDER = 1, V_REUSE = 2, V_LOST_FRAME = 4, V_LOST_WAKE = 8, V_LEAK = 16 };
+enum { V_EVENT_ORDER = 1, V_REUSE = 2, V_LOST_FRAME = 4, V_LOST_WAKE = 8, V_LEAK = 16, V_STUCK = 32 };
 typedef struct Rules {
     bool event_first;      /* break: DOWN appended before the words are stored */
     bool inc_after_check;  /* break: pending incremented after validating */
@@ -26,6 +26,8 @@ typedef struct Rules {
     bool per_route_fence;  /* break: no connection word, routes fenced one by one */
     bool no_force_sync;    /* break: a valid but not installed record is dropped */
     bool flag_after_retry; /* break: credit_blocked stored after the last reservation attempt */
+    bool no_release_wake;  /* break: a refused reserve's uncharge does not wake the receiver */
+    bool no_backstop;      /* break: local_routes does not wake an owner that owes a cleaned pass */
 } Rules;
 static Rules rules;
 static unsigned found;   /* union of violations over all interleavings */
@@ -112,12 +114,19 @@ static bool m1_step(M1 *m, int t) {
             for (int i = 0; i < ROUTES; ++i) m->word[i] = (uint32_t)m->gen[i] << 2 | 4u | 2u; /* retiring, fenced */
             m->d_pc = 1; return true;
         }
-        if (m->d_pc == 1) {
+        /* Reuse is three steps, as in the bridge: terminals() takes the
+         * snapshot under the lock, the mux is told the slot is cleaned
+         * outside it, and only a later mux_up stores the new word. */
+        if (m->d_pc == 1) { /* terminals snapshot */
             if (m->pending[A]) return false;
             if (!rules.no_cleaned && (m->cleaned_s[A] != m->gen[A] || m->cleaned_r[A] != m->gen[A])) return false;
-            for (int i = 0; i < m->queued; ++i) if (m->queue[i] == A*16+m->gen[A]) m->violation |= V_REUSE;
-            m->gen[A]++; m->conn = CONN(2); m->word[A] = LIVE(m->gen[A]); /* a new connection reuses the slot */
             m->d_pc = 2; return true;
+        }
+        if (m->d_pc == 2) { m->d_pc = 3; return true; } /* mux_cleaned */
+        if (m->d_pc == 3) { /* mux_up of a new connection on the slot */
+            for (int i = 0; i < m->queued; ++i) if (m->queue[i] == A*16+m->gen[A]) m->violation |= V_REUSE;
+            m->gen[A]++; m->conn = CONN(2); m->word[A] = LIVE(m->gen[A]);
+            m->d_pc = 4; return true;
         }
         return false;
     case 2: { /* S */
@@ -293,6 +302,62 @@ static unsigned m3_run(Rules r) {
     rules = r; found = 0; visited = 0; seen_reset(sizeof(M3)); M3 m; memset(&m, 0, sizeof m); m.used = 1; m3_search(&m); return found;
 }
 
+/* ---- model 4: a retiring local pair with an idle receiver ----
+ * The pair a/z is fenced and retiring; the retire bumped the epoch and woke
+ * R once. S has not synced and sends twice: each reserve charges the
+ * route's pending and R's RX pending, sees the dead word and uncharges;
+ * then S syncs and marks a cleaned. R runs only when woken (wake_r, its
+ * inbox's wake): it syncs (uninstalls z), then its cleaned[] pass, gated as
+ * in the code by the epoch or an owed slot (left), checks its RX pending.
+ * Control reclaims the pair once both pendings are zero and both owners
+ * cleaned; its timed pass may also wake R as a backstop. No interleaving
+ * may leave the pair retiring with nothing left to run. */
+typedef struct M4 {
+    int pend_route, pend_rx, sends;
+    bool cleaned_s, cleaned_r, installed_r, wake_r, left, reclaimed;
+    int epoch, seen;
+    int s_pc, r_pc;
+} M4;
+static bool m4_step(M4 *m, int t) {
+    switch (t) {
+    case 0: /* S */
+        if (m->s_pc == 0) { if (m->sends == 2) { m->s_pc = 3; return true; } m->pend_route++; m->pend_rx++; m->s_pc = 1; return true; }
+        if (m->s_pc == 1) { m->s_pc = 2; return true; } /* loads the word: retiring, refused */
+        if (m->s_pc == 2) {
+            if (--m->pend_rx == 0 && !rules.no_release_wake) m->wake_r = true; /* the route is retiring */
+            m->pend_route--; m->sends++; m->s_pc = 0; return true;
+        }
+        if (m->s_pc == 3) { m->cleaned_s = true; m->s_pc = 4; return true; } /* sync, cleaned pass */
+        return false;
+    case 1: /* R */
+        if (m->r_pc == 0) { if (!m->wake_r) return false; m->wake_r = false; m->installed_r = false; m->r_pc = 1; return true; }
+        if (m->r_pc == 1) {
+            if (m->left || m->epoch != m->seen) {
+                m->seen = m->epoch; m->left = false;
+                if (!m->cleaned_r) { if (!m->pend_rx && !m->installed_r) m->cleaned_r = true; else m->left = true; }
+            }
+            m->r_pc = 0; return true;
+        }
+        return false;
+    case 2: /* control: reclaim, or the backstop wake */
+        if (m->reclaimed) return false;
+        if (!m->pend_route && !m->pend_rx && m->cleaned_s && m->cleaned_r) { m->reclaimed = true; return true; }
+        if (!rules.no_backstop && !m->pend_rx && !m->cleaned_r && !m->wake_r) { m->wake_r = true; return true; }
+        return false;
+    }
+    return false;
+}
+static void m4_search(const M4 *m) {
+    if (!seen_add(m)) return;
+    bool any = false;
+    for (int t = 0; t < 3; ++t) { M4 next; memcpy(&next, m, sizeof next); if (m4_step(&next, t)) { any = true; m4_search(&next); } }
+    if (!any && !m->reclaimed) found |= V_STUCK;
+}
+static unsigned m4_run(Rules r) {
+    rules = r; found = 0; visited = 0; seen_reset(sizeof(M4)); M4 m; memset(&m, 0, sizeof m);
+    m.installed_r = m.wake_r = true; m.epoch = 1; m4_search(&m); return found;
+}
+
 int main(void) {
     Rules keep = {0}, r;
     CHECK(m1_run(keep) == 0); uint64_t n1 = visited;
@@ -312,6 +377,11 @@ int main(void) {
     CHECK(m3_run(keep) == 0); uint64_t n3 = visited;
     r = keep; r.flag_after_retry = true; CHECK(m3_run(r) & V_LOST_WAKE);
     printf("peer words: credit_blocked before the retry loses no wake-up, %llu states PASS\n", (unsigned long long)n3);
+    CHECK(m4_run(keep) == 0); uint64_t n4 = visited;
+    r = keep; r.no_backstop = true; CHECK(m4_run(r) == 0);   /* either wake alone suffices */
+    r = keep; r.no_release_wake = true; CHECK(m4_run(r) == 0);
+    r = keep; r.no_release_wake = r.no_backstop = true; CHECK(m4_run(r) & V_STUCK);
+    printf("peer words: a retiring pair's idle receiver is woken to finish cleaning, %llu states PASS\n", (unsigned long long)n4);
     free(seen.at);
     return 0;
 }
