@@ -1,0 +1,39 @@
+// gogo/tui on a board with one button and no keyboard (the Cardputer's
+// table has ButtonA = G0 and no B): the key is decided when A is
+// released, from how long it was held: short is Down, long (600 ms) is
+// Enter, very long (1500 ms) is Esc.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/screen"
+	"gogo/tui"
+)
+
+func main() {
+	s, sok := tui.Open(screen.Config{Cols: 4, Rows: 1})
+	keys, ok := tui.OpenKeys(tui.Buttons{A: tui.ButtonA, B: tui.ButtonB})
+	if !ok || !sok {
+		println("no keys")
+		return
+	}
+	println("keyboard", keys.HasKbd, "one", keys.One, "pin", keys.PinA)
+	for {
+		msg := actor.Receive()
+		k2, k, ui := tui.Event(s, keys, msg)
+		keys = k2
+		if !ui {
+			println("not ui")
+			continue
+		}
+		if k.Code == tui.KeyNone {
+			continue
+		}
+		println("key", k.Code)
+		if k.Code == tui.KeyEsc {
+			break
+		}
+	}
+	tui.CloseKeys(keys)
+	tui.Close(s)
+}

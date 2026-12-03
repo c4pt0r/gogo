@@ -1,7 +1,8 @@
 // Package tui is a small text user interface library on the "screen" port
 // (gogo/screen): a grid of character cells with colours and attributes,
-// drawn in frames, plus a few widgets and a key abstraction over the
-// Cardputer's keyboard and the StickS3's two buttons. It is written in the
+// drawn in frames, plus a few widgets and a key abstraction over a
+// keyboard (the Cardputer's) or a board's buttons (two on the StickS3,
+// one on a Raspberry Pi with a Whisplay HAT). It is written in the
 // gogo subset and compiled into every image that imports it (Open,
 // open.gg, only where it is used).
 //
@@ -28,12 +29,17 @@
 // only redraws the rows whose cells really changed.
 //
 // Keys. OpenKeys opens the keyboard ("kbd") or, on a board without one,
-// two buttons as gpio ports (StickS3: ButtonA G11, ButtonB G12); Event
+// the board's buttons as gpio ports through their line aliases
+// (gpio.ButtonA and gpio.ButtonB, which tui.ButtonA and tui.ButtonB name:
+// StickS3 G11 and G12, Cardputer G0, Whisplay its one button); Event
 // turns their messages into Keys. Keyboard: the arrows (on the Cardputer
 // Fn+; . , /), Enter, Esc (Fn+`), Tab, Backspace, Delete and the printable
-// characters (KeyChar with Char). Buttons: A pressed is KeyEnter; B
+// characters (KeyChar with Char). Two buttons: A pressed is KeyEnter; B
 // released is KeyDown, or KeyEsc when it was held at least LongPressMs.
-// List wraps around, so the two buttons reach every item.
+// One button (a board without B): the key is decided at the release, from
+// the time held: KeyDown under LongPressMs, KeyEnter under
+// VeryLongPressMs, KeyEsc after. List wraps around, so the buttons reach
+// every item.
 //
 // Widgets are value structs and functions, as the package predates
 // methods: a widget's state (List, Edit) is a struct that its key function

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"gogo/actor"
+	"gogo/errors"
 	"gogo/gpio"
 	"gogo/kbd"
 	"gogo/port"
@@ -26,49 +27,84 @@ const (
 	KeyChar      = 10
 )
 
-// The StickS3's buttons (KEY1, KEY2): the default Buttons.
+// The board's buttons, by their gpio line aliases (gogo/gpio): the
+// default Buttons, on every board (StickS3: KEY1 G11 and KEY2 G12;
+// Cardputer: G0 as A; Raspberry Pi with a Whisplay HAT: its one button as
+// A).
 const (
-	ButtonA = 11
-	ButtonB = 12
+	ButtonA = gpio.ButtonA
+	ButtonB = gpio.ButtonB
 )
 
-// LongPressMs is how long button B must be held to be KeyEsc.
+// LongPressMs is how long button B must be held to be KeyEsc; with one
+// button, how long A must be held to be KeyEnter.
 const LongPressMs = 600
 
-// Buttons are the gpio pins of the two buttons OpenKeys uses on a board
-// without a keyboard (pressed = low, internal pull-up).
+// VeryLongPressMs is how long the only button must be held to be KeyEsc
+// (one-button mode).
+const VeryLongPressMs = 1500
+
+// Buttons are the gpio lines of the buttons OpenKeys uses on a board
+// without a keyboard: aliases (ButtonA, ButtonB), which read 0 while
+// pressed on every board, or pin numbers of buttons that are pressed low
+// (opened with the internal pull-up).
 type Buttons struct{ A, B int }
 
-// Keys is an open key source: the keyboard, or the two buttons. Event
-// returns it updated (button B's press time). Planned: methods of *Keys.
+// Keys is an open key source: the keyboard, or the buttons. One is true
+// when the board has only button A (one-button mode, see Event). Event
+// returns it updated (the press time of the button held). Planned:
+// methods of *Keys.
 type Keys struct {
 	HasKbd     bool
 	Kbd        actor.PID // the "kbd" port, when HasKbd
-	A, B       actor.PID // the buttons' gpio ports, otherwise
-	PinA, PinB int
+	A, B       actor.PID // the buttons' gpio ports, otherwise (B unused when One)
+	PinA, PinB int       // the numbers their Edges carry
+	One        bool
+	downA      int64 // when A went down (one-button mode); 0: it is up
 	downB      int64 // when B went down; 0: it is up
 }
 
+// openButton opens button pin as a watched input and returns the number
+// its Edges carry. An alias that an older firmware does not know (it
+// refuses the number as Busy) falls back to the StickS3's pin, for one
+// release.
+func openButton(pin int) (actor.PID, int, error) {
+	p, err := port.Open("gpio", gpio.Config{Pin: pin, Mode: gpio.InputPullUp, Edge: gpio.Both})
+	if err != nil && errors.Is(err, errors.Busy) && (pin == gpio.ButtonA || pin == gpio.ButtonB) {
+		old := 11
+		if pin == gpio.ButtonB {
+			old = 12
+		}
+		p2, err2 := port.Open("gpio", gpio.Config{Pin: old, Mode: gpio.InputPullUp, Edge: gpio.Both})
+		if err2 == nil {
+			return p2, old, nil
+		}
+	}
+	return p, pin, err
+}
+
 // OpenKeys opens the keyboard (auto-repeat on), or, if the board has none,
-// the buttons b (Buttons{ButtonA, ButtonB} on the StickS3); ok is false if
-// neither opens. The caller owns the ports.
+// the buttons b (Buttons{ButtonA, ButtonB}); a board without B (its open
+// fails with NotFound) runs in one-button mode. ok is false if neither the
+// keyboard nor the buttons open. The caller owns the ports.
 func OpenKeys(b Buttons) (Keys, bool) {
 	k, err := port.Open("kbd", kbd.Config{RepeatDelayMs: 400, RepeatMs: 80})
 	if err == nil {
 		return Keys{HasKbd: true, Kbd: k}, true
 	}
-	a, oka := port.Open("gpio", gpio.Config{Pin: b.A, Mode: gpio.InputPullUp, Edge: gpio.Both})
-	bb, okb := port.Open("gpio", gpio.Config{Pin: b.B, Mode: gpio.InputPullUp, Edge: gpio.Both})
-	if oka != nil || okb != nil {
-		if oka == nil {
-			port.Close(a)
-		}
-		if okb == nil {
-			port.Close(bb)
-		}
+	a, pa, oka := openButton(b.A)
+	if oka != nil {
 		return Keys{}, false
 	}
-	return Keys{A: a, B: bb, PinA: b.A, PinB: b.B}, true
+	bb, pb, okb := openButton(b.B)
+	if okb != nil {
+		if errors.Is(okb, errors.NotFound) {
+			return Keys{A: a, PinA: pa, PinB: -1, One: true}, true
+		}
+		port.Close(a)
+		return Keys{}, false
+	}
+	return Keys{A: a, B: bb, PinA: pa, PinB: pb}, true
 }
 
 // CloseKeys closes the key source's ports. Planned: k.Close().
@@ -78,7 +114,9 @@ func CloseKeys(k Keys) {
 		return
 	}
 	port.Close(k.A)
-	port.Close(k.B)
+	if !k.One {
+		port.Close(k.B)
+	}
 }
 
 // FromKbd maps a keyboard event to a Key (KeyNone for a release, a
@@ -115,7 +153,12 @@ func FromKbd(e kbd.Key) Key {
 
 // Event handles msg if it belongs to the UI: a key or button event of k
 // (the Key it means, KeyNone if none) or a port.Done answering one of the
-// screen's Outs. It returns k updated and whether msg was the UI's;
+// screen's Outs. Two buttons: A pressed is KeyEnter; B released is
+// KeyDown, or KeyEsc when it was held at least LongPressMs. One button
+// (k.One): the key is decided when A is released, from how long it was
+// held: under LongPressMs KeyDown (next), under VeryLongPressMs
+// KeyEnter, else KeyEsc; nothing is sent at the press.
+// It returns k updated and whether msg was the UI's;
 // anything else (ok false) is the caller's to handle. It never waits.
 // A Done is the screen's when its From is s.Port: the Dones of other
 // stream ports (speaker, ir_tx, ...) are handed back, every one of them.
@@ -127,6 +170,27 @@ func Event(s Screen, k Keys, msg any) (Keys, Key, bool) {
 	case gpio.Edge:
 		if k.HasKbd || (m.Pin != k.PinA && m.Pin != k.PinB) {
 			return k, Key{}, false
+		}
+		if m.Pin == k.PinA && k.One {
+			if m.Value == 0 {
+				if k.downA == 0 {
+					k.downA = actor.Now() + 1
+				}
+				return k, Key{}, true
+			}
+			if k.downA == 0 {
+				return k, Key{}, true // a release without a press (opened while held)
+			}
+			held := actor.Now() + 1 - k.downA
+			up := k
+			up.downA = 0
+			if held >= VeryLongPressMs {
+				return up, Key{Code: KeyEsc}, true
+			}
+			if held >= LongPressMs {
+				return up, Key{Code: KeyEnter}, true
+			}
+			return up, Key{Code: KeyDown}, true
 		}
 		if m.Pin == k.PinA {
 			if m.Value == 0 {
