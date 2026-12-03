@@ -27,7 +27,7 @@ third-party libraries. An idle actor costs about 150 bytes.
 |---|---|---|
 | M5StickS3 | ESP32-S3 (8 MB PSRAM) | buttons, battery, IMU, IR send and receive, mic and speaker, Wi-Fi |
 | Cardputer ADV | ESP32-S3 (no PSRAM) | 56-key keyboard, `/sd` card, IMU, IR send, mic and speaker, Wi-Fi |
-| Raspberry Pi + Whisplay HAT | Pi 5 (Linux, aarch64) | in progress: target `rpi-whisplay`, runs on a Pi 5 in `gogo-server` over ssh (one button, RGB LED, the console on the LCD); screen port next; simulated with `gogo run -simulate` |
+| Raspberry Pi + Whisplay HAT | Pi 5 (Linux, aarch64) | in progress: target `rpi-whisplay`, runs on a Pi 5 in `gogo-server` in the foreground over ssh (the screen, one button, RGB LED, the console on the LCD; a boot service later); simulated with `gogo run -simulate` |
 
 The two ESP32 boards use one ESP-IDF firmware tree (`platform/esp32s3`),
 selected with `GOGO_BOARD`; a Raspberry Pi is described by a board

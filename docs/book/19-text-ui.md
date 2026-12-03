@@ -399,6 +399,11 @@ needs a firmware of 15.1 or later.
 ## 19.6 Limits
 
 - One screen per VM, and one owner at a time.
+- The grid's size depends on the board: 40 x 11 on the ESP32 boards;
+  40 x 22 on a Raspberry Pi with a Whisplay HAT (chapter 25); on the host
+  and in `gogo-server`'s terminal 40 x 11 by default, up to 255 x 32; on
+  a simulated Pi board (`-simulate`), its profile's size, which is both
+  the default and the largest. Use the size the port reports.
 - No mouse or touch, no pixels: only cells. Characters outside the Basic
   Multilingual Plane are shown as a box.
 - On the host, in a terminal, `println` output lands on top of the grid.

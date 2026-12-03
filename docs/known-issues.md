@@ -1334,9 +1334,18 @@ rebuilt:
 
 ## Text screen (`screen` port, `gogo/tui`)
 
-- **One grid size per board.** Both boards show 40 x 11 cells in
-  landscape; there is no portrait mode on the StickS3 and no other font
-  size. A smaller `screen.Config` uses the top-left corner.
+- **One grid size per board.** Both ESP32 boards show 40 x 11 cells in
+  landscape, a Raspberry Pi with a Whisplay HAT 40 x 22; there is no
+  portrait mode on the StickS3 and no other font size. A smaller
+  `screen.Config` uses the top-left corner.
+- **No brightness on the Pi.** The Whisplay's backlight is on or off
+  (GPIO22 has no hardware PWM, and gogo does no soft PWM).
+- **Pi frame pacing.** The Pi's LCD starts at most one frame every 20 ms
+  (the profile's `frame_ms`): up to 50 frames a second; a full 40 x 22
+  repaint takes about 17 ms on a Pi 5.
+- **The Pi's SPI device is gogo-server's.** While `gogo-server --board`
+  runs, it holds `/dev/spidev0.0` and the LCD's DC, reset and backlight
+  lines; no other program can draw on the panel meanwhile.
 - **Cells only.** No pixel drawing, no images. Characters outside the
   Basic Multilingual Plane are stored and shown as a box.
 - **Row comparison by hash.** A frame hands the display only the rows
@@ -1360,8 +1369,8 @@ rebuilt:
   printable ASCII only (`NewEdit` turns other bytes into '?').
 - **Terminal mode.** In a terminal, `println` output is drawn over the
   grid (the console and the grid are kept apart only on the boards).
-  `gogo run` has no `--screen` option; `gogo-server --screen` and
-  `gogo-sim --screen` have.
+  `gogo run` has `-screen` only with `-simulate` (a Raspberry Pi
+  target); `gogo-server --screen` and `gogo-sim --screen` have it.
 
 ## Bluetooth LE (`ble` port, `gogo/ble`)
 
@@ -1688,9 +1697,6 @@ LE".
   25). Nothing starts at boot, and `gogo monitor`, `gogo push`, `gogo
   config` and `gogo device` do not work over ssh yet; `gogo-server` is
   installed by hand (`gogo setup` for a Pi comes later).
-- **No screen port on the Pi yet.** The HAT's LCD shows the text console
-  only; a program that opens `screen` is refused at load on the Pi (it
-  runs under `gogo run -simulate`). The screen port comes next.
 - **One domain, no peer cluster.** A Pi program runs as one domain in a
   process of its own; `gogo/peer` reaches only domains of that process,
   and `--board` with `--peer-config` is refused.

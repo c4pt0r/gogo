@@ -9,14 +9,12 @@ chapter 24, `gogo-server`, run with a **board profile** that says what
 the HAT has.
 
 This chapter covers what the Pi target is, how to set up a Pi, the
-development loop over ssh, the button and the LED, and the console on
-the HAT's screen. The tested hardware is a Raspberry Pi 5 with a PiSugar
+development loop over ssh, the button and the LED, and the screen and
+console on the HAT's LCD. The tested hardware is a Raspberry Pi 5 with a PiSugar
 Whisplay HAT (a 240x280 LCD, one button and an RGB LED).
 
 **Status: in progress.** Programs run on the Pi in the foreground over
-ssh, with real GPIO and the text console on the LCD. The `screen` port
-on the Pi comes with the next step. Until then a program that opens the
-screen is refused at load on the Pi; it runs under `gogo run -simulate`.
+ssh, with real GPIO, the `screen` port and the text console on the LCD.
 A service that starts at boot, and `gogo monitor`, `gogo push` and
 `gogo config` over ssh, come later
 ([known issues](../known-issues.md#raspberry-pi)).
@@ -183,10 +181,47 @@ An alias the board lacks (`gpio.ButtonB` on the Whisplay) fails with
   profile may instead say `release = "drive"` to keep it driven off.
 
 When `gogo-server` stops, normally, on Ctrl-C or on a dropped ssh
-connection, it turns the screen off and pulls the backlight line to its
-off level, so a stopped program leaves a dark panel.
+connection (SIGHUP), it puts the panel to sleep (DISPOFF, SLPIN) and
+pulls the backlight line to its off level, so a stopped program leaves a
+dark panel. The backlight comes on with the first frame after start; it
+is on or off only (GPIO22 has no hardware PWM, so there is no
+brightness).
 
-## 25.6 The console on the LCD
+## 25.6 The screen
+
+The `screen` port (chapter 19) works on the Pi as on the ESP32 boards,
+on a bigger grid: the Whisplay's 240x280 panel holds **40 x 22 cells** of
+6 x 12 pixels, with 8-pixel margins at the top and bottom, so the
+panel's rounded corners clip at most about 4 pixels of the four corner
+characters. `screen.Config{}` gives 40 x 22, which is also the largest
+grid. Programs and `gogo/tui` already adapt to the size the port reports.
+
+The LCD shows the text console whenever the screen port is closed. When
+a program opens the port, the panel is cleared and belongs to the grid;
+when the port closes (or its owner exits), the console comes back whole.
+A `port.Done` still means "applied to the grid", not "on the glass": a
+render thread draws the rows that changed, at most once every 20 ms, so
+a stream of redraws runs at up to 50 frames a second and never makes the
+program wait for the SPI bus.
+
+`examples/whisplay` is the demo: a title, the grid size, an uptime
+counter, the LED colour and the last key on the screen; a short press of
+the button steps the LED, a long one switches a busy mode, a very long
+one ends it.
+
+Measured on the Pi 5 (`tools/rpi-acceptance.sh -m`):
+
+| What | Measured |
+|---|---|
+| SPI clock | 100 MHz asked, and spidev reports 100 MHz set (the controller rounds down; the real clock was not read back) |
+| a full-panel clear, 134400 bytes | 15.2-15.4 ms, about 70 Mbit/s effective, so the clock is at least that |
+| a full 40 x 22 repaint, 126720 bytes | 17.06 ms of render-thread time |
+| a one-row update | 0.80-0.84 ms |
+| render-thread CPU, idle console, over 50 s | 0 ms (0%) |
+| the same, a clock row redrawn once a second | 10 ms (0.02% of a core) |
+| the same, a full redraw every frame | 3780 ms (7.6% of a core; the program making the frames used the rest of its core) |
+
+## 25.7 The console on the LCD
 
 As on the ESP32 boards, the program's output (`println`, and the
 runtime's messages) appears on the HAT's screen as a text console, and
@@ -194,12 +229,10 @@ also streams back over ssh. On the Whisplay the console is 40 x 22
 cells of 6 x 12 pixels, with 8-pixel margins at the top and bottom so
 the panel's rounded corners do not cut the text. Standard error is red.
 
-A render thread draws the rows that changed, at most once every 20 ms,
-so a stream of prints costs few frames and never makes the program wait
-for the SPI bus. On the Pi 5 a full 22-row repaint takes about 17 ms
-of that thread's time.
+The same render thread draws it (section 25.6), so a stream of prints
+costs few frames and never makes the program wait for the SPI bus.
 
-## 25.7 The profiles
+## 25.8 The profiles
 
 | Profile | Adds |
 |---|---|
@@ -215,9 +248,9 @@ The profile format, and how to describe another HAT whose parts gogo
 already drives, is in [boards/README.md](../../boards/README.md). Running
 a custom profile on the Pi needs a later release.
 
-## 25.8 Checking a Pi
+## 25.9 Checking a Pi
 
-`tools/rpi-acceptance.sh [HOST]` (in the gogo source) builds three small
+`tools/rpi-acceptance.sh [HOST]` (in the gogo source) builds small
 programs (`tools/rpi-acceptance/`) and checks, with nobody at the Pi and
 reading the pins back with `pinctrl get`:
 
@@ -226,9 +259,10 @@ reading the pins back with `pinctrl get`:
   `ButtonA`, a line another program holds;
 - real edges of the free line 26, moved by its pull, with a burst inside
   the debounce window, with the runtime idle and busy;
+- the screen port: 40 x 22 on the LCD, full redraws drawn;
 - that the backlight and LED lines are pulled to off after every run.
 
-With `-i` it then runs the console program at the Pi, where a person
-presses the button and watches the LED and the console. The demo
-`examples/whisplay`, which uses the screen port, arrives with the
-screen.
+With `-i` it then runs the console program and `examples/whisplay` at
+the Pi, where a person presses the button and watches the LED, the
+screen and the console. With `-m` it measures the LCD instead (the
+table in section 25.6).

@@ -416,7 +416,8 @@ live actor, or `to` cannot take the port's memory charge within its limit.
 ## 7.5 Peripherals that are not ports
 
 On the boards, everything a program prints (standard output in white,
-standard error in red) appears on the LCD as a scrolling text console,
+standard error in red) appears on the LCD as a scrolling text console
+(on a Raspberry Pi with a Whisplay HAT too, chapter 25),
 with Chinese characters supported. The console itself is not a port; the
 `"screen"` port (chapter 19) takes the LCD over as a grid of character
 cells while it is open, and gives it back to the console when it closes.

@@ -1624,6 +1624,28 @@ Book chapter 19 is the user's side; `runtime/screen/screen.h` and
   and redraws the console whole on close. Unix (`screen_unix.c`): ANSI on
   a terminal (alternate screen, SGR colours), else a text dump of every
   frame for goldens (`--screen ansi|text|none`).
+- **The Linux boards' LCD** (`platform/linux/st7789_linux.c`, a second
+  ST7789 `ScreenHw`, design 2026-12-02-rpi-board-design.md section 10).
+  The same structure as the ESP32's with a pthread in place of the render
+  task, and a mutex and condition variable in place of the spinlock and
+  task notification: `present` copies the changed rows into a shared
+  snapshot under the mutex (microseconds a row) and signals; the render
+  thread draws them inside the profile's margins with `screen_render_row`,
+  one CASET/RASET window and a RAMWR split into spidev messages of at most
+  `bufsiz` (4096) bytes per row band, and starts at most one frame per
+  `frame_ms` (20 ms); the console is drawn the same way whenever the port
+  is closed. The grid is the profile's (Whisplay: 40 x 22, both default
+  and largest). The console's dirty mask is 32 bits and `CONSOLE_ROWS` a
+  build define (11 by default, 22 in the Linux build; at most 32,
+  checked at compile time). Init sequences are shared data in
+  `runtime/screen/st7789_init.h` (`st7789-m5` for the ESP32 boards,
+  `st7789-whisplay`; a profile names one). Userspace spidev rather than
+  the kernel's `panel-mipi-dbi-spi` or fbdev: no boot-config overlay or
+  firmware blob per HAT, one description of the HAT in its profile, the
+  renderer and console handover shared with the ESP32, and an affordable
+  cost: on a Pi 5 a full 40 x 22 repaint is 17 ms of the render thread's
+  time, a one-row update 0.8 ms, and its CPU is 0.02% of a core with a
+  clock row redrawn each second and 7.6% with a full redraw every frame.
 - **Library.** `gogo/tui` is gogo code: frames that share the screen's
   `bytes.Buffer` and track the port's clip, colours and attributes, windows
   (an origin and a clip), widgets as value structs and functions (Label,
