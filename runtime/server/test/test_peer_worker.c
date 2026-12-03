@@ -151,6 +151,35 @@ static void restart_test(const void *image, size_t bytes) {
     for (unsigned i = 0; i < 3; i++) { probe(&nodes[i], 0); CHECK(stats(&nodes[i], 0).state != SERVER_DOMAIN_FAILED); }
     finish(nodes); puts("peer worker: domain restart, peer reboot, pending Call/Monitor/Link, stale identities, neighbour isolation PASS");
 }
+static void probes_continue(Node *clients, unsigned count, unsigned more) {
+    unsigned before[8]; for (unsigned i = 0; i < count; i++) before[i] = occurrences(&clients[i].capture, "probe ok");
+    uint64_t until = now()+10000;
+    for (unsigned i = 0; i < count; i++)
+        while (occurrences(&clients[i].capture, "probe ok") < before[i]+more) { CHECK(now() < until); nap(); }
+}
+/* A hub with four peers, all accepted (the hub has the highest ID): with
+ * I/O shards its connections are spread over them, so the hub's domains
+ * reply through several shards at once, and a client that reconnects
+ * while the others keep calling is handed to a shard that is busy. */
+static void hub_test(const void *image, size_t bytes) {
+    Node nodes[5]; setup_n(nodes, 5); Node *hub = &nodes[4];
+    start(hub, image, bytes, "serve", &nodes[0].id);
+    for (unsigned i = 0; i < 4; i++) start(&nodes[i], image, bytes, "probe", &hub->id);
+    for (unsigned i = 0; i < 4; i++) wait_text(&nodes[i].capture, "probe ok");
+    probes_continue(nodes, 4, 3);
+    uint32_t shards = server_runtime_io_shards(hub->runtime), used = 0; CHECK(shards == io_threads);
+    for (uint32_t s = 0; s < shards; s++) {
+        ServerPeerShardStats x; CHECK(server_runtime_io_shard_stats(hub->runtime, s, &x));
+        if (x.connections) { used++; CHECK(x.rx_frames && x.tx_frames); }
+    }
+    CHECK(shards == 1 ? used == 1 : used >= 2); /* 4 accepts, weighted round robin */
+    for (unsigned r = 0; r < 2; r++) {
+        stop(&nodes[1]); start(&nodes[1], image, bytes, "probe", &hub->id);
+        probes_continue(nodes, 4, 3);
+    }
+    for (unsigned i = 0; i < 5; i++) probe(&nodes[i], 0);
+    finish_n(nodes, 5); puts("peer worker: a hub's peers over I/O shards, a reconnect handed to a busy shard PASS");
+}
 static void overflow_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes); nodes[1].capture.block = true;
     start(&nodes[1], image, bytes, "blocked", &nodes[0].id);
@@ -960,7 +989,7 @@ int main(void) {
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
     compact_image_test(image, (size_t)n);
     local_test(image, (size_t)n); credit_test(image, (size_t)n); failed_start_test(image, (size_t)n);
-    restart_test(image, (size_t)n); overflow_test(image, (size_t)n);
+    restart_test(image, (size_t)n); hub_test(image, (size_t)n); overflow_test(image, (size_t)n);
     drain_test(image, (size_t)n, false); drain_test(image, (size_t)n, true);
     events_test(image, (size_t)n); events_gap_test(image, (size_t)n);
     factory_test(image, (size_t)n);
