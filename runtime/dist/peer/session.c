@@ -7,6 +7,8 @@ static void erase(void *p, size_t n) { volatile uint8_t *v = p; while (n--) *v++
 static bool equal(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0; for (size_t i = 0; i < n; i++) diff |= a[i]^b[i]; return !diff;
 }
+static void enter(const PeerSessionLease *l) { if (l->guard) l->guard->enter(l->guard->ctx); }
+static void leave(const PeerSessionLease *l) { if (l->guard) l->guard->leave(l->guard->ctx); }
 static bool lease_matches(const PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
     return l && id && generation && l->generation == generation &&
            l->state != PEER_LEASE_FREE && peer128_equal(&l->session, id);
@@ -15,21 +17,34 @@ PeerResult peer_lease_init(PeerSessionLease *l, const Peer128 *peer) {
     if (!l || !peer128_valid(peer)) return PEER_INVALID;
     memset(l, 0, sizeof *l); l->peer = *peer; return PEER_OK;
 }
-PeerResult peer_lease_fence(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
+/* Guard held. */
+static PeerResult lease_fence(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
     if (!lease_matches(l, generation, id)) return PEER_STALE;
     l->state = PEER_LEASE_FENCED; return PEER_OK;
 }
-PeerResult peer_lease_cleaned(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
+PeerResult peer_lease_fence(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
+    if (!l) return PEER_STALE;
+    enter(l); PeerResult r = lease_fence(l, generation, id); leave(l); return r;
+}
+static PeerResult lease_cleaned(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
     if (!lease_matches(l, generation, id)) return PEER_STALE;
     if (l->state != PEER_LEASE_FENCED) return PEER_BUSY;
     l->state = PEER_LEASE_FREE;
     memset(&l->boot, 0, sizeof l->boot); memset(&l->session, 0, sizeof l->session);
     return PEER_OK;
 }
+PeerResult peer_lease_cleaned(PeerSessionLease *l, uint64_t generation, const Peer128 *id) {
+    if (!l) return PEER_STALE;
+    enter(l); PeerResult r = lease_cleaned(l, generation, id); leave(l); return r;
+}
 void peer_session_fail(PeerSession *s, PeerResult why) {
     if (!s || s->phase == PEER_SESSION_FAILED) return;
-    if (s->generation) (void)peer_lease_fence(s->lease, s->generation, &s->wire.negotiated.session);
-    if (s->dial && s->lease->dial == s->dial) s->lease->dial = 0;
+    if (s->generation || s->dial) {
+        enter(s->lease);
+        if (s->generation) (void)lease_fence(s->lease, s->generation, &s->wire.negotiated.session);
+        if (s->dial && s->lease->dial == s->dial) s->lease->dial = 0;
+        leave(s->lease);
+    }
     s->phase = PEER_SESSION_FAILED; s->error = why == PEER_OK ? PEER_CLOSED : why;
     s->pending = PENDING_NONE; peer_wire_fail(&s->wire);
     erase(s->psk, sizeof s->psk); erase(&s->auth_key, sizeof s->auth_key);
@@ -45,13 +60,16 @@ static PeerResult init(PeerSession *s, PeerSessionLease *l, const PeerHello *loc
     if (valid != PEER_OK) return valid == PEER_PROFILE ? valid : PEER_INVALID;
     int cmp = peer128_compare(&local->peer, &l->peer);
     if (!cmp || local->role != (cmp < 0 ? PEER_DIALER : PEER_ACCEPTOR)) return PEER_CONFLICT;
+    uint64_t dial = 0;
     if (local->role == PEER_DIALER) {
-        if (l->dial) return PEER_BUSY;
-        if (l->next_dial == UINT64_MAX) return PEER_EXHAUSTED;
+        enter(l);
+        PeerResult r = l->dial ? PEER_BUSY : l->next_dial == UINT64_MAX ? PEER_EXHAUSTED : PEER_OK;
+        if (r == PEER_OK) { dial = ++l->next_dial; l->dial = dial; }
+        leave(l);
+        if (r != PEER_OK) return r;
     }
     memset(s, 0, sizeof *s); s->local = *local; s->lease = l;
-    s->deadline = now+timeout;
-    if (local->role == PEER_DIALER) { s->dial = ++l->next_dial; l->dial = s->dial; }
+    s->deadline = now+timeout; s->dial = dial;
     return PEER_OK;
 }
 PeerResult peer_session_init(PeerSession *s, PeerSessionLease *l, const PeerHello *local,
@@ -113,16 +131,21 @@ static void progress(PeerSession *s) {
         erase(&s->auth_key, sizeof s->auth_key); s->phase = PEER_SESSION_READY;
     } else if (s->flags & RX_HELLO) s->phase = PEER_SESSION_AUTH;
     if ((s->flags & (TX_READY|RX_READY)) == (TX_READY|RX_READY)) {
-        if (!lease_matches(s->lease, s->generation, &s->wire.negotiated.session) ||
-            s->lease->state != PEER_LEASE_CLAIMED) { peer_session_fail(s, PEER_STALE); return; }
-        s->lease->state = PEER_LEASE_ACTIVE; s->phase = PEER_SESSION_ACTIVE;
+        enter(s->lease);
+        bool held = lease_matches(s->lease, s->generation, &s->wire.negotiated.session) &&
+            s->lease->state == PEER_LEASE_CLAIMED;
+        if (held) s->lease->state = PEER_LEASE_ACTIVE;
+        leave(s->lease);
+        if (!held) { peer_session_fail(s, PEER_STALE); return; }
+        s->phase = PEER_SESSION_ACTIVE;
     }
 }
 bool peer_session_active(const PeerSession *s) {
     return s && s->phase == PEER_SESSION_ACTIVE && s->lease->state == PEER_LEASE_ACTIVE &&
            lease_matches(s->lease, s->generation, &s->wire.negotiated.session);
 }
-static PeerResult claim(PeerSession *s) {
+/* Guard held. */
+static PeerResult claim_locked(PeerSession *s) {
     PeerSessionLease *l = s->lease;
     if (s->generation) return lease_matches(l, s->generation, &s->wire.negotiated.session) &&
         l->state == PEER_LEASE_CLAIMED ? PEER_OK : PEER_STALE;
@@ -131,6 +154,9 @@ static PeerResult claim(PeerSession *s) {
     if (l->generation == UINT64_MAX) return PEER_EXHAUSTED;
     l->generation++; l->boot = s->remote.boot; l->session = s->wire.negotiated.session;
     l->state = PEER_LEASE_CLAIMED; s->generation = l->generation; return PEER_OK;
+}
+static PeerResult claim(PeerSession *s) {
+    enter(s->lease); PeerResult r = claim_locked(s); leave(s->lease); return r;
 }
 PeerResult peer_session_output(PeerSession *s, uint8_t *out, size_t cap, size_t *written) {
     if (!s || !out || !written) return PEER_INVALID;

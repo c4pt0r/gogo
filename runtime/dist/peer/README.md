@@ -293,6 +293,14 @@ cleanup is outstanding but gets no READY. Late close/cleanup callbacks
 cannot release a replacement session. This API supplies the gate; VM cleanup
 and its acknowledgments must still be integrated by the dispatcher.
 
+A lease shared by several owner threads (gogo-server's I/O shards, where a
+rival connection for a peer may arrive on another thread than the active
+session) names a `PeerLeaseGuard`, a lock the owners share. Every lease write
+(dial reservation, claim, ACTIVE, fence, cleaned) and every read by a session
+that does not hold the lease happens inside it; the holder reads its lease on
+every frame without it, because no other session writes a held lease. Boards
+leave the guard NULL.
+
 Validation includes independent Python AUTH/READY vectors, full HELLO/AUTH
 byte mutations, reflection/replay, out-of-order frames, timeout/counter
 boundaries, duplicate attempts and delayed cleanup. Real loopback TCP tests

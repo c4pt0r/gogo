@@ -8,11 +8,21 @@
 #define PEER_PSK_BYTES 32u
 #define PEER_AUTH_BYTES 60u
 typedef enum PeerLeaseState { PEER_LEASE_FREE, PEER_LEASE_CLAIMED, PEER_LEASE_ACTIVE, PEER_LEASE_FENCED } PeerLeaseState;
+/* A lease shared by several owner threads (gogo-server's I/O shards, each
+ * driving its own sessions) names a guard, a lock the owners share. Every
+ * lease write below happens between enter and leave, and so does every lease
+ * read except one: the session that holds the lease (its claimed generation,
+ * phase ACTIVE) reads it without the guard on every frame, which is safe
+ * because no other session writes a held lease (a rival only reads it, and
+ * claims only a FREE lease). The guard is never entered twice by one call;
+ * callers must not hold it around these functions. NULL: one owner thread. */
+typedef struct PeerLeaseGuard { void (*enter)(void *ctx); void (*leave)(void *ctx); void *ctx; } PeerLeaseGuard;
 typedef struct PeerSessionLease {
     Peer128 peer, boot, session;
     uint64_t generation; /* never wraps; exhausted leases permanently refuse */
     uint64_t next_dial, dial; /* one canonical outbound attempt, including authentication */
     PeerLeaseState state;
+    const PeerLeaseGuard *guard; /* set after init; peer is fixed while a session uses the lease */
 } PeerSessionLease;
 typedef enum PeerSessionPhase { PEER_SESSION_HELLO, PEER_SESSION_AUTH, PEER_SESSION_READY,
                                PEER_SESSION_ACTIVE, PEER_SESSION_FAILED } PeerSessionPhase;
@@ -30,10 +40,12 @@ typedef struct PeerSession {
 
 /* Initialize a NEW lease once per configured remote PeerID. The owner must
  * not create parallel leases for the same peer, or reset one on reconnect.
- * Boot identifiers are opaque, never ordered as a freshness test. */
+ * Boot identifiers are opaque, never ordered as a freshness test. Clears
+ * the guard. Fence and cleaned enter the guard themselves. */
 PeerResult peer_lease_init(PeerSessionLease *lease, const Peer128 *peer);
 /* Reliable termination fences admission before worker cleanup. The exact
- * generation+SessionID must match; repeated fencing is harmless. */
+ * generation+SessionID must match; repeated fencing is harmless. With a
+ * guard, only the holder's thread may fence a held lease. */
 PeerResult peer_lease_fence(PeerSessionLease *lease, uint64_t generation, const Peer128 *session);
 /* Only after ALL affected domains acknowledge cleanup, including queued
  * frames and pending/watch/export state. Old callbacks cannot free a new

@@ -286,8 +286,88 @@ static void profiles(void) {
     h.required = PEER_CAP_IDENTITY | PEER_CAP_REF64;
     CHECK(peer_session_init(&s, &lease, &h, key, 100, 1000) == PEER_PROFILE && !lease.dial);
 }
+/* A guarded lease (design docs/plans/2026-12-02-server-scaling-design.md
+ * §7.2: one lease, several I/O shards): every change a call makes to the
+ * lease happens inside a guarded section, the guard is never nested, and a
+ * call that leaves the lease unchanged may still enter it. Each call below
+ * is wrapped: the lease before the call must equal the snapshot at the first
+ * enter, each leave must equal the next enter, and the last leave the lease
+ * after the call. */
+enum { GUARD_MAX = 8 };
+typedef struct GuardLog { PeerSessionLease at[2*GUARD_MAX]; unsigned marks, depth, entered; } GuardLog;
+static GuardLog guard_log; static PeerSessionLease *guarded;
+static void guard_enter(void *ctx) {
+    CHECK(ctx == &guard_log && !guard_log.depth && guard_log.marks < 2*GUARD_MAX);
+    guard_log.depth = 1; guard_log.entered++; guard_log.at[guard_log.marks++] = *guarded;
+}
+static void guard_leave(void *ctx) {
+    CHECK(ctx == &guard_log && guard_log.depth == 1);
+    guard_log.depth = 0; guard_log.at[guard_log.marks++] = *guarded;
+}
+static const PeerLeaseGuard lease_guard = {guard_enter, guard_leave, &guard_log};
+static void guard_begin(PeerSessionLease *l) { guarded = l; guard_log.marks = guard_log.depth = 0; guard_log.at[0] = *l; }
+static void guard_end(const PeerSessionLease *before) {
+    CHECK(!guard_log.depth);
+    PeerSessionLease now = *guarded;
+    if (!guard_log.marks) { CHECK(!memcmp(before, &now, sizeof now)); return; }
+    CHECK(!memcmp(before, &guard_log.at[0], sizeof now));
+    for (unsigned i = 1; i+1 < guard_log.marks; i += 2) CHECK(!memcmp(&guard_log.at[i], &guard_log.at[i+1], sizeof now));
+    CHECK(!memcmp(&guard_log.at[guard_log.marks-1], &now, sizeof now));
+}
+#define GUARDED(lease, call) do { PeerSessionLease before_ = *(lease); guard_begin(lease); call; guard_end(&before_); } while (0)
+static void guarded_lease(void) {
+    SessionPair p; Peer128 a = sid(1), b = sid(2); uint8_t out[4096], key[32]; size_t n; PeerFrame f; bool has;
+    memset(key, 0x42, sizeof key);
+    CHECK(peer_lease_init(&p.la, &b) == PEER_OK && peer_lease_init(&p.lb, &a) == PEER_OK);
+    p.la.guard = p.lb.guard = &lease_guard; guard_log.entered = 0;
+    PeerHello ha = session_hello(1, 2, 0), hb = session_hello(2, 1, 0); PeerResult r;
+    GUARDED(&p.la, CHECK(peer_session_init(&p.a, &p.la, &ha, key, 100, 1000) == PEER_OK));
+    CHECK(guard_log.entered == 1 && p.la.dial); /* the dialer's reservation is a lease write */
+    GUARDED(&p.lb, CHECK(peer_session_init(&p.b, &p.lb, &hb, key, 100, 1000) == PEER_OK));
+    PeerSession *from[] = {&p.a, &p.b, &p.a, &p.b, &p.a, &p.b}, *to[] = {&p.b, &p.a, &p.b, &p.a, &p.b, &p.a};
+    PeerSessionLease *lf[] = {&p.la, &p.lb, &p.la, &p.lb, &p.la, &p.lb}, *lt[] = {&p.lb, &p.la, &p.lb, &p.la, &p.lb, &p.la};
+    for (unsigned i = 0; i < 6; ++i) { /* HELLO, AUTH, READY: claim and ACTIVE are lease writes */
+        GUARDED(lf[i], CHECK(peer_session_output(from[i], out, sizeof out, &n) == PEER_OK && n));
+        GUARDED(lf[i], CHECK(peer_session_sent(from[i]) == PEER_OK));
+        GUARDED(lt[i], CHECK(peer_session_receive(to[i], out, n, &f, &has) == PEER_OK && !has));
+    }
+    CHECK(peer_session_active(&p.a) && peer_session_active(&p.b) && p.la.state == PEER_LEASE_ACTIVE);
+    unsigned entered = guard_log.entered; /* the holder's frames take no guard */
+    PeerFrame data = {.type = PEER_SEND, .source = 1, .target = 2, .source_boot = 3, .target_boot = 4};
+    GUARDED(&p.la, CHECK(peer_session_write(&p.a, &data, out, sizeof out, &n) == PEER_OK));
+    GUARDED(&p.la, CHECK(peer_session_sent(&p.a) == PEER_OK));
+    GUARDED(&p.lb, CHECK(peer_session_receive(&p.b, out, n, &f, &has) == PEER_OK && has));
+    GUARDED(&p.la, CHECK(peer_session_tick(&p.a, 500) == PEER_OK));
+    CHECK(guard_log.entered == entered);
+    /* A rival for the held lease is refused at its claim, reading the lease
+     * inside the guard and writing nothing. */
+    PeerSession rival, dialer; PeerSessionLease extra; CHECK(peer_lease_init(&extra, &b) == PEER_OK);
+    hb = session_hello(2, 1, 1); ha = session_hello(1, 2, 1);
+    GUARDED(&p.lb, CHECK(peer_session_init(&rival, &p.lb, &hb, key, 100, 1000) == PEER_OK));
+    CHECK(peer_session_init(&dialer, &extra, &ha, key, 100, 1000) == PEER_OK);
+    for (unsigned i = 0; i < 4; ++i) {
+        PeerSession *x = i % 2 ? &rival : &dialer, *y = i % 2 ? &dialer : &rival;
+        CHECK(peer_session_output(x, out, sizeof out, &n) == PEER_OK && n); CHECK(peer_session_sent(x) == PEER_OK);
+        CHECK(peer_session_receive(y, out, n, &f, &has) == PEER_OK);
+    }
+    entered = guard_log.entered;
+    GUARDED(&p.lb, CHECK(peer_session_output(&rival, out, sizeof out, &n) == PEER_CONFLICT));
+    CHECK(guard_log.entered == entered+1 && peer_session_active(&p.b));
+    /* Failing a held session fences inside the guard; cleaned frees it;
+     * a failed dial releases its reservation inside the guard. */
+    uint64_t generation = p.a.generation; Peer128 session = p.a.wire.negotiated.session;
+    GUARDED(&p.la, peer_session_fail(&p.a, PEER_CLOSED));
+    CHECK(p.la.state == PEER_LEASE_FENCED && !p.la.dial);
+    GUARDED(&p.la, r = peer_lease_cleaned(&p.la, generation, &session)); CHECK(r == PEER_OK && p.la.state == PEER_LEASE_FREE);
+    ha = session_hello(1, 2, 2);
+    GUARDED(&p.la, CHECK(peer_session_init(&p.a, &p.la, &ha, key, 100, 1000) == PEER_OK)); CHECK(p.la.dial);
+    GUARDED(&p.la, peer_session_fail(&p.a, PEER_TIMEOUT)); CHECK(!p.la.dial);
+    GUARDED(&p.lb, peer_session_fail(&p.b, PEER_CLOSED));
+    GUARDED(&p.lb, r = peer_lease_fence(&p.lb, p.b.generation, &p.b.wire.negotiated.session)); CHECK(r == PEER_OK);
+    CHECK(p.lb.state == PEER_LEASE_FENCED);
+}
 int main(void) {
     handshake(); auth_failures(); readiness(); duplicate_and_cleanup(); limits_and_timeout(); frames_and_capabilities();
-    tls_authenticated_channel(); tls_identity_binding(); profiles();
-    puts("peer sessions: 9 groups passed"); return 0;
+    tls_authenticated_channel(); tls_identity_binding(); profiles(); guarded_lease();
+    puts("peer sessions: 10 groups passed"); return 0;
 }
