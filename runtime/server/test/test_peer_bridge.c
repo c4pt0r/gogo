@@ -440,7 +440,7 @@ static void credit_blocked_test(void) {
     ServerTag tag = {.session_slot = SERVER_NO_SESSION, .channel = 77, .channel_generation = 1,
         .source_generation = 1, .target_generation = e->boot};
     ServerMessage *held[2];
-    for (int i = 0; i < 2; ++i) CHECK(server_message_reserve(e->rx_producer, &tag, 64, &held[i]) == SERVER_OK);
+    for (int i = 0; i < 2; ++i) CHECK(server_message_reserve(e->rx_producer, &tag, sizeof(Record)+8, &held[i]) == SERVER_OK);
     Ingress *in = ingress(e, &a.token, e->boot, true); CHECK(in); in->pending = 1;
     credit_hold = held[0]; credit_hooks = 0;
     credits(b);
