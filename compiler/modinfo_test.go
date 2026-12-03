@@ -303,7 +303,8 @@ func TestRequirementSources(t *testing.T) {
 }
 
 // //gogo:targets is recorded on the package: gogo/peer and gogo/resolve
-// are host only; a package without it supports every target.
+// say server (every target whose runtime is gogo-server); a package
+// without it supports every target.
 func TestTargetsDirective(t *testing.T) {
 	src := "package main\nimport (\n\t\"gogo/peer\"\n\t\"gogo/resolve\"\n\t\"gogo/fmt\"\n)\nfunc main() { _, _ = peer.Door(\"p\", 1, 1); _, _ = resolve.LookupAll(\"x\", 1); fmt.Println() }\n"
 	prog, err := Load(writeProg(t, src))
@@ -314,7 +315,7 @@ func TestTargetsDirective(t *testing.T) {
 	for _, l := range prog.Libs {
 		got[l.Pkg.Path()] = strings.Join(l.Targets, " ")
 	}
-	if got["gogo/peer"] != "host" || got["gogo/resolve"] != "host" || got["gogo/fmt"] != "" {
+	if got["gogo/peer"] != "server" || got["gogo/resolve"] != "server" || got["gogo/fmt"] != "" {
 		t.Errorf("targets %v", got)
 	}
 	if used := UsedPackages(prog, CompileOptions{}); !used["gogo/peer"] || !used["gogo/resolve"] {

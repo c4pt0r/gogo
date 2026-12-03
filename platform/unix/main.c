@@ -568,6 +568,12 @@ int main(int argc, char **argv) {
             board = NULL;
             for (size_t i = 0; i < sizeof sim_boards / sizeof sim_boards[0]; i++)
                 if (strcmp(argv[2], sim_boards[i].name) == 0) board = argv[2];
+            if (!board && strncmp(argv[2], "rpi", 3) == 0) {
+                fprintf(stderr, "%s: --board %s: a Raspberry Pi program runs in gogo-server; simulate it with "
+                        "gogo-server --board %s --simulate APP.ggb (or gogo run --target %s --simulate)\n",
+                        prog, argv[2], argv[2], argv[2]);
+                return EXIT_USAGE;
+            }
             if (!board) return usage_error("--board must be sticks3 or cardputer, not", argv[2]);
         } else if (strcmp(argv[1], "--expect-ports") == 0) {
             /* --expect-ports <name,...>: test only, as the firmware's

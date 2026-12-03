@@ -15,18 +15,22 @@ import (
 func TestResolveTarget(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
-		".git/HEAD":          "ref: x\n",
-		"proj/gogo.toml":     "# the board\ntarget = \"sticks3\"  # here\nport = \"/dev/cu.x\"\n",
-		"proj/app/main.gg":   "package main\nfunc main() {}\n",
-		"proj/tool.gg":       "package main\nfunc main() {}\n",
-		"plain/main.gg":      "package main\nfunc main() {}\n",
-		"vm/gogo.toml":       "[vm]\nactor_memory = \"64K\"\nmax_actors = 10\n",
-		"vm/main.gg":         "package main\nfunc main() {}\n",
-		"bad/gogo.toml":      "target = \"stick3\"\n",
-		"runner/gogo.toml":   "target = \"sticks3\"\nrunner = \"device\"\n",
-		"unquoted/gogo.toml": "target = sticks3\n",
-		"section/gogo.toml":  "[build]\n",
-		"badvm/gogo.toml":    "[vm]\nstack = \"1K\"\n",
+		".git/HEAD":           "ref: x\n",
+		"proj/gogo.toml":      "# the board\ntarget = \"sticks3\"  # here\nport = \"/dev/cu.x\"\n",
+		"proj/app/main.gg":    "package main\nfunc main() {}\n",
+		"proj/tool.gg":        "package main\nfunc main() {}\n",
+		"plain/main.gg":       "package main\nfunc main() {}\n",
+		"vm/gogo.toml":        "[vm]\nactor_memory = \"64K\"\nmax_actors = 10\n",
+		"vm/main.gg":          "package main\nfunc main() {}\n",
+		"bad/gogo.toml":       "target = \"stick3\"\n",
+		"runner/gogo.toml":    "target = \"sticks3\"\nrunner = \"device\"\n",
+		"unquoted/gogo.toml":  "target = sticks3\n",
+		"section/gogo.toml":   "[build]\n",
+		"badvm/gogo.toml":     "[vm]\nstack = \"1K\"\n",
+		"boardkey/gogo.toml":  "target = \"sticks3\"\nboard = \"x.toml\"\n",
+		"serverkey/gogo.toml": "server = \"/opt/gogo-server\"\n",
+		"hatboard/gogo.toml":  "target = \"rpi-whisplay\"\nboard = \"x.toml\"\n",
+		"pi/gogo.toml":        "target = \"rpi\"\nboard = \"hats/my.toml\"\nserver = \"/opt/gogo-server\"\nport = \"ssh://pi\"\n",
 	})
 	toml := filepath.Join(root, "proj", "gogo.toml")
 	cases := []struct {
@@ -49,6 +53,12 @@ func TestResolveTarget(t *testing.T) {
 	if got, _ := resolveTarget("", false, filepath.Join(root, "vm")); got.vm["actor_memory"] != "64K" || got.vm["max_actors"] != "10" {
 		t.Errorf("[vm]: %v", got.vm)
 	}
+	// A Raspberry Pi target: board (relative to the gogo.toml) and server.
+	if got, err := resolveTarget("", false, filepath.Join(root, "pi")); err != nil || got.name != "rpi" ||
+		got.profile != filepath.Join(root, "pi", "hats", "my.toml") || got.server != "/opt/gogo-server" ||
+		got.port != "ssh://pi" || !got.linuxBoard() || !got.wide() || got.board() {
+		t.Errorf("rpi gogo.toml: %+v, %v", got, err)
+	}
 	// The search stops at the repository root: a gogo.toml above it does
 	// not count.
 	outer := t.TempDir()
@@ -57,9 +67,13 @@ func TestResolveTarget(t *testing.T) {
 		t.Errorf("past the repository root: %+v", got)
 	}
 	errs := []struct{ flag, dir, want string }{
-		{"stick3", "plain", `unknown target "stick3" (--target); did you mean "sticks3"?; the targets are host, sticks3, cardputer`},
+		{"stick3", "plain", `unknown target "stick3" (--target); did you mean "sticks3"?; the targets are host, sticks3, cardputer, rpi, rpi-whisplay, rpi-whisplay-joy`},
+		{"rpi-whisply", "plain", `did you mean "rpi-whisplay"?`},
 		{"", "bad", `unknown target "stick3" (in ` + filepath.Join(root, "bad", "gogo.toml") + `); did you mean "sticks3"?`},
-		{"", "runner", "gogo.toml:2: unknown key runner (gogo.toml has target, port and a [vm] section)"},
+		{"", "runner", "gogo.toml:2: unknown key runner (gogo.toml has target, port, board, server and a [vm] section)"},
+		{"", "boardkey", "gogo.toml:2: board is for target rpi (a custom Raspberry Pi HAT profile); the target is sticks3"},
+		{"", "serverkey", "gogo.toml:1: server is for a Raspberry Pi target (rpi, rpi-<hat>); the target is host"},
+		{"", "hatboard", `gogo.toml:2: a custom board profile goes with target = "rpi" (it extends rpi), not rpi-whisplay`},
 		{"", "unquoted", `the value of target must be quoted: target = "sticks3"`},
 		{"", "section", "unknown section [build]"},
 		{"", "badvm", "unknown [vm] key stack"},
@@ -105,20 +119,28 @@ func TestEnvTarget(t *testing.T) {
 func TestTargetChecks(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		".git/HEAD":    "x\n",
-		"peer/main.gg": "package main\n\nimport \"gogo/peer\"\n\nfunc main() { _, _ = peer.Door(\"p\", 1, 0) }\n",
-		"kbd/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() {\n\t_, _ = port.Open(\"kbd\", 1)\n}\n",
-		"sd/main.gg":   "package main\n\nimport \"gogo/fs\"\n\nfunc main() { _, _ = fs.ReadFile(\"/sd/a\", 1) }\n",
-		"own/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"acme.dice\", 1) }\n",
-		"udp/main.gg":  "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"udp\", 1) }\n",
+		".git/HEAD":      "x\n",
+		"peer/main.gg":   "package main\n\nimport \"gogo/peer\"\n\nfunc main() { _, _ = peer.Door(\"p\", 1, 0) }\n",
+		"kbd/main.gg":    "package main\n\nimport \"gogo/port\"\n\nfunc main() {\n\t_, _ = port.Open(\"kbd\", 1)\n}\n",
+		"sd/main.gg":     "package main\n\nimport \"gogo/fs\"\n\nfunc main() { _, _ = fs.ReadFile(\"/sd/a\", 1) }\n",
+		"own/main.gg":    "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"acme.dice\", 1) }\n",
+		"udp/main.gg":    "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"udp\", 1) }\n",
+		"screen/main.gg": "package main\n\nimport \"gogo/port\"\n\nfunc main() { _, _ = port.Open(\"screen\", 1) }\n",
 	})
 	out := filepath.Join(t.TempDir(), "a.ggb")
 	cases := []struct {
 		prog, target, want string
 	}{
-		{"peer", "sticks3", "gogo/peer is not available on target sticks3 (host only)\n(target sticks3, from --target; see 'gogo help target')"},
-		{"peer", "cardputer", "gogo/peer is not available on target cardputer (host only)"},
+		{"peer", "sticks3", "gogo/peer is not available on target sticks3 (available on server targets (host, rpi, rpi-whisplay, rpi-whisplay-joy))\n(target sticks3, from --target; see 'gogo help target')"},
+		{"peer", "cardputer", "gogo/peer is not available on target cardputer (available on server targets (host, rpi, rpi-whisplay, rpi-whisplay-joy))"},
 		{"peer", "host", ""},
+		{"peer", "rpi-whisplay", ""}, // //gogo:targets server: a Pi runs gogo-server
+		{"peer", "rpi", ""},
+		{"kbd", "rpi-whisplay", "main.gg:6:9: the \"kbd\" driver is not available on target rpi-whisplay (available on host, cardputer)"},
+		{"sd", "rpi-whisplay", "main.gg:5:22: /sd is not available on target rpi-whisplay (available on host, cardputer)"},
+		{"screen", "rpi-whisplay", ""},
+		{"screen", "rpi", "the \"screen\" driver is not available on target rpi (available on host, sticks3, cardputer, rpi-whisplay, rpi-whisplay-joy)"},
+		{"udp", "rpi-whisplay", "the \"udp\" driver is not available on target rpi-whisplay (available on sticks3, cardputer)"},
 		{"kbd", "sticks3", "main.gg:6:9: the \"kbd\" driver is not available on target sticks3 (available on host, cardputer)"},
 		{"kbd", "cardputer", ""},
 		{"kbd", "host", ""},

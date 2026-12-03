@@ -216,6 +216,9 @@ func (f flasher) flash(args []string) error {
 // which must not be built for host.
 func boardImage(cmd string, tc targetConf, file string, source bool, path []string) ([]byte, error) {
 	if source {
+		if tc.linuxBoard() {
+			return nil, fmt.Errorf("gogo %s: target %s (from %s) is a Raspberry Pi, which runs programs in gogo-server, not from flash: use 'gogo run' (or 'gogo run -simulate' on this computer)", cmd, tc.name, tc.from)
+		}
 		if !tc.board() {
 			return nil, fmt.Errorf("gogo %s: the target is host (from %s): say which board the program is for, with --target sticks3 (or cardputer), or target = \"sticks3\" in a gogo.toml next to it (see 'gogo help target')", cmd, tc.from)
 		}

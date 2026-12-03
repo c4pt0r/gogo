@@ -1,9 +1,12 @@
 // Package peer locates local or remote domains and public Actor services
 // in gogo-server (peer mode). It requires a wide identity image. The main Actor remains
 // its domain's door; Register and Whereis use a separate query directory.
+// It builds for every server target (host and the Raspberry Pi targets);
+// under 'gogo run' and on a Pi the program is a one-process cluster, so
+// peers are domains of its own process.
 //
 //gogo:optional peer
-//gogo:targets host
+//gogo:targets server
 //gogo:ondemand
 package peer
 

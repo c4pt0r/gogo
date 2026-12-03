@@ -92,17 +92,20 @@ empty list or a misspelt `//gogo:` directive is a compile error
 (`directives` in `compiler/load.go`).
 
 A library that only some targets can run (book chapter 12, Targets) names
-them the same way:
+them the same way, by target name (`host`, `sticks3`, `rpi-whisplay`, ...)
+or by the target kind `server`, which means every target whose runtime is
+`gogo-server`: `host` and the Raspberry Pi targets (`rpi`, `rpi-<hat>`):
 
 ```go
-//gogo:targets host
+//gogo:targets server
 ```
 
-`gogo/peer` and `gogo/resolve` say `host`: their ports exist only in the
-server runtime. `gogo build` for another target refuses a program whose
+`gogo/peer` and `gogo/resolve` say `server`: their ports exist only in
+gogo-server. `gogo build` for another target refuses a program whose
 image uses such a package (`gogo/peer is not available on target sticks3
-(host only)`); an import alone, or a branch the identity prunes (gogo/node's
-peer facade in a compact image), does not count. Without the directive a
+(available on server targets (host, rpi, rpi-whisplay,
+rpi-whisplay-joy))`); an import alone, or a branch the identity prunes
+(gogo/node's peer facade in a compact image), does not count. Without the directive a
 library supports every target, and what it requires is checked against
 the target's drivers instead.
 `gogo/http` declares `tls`, `gogo/sound` declares `mic speaker`, `gogo/tui`

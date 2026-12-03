@@ -44,6 +44,7 @@ import (
 	"syscall"
 	"time"
 
+	"gogotools/boards"
 	"gogotools/compiler"
 )
 
@@ -108,6 +109,8 @@ func runCmd(args []string) (int, error) {
 	timeout := 0 * time.Second
 	fs.Var(secondsFlag{&timeout}, "timeout", "")
 	noReset := addNoUSBResetFlag(fs)
+	simulate := fs.Bool("simulate", false, "")
+	screenMode := fs.String("screen", "", "")
 	// Everything after the program is the program's (sys.Args), as for
 	// `go run`: flags come before it.
 	args, err := parseFlagsRaw(fs, args, runUsage, func(pos []string) bool { return len(pos) > 0 })
@@ -126,6 +129,43 @@ func runCmd(args []string) (int, error) {
 	tc, err := resolveTarget(*targetFlag, flagSet(fs, "target"), target)
 	if err != nil {
 		return exitUsage, err
+	}
+	if *simulate && !tc.linuxBoard() {
+		return exitUsage, usageError("run", fmt.Sprintf("-simulate is for a Raspberry Pi target (rpi, rpi-<hat>); the target is %s (from %s)", tc.name, tc.from), runUsage)
+	}
+	if flagSet(fs, "screen") && !*simulate && tc.linuxBoard() {
+		return exitUsage, usageError("run", "-screen is for the simulated board: add -simulate", runUsage)
+	}
+	var vmArgs []string
+	if tc.linuxBoard() {
+		if tc.profile != "" {
+			return exitUsage, fmt.Errorf("gogo run: %s: a custom board profile (board = in %s) needs gogo-server --board-file, which is not in this release; use a built-in target (%s)", tc.profile, tc.toml, strings.Join(boards.Names(), ", "))
+		}
+		if !*simulate {
+			return exitUsage, fmt.Errorf("gogo run: target %s (from %s) runs on the Raspberry Pi; to run it on this computer with the board simulated, add -simulate", tc.name, tc.from)
+		}
+		for _, f := range []string{"port", "esptool", "timeout"} {
+			if flagSet(fs, f) {
+				return exitUsage, usageError("run", fmt.Sprintf("-%s is for an ESP32 board target; the target is %s (from %s)", f, tc.name, tc.from), runUsage)
+			}
+		}
+		vmArgs = append(vmArgs, "--board", tc.name, "--simulate")
+		if *screenMode != "" {
+			vmArgs = append(vmArgs, "--screen", *screenMode)
+		}
+		// The profile's [vm] defaults, below gogo.toml's [vm] and the flags.
+		if p, err := boards.Load(tc.name); err == nil {
+			for k, v := range p.VM {
+				if _, set := tc.vm[k]; !set {
+					if tc.vm == nil {
+						tc.vm = map[string]string{}
+					}
+					tc.vm[k] = v
+				}
+			}
+		}
+	} else if flagSet(fs, "screen") {
+		return exitUsage, usageError("run", "-screen is for -simulate (a Raspberry Pi target)", runUsage)
 	}
 	if tc.board() {
 		for _, f := range append([]string{"key", "fs-root"}, runVMFlags...) {
@@ -153,7 +193,6 @@ func runCmd(args []string) (int, error) {
 			return exitUsage, usageError("run", fmt.Sprintf("-%s is for a board target; the target is host (from %s)", f, tc.from), runUsage)
 		}
 	}
-	var vmArgs []string
 	for _, k := range keys {
 		vmArgs = append(vmArgs, "--key", k)
 	}
@@ -453,6 +492,9 @@ func checkIdentityFlag(identity string, tc targetConf) error {
 	if identity != "compact" && identity != "wide" {
 		return usageError("build", "actor-identity must be compact or wide", buildUsage)
 	}
+	if identity == "compact" && tc.linuxBoard() {
+		return fmt.Errorf("gogo build: -actor-identity compact contradicts target %s (from %s): a Raspberry Pi runs gogo-server, which runs the wide identity; drop -actor-identity", tc.name, tc.from)
+	}
 	if identity == "wide" && !tc.wide() {
 		return fmt.Errorf("gogo build: -actor-identity wide contradicts target %s (from %s): a board runs the compact identity; drop -actor-identity, and build for target host (--target host) for a server", tc.name, tc.from)
 	}
@@ -656,8 +698,17 @@ func envCmd(args []string, out io.Writer) error {
 	if tc.port != "" {
 		fmt.Fprintf(out, "port      %s (gogo.toml at %s)\n", tc.port, tc.toml)
 	}
+	fmt.Fprintf(out, "kind      %s\n", targetKind(tc.name))
+	if tc.profile != "" {
+		fmt.Fprintf(out, "profile   %s (gogo.toml at %s)\n", tc.profile, tc.toml)
+	}
+	if tc.server != "" {
+		fmt.Fprintf(out, "server    %s (on the device; gogo.toml at %s)\n", tc.server, tc.toml)
+	}
 	if tc.board() {
 		fmt.Fprintf(out, "run       build, flash and show the output of the %s connected\n", tc.name)
+	} else if tc.linuxBoard() {
+		fmt.Fprintf(out, "run       on the Raspberry Pi in gogo-server --board %s; -simulate: on this computer\n", tc.name)
 	} else {
 		fmt.Fprintf(out, "run       on this computer, in gogo-server\n")
 	}

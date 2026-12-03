@@ -69,7 +69,7 @@ var helpGroups = []struct {
 }
 
 var (
-	targetFlagHelp = flagHelp{[]string{"target"}, "T", "host, sticks3 or cardputer (default: gogo.toml's target,\nelse host; see 'gogo help target')", everyday}
+	targetFlagHelp = flagHelp{[]string{"target"}, "T", "host, sticks3, cardputer, rpi or rpi-<hat> (default:\ngogo.toml's target, else host; see 'gogo help target')", everyday}
 	pathFlagHelp   = flagHelp{[]string{"path"}, "dirs", "where to look for packages of your own, separated by " + listSepName + "\n(default $GOGOPATH, else $HOME/gogo)", advanced}
 	portFlagHelp   = flagHelp{[]string{"port"}, "P", "the board's serial port (default: the only board\nconnected; on Windows always needed: -port COM5)", everyday}
 	esptoolHelp    = flagHelp{[]string{"esptool"}, "path", "the esptool to run (default: esptool or esptool.py\non PATH)", advanced}
@@ -122,6 +122,8 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 			{[]string{"timeout"}, "seconds", "board: stop showing its output after this long\n(default: when the program ends)", advanced},
 			noResetHelp,
 			{[]string{"key"}, "c=pin", "in a terminal, key c presses GPIO input pin (repeatable)", advanced},
+			{[]string{"simulate"}, "", "Raspberry Pi target: run on this computer, the Pi's\nhardware simulated (gogo-server --board T --simulate)", everyday},
+			{[]string{"screen"}, "MODE", "with -simulate: the screen as ansi, text or none", advanced},
 			{[]string{"actor-memory"}, "SIZE", "host: memory of each actor, e.g. 64K (default 1M;\nthe VM limits can also go in gogo.toml's [vm])", advanced},
 			{[]string{"memory"}, "SIZE", "memory of all actors together (default: no limit)", advanced},
 			{[]string{"max-actors"}, "N", "actors alive at once (default 16384)", advanced},
@@ -135,6 +137,7 @@ a bad image, 3 for a missing driver; 128+N when killed by signal N.`,
 			"gogo run tool.gg -v in.txt\tpass -v and in.txt to the program",
 			"gogo run -fs-root /tmp/fs app\tgive the program a /flash directory",
 			"gogo run --target sticks3 app\tinstall on the StickS3 and show its output",
+			"gogo run --target rpi-whisplay -simulate app\ta Pi program, here",
 		},
 	},
 	{

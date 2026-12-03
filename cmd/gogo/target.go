@@ -1,14 +1,21 @@
 package main
 
-// Targets: who a program is built for (design 2026-12-01 §3). host, the
+// Targets: who a program is built for (design 2026-12-01 §3, and
+// 2026-12-02-rpi-board-design.md §5 for the Linux boards). host, the
 // default, is this computer, and a server; sticks3 and cardputer are the
-// boards. The target comes from --target, else from the gogo.toml in the
-// program's directory or the nearest one above it (up to the repository
-// root or $HOME), else it is host. Nothing infers it.
+// ESP32 boards (firmware); rpi and rpi-<hat> are Linux boards, a Raspberry
+// Pi run by gogo-server with a board profile (boards/). The target comes
+// from --target, else from the gogo.toml in the program's directory or the
+// nearest one above it (up to the repository root or $HOME), else it is
+// host. Nothing infers it.
+//
+// Each target has a kind: host, esp32 or linux-board. host and the Linux
+// boards are the server targets: their runtime is gogo-server, so a
+// library may name them all with //gogo:targets server.
 //
 // The target decides:
-//   - the actor identity: wide on host (what the host runtime,
-//     gogo-server, runs), compact on a board;
+//   - the actor identity: wide on a server target (what gogo-server
+//     runs), compact on an ESP32 board;
 //   - what the program may require: a board's drivers and mounts, or
 //     host's (hostProvides: the board hardware this computer emulates,
 //     its own TCP sockets, and the server-only peer and resolve). A
@@ -25,23 +32,61 @@ import (
 	"sort"
 	"strings"
 
+	"gogotools/boards"
 	"gogotools/compiler"
 )
 
 const hostTarget = "host"
 
-// targetNames lists the targets, host first.
+// Target kinds.
+const (
+	kindHost       = "host"
+	kindESP32      = "esp32"       // firmware board: compact identity, gogo flash, gogo firmware
+	kindLinuxBoard = "linux-board" // gogo-server --board PROFILE: wide identity, deployed over ssh
+)
+
+// serverKind is the //gogo:targets name of every target whose runtime is
+// gogo-server: host and the Linux boards.
+const serverKind = "server"
+
+// targetNames lists the targets: host, the ESP32 boards, the Linux boards.
 func targetNames() []string {
 	names := []string{hostTarget}
-	var boards []string
+	var fw []string
 	for b := range fwBoards {
-		boards = append(boards, b)
+		fw = append(fw, b)
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(boards))) // sticks3, cardputer
-	return append(names, boards...)
+	sort.Sort(sort.Reverse(sort.StringSlice(fw))) // sticks3, cardputer
+	return append(append(names, fw...), boards.Names()...)
 }
 
+// isBoard reports whether t is an ESP32 board (has firmware).
 func isBoard(t string) bool { _, ok := fwBoards[t]; return ok }
+
+// isLinuxBoard reports whether t is a Linux board (a built-in profile).
+func isLinuxBoard(t string) bool { return boards.Builtin(t) }
+
+// targetKind is t's kind.
+func targetKind(t string) string {
+	switch {
+	case isBoard(t):
+		return kindESP32
+	case isLinuxBoard(t):
+		return kindLinuxBoard
+	}
+	return kindHost
+}
+
+// serverTargets lists the targets //gogo:targets server names.
+func serverTargets() []string {
+	var out []string
+	for _, t := range targetNames() {
+		if targetKind(t) != kindESP32 {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 // tomlName is the project file.
 const tomlName = "gogo.toml"
@@ -59,17 +104,26 @@ var tomlVMKeys = map[string]string{
 
 // targetConf is the resolved target and where each part came from.
 type targetConf struct {
-	name string
-	from string // "--target", "gogo.toml at <path>" or "default"
-	port string // gogo.toml's port ("" when not set)
-	toml string // the gogo.toml read, "" for none
-	vm   map[string]string
+	name    string
+	from    string // "--target", "gogo.toml at <path>" or "default"
+	port    string // gogo.toml's port ("" when not set)
+	toml    string // the gogo.toml read, "" for none
+	vm      map[string]string
+	profile string // gogo.toml's board: a custom board profile file, made absolute ("" for none)
+	server  string // gogo.toml's server: gogo-server's path on the device ("" for none)
 }
 
+// board reports whether the target is an ESP32 board (firmware: gogo
+// flash, the board's serial console).
 func (t targetConf) board() bool { return isBoard(t.name) }
 
-// wide reports whether the target builds the wide identity.
-func (t targetConf) wide() bool { return t.name == hostTarget }
+// linuxBoard reports whether the target is a Linux board (gogo-server
+// --board on a device).
+func (t targetConf) linuxBoard() bool { return isLinuxBoard(t.name) }
+
+// wide reports whether the target builds the wide identity: every server
+// target (host and the Linux boards).
+func (t targetConf) wide() bool { return !t.board() }
 
 // findToml returns the gogo.toml in dir or the nearest one above it,
 // stopping after the repository root (a directory with .git) or $HOME;
@@ -99,12 +153,22 @@ func findToml(dir string) string {
 	}
 }
 
+// tomlFile is what a gogo.toml says.
+type tomlFile struct {
+	target, port string
+	board        string // a custom board profile, as written (relative to the gogo.toml)
+	server       string // gogo-server's path on a Linux board
+	vm           map[string]string
+	boardLine    int
+	serverLine   int
+}
+
 // readToml reads the small subset of TOML gogo.toml uses: key = "value"
 // lines, # comments, and a [vm] section of key = value lines.
-func readToml(path string) (target, port string, vm map[string]string, err error) {
+func readToml(path string) (t tomlFile, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", "", nil, err
+		return t, err
 	}
 	defer f.Close()
 	section := ""
@@ -127,39 +191,43 @@ func readToml(path string) (target, port string, vm map[string]string, err error
 		bad := func(why string) error { return fmt.Errorf("%s:%d: %s", path, n, why) }
 		if strings.HasPrefix(line, "[") {
 			if line != "[vm]" {
-				return "", "", nil, bad(fmt.Sprintf("unknown section %s (gogo.toml has target, port and a [vm] section)", line))
+				return t, bad(fmt.Sprintf("unknown section %s (gogo.toml has target, port, board, server and a [vm] section)", line))
 			}
 			section = "vm"
 			continue
 		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
-			return "", "", nil, bad(`want key = "value"`)
+			return t, bad(`want key = "value"`)
 		}
 		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
 		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
 			val = val[1 : len(val)-1]
 		} else if section == "" {
-			return "", "", nil, bad(fmt.Sprintf(`the value of %s must be quoted: %s = "%s"`, key, key, val))
+			return t, bad(fmt.Sprintf(`the value of %s must be quoted: %s = "%s"`, key, key, val))
 		}
 		switch {
 		case section == "vm":
 			if _, ok := tomlVMKeys[key]; !ok {
-				return "", "", nil, bad(fmt.Sprintf("unknown [vm] key %s (want one of %s)", key, strings.Join(sortedKeys(tomlVMKeys), ", ")))
+				return t, bad(fmt.Sprintf("unknown [vm] key %s (want one of %s)", key, strings.Join(sortedKeys(tomlVMKeys), ", ")))
 			}
-			if vm == nil {
-				vm = map[string]string{}
+			if t.vm == nil {
+				t.vm = map[string]string{}
 			}
-			vm[key] = val
+			t.vm[key] = val
 		case key == "target":
-			target = val
+			t.target = val
 		case key == "port":
-			port = val
+			t.port = val
+		case key == "board":
+			t.board, t.boardLine = val, n
+		case key == "server":
+			t.server, t.serverLine = val, n
 		default:
-			return "", "", nil, bad(fmt.Sprintf("unknown key %s (gogo.toml has target, port and a [vm] section)", key))
+			return t, bad(fmt.Sprintf("unknown key %s (gogo.toml has target, port, board, server and a [vm] section)", key))
 		}
 	}
-	return target, port, vm, sc.Err()
+	return t, sc.Err()
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -204,15 +272,22 @@ func resolveTarget(flagVal string, flagGiven bool, program string) (targetConf, 
 		}
 	}
 	t := targetConf{name: hostTarget, from: "default"}
+	var tf tomlFile
 	if p := findToml(dir); p != "" {
-		target, port, vm, err := readToml(p)
-		if err != nil {
+		var err error
+		if tf, err = readToml(p); err != nil {
 			return t, fmt.Errorf("gogo: %v", err)
 		}
-		t.toml, t.port, t.vm = p, port, vm
-		if target != "" {
-			t.name, t.from = target, "gogo.toml at "+p
-			if err := checkTargetName(target, "in "+p); err != nil {
+		t.toml, t.port, t.vm, t.server = p, tf.port, tf.vm, tf.server
+		if tf.board != "" {
+			t.profile = tf.board
+			if !filepath.IsAbs(t.profile) {
+				t.profile = filepath.Join(filepath.Dir(p), t.profile)
+			}
+		}
+		if tf.target != "" {
+			t.name, t.from = tf.target, "gogo.toml at "+p
+			if err := checkTargetName(tf.target, "in "+p); err != nil {
 				return t, fmt.Errorf("gogo: %v", err)
 			}
 		}
@@ -223,13 +298,25 @@ func resolveTarget(flagVal string, flagGiven bool, program string) (targetConf, 
 			return t, fmt.Errorf("gogo: %v", err)
 		}
 	}
+	// board and server describe a Linux board: refused for any other target.
+	if !t.linuxBoard() {
+		if tf.board != "" {
+			return t, fmt.Errorf("gogo: %s:%d: board is for target rpi (a custom Raspberry Pi HAT profile); the target is %s (from %s)", t.toml, tf.boardLine, t.name, t.from)
+		}
+		if tf.server != "" {
+			return t, fmt.Errorf("gogo: %s:%d: server is for a Raspberry Pi target (rpi, rpi-<hat>); the target is %s (from %s)", t.toml, tf.serverLine, t.name, t.from)
+		}
+	}
+	if tf.board != "" && t.name != "rpi" {
+		return t, fmt.Errorf("gogo: %s:%d: a custom board profile goes with target = \"rpi\" (it extends rpi), not %s", t.toml, tf.boardLine, t.name)
+	}
 	return t, nil
 }
 
-// hostOnly lists the requirements only the host's server runtime
-// provides: gogo/peer's and gogo/resolve's ports (those packages say
-// //gogo:targets host; a program of its own may open the ports too).
-var hostOnly = map[string]bool{"peer": true, "resolve": true}
+// serverOnly lists the requirements only gogo-server provides: gogo/peer's
+// and gogo/resolve's ports (those packages say //gogo:targets server; a
+// program of its own may open the ports too).
+var serverOnly = map[string]bool{"peer": true, "resolve": true}
 
 // boardProvides is what board's firmware can provide: the base, and what
 // each of its features builds (fwFeatures, fwBoards).
@@ -263,8 +350,13 @@ func knownRequirements() map[string]bool {
 			m[n] = true
 		}
 	}
-	for n := range hostOnly {
+	for n := range serverOnly {
 		m[n] = true
+	}
+	for _, b := range boards.Names() {
+		for n := range targetProvides(b) {
+			m[n] = true
+		}
 	}
 	return m
 }
@@ -284,6 +376,15 @@ var hostProvides = []string{"gpio", "/flash", "/sd", "kbd", "power", "imu", "ir_
 func targetProvides(t string) map[string]bool {
 	if isBoard(t) {
 		return boardProvides(t)
+	}
+	if isLinuxBoard(t) {
+		m := map[string]bool{}
+		if p, err := boards.Load(t); err == nil {
+			for _, n := range p.Provides() {
+				m[n] = true
+			}
+		}
+		return m
 	}
 	m := map[string]bool{}
 	for _, n := range hostProvides {
@@ -308,6 +409,16 @@ func targetsWith(name string) []string {
 func checkTarget(prog *compiler.Program, t targetConf, wide bool) error {
 	srcs, _ := compiler.RequirementSources(prog, compiler.CompileOptions{WideIdentity: wide})
 	known, has := knownRequirements(), targetProvides(t.name)
+	if t.profile != "" {
+		p, err := boards.LoadFile(t.profile)
+		if err != nil {
+			return fmt.Errorf("gogo: board profile: %v", err)
+		}
+		has = map[string]bool{}
+		for _, n := range p.Provides() {
+			has[n] = true
+		}
+	}
 	var msgs []string
 	seen := map[string]bool{}
 	// A package that names its targets (//gogo:targets) is refused
@@ -320,13 +431,23 @@ func checkTarget(prog *compiler.Program, t targetConf, wide bool) error {
 		}
 		path := pkg.Pkg.Path()
 		ok := false
+		var names []string // the targets named, the server kind expanded
 		for _, n := range pkg.Targets {
+			if n == serverKind {
+				names = append(names, serverTargets()...)
+			} else {
+				names = append(names, n)
+			}
+		}
+		for _, n := range names {
 			ok = ok || n == t.name
 		}
 		if !ok {
-			where := "available on " + strings.Join(pkg.Targets, ", ")
-			if len(pkg.Targets) == 1 {
-				where = pkg.Targets[0] + " only"
+			where := "available on " + strings.Join(names, ", ")
+			if len(pkg.Targets) == 1 && pkg.Targets[0] == serverKind {
+				where = "available on server targets (" + strings.Join(names, ", ") + ")"
+			} else if len(names) == 1 {
+				where = names[0] + " only"
 			}
 			msgs = append(msgs, fmt.Sprintf("%s is not available on target %s (%s)", path, t.name, where))
 		}
@@ -350,8 +471,8 @@ func checkTarget(prog *compiler.Program, t targetConf, wide bool) error {
 		if !has[s.Name] {
 			seen[what] = true
 			where := "available on " + strings.Join(targetsWith(s.Name), ", ")
-			if hostOnly[s.Name] {
-				where = "host only"
+			if serverOnly[s.Name] {
+				where = "available on server targets (" + strings.Join(serverTargets(), ", ") + ")"
 			} else if t.name == hostTarget {
 				where += "; on this computer, build it for a board and run it in gogo-sim"
 			}
@@ -389,15 +510,28 @@ func imageIsCompact(img []byte) bool {
 // targetHelp is 'gogo help target'.
 const targetHelp = `A program's target is who it is built for:
 
-  host        this computer, and a server (the default)
-  sticks3     the M5StickS3 board
-  cardputer   the M5Cardputer board
+  host               this computer, and a server (the default)
+  sticks3            the M5StickS3 board
+  cardputer          the M5Cardputer board
+  rpi                a Raspberry Pi, the bare 40-pin header
+  rpi-whisplay       a Raspberry Pi with a PiSugar Whisplay HAT
+  rpi-whisplay-joy   a Raspberry Pi with a Whisplay Joy HAT
+
+Each target has a kind: host; esp32 (sticks3, cardputer: boards that run
+gogo's firmware); or linux-board (rpi, rpi-<hat>: a Raspberry Pi that runs
+gogo-server with the HAT's board profile, boards/ in the gogo source).
+host and the Raspberry Pi targets are the server targets: their runtime
+is gogo-server, and a library may name them all as //gogo:targets server.
 
 The target decides how the program is compiled (its actor identity, and
 what it may use: a board's hardware, or the host's), and what 'gogo run'
-does: on host it runs the program on this computer; on a board it builds
-the program, installs it on the board connected ('gogo flash'), and shows
-the board's output until the program ends or you press Ctrl-C.
+does: on host it runs the program on this computer; on an ESP32 board it
+builds the program, installs it on the board connected ('gogo flash'),
+and shows the board's output until the program ends or you press Ctrl-C;
+for a Raspberry Pi, 'gogo run -simulate' runs it on this computer in
+gogo-server --board <target> --simulate, with the Pi's hardware simulated
+(the HAT's button and LEDs as gpio lines on standard input and stderr,
+its screen on the terminal at the HAT's size).
 
 Write the target once, in a file gogo.toml in the program's directory or
 any directory above it (up to the repository root or your home):
@@ -405,10 +539,15 @@ any directory above it (up to the repository root or your home):
   target = "sticks3"
   port   = "/dev/cu.usbmodem101"   # optional: the board's serial port
 
-  [vm]                             # optional, host only: the VM limits
-  actor_memory = "64K"             # (as 'gogo run -actor-memory'; also
-                                   # memory, max_actors, max_ports,
+  [vm]                             # optional, server targets: the VM
+  actor_memory = "64K"             # limits (as 'gogo run -actor-memory';
+                                   # also memory, max_actors, max_ports,
                                    # max_links, handles)
+
+A Raspberry Pi target may also say where gogo-server is on the Pi
+(server = "/opt/gogo/gogo-server"), and target = "rpi" may name a custom
+HAT profile of your own (board = "hats/myhat.toml", extending rpi; it is
+checked at build time, and running it needs a later release).
 
 --target overrides it for one command (gogo run --target host app);
 without either, the target is host. 'gogo env' prints the target in use
@@ -416,9 +555,16 @@ and where it came from.
 
 Using what the target does not have is a compile error, for example:
 
-  gogo/peer is not available on target sticks3 (host only)
+  gogo/peer is not available on target sticks3 (available on server
+  targets (host, rpi, rpi-whisplay, rpi-whisplay-joy))
   main.gg:9:9: the "kbd" driver is not available on target sticks3
   (available on host, cardputer)
+
+A Raspberry Pi target provides gpio (with the HAT's button and LEDs as
+gpio.ButtonA, gpio.LedRed, ...), /flash, the screen if the HAT has one,
+TCP sockets, gogo/resolve and gogo/peer (within the program's own
+process); not kbd, /sd, audio, IMU, infrared, Bluetooth or a board's
+network stack.
 
 On host, 'gogo run' runs the program in gogo-server, the same runtime a
 server runs (book chapter 24): it has this computer's TCP sockets,

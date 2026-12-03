@@ -89,6 +89,10 @@ func TestVMConventions(t *testing.T) {
 	if _, errOut, code := gogovmCmd(t, "gogo-sim", "--board", "esp32", "x.ggb"); code != 1 || !strings.Contains(errOut, "--board must be sticks3 or cardputer") {
 		t.Errorf("gogo-sim --board esp32: %d %q", code, errOut)
 	}
+	// A Raspberry Pi is simulated by gogo-server, not gogo-sim.
+	if _, errOut, code := gogovmCmd(t, "gogo-sim", "--board", "rpi-whisplay", "x.ggb"); code != 1 || !strings.Contains(errOut, "gogo-server --board rpi-whisplay --simulate APP.ggb") {
+		t.Errorf("gogo-sim --board rpi-whisplay: %d %q", code, errOut)
+	}
 	// A file that is not an image.
 	notes := filepath.Join(t.TempDir(), "notes.txt")
 	os.WriteFile(notes, []byte("hello\n"), 0o644)

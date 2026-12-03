@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"embed"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,6 +145,28 @@ func load(name string, seen map[string]bool) (*Profile, error) {
 		if base, err = load(ext, seen); err != nil {
 			return nil, err
 		}
+	}
+	return resolve(f, base)
+}
+
+// LoadFile reads a custom profile file (a HAT of one's own), which must
+// extend a built-in profile, and resolves it.
+func LoadFile(path string) (*Profile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := Parse(path, data)
+	if err != nil {
+		return nil, err
+	}
+	ext := f.get("", "extends")
+	if ext == "" {
+		return nil, fmt.Errorf("%s: a custom profile extends a built-in one (extends = \"rpi\")", path)
+	}
+	base, err := Load(ext)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", path, err)
 	}
 	return resolve(f, base)
 }
