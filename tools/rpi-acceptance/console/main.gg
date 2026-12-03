@@ -1,0 +1,150 @@
+// The Raspberry Pi acceptance program for the gpio steps (design
+// 2026-12-02-rpi-board-design.md section 16, steps 3-6), without the
+// screen port: everything goes to the console, which the Pi also shows on
+// its LCD. tools/rpi-acceptance.sh runs it.
+//
+// The button is opened by its alias (gpio.ButtonA, logical: 0 pressed)
+// with the default 20 ms debounce, and every edge is printed with the time
+// since the previous one, so a bounce double would show. The press length
+// decides, at the release, as tui's one-button mode does: under 0.6 s
+// steps the LED through red, green, blue, white and off; under 1.5 s
+// switches busy mode on and off (a worker computes without pause, so the
+// runtime never idles: the button must still work); longer ends the
+// program with the LED off.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/gpio"
+	"gogo/port"
+)
+
+var colours = []string{"red", "green", "blue", "white", "off"}
+
+func rgb(c string) (int, int, int) {
+	switch c {
+	case "red":
+		return 1, 0, 0
+	case "green":
+		return 0, 1, 0
+	case "blue":
+		return 0, 0, 1
+	case "white":
+		return 1, 1, 1
+	}
+	return 0, 0, 0
+}
+
+func errName(err error) string {
+	switch {
+	case err == nil:
+		return "open"
+	case errors.Is(err, errors.Busy):
+		return "Busy"
+	case errors.Is(err, errors.NotFound):
+		return "NotFound"
+	}
+	return err.Error()
+}
+
+type frame struct{}
+
+func spin(main actor.PID) {
+	x := 0
+	for {
+		for i := 0; i < 20000; i++ {
+			x = x*31 + i
+		}
+		actor.Send(main, frame{})
+	}
+}
+
+func main() {
+	btn, err := port.Open("gpio", gpio.Config{Pin: gpio.ButtonA, Mode: gpio.InputPullUp, Edge: gpio.Both})
+	if err != nil {
+		println("accept: ButtonA:", errName(err))
+		return
+	}
+	_ = btn
+	_, err = port.Open("gpio", gpio.Config{Pin: 22, Mode: gpio.Output})
+	println("accept: pin 22 (backlight):", errName(err))
+	_, err = port.Open("gpio", gpio.Config{Pin: gpio.ButtonB, Mode: gpio.InputPullUp})
+	println("accept: ButtonB:", errName(err))
+	_, err = port.Open("gpio", gpio.Config{Pin: 17, Mode: gpio.Input})
+	println("accept: pin 17 while ButtonA is open:", errName(err))
+	var leds []actor.PID
+	for _, pin := range []int{gpio.LedRed, gpio.LedGreen, gpio.LedBlue} {
+		p, err := port.Open("gpio", gpio.Config{Pin: pin, Mode: gpio.Output})
+		if err != nil {
+			println("accept: LED", pin, errName(err))
+			return
+		}
+		leds = append(leds, p)
+	}
+	colour := len(colours) - 1
+	busy := false
+	frames := 0
+	var spinner actor.PID
+	self := actor.Self()
+	println("accept: ready: short = next colour, long = busy on/off, very long = quit")
+	var last, down int64
+	for {
+		msg := actor.Receive()
+		if _, is := msg.(frame); is {
+			frames++
+			continue
+		}
+		e, is := msg.(gpio.Edge)
+		if !is || e.Pin != gpio.ButtonA {
+			continue
+		}
+		now := actor.Now()
+		println("accept: edge pin", e.Pin, "value", e.Value, "after", now-last, "ms")
+		last = now
+		if e.Value == 0 {
+			down = now
+			continue
+		}
+		if down == 0 {
+			continue
+		}
+		held := now - down
+		down = 0
+		code := 0 // short
+		if held >= 1500 {
+			code = 2
+		} else if held >= 600 {
+			code = 1
+		}
+		println("accept: release after", held, "ms")
+		switch code {
+		case 0:
+			colour = (colour + 1) % len(colours)
+			r, g, b := rgb(colours[colour])
+			actor.Send(leds[0], gpio.Write{Value: r})
+			actor.Send(leds[1], gpio.Write{Value: g})
+			actor.Send(leds[2], gpio.Write{Value: b})
+			println("accept: short: LED", colours[colour], "busy", busy)
+		case 1:
+			busy = !busy
+			if busy {
+				frames = 0
+				spinner = actor.Spawn(func() { spin(self) })
+				println("accept: long: busy mode on")
+			} else {
+				actor.Kill(spinner, actor.Shutdown)
+				println("accept: long: busy mode off after", frames, "worker reports")
+			}
+		case 2:
+			if busy {
+				actor.Kill(spinner, actor.Shutdown)
+			}
+			for _, l := range leds {
+				actor.Send(l, gpio.Write{Value: 0})
+			}
+			println("accept: very long: bye")
+			return
+		}
+	}
+}

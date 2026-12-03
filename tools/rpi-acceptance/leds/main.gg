@@ -1,0 +1,34 @@
+// The RGB LED through the board's aliases, for tools/rpi-acceptance.sh:
+// red, green, blue, white and off, one per second, each announced on the
+// console as it is set, so the script (or a person) can check the lines
+// (pinctrl get 23-25 while it runs: on is low on the wire for the
+// Whisplay's active-low LED).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/gpio"
+	"gogo/port"
+)
+
+func main() {
+	var leds []actor.PID
+	for _, pin := range []int{gpio.LedRed, gpio.LedGreen, gpio.LedBlue} {
+		p, err := port.Open("gpio", gpio.Config{Pin: pin, Mode: gpio.Output})
+		if err != nil {
+			println("leds: no RGB LED:", err.Error())
+			return
+		}
+		leds = append(leds, p)
+	}
+	steps := []string{"red", "green", "blue", "white", "off"}
+	vals := [][]int{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 1}, {0, 0, 0}}
+	for i, name := range steps {
+		for k := 0; k < 3; k++ {
+			actor.Send(leds[k], gpio.Write{Value: vals[i][k]})
+		}
+		println("leds:", name)
+		actor.Sleep(1000)
+	}
+	println("leds: done")
+}

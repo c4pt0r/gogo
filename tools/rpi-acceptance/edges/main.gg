@@ -1,0 +1,67 @@
+// Edges of a raw header line through the Linux board's gpio, for
+// tools/rpi-acceptance.sh: it watches line N (the first argument, default
+// 26, free on a plain Whisplay HAT) as an input with no bias and both
+// edges, the default 20 ms debounce, and prints every edge it is sent with
+// the program's time. With a second argument "busy", a worker computes
+// without pause the whole time, so the runtime never idles and the edges
+// arrive only through the board's pump. The script moves the floating
+// line with the pin's internal pull (pinctrl set N pu / pd). It ends
+// after the third argument's seconds (default 6).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/gpio"
+	"gogo/port"
+	"gogo/strconv"
+	"gogo/sys"
+)
+
+func spin() {
+	x := 0
+	for {
+		x++
+	}
+}
+
+func main() {
+	args := sys.Args()
+	line, secs := 26, 6
+	if len(args) > 0 {
+		line, _ = strconv.Atoi(args[0])
+	}
+	if len(args) > 2 {
+		secs, _ = strconv.Atoi(args[2])
+	}
+	_, err := port.Open("gpio", gpio.Config{Pin: line, Mode: gpio.Input, Edge: gpio.Both})
+	if err != nil {
+		println("edges: line", line, "not open:", err.Error())
+		return
+	}
+	var worker actor.PID
+	busy := len(args) > 1 && args[1] == "busy"
+	if busy {
+		worker = actor.Spawn(spin)
+	}
+	println("edges: watching line", line, "busy", busy)
+	start := actor.Now()
+	n := 0
+	for {
+		left := int(int64(secs)*1000 - (actor.Now() - start))
+		if left <= 0 {
+			break
+		}
+		msg, ok := actor.ReceiveTimeout(left)
+		if !ok {
+			break
+		}
+		if e, is := msg.(gpio.Edge); is {
+			n++
+			println("edges: at", actor.Now()-start, "ms value", e.Value)
+		}
+	}
+	println("edges: total", n)
+	if busy {
+		actor.Kill(worker, actor.Shutdown)
+	}
+}
