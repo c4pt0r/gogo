@@ -208,6 +208,9 @@ jobs:
           GOGO_SERVER="$RUNNER_TEMP/gogo-server" go test -count=1 \
             -run '^(TestBoardProvidesMatchServer|TestSimulatedWhisplayDemo|TestBoardRefusesMissing|TestBoardFlags)$' ./cmd/gogo/
       - name: gpio-sim (the real kernel uAPI), if the runner has the module
+        # Not yet green anywhere (no gpio-sim on the Pi's kernel, no root on
+        # the workstation): advisory until a first passing run.
+        continue-on-error: true
         run: |
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           make test-gpio-sim
