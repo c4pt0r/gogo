@@ -98,7 +98,7 @@ struct ServerPeerControl {
     const ServerPeerConfig *peers;
     uint32_t shards, peer_capacity, capacity; /* capacity: ends per shard */
     bool owned; /* created by its only network */
-    uint64_t serial; /* atomic, bumped by every unlock: a shard re-plans its dials when it moved */
+    uint64_t serial; /* atomic, bumped by unlock_changed: a shard re-plans its dials when it moved */
     uint64_t diag_serial; /* atomic */
     uint64_t members_epoch; /* atomic copy of members.epoch */
     Remote *remote;
@@ -173,14 +173,15 @@ static uint64_t after(uint64_t now, uint32_t ms) { return now > UINT64_MAX-ms ? 
 static void lock(ServerPeerControl *c) { pthread_mutex_lock(&c->mu); }
 static void unlock(ServerPeerControl *c) { pthread_mutex_unlock(&c->mu); }
 /* After a change that can start or stop a dial (a lease, a candidate's
- * address or attempts, the admission count): every shard re-plans. Returns
- * the serial this unlock published. */
-static uint64_t unlock_changed(ServerPeerControl *c) {
-    uint64_t serial = __atomic_add_fetch(&c->serial, 1, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&c->mu); return serial;
+ * address or attempts, the admission count): every shard re-plans. Only
+ * such changes bump the serial; an unlock without one must not, or every
+ * shard's plan would make every other shard plan again. */
+static void unlock_changed(ServerPeerControl *c) {
+    __atomic_add_fetch(&c->serial, 1, __ATOMIC_SEQ_CST);
+    unlock(c);
 }
 static void guard_enter(void *ctx) { lock(ctx); }
-static void guard_leave(void *ctx) { (void)unlock_changed(ctx); }
+static void guard_leave(void *ctx) { unlock_changed(ctx); }
 uint32_t server_peer_shard_for(uint32_t shards, uint32_t index) {
     if (shards <= 1) return 0;
     uint32_t i = index % (2*shards-1);
@@ -389,7 +390,7 @@ static void reconcile(ServerPeerNetwork *n) {
     if (!n->peers->discovery) return;
     lock(c); uint64_t now = members_now(c);
     if (peer_members_merge(&c->members, NULL, 0, NULL, now) != PEER_OK) { c->stats.member_rejected++; unlock(c); return; }
-    members_touched(c);
+    members_touched(c); uint64_t start = candidates_hash(c);
     for (uint32_t i = 0; i < c->peer_capacity; ++i) {
         Remote *p = &c->remote[i];
         if (!p->used || p->fixed || p->outbound != NONE || p->active != NONE || p->sync.outbound != NONE ||
@@ -431,7 +432,9 @@ static void reconcile(ServerPeerNetwork *n) {
         }
     }
     if (changed) { n->gossip_pending = true; gossip_all(c); }
-    (void)unlock_changed(c);
+    /* Only a candidate that came, went or moved can start or stop a dial. */
+    if (candidates_hash(c) != start) unlock_changed(c);
+    else unlock(c);
 }
 /* mu held. */
 static SeedState *sync_state(ServerPeerControl *c, uint32_t index) {
@@ -610,7 +613,7 @@ static void end_fail(ServerPeerNetwork *n, uint32_t slot, PeerResult why) {
             decision_log(c, peer_id, &e->address, e->role, SERVER_PEER_DECISION_FAILED, SERVER_PEER_REASON_RESULT, (int32_t)why, false, now);
         }
     }
-    (void)unlock_changed(c);
+    unlock_changed(c);
     if (e->announced) n->callbacks.down(n->callbacks.ctx, n, &e->info, why);
     /* Raw TLS/connect failures have no framed inbox terminal. A reactor
      * wake alone is drained at poll entry, so retain this owner-side latch. */
@@ -834,7 +837,7 @@ static void dial(ServerPeerNetwork *n, uint64_t now) {
     uint8_t blocked = SERVER_PEER_REASON_NONE;
     bool available = false;
     for (uint32_t i = 0; i < n->capacity; i++) if (!n->ends[i].state && n->ends[i].generation != UINT64_MAX) available = true;
-    lock(c);
+    lock(c); n->stats.dial_plans++;
     for (uint32_t j = 0; j < count; j++) {
         uint32_t peer = (start+j) % count; Remote *p = &c->remote[peer];
         if (!own_peer(n, peer)) continue;
@@ -862,7 +865,11 @@ static void dial(ServerPeerNetwork *n, uint64_t now) {
     else if (open)
         for (uint32_t i = 0; i < count; i++)
             if (own_peer(n, i) && dialable(&c->remote[i]) && c->remote[i].retry_at < due) due = c->remote[i].retry_at;
-    n->dial_due = due; n->dial_seen = unlock_changed(c);
+    /* A started dial took an admission and an outbound end: the others
+     * re-plan. The serial is read under the lock, so a change by another
+     * shard after it still moves it past dial_seen. */
+    if (started) __atomic_add_fetch(&c->serial, 1, __ATOMIC_SEQ_CST);
+    n->dial_due = due; n->dial_seen = LOAD(&c->serial); unlock(c);
     for (uint32_t k = 0; k < started; k++) {
         uint32_t slot = slots[k]; PeerEnd *e = &n->ends[slot];
         e->fd = new_socket();
@@ -1162,7 +1169,7 @@ static void activated(ServerPeerNetwork *n, uint32_t slot) {
                                    c->members.capacity*sizeof *c->member_seen);
 #endif
     pending_done_locked(n);
-    (void)unlock_changed(c);
+    unlock_changed(c);
     diag_changed(c);
     assert(n->stats.pending); n->stats.pending--; n->stats.active++; n->stats.authenticated++;
     if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) {
@@ -1759,7 +1766,7 @@ void server_peer_network_stats_add(ServerPeerNetworkStats *s, const ServerPeerNe
     s->accept_refused += x->accept_refused; s->pending_timeouts += x->pending_timeouts;
     s->identity_conflicts += x->identity_conflicts; s->conflicts_concurrent += x->conflicts_concurrent;
     s->conflicts_replaced += x->conflicts_replaced; s->conflicts_dropped += x->conflicts_dropped;
-    s->conflicts_unverified += x->conflicts_unverified;
+    s->conflicts_unverified += x->conflicts_unverified; s->dial_plans += x->dial_plans;
 }
 void server_peer_network_stats(ServerPeerNetwork *n, ServerPeerNetworkStats *out) {
     *out = n->stats; server_reactor_stats(n->reactor, &out->io);

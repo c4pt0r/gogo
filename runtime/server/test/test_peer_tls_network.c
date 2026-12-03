@@ -274,9 +274,36 @@ static void sharded_rival(ServerPollBackend backend) {
     CHECK(peer128_equal(&info.token.session, &n[1].info.token.session));
     nodes_free(&f, n);
 }
+/* Shard 0 reconciles membership on every pass; a pass that changes no
+ * candidate must not move the control serial, or shard 1 plans its dials
+ * again on every pass (control lock and a scan of every peer slot). */
+static void idle_reconcile(ServerPollBackend backend) {
+    TLSFixture f; Node n[1]; fixture_new(&f); memset(n, 0, sizeof n);
+    ServerPeerConfig *c = &n[0].config;
+    c->cluster = f.cluster; c->security = PEER_TLS; c->max_pending = 4; c->handshake_ms = c->connect_ms = 1000;
+    c->listen = c->advertise = (ServerPeerAddress){{127,0,0,1}, (uint16_t)port()};
+    c->discovery = SERVER_DISCOVERY_BOOTSTRAP; c->range_count = 1; c->ranges[0] = (ServerPeerRange){{127,0,0,0}, 8};
+    snprintf(c->state_dir, sizeof c->state_dir, "%s/state0", f.dir); CHECK(!mkdir(c->state_dir, 0700));
+    char path[1200], id[33]; snprintf(path, sizeof path, "%s/peer.id", c->state_dir); server_peer_id_format(&f.id[0], id);
+    FILE *out = fopen(path, "w"); CHECK(out && fprintf(out, "gogo-peer-id-v1\n%s\n", id) > 0 && !fclose(out)); CHECK(!chmod(path, 0600));
+    strcpy(c->tls_cert_file, f.cert[0]); strcpy(c->tls_key_file, f.key[0]); strcpy(c->tls_ca_file, f.ca);
+    n[0].shards = 2; node_start(&n[0], backend);
+    for (unsigned i = 0; i < 20; ++i) { CHECK(server_peer_network_step(n[0].net, 0) == SERVER_OK); CHECK(server_peer_network_step(n[0].shard1, 0) == SERVER_OK); }
+    ServerPeerNetworkStats before, after; server_peer_network_stats(n[0].shard1, &before);
+    for (unsigned i = 0; i < 200; ++i) { CHECK(server_peer_network_step(n[0].net, 0) == SERVER_OK); CHECK(server_peer_network_step(n[0].shard1, 0) == SERVER_OK); }
+    server_peer_network_stats(n[0].shard1, &after);
+    if (after.dial_plans != before.dial_plans) {
+        fprintf(stderr, "idle_reconcile: shard 1 planned %llu times in 200 idle passes\n", (unsigned long long)(after.dial_plans-before.dial_plans));
+        CHECK(false);
+    }
+    node_stop(&n[0]);
+    CHECK(!unlink(path)); snprintf(path, sizeof path, "%s/peer.lock", c->state_dir); CHECK(!unlink(path)); CHECK(!rmdir(c->state_dir));
+    fixture_free(&f);
+}
 int main(void) {
     lifecycle(SERVER_POLL_PORTABLE); lifecycle(SERVER_POLL_AUTO);
     rejection(SERVER_POLL_PORTABLE); rejection(SERVER_POLL_AUTO);
     sharded_rival(SERVER_POLL_PORTABLE); sharded_rival(SERVER_POLL_AUTO);
-    puts("peer TLS network: 6 groups passed"); return 0;
+    idle_reconcile(SERVER_POLL_AUTO);
+    puts("peer TLS network: 7 groups passed"); return 0;
 }

@@ -80,6 +80,9 @@ typedef struct ServerPeerNetworkStats {
     /* Identity/candidate diagnostics; see server_peer_network_diag_next. */
     uint64_t dial_deferred, dial_refused, accept_refused, pending_timeouts;
     uint64_t identity_conflicts, conflicts_concurrent, conflicts_replaced, conflicts_dropped, conflicts_unverified;
+    /* Dial plans under the control lock (a pass re-plans only after a change
+     * that can start or stop a dial, or at a deadline). */
+    uint64_t dial_plans;
 } ServerPeerNetworkStats;
 
 /* Bounded owner-local identity and candidate diagnostics. These are

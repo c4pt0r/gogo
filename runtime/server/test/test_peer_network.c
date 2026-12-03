@@ -272,6 +272,21 @@ static void mesh(ServerPollBackend backend) {
     for (unsigned i = 0; i < 3; i++) { View v = view(&nodes[i]); CHECK(v.stats.io.partial_writes && v.stats.io.rx_frames); stop(&nodes[i]); }
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+/* An idle mesh plans no dials: a plan that changes nothing must not move
+ * the control serial, or every shard's plan makes the others plan again
+ * (taking the control lock and scanning every peer on every pass). */
+static void idle_plans(void) {
+    Node nodes[3]; prepare(nodes); for (unsigned i = 0; i < 3; i++) start(&nodes[i], SERVER_POLL_AUTO); await_mesh(nodes);
+    uint64_t settle = now_ms()+2500; while (now_ms() < settle) pause_short();
+    uint64_t before[3]; for (unsigned i = 0; i < 3; i++) before[i] = view(&nodes[i]).stats.dial_plans;
+    uint64_t until = now_ms()+2500; while (now_ms() < until) pause_short();
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t plans = view(&nodes[i]).stats.dial_plans-before[i];
+        if (plans) { fprintf(stderr, "idle_plans: node %u planned %llu times idle\n", i, (unsigned long long)plans); CHECK(false); }
+    }
+    for (unsigned i = 0; i < 3; i++) stop(&nodes[i]);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
 static void pending_limit(ServerPollBackend backend) {
     Node nodes[3]; prepare(nodes); Node *n = &nodes[2]; n->disk.config.peer_count = 0; n->disk.config.max_pending = 2; n->disk.config.handshake_ms = 120;
     start(n, backend); int sockets[12];
@@ -720,8 +735,8 @@ int main(void) {
     identity_diagnostics(SERVER_POLL_AUTO); identity_diagnostics(SERVER_POLL_PORTABLE);
     claimed_rival(SERVER_POLL_AUTO); claimed_rival(SERVER_POLL_PORTABLE);
     dial_budget_diagnostics(SERVER_POLL_AUTO); dial_budget_diagnostics(SERVER_POLL_PORTABLE);
-    shard_placement(SERVER_POLL_AUTO);
-    puts("static peer network: 20 groups passed");
+    shard_placement(SERVER_POLL_AUTO); idle_plans();
+    puts("static peer network: 21 groups passed");
     /* The same suites with 2, 4 and 16 I/O shards per node (design §9). */
     handoff_dropped(); handoff_wake();
     static const unsigned counts[] = {2, 4, 16};
@@ -729,8 +744,8 @@ int main(void) {
         shards = counts[k];
         mesh(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_AUTO); incoming_cleanup_gate(SERVER_POLL_AUTO);
         owner_leave(SERVER_POLL_AUTO); identity_diagnostics(SERVER_POLL_AUTO); claimed_rival(SERVER_POLL_AUTO);
-        dial_budget_diagnostics(SERVER_POLL_AUTO); shard_placement(SERVER_POLL_AUTO);
-        printf("static peer network: %u shards, 8 groups passed\n", shards);
+        dial_budget_diagnostics(SERVER_POLL_AUTO); shard_placement(SERVER_POLL_AUTO); idle_plans();
+        printf("static peer network: %u shards, 9 groups passed\n", shards);
     }
     shards = 1;
     return 0;
