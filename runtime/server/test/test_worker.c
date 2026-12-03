@@ -239,7 +239,8 @@ static bool io_thread_cpus(char *out, size_t n) {
         char line[256]; bool found = false;
         while (fgets(line, sizeof line, f)) if (!strncmp(line, "Cpus_allowed_list:", 18)) {
             char *v = line+18; while (*v == ' ' || *v == '\t') v++;
-            v[strcspn(v, "\n")] = 0; snprintf(out, n, "%s", v); found = true;
+            size_t len = strcspn(v, "\n"); if (len >= n) len = n-1;
+            memcpy(out, v, len); out[len] = 0; found = true;
         }
         fclose(f); closedir(dir); return found;
     }
