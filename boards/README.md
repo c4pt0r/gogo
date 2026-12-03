@@ -88,7 +88,7 @@ the inversion: an active-high button and an active-low LED are inverted.
 | `madctl` | the controller's memory access control byte |
 | `invert` | `yes` or `no`: colour inversion |
 | `init` | the named init table compiled into the driver (`st7789-whisplay`) |
-| `cols`, `rows` | the text grid, in 6x12 cells (at most 32 rows) |
+| `cols`, `rows` | the text grid, in 6x12 cells (at most 40 columns and 32 rows: the ST7789 driver draws 240 px bands, so `width` must be at least `margin_x` + 240) |
 | `margin_x`, `margin_y` | pixels left blank around the grid |
 | `frame_ms` | at most one frame is started per this many ms |
 

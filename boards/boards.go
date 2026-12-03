@@ -548,6 +548,14 @@ func (f *File) screen(p *Profile) (*Screen, error) {
 	default:
 		return nil, f.errf("screen", "invert", "invert must be \"yes\" or \"no\"")
 	}
+	// The driver draws the grid in bands of 240 px (40 cells of the 6x12
+	// font) from margin_x: at most 40 columns, and the band must fit.
+	if sc.Cols > 40 {
+		return nil, f.errf("screen", "cols", "cols = %d: at most 40 (240 px bands of 6 px cells)", sc.Cols)
+	}
+	if sc.MarginX+240 > sc.Width {
+		return nil, f.errf("screen", "width", "width %d with margin_x %d: the driver draws 240 px bands, so width must be at least margin_x + 240", sc.Width, sc.MarginX)
+	}
 	if sc.Cols*6+2*sc.MarginX > sc.Width || sc.Rows*12+2*sc.MarginY > sc.Height {
 		return nil, f.errf("screen", "cols", "a %dx%d grid of 6x12 cells with margins %d, %d does not fit %dx%d",
 			sc.Cols, sc.Rows, sc.MarginX, sc.MarginY, sc.Width, sc.Height)

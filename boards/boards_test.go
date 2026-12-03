@@ -131,6 +131,14 @@ func TestScreenChecks(t *testing.T) {
 	if _, err := resolveText(t, base+"rows = \"22\"\n"); err != nil {
 		t.Fatalf("a valid screen: %v", err)
 	}
+	narrow := strings.Replace(base, "width = \"240\"", "width = \"200\"", 1)
+	if _, err := resolveText(t, narrow+"rows = \"22\"\n"); err == nil || !strings.Contains(err.Error(), "at least margin_x + 240") {
+		t.Errorf("a 200 px panel: %v", err)
+	}
+	wide := strings.Replace(strings.Replace(base, "width = \"240\"", "width = \"320\"", 1), "cols = \"40\"", "cols = \"53\"", 1)
+	if _, err := resolveText(t, wide+"rows = \"22\"\n"); err == nil || !strings.Contains(err.Error(), "at most 40") {
+		t.Errorf("53 columns: %v", err)
+	}
 	if _, err := resolveText(t, base+"rows = \"23\"\n"); err == nil || !strings.Contains(err.Error(), "does not fit") {
 		t.Errorf("23 rows with 8 px margins: %v", err)
 	}
