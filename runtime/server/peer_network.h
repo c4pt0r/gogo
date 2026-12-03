@@ -1,11 +1,28 @@
-/* Process-level peer transport. Drive on ONE I/O owner, separately
- * from VM workers. Callbacks may publish host buffers/control state only;
- * they must never access a VM, Actor, term, heap or language codec. */
+/* Process-level peer transport. Drive each network on ONE I/O owner,
+ * separately from VM workers. Callbacks may publish host buffers/control
+ * state only; they must never access a VM, Actor, term, heap or language
+ * codec.
+ *
+ * I/O shards (design docs/plans/2026-12-02-server-scaling-design.md §7):
+ * several networks, each driven by its own thread, can share one
+ * ServerPeerControl, the process's peer-keyed state (leases, candidates,
+ * identity diagnostics, membership, admission). A connection belongs to one
+ * network from its first byte: shard 0 owns the listener and passes each
+ * accepted descriptor, before reading from it, to the shard chosen by
+ * server_peer_shard_for; a peer is dialed by the shard its slot maps to.
+ * Shard 0 also runs discovery and holds the shared diagnostics; the other
+ * shards report their own pending connections only. */
 #ifndef GOGO_SERVER_PEER_NETWORK_H
 #define GOGO_SERVER_PEER_NETWORK_H
 #include "peer_host.h"
 #include "reactor.h"
 typedef struct ServerPeerNetwork ServerPeerNetwork;
+typedef struct ServerPeerControl ServerPeerControl;
+#define SERVER_PEER_SHARDS_MAX 16u
+/* The shard of the index-th accepted connection, or of peer slot index:
+ * every shard but 0 twice per round of 2*shards-1, shard 0 once (it also
+ * runs the listener, discovery and diagnostics). 0 when shards <= 1. */
+uint32_t server_peer_shard_for(uint32_t shards, uint32_t index);
 typedef struct ServerPeerToken { uint32_t peer; uint64_t generation; Peer128 session; } ServerPeerToken;
 typedef struct ServerPeerInfo {
     ServerPeerToken token;
@@ -41,6 +58,10 @@ typedef struct ServerPeerNetworkConfig {
      * attempt with PEER_FULL. The reactor's own budget fields still apply. */
     struct ServerBudget *budget;
     size_t tls_connection_bytes;
+    /* Optional shared state of several I/O shards, and this network's shard
+     * (below server_peer_control_shards). NULL: a private control, one shard. */
+    ServerPeerControl *control;
+    uint32_t shard;
 } ServerPeerNetworkConfig;
 typedef struct ServerPeerNetworkStats {
     uint64_t dial_attempts, accepted, rejected, authenticated, disconnected, rx_frames, tx_frames;
@@ -111,18 +132,35 @@ typedef struct ServerPeerDiag {
     char name[32], other_name[32];
 } ServerPeerDiag;
 /* Owner-only. Cursor starts at 0; skips empty slots; false ends. Every
- * section has a fixed bound, see server_peer_network_diag_capacity. */
+ * section has a fixed bound, see server_peer_network_diag_capacity. Shard 0
+ * reports every section (its own pending connections); another shard only
+ * its pending connections. Pending entries carry shard*capacity+end as slot. */
 bool server_peer_network_diag_next(ServerPeerNetwork *, uint32_t *cursor, ServerPeerDiag *out);
 uint32_t server_peer_network_diag_capacity(const ServerPeerNetwork *);
 /* Upper bound of the above for any network built from this configuration. */
 uint32_t server_peer_diag_capacity(const ServerPeerConfig *);
+/* The pending section's bound per shard (what another shard reports). */
+uint32_t server_peer_diag_pending_capacity(const ServerPeerConfig *);
 /* Changes whenever a diagnostic entry may have changed (except clock ages). */
 uint64_t server_peer_network_diag_version(const ServerPeerNetwork *);
 /* Stable key=value text, one line without newline; truncates safely. */
 void server_peer_diag_format(const ServerPeerDiag *, uint64_t now_ms, char *out, size_t size);
 void server_peer_network_defaults(ServerPeerNetworkConfig *config);
-/* Binds/listens synchronously, or rolls back all network setup. Borrows
- * host (must outlive network) and callback context. No thread is created:
+/* Shared state for `shards` networks built from the same host and a config
+ * equal to theirs apart from shard. With a budget and more than one shard,
+ * it creates the parents "net.rx", "net.tx" and "tls" (each with the
+ * configured total) under config->budget; each shard's own nodes
+ * ("net.rx.N", "net.tx.N", "tls.N") get the full limits under them. Free
+ * only after every network built on it. */
+ServerResult server_peer_control_new(const ServerPeerHost *host, const ServerPeerNetworkConfig *config,
+                                     uint32_t shards, ServerPeerControl **out);
+uint32_t server_peer_control_shards(const ServerPeerControl *);
+void server_peer_control_free(ServerPeerControl *);
+/* Adds every counter of in to sum (heartbeat_rtt_max_ms: the larger; the
+ * discovery state and listener errno: the nonzero one). */
+void server_peer_network_stats_add(ServerPeerNetworkStats *sum, const ServerPeerNetworkStats *in);
+/* Binds/listens synchronously (shard 0), or rolls back all network setup.
+ * Borrows host (must outlive network) and callback context. No thread is created:
  * runtime assigns one process I/O owner, with this SAME reactor for socket
  * framing and handshake/session security. All APIs below are owner-only.
  * Configuration is immutable; stable bounded slots own one lease per PeerID.
@@ -134,6 +172,7 @@ ServerResult server_peer_network_new(const ServerPeerHost *host, const ServerPee
  * or readiness. Returns CLOSED after stop; IO on fatal poller/listener error.
  * up/frame/down may send, fail or acknowledge; cannot step/stop/free again. */
 ServerResult server_peer_network_step(ServerPeerNetwork *network, int timeout_ms);
+/* The peer's active session if it lives on this network (shard). */
 bool server_peer_network_peer(ServerPeerNetwork *network, uint32_t peer, ServerPeerInfo *out);
 /* Accept complete frame into bounded transport or close this connection.
  * Acceptance is not delivery/ACK; never retry an accepted frame on reconnect.
@@ -147,6 +186,8 @@ PeerResult server_peer_network_send(ServerPeerNetwork *network, const ServerPeer
 PeerResult server_peer_network_try_send(ServerPeerNetwork *, const ServerPeerToken *, const PeerFrame *);
 PeerResult server_peer_network_fail(ServerPeerNetwork *network, const ServerPeerToken *token, PeerResult reason);
 PeerResult server_peer_network_cleaned(ServerPeerNetwork *network, const ServerPeerToken *token);
+/* This shard's counters; shard 0 also reports the shared (control) ones, so
+ * the sum over shards counts everything once. */
 void server_peer_network_stats(ServerPeerNetwork *network, ServerPeerNetworkStats *out);
 /* Owner-only shutdown stages. Quiesce closes the listener and cancels pending
  * joins/dials/discovery; active sessions still carry existing Actor traffic.

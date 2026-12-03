@@ -4,7 +4,10 @@
 typedef struct Node {
     ServerPeerConfig config;
     ServerPeerHost *host;
-    ServerPeerNetwork *net;
+    ServerPeerNetwork *net; /* shard 0 */
+    ServerPeerNetwork *shard1; /* with two I/O shards (design §7), stepped by the same thread */
+    ServerPeerControl *control;
+    unsigned shards;
     ServerPeerInfo info, ended;
     unsigned ups, downs, frames;
     bool active, hold;
@@ -29,16 +32,24 @@ static void down(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, 
     (void)why; Node *n = ctx; CHECK(n->active); n->active = false; n->downs++; n->ended = *info;
     if (!n->hold) CHECK(server_peer_network_cleaned(net, &info->token) == PEER_OK);
 }
-static ServerPeerNetworkStats stats(Node *n) { ServerPeerNetworkStats s; server_peer_network_stats(n->net, &s); return s; }
+static ServerPeerNetworkStats stats(Node *n) {
+    ServerPeerNetworkStats s; server_peer_network_stats(n->net, &s);
+    if (n->shard1) { ServerPeerNetworkStats x; server_peer_network_stats(n->shard1, &x); server_peer_network_stats_add(&s, &x); }
+    return s;
+}
 static void node_start(Node *n, ServerPollBackend backend) {
     ServerPeerError e; CHECK(server_peer_host_open(&n->config, &n->host, &e) == SERVER_OK);
     ServerPeerNetworkConfig c; server_peer_network_defaults(&c); c.reactor.backend = backend;
     c.reactor.io_bytes_per_pass = 17; c.reactor.socket_ops = (ServerSocketOps){ .ctx=&n->fault, .write=fault_write };
     ServerPeerCallbacks cb = {n, up, frame, down};
+    if (n->shards == 2) { CHECK(server_peer_control_new(n->host, &c, 2, &n->control) == SERVER_OK); c.control = n->control; }
     CHECK(server_peer_network_new(n->host, &c, &cb, &n->net) == SERVER_OK);
+    if (n->shards == 2) { c.shard = 1; CHECK(server_peer_network_new(n->host, &c, &cb, &n->shard1) == SERVER_OK); }
 }
 static void node_stop(Node *n) {
     server_peer_network_free(n->net); n->net = NULL;
+    server_peer_network_free(n->shard1); n->shard1 = NULL;
+    server_peer_control_free(n->control); n->control = NULL;
     server_peer_host_close(n->host); n->host = NULL;
 }
 static void nodes_new(TLSFixture *f, Node n[2], ServerPollBackend backend) {
@@ -67,7 +78,10 @@ static void nodes_free(TLSFixture *f, Node n[2]) {
     fixture_free(f);
 }
 static void step(Node n[2]) {
-    for (unsigned i = 0; i < 2; i++) if (n[i].net) CHECK(server_peer_network_step(n[i].net, 0) == SERVER_OK);
+    for (unsigned i = 0; i < 2; i++) {
+        if (n[i].net) CHECK(server_peer_network_step(n[i].net, 0) == SERVER_OK);
+        if (n[i].shard1) CHECK(server_peer_network_step(n[i].shard1, 0) == SERVER_OK);
+    }
 }
 static void active(Node n[2], unsigned count) {
     uint64_t until = now_ms()+5000;
@@ -210,8 +224,59 @@ static void rejection(ServerPollBackend backend) {
     close(fd);
     nodes_free(&f, n);
 }
+/* Two I/O shards on node 1 (design §7.2, §9): its session for node 0 lives
+ * on shard 1 (accept 0, or peer slot 0 when it dials). Two certificate-
+ * authenticated rivals arrive next; whichever placement applies, one runs
+ * its TLS handshake on shard 0 and one on shard 1, and both read the lease
+ * the active session holds: both are refused as one CONCURRENT rival entry,
+ * and the session stays up. Its data still flows, and after node 0 restarts
+ * the lease is taken over wherever the new connection lands. */
+static void sharded_rival(ServerPollBackend backend) {
+    TLSFixture f; Node n[2]; fixture_new(&f); memset(n, 0, sizeof n);
+    unsigned ports[2] = {port(), port()}; while (ports[1] == ports[0]) ports[1] = port();
+    for (unsigned i = 0; i < 2; i++) {
+        ServerPeerConfig *c = &n[i].config;
+        c->cluster = f.cluster; c->security = PEER_TLS; c->max_pending = 4; c->handshake_ms = c->connect_ms = 1000;
+        c->heartbeat_ms = 50; c->heartbeat_timeout_ms = 500;
+        c->listen = c->advertise = (ServerPeerAddress){{127,0,0,1}, (uint16_t)ports[i]};
+        c->peer_count = 1; c->peers[0] = (ServerPeerSeed){f.id[1-i], {{127,0,0,1}, (uint16_t)ports[1-i]}};
+        snprintf(c->state_dir, sizeof c->state_dir, "%s/state%u", f.dir, i); CHECK(!mkdir(c->state_dir, 0700));
+        char path[1200], id[33]; snprintf(path, sizeof path, "%s/peer.id", c->state_dir); server_peer_id_format(&f.id[i], id);
+        FILE *out = fopen(path, "w"); CHECK(out && fprintf(out, "gogo-peer-id-v1\n%s\n", id) > 0 && !fclose(out)); CHECK(!chmod(path, 0600));
+        strcpy(c->tls_cert_file, f.cert[i]); strcpy(c->tls_key_file, f.key[i]); strcpy(c->tls_ca_file, f.ca);
+        n[i].fault = (TLSFault){ .chunk=7, .alternate=true };
+    }
+    n[1].shards = 2; node_start(&n[1], backend); node_start(&n[0], backend); active(n, 1);
+    ServerPeerInfo info; CHECK(server_peer_network_peer(n[1].shard1, 0, &info) && !server_peer_network_peer(n[1].net, 0, &info));
+    PeerFrame m = message(); CHECK(server_peer_network_send(n[1].shard1, &n[1].info.token, &m) == PEER_OK);
+    CHECK(server_peer_network_send(n[1].net, &n[1].info.token, &m) == PEER_STALE); /* not this shard's session */
+    for (unsigned r = 0; r < 2; ++r) {
+        uint64_t rejected = stats(&n[1]).rejected;
+        int fd = connect_to(&n[1]); ServerPeerTLSConnection *raw;
+        CHECK(server_peer_tls_connection_new(f.tls[0], fd, true, &f.id[1], NULL, &raw) == SERVER_OK);
+        uint64_t until = now_ms()+3000;
+        for (;;) {
+            step(n); PeerResult x = server_peer_tls_handshake(raw);
+            if (x != PEER_BUSY) { CHECK(x == PEER_OK); break; }
+            CHECK(now_ms() < until);
+        }
+        while (stats(&n[1]).rejected == rejected) { step(n); CHECK(now_ms() < until); }
+        server_peer_tls_connection_free(raw); close(fd);
+    }
+    ServerPeerDiag rival; uint64_t until = now_ms()+3000;
+    while (!tls_rival(&n[1], &f.id[0], SERVER_PEER_CONFLICT_CONCURRENT, &rival)) { step(n); CHECK(now_ms() < until); }
+    CHECK(rival.verified && rival.count == 2 && peer128_equal(&rival.boot, &n[1].info.boot));
+    CHECK(stats(&n[1]).identity_conflicts == 2 && n[1].active && n[1].ups == 1 && !n[1].downs);
+    while (!n[0].frames) { step(n); CHECK(now_ms() < until); }
+    node_stop(&n[0]); while (n[1].active) { step(n); CHECK(now_ms() < until); }
+    node_start(&n[0], backend); active(n, 2);
+    CHECK(server_peer_network_peer(n[1].net, 0, &info) || server_peer_network_peer(n[1].shard1, 0, &info));
+    CHECK(peer128_equal(&info.token.session, &n[1].info.token.session));
+    nodes_free(&f, n);
+}
 int main(void) {
     lifecycle(SERVER_POLL_PORTABLE); lifecycle(SERVER_POLL_AUTO);
     rejection(SERVER_POLL_PORTABLE); rejection(SERVER_POLL_AUTO);
-    puts("peer TLS network: 4 groups passed"); return 0;
+    sharded_rival(SERVER_POLL_PORTABLE); sharded_rival(SERVER_POLL_AUTO);
+    puts("peer TLS network: 6 groups passed"); return 0;
 }

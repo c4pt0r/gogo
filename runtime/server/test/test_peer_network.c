@@ -9,38 +9,52 @@
 #include <sys/socket.h>
 #include <time.h>
 
+enum { SHARDS = 16 };
 typedef struct View {
     ServerPeerInfo info[3], down[3];
-    unsigned ups[3], downs[3], frames[3], command_done;
-    PeerResult command_result;
-    bool active[3], drained;
+    unsigned ups[3], downs[3], frames[3], command_done[SHARDS];
+    unsigned shard[3], down_shard[3]; /* the shard of the last up/down per peer */
+    PeerResult command_result[SHARDS];
+    bool active[3], drained[SHARDS];
     char last[3][96];
-    ServerPeerNetworkStats stats;
+    ServerPeerNetworkStats stats, shard_stats[SHARDS];
 } View;
-typedef struct Node {
-    HostFixture disk;
-    ServerPeerHost *host;
+typedef struct Node Node;
+/* One I/O shard of a node: its network, thread and command inbox. */
+typedef struct Shard {
+    Node *node; unsigned index;
     ServerPeerNetwork *net;
     ServerInbox *commands;
     ServerProducer *producer;
     pthread_t thread;
+    int fail_alloc;
+    ServerPeerDiag diag[128]; /* guarded by node mu, refreshed by the owner */
+    unsigned diag_count;
+} Shard;
+struct Node {
+    HostFixture disk;
+    ServerPeerHost *host;
+    ServerPeerControl *control; /* NULL with one shard: the network's own */
+    unsigned shards; /* I/O shards (design section 7), 1 by default */
+    Shard shard[SHARDS];
     pthread_mutex_t mu;
     View view;
     unsigned id;
-    bool hold[3]; /* owner-only */
-    int fail_alloc;
+    bool hold[3]; /* atomic: set by the test, read by down */
     bool wide; /* advertise and require the wide identity profile */
-    ServerPeerDiag diag[128]; /* guarded by mu, refreshed by the owner */
-    unsigned diag_count;
-} Node;
-enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_HOLD, CMD_OOM_SEND, CMD_LEAVE, CMD_STOP };
+};
+enum { CMD_SEND, CMD_FAIL, CMD_ACK, CMD_OOM_SEND, CMD_LEAVE, CMD_QUIESCE, CMD_STOP };
 typedef struct Command { unsigned kind, target; ServerPeerToken token; char text[96]; } Command;
 static uint64_t now_ms(void) {
     struct timespec t; CHECK(!clock_gettime(CLOCK_MONOTONIC, &t)); return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
 }
 static void pause_short(void) { struct timespec t = {.tv_nsec = 1000000}; nanosleep(&t, NULL); }
 static unsigned peer_id(const ServerPeerInfo *info) { CHECK(info->peer.bytes[0] >= 1 && info->peer.bytes[0] <= 3); return info->peer.bytes[0]-1; }
-static void *allocate(void *ctx, size_t bytes) { Node *n = ctx; return __atomic_exchange_n(&n->fail_alloc, 0, __ATOMIC_RELAXED) ? NULL : malloc(bytes); }
+static unsigned shard_of(Node *n, ServerPeerNetwork *net) {
+    for (unsigned s = 0; s < n->shards; ++s) if (n->shard[s].net == net) return s;
+    CHECK(!"callback from an unknown network"); return 0;
+}
+static void *allocate(void *ctx, size_t bytes) { Shard *s = ctx; return __atomic_exchange_n(&s->fail_alloc, 0, __ATOMIC_RELAXED) ? NULL : malloc(bytes); }
 static void deallocate(void *ctx, void *p, size_t bytes) { (void)ctx; (void)bytes; free(p); }
 static ssize_t fragment(void *ctx, int fd, const void *data, size_t size) {
     (void)ctx; if (size > 7) size = 7;
@@ -56,93 +70,137 @@ static PeerResult send_text(Node *n, ServerPeerNetwork *net, const ServerPeerTok
     return server_peer_network_send(net, t, &f);
 }
 static PeerResult up(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info) {
-    Node *n = ctx; unsigned id = peer_id(info);
-    pthread_mutex_lock(&n->mu); CHECK(!n->view.active[id]); n->view.info[id] = *info; n->view.ups[id]++; n->view.active[id] = true; pthread_mutex_unlock(&n->mu);
+    Node *n = ctx; unsigned id = peer_id(info), shard = shard_of(n, net);
+    pthread_mutex_lock(&n->mu); CHECK(!n->view.active[id]); n->view.info[id] = *info; n->view.ups[id]++; n->view.active[id] = true;
+    n->view.shard[id] = shard; pthread_mutex_unlock(&n->mu);
     return send_text(n, net, &info->token, "hello");
 }
 static PeerResult frame(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, const PeerFrame *f) {
-    (void)net; Node *n = ctx; unsigned id = peer_id(info);
+    Node *n = ctx; unsigned id = peer_id(info), shard = shard_of(n, net);
     CHECK(f->type == PEER_SEND && f->source == id+1 && f->source_boot == 1 && f->target_boot == 2 && f->payload_bytes < 96);
-    pthread_mutex_lock(&n->mu); CHECK(n->view.active[id]); n->view.frames[id]++;
+    pthread_mutex_lock(&n->mu); CHECK(n->view.active[id] && n->view.shard[id] == shard); n->view.frames[id]++;
     memcpy(n->view.last[id], f->payload, f->payload_bytes); n->view.last[id][f->payload_bytes] = 0;
     pthread_mutex_unlock(&n->mu); return PEER_OK;
 }
 static void down(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, PeerResult why) {
-    (void)why; Node *n = ctx; unsigned id = peer_id(info);
-    pthread_mutex_lock(&n->mu); CHECK(n->view.active[id]); n->view.down[id] = *info; n->view.downs[id]++; n->view.active[id] = false; pthread_mutex_unlock(&n->mu);
-    if (!n->hold[id]) CHECK(server_peer_network_cleaned(net, &info->token) == PEER_OK);
+    (void)why; Node *n = ctx; unsigned id = peer_id(info), shard = shard_of(n, net);
+    pthread_mutex_lock(&n->mu); CHECK(n->view.active[id] && n->view.shard[id] == shard); n->view.down[id] = *info; n->view.downs[id]++;
+    n->view.active[id] = false; n->view.down_shard[id] = shard; pthread_mutex_unlock(&n->mu);
+    if (!__atomic_load_n(&n->hold[id], __ATOMIC_SEQ_CST)) CHECK(server_peer_network_cleaned(net, &info->token) == PEER_OK);
 }
-static View view(Node *n) { pthread_mutex_lock(&n->mu); View v = n->view; pthread_mutex_unlock(&n->mu); return v; }
+static View view(Node *n) {
+    pthread_mutex_lock(&n->mu); View v = n->view; pthread_mutex_unlock(&n->mu);
+    memset(&v.stats, 0, sizeof v.stats);
+    for (unsigned s = 0; s < n->shards; ++s) server_peer_network_stats_add(&v.stats, &v.shard_stats[s]);
+    return v;
+}
+static bool drained(Node *n) {
+    View v = view(n); for (unsigned s = 0; s < n->shards; ++s) if (!v.drained[s]) return false;
+    return true;
+}
 static void *run(void *ctx) {
-    Node *n = ctx; bool stopped = false;
+    Shard *x = ctx; Node *n = x->node; bool stopped = false;
     while (!stopped) {
-        ServerMessage *m = server_inbox_take(n->commands, 16, SIZE_MAX);
+        ServerMessage *m = server_inbox_take(x->commands, 16, SIZE_MAX);
         while (m) {
             ServerMessage *next = server_message_next(m); Command local;
             CHECK(server_message_length(m) == sizeof local); memcpy(&local, server_message_data(m), sizeof local);
             const Command *c = &local; PeerResult r = PEER_OK;
             if (c->kind == CMD_STOP) stopped = true;
-            else if (c->kind == CMD_HOLD) n->hold[c->target] = true;
-            else if (c->kind == CMD_ACK) r = server_peer_network_cleaned(n->net, &c->token);
-            else if (c->kind == CMD_FAIL) r = server_peer_network_fail(n->net, &c->token, PEER_CLOSED);
+            else if (c->kind == CMD_ACK) r = server_peer_network_cleaned(x->net, &c->token);
+            else if (c->kind == CMD_FAIL) r = server_peer_network_fail(x->net, &c->token, PEER_CLOSED);
+            else if (c->kind == CMD_QUIESCE) { server_peer_network_quiesce(x->net); server_peer_network_leave(x->net); }
             else if (c->kind == CMD_LEAVE) {
-                server_peer_network_quiesce(n->net);
-                CHECK(send_text(n, n->net, &c->token, "before leave") == PEER_OK);
-                server_peer_network_leave(n->net); server_peer_network_leave(n->net);
-                CHECK(send_text(n, n->net, &c->token, "after leave") == PEER_CLOSED);
+                server_peer_network_quiesce(x->net);
+                CHECK(send_text(n, x->net, &c->token, "before leave") == PEER_OK);
+                server_peer_network_leave(x->net); server_peer_network_leave(x->net);
+                CHECK(send_text(n, x->net, &c->token, "after leave") == PEER_CLOSED);
             }
             else {
-                if (c->kind == CMD_OOM_SEND) __atomic_store_n(&n->fail_alloc, 1, __ATOMIC_RELAXED);
-                r = send_text(n, n->net, &c->token, c->text);
+                if (c->kind == CMD_OOM_SEND) __atomic_store_n(&x->fail_alloc, 1, __ATOMIC_RELAXED);
+                r = send_text(n, x->net, &c->token, c->text);
             }
-            pthread_mutex_lock(&n->mu); n->view.command_result = r; n->view.command_done++; pthread_mutex_unlock(&n->mu);
+            pthread_mutex_lock(&n->mu); n->view.command_result[x->index] = r; n->view.command_done[x->index]++; pthread_mutex_unlock(&n->mu);
             server_message_release(m); m = next;
         }
-        server_inbox_ack(n->commands);
+        server_inbox_ack(x->commands);
         if (stopped) break;
-        CHECK(server_peer_network_step(n->net, 1000) == SERVER_OK);
-        ServerPeerNetworkStats stats; server_peer_network_stats(n->net, &stats);
-        bool drained = server_peer_network_drained(n->net);
-        uint32_t cursor = 0, capacity = server_peer_network_diag_capacity(n->net); ServerPeerDiag d;
-        pthread_mutex_lock(&n->mu); n->view.stats = stats; n->view.drained = drained; n->diag_count = 0;
-        while (server_peer_network_diag_next(n->net, &cursor, &d)) {
-            CHECK(n->diag_count < 128 && cursor <= capacity); n->diag[n->diag_count++] = d;
+        /* Other shards' changes do not wake shard 0, which reports the
+         * shared diagnostics: it refreshes them often. */
+        CHECK(server_peer_network_step(x->net, n->shards > 1 && !x->index ? 20 : 1000) == SERVER_OK);
+        ServerPeerNetworkStats stats; server_peer_network_stats(x->net, &stats);
+        bool done = server_peer_network_drained(x->net);
+        uint32_t cursor = 0, capacity = server_peer_network_diag_capacity(x->net); ServerPeerDiag d;
+        pthread_mutex_lock(&n->mu); n->view.shard_stats[x->index] = stats; n->view.drained[x->index] = done; x->diag_count = 0;
+        while (server_peer_network_diag_next(x->net, &cursor, &d)) {
+            CHECK(x->diag_count < 128 && cursor <= capacity); x->diag[x->diag_count++] = d;
+            CHECK(!x->index || d.kind == SERVER_PEER_DIAG_PENDING); /* other shards report their pending ends only */
         }
         pthread_mutex_unlock(&n->mu);
     }
-    server_peer_network_stop(n->net);
-    CHECK(server_peer_network_step(n->net, 0) == SERVER_CLOSED);
-    server_peer_network_free(n->net); n->net = NULL;
+    server_peer_network_stop(x->net);
+    CHECK(server_peer_network_step(x->net, 0) == SERVER_CLOSED);
     return NULL;
 }
-static PeerResult command(Node *n, unsigned kind, unsigned target, const ServerPeerToken *token, const char *text) {
+static PeerResult command_on(Node *n, unsigned shard, unsigned kind, unsigned target, const ServerPeerToken *token, const char *text) {
+    Shard *x = &n->shard[shard];
     Command c = {.kind = kind, .target = target}; if (token) c.token = *token; if (text) strcpy(c.text, text);
-    unsigned done = view(n).command_done; ServerTag tag = {.session_slot = SERVER_NO_SESSION};
-    CHECK(server_inbox_post(n->producer, &tag, &c, sizeof c) == SERVER_OK);
+    unsigned done = view(n).command_done[shard]; ServerTag tag = {.session_slot = SERVER_NO_SESSION};
+    CHECK(server_inbox_post(x->producer, &tag, &c, sizeof c) == SERVER_OK);
     uint64_t until = now_ms()+10000;
-    for (;;) { View v = view(n); if (v.command_done > done) return v.command_result; CHECK(now_ms() < until); pause_short(); }
+    for (;;) { View v = view(n); if (v.command_done[shard] > done) return v.command_result[shard]; CHECK(now_ms() < until); pause_short(); }
 }
+/* A token's commands run on the shard its session lives (or lived) on. */
+static unsigned token_shard(Node *n, unsigned target, const ServerPeerToken *token) {
+    View v = view(n);
+    if (token && v.ups[target] && v.info[target].token.generation == token->generation &&
+        peer128_equal(&v.info[target].token.session, &token->session)) return v.shard[target];
+    if (token && v.downs[target] && v.down[target].token.generation == token->generation &&
+        peer128_equal(&v.down[target].token.session, &token->session)) return v.down_shard[target];
+    return v.shard[target];
+}
+static PeerResult command(Node *n, unsigned kind, unsigned target, const ServerPeerToken *token, const char *text) {
+    if (kind == CMD_LEAVE) { /* the token's shard sends; every shard leaves */
+        unsigned home = token_shard(n, target, token); PeerResult r = command_on(n, home, kind, target, token, text);
+        for (unsigned s = 0; s < n->shards; ++s) if (s != home) CHECK(command_on(n, s, CMD_QUIESCE, 0, NULL, NULL) == PEER_OK);
+        return r;
+    }
+    return command_on(n, token_shard(n, target, token), kind, target, token, text);
+}
+static void hold(Node *n, unsigned target) { __atomic_store_n(&n->hold[target], true, __ATOMIC_SEQ_CST); }
 static void start(Node *n, ServerPollBackend backend) {
     n->host = open_host(&n->disk.config);
-    ServerInboxLimits limits = {.generation = 1, .max_items = 16, .max_bytes = 65536, .max_payload = sizeof(Command), .max_producers = 1};
-    CHECK(server_inbox_new(&limits, NULL, &n->commands) == SERVER_OK && server_producer_new(n->commands, 1, &n->producer) == SERVER_OK);
+    if (!n->shards) n->shards = 1;
     ServerPeerNetworkConfig c; server_peer_network_defaults(&c); c.reactor.backend = backend;
-    c.reactor.io_bytes_per_pass = 17; c.reactor.socket_ops.write = fragment; c.command_fd = server_inbox_fd(n->commands);
+    c.reactor.io_bytes_per_pass = 17; c.reactor.socket_ops.write = fragment;
     if (n->wide) { c.capabilities |= PEER_CAP_WIDE; c.required |= PEER_CAP_WIDE | PEER_CAP_REF64; }
-    ServerAllocator a = {n, allocate, deallocate}; c.reactor.allocator = &a;
-    ServerPeerCallbacks callbacks = {n, up, frame, down};
-    CHECK(server_peer_network_new(n->host, &c, &callbacks, &n->net) == SERVER_OK);
-    CHECK(!pthread_create(&n->thread, NULL, run, n));
+    n->control = NULL;
+    if (n->shards > 1) CHECK(server_peer_control_new(n->host, &c, n->shards, &n->control) == SERVER_OK);
+    for (unsigned s = 0; s < n->shards; ++s) {
+        Shard *x = &n->shard[s]; x->node = n; x->index = s;
+        ServerInboxLimits limits = {.generation = 1, .max_items = 16, .max_bytes = 65536, .max_payload = sizeof(Command), .max_producers = 1};
+        CHECK(server_inbox_new(&limits, NULL, &x->commands) == SERVER_OK && server_producer_new(x->commands, 1, &x->producer) == SERVER_OK);
+        ServerAllocator a = {x, allocate, deallocate}; c.reactor.allocator = &a;
+        c.command_fd = server_inbox_fd(x->commands); c.control = n->control; c.shard = s;
+        ServerPeerCallbacks callbacks = {n, up, frame, down};
+        CHECK(server_peer_network_new(n->host, &c, &callbacks, &x->net) == SERVER_OK);
+    }
+    for (unsigned s = 0; s < n->shards; ++s) CHECK(!pthread_create(&n->shard[s].thread, NULL, run, &n->shard[s]));
 }
 static void stop(Node *n) {
-    CHECK(command(n, CMD_STOP, 0, NULL, NULL) == PEER_OK && !pthread_join(n->thread, NULL));
-    server_producer_free(n->producer); server_inbox_free(n->commands); server_peer_host_close(n->host);
-    n->host = NULL;
+    for (unsigned s = 0; s < n->shards; ++s) CHECK(command_on(n, s, CMD_STOP, 0, NULL, NULL) == PEER_OK && !pthread_join(n->shard[s].thread, NULL));
+    for (unsigned s = 0; s < n->shards; ++s) {
+        Shard *x = &n->shard[s]; server_peer_network_free(x->net); x->net = NULL;
+        server_producer_free(x->producer); server_inbox_free(x->commands);
+    }
+    server_peer_control_free(n->control); n->control = NULL;
+    server_peer_host_close(n->host); n->host = NULL;
 }
+static unsigned shards = 1; /* of every node a test prepares */
 static void prepare(Node nodes[3]) {
     int reserved[3]; uint16_t ports[3];
     for (unsigned i = 0; i < 3; i++) {
-        Node *n = &nodes[i]; memset(n, 0, sizeof *n); n->id = i+1; fixture_new(&n->disk); CHECK(!pthread_mutex_init(&n->mu, NULL));
+        Node *n = &nodes[i]; memset(n, 0, sizeof *n); n->id = i+1; n->shards = shards; fixture_new(&n->disk); CHECK(!pthread_mutex_init(&n->mu, NULL));
         Peer128 id = {{i+1}}; char path[2048], text[64]; fixture_path(&n->disk, "peer.id", path); id_text(&id, text); put_file(path, text, strlen(text));
         reserved[i] = socket(AF_INET, SOCK_STREAM, 0); CHECK(reserved[i] >= 0);
         struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}}; socklen_t len = sizeof addr;
@@ -194,7 +252,7 @@ static void mesh(ServerPollBackend backend) {
     invalid_peer(b, 99); invalid_peer(b, 1); /* unknown and duplicate; preserve healthy A-B */
     CHECK(view(a).ups[1] == 1 && !view(a).downs[1]);
     /* Keep A's old routes deliberately uncleared across B's process boot. */
-    CHECK(command(a, CMD_HOLD, 1, NULL, NULL) == PEER_OK); ServerPeerInfo old_b = view(a).info[1];
+    hold(a, 1); ServerPeerInfo old_b = view(a).info[1];
     stop(b); await_down(a, 1, 1); await_down(c, 1, 1);
     CHECK(command(a, CMD_SEND, 2, &av.info[2].token, "A-C survives") == PEER_OK); expect_text(c, 0, "A-C survives");
     start(b, backend);
@@ -308,7 +366,7 @@ static void incoming_cleanup_gate(ServerPollBackend backend) {
     uint64_t until = now_ms()+10000;
     while (!view(a).active[1] || !view(b).active[0] || !view(a).frames[1] || !view(b).frames[0]) { CHECK(now_ms() < until); pause_short(); }
     ServerPeerInfo old_a = view(b).info[0], old_b = view(a).info[1]; unsigned frames = view(b).frames[0];
-    CHECK(command(b, CMD_HOLD, 0, NULL, NULL) == PEER_OK); stop(a); await_down(b, 0, 1); start(a, backend);
+    hold(b, 0); stop(a); await_down(b, 0, 1); start(a, backend);
     until = now_ms()+5000;
     while (!view(b).stats.pending) { CHECK(now_ms() < until); pause_short(); }
     /* Canonical dialer is already reconnecting while the acceptor's old
@@ -332,7 +390,7 @@ static void owner_leave(ServerPollBackend backend) {
     }
     ServerPeerInfo old = view(a).info[1];
     CHECK(command(a, CMD_LEAVE, 1, &old.token, NULL) == PEER_OK);
-    while (!view(a).drained || !view(b).stats.leave_received) { CHECK(now_ms() < until); pause_short(); }
+    while (!drained(a) || !view(b).stats.leave_received) { CHECK(now_ms() < until); pause_short(); }
     CHECK(view(a).stats.leave_sent == 1 && view(b).stats.leave_received == 1);
     CHECK(!view(b).active[0] && view(b).downs[0] == 1 && !strcmp(view(b).last[0], "before leave"));
     CHECK(!view(a).stats.io.tx_held_bytes);
@@ -342,8 +400,9 @@ static void owner_leave(ServerPollBackend backend) {
 typedef bool (*DiagMatch)(const ServerPeerDiag *, const void *);
 static bool diag_find(Node *n, DiagMatch match, const void *arg, ServerPeerDiag *out, unsigned *total) {
     pthread_mutex_lock(&n->mu); bool found = false; unsigned count = 0;
-    for (unsigned i = 0; i < n->diag_count; ++i) {
-        if (match(&n->diag[i], arg)) { if (!found && out) *out = n->diag[i]; found = true; count++; }
+    for (unsigned s = 0; s < n->shards; ++s) for (unsigned i = 0; i < n->shard[s].diag_count; ++i) {
+        const ServerPeerDiag *d = &n->shard[s].diag[i];
+        if (match(d, arg)) { if (!found && out) *out = *d; found = true; count++; }
     }
     pthread_mutex_unlock(&n->mu); if (total) *total = count; return found;
 }
@@ -544,6 +603,74 @@ static void dial_budget_diagnostics(ServerPollBackend backend) {
     stop(a); close(silent[0]); close(silent[1]);
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+/* I/O shards (design §7.2): the dialer's connection lives on the shard its
+ * peer slot maps to, an accepted one on the shard server_peer_shard_for
+ * names for its accept index, both for the whole session; a reconnect is a
+ * new connection and lands on the next shard, taking over the peer's lease
+ * from the old shard. */
+static void shard_placement(ServerPollBackend backend) {
+    Node nodes[3]; prepare(nodes); Node *a = &nodes[0], *b = &nodes[1];
+    a->disk.config.peer_count = b->disk.config.peer_count = 1;
+    start(b, backend); start(a, backend); /* B listens first: A's first dial is B's accept 0 */
+    uint64_t until = now_ms()+10000;
+    while (!view(a).active[1] || !view(b).active[0] || !view(a).frames[1] || !view(b).frames[0]) { CHECK(now_ms() < until); pause_short(); }
+    CHECK(view(a).shard[1] == server_peer_shard_for(shards, 0) && view(b).shard[0] == server_peer_shard_for(shards, 0));
+    ServerPeerInfo old = view(b).info[0]; unsigned first = view(b).shard[0];
+    stop(a); await_down(b, 0, 1); CHECK(view(b).down_shard[0] == first);
+    memset(&a->view, 0, sizeof a->view); start(a, backend);
+    until = now_ms()+10000;
+    while (!view(a).active[1] || !view(b).active[0] || view(b).frames[0] < 2) { CHECK(now_ms() < until); pause_short(); }
+    View bv = view(b);
+    CHECK(bv.shard[0] == server_peer_shard_for(shards, 1) && bv.info[0].token.generation > old.token.generation);
+    if (shards > 1) CHECK(bv.shard[0] != first); /* the lease moved between shards */
+    CHECK(command(b, CMD_SEND, 0, &bv.info[0].token, "after move") == PEER_OK); expect_text(a, 1, "after move");
+    CHECK(command(b, CMD_SEND, 0, &old.token, "stale") == PEER_STALE);
+    stop(a); stop(b);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
+static bool readable_eof(int fd, int ms) {
+    struct pollfd p = {.fd = fd, .events = POLLIN}; if (poll(&p, 1, ms) != 1) return false;
+    char byte; return read(fd, &byte, 1) == 0;
+}
+/* An accepted descriptor passed to a shard that stops taking connections
+ * before it read a byte is closed there, and its admission is returned: with
+ * max_pending 1, the next connection is admitted again. Driven by hand, no
+ * threads, so the hand-off is still queued when shard 1 quiesces. */
+static void handoff_dropped(void) {
+    Node nodes[3]; prepare(nodes); Node *n = &nodes[0]; n->disk.config.peer_count = 0; n->disk.config.max_pending = 1;
+    n->host = open_host(&n->disk.config);
+    ServerPeerNetworkConfig c; server_peer_network_defaults(&c); ServerPeerCallbacks cb = {n, up, frame, down};
+    ServerPeerControl *control; CHECK(server_peer_control_new(n->host, &c, 2, &control) == SERVER_OK);
+    CHECK(server_peer_control_shards(control) == 2); ServerPeerNetwork *net[2];
+    for (unsigned s = 0; s < 2; ++s) {
+        c.control = control; c.shard = s; CHECK(server_peer_network_new(n->host, &c, &cb, &net[s]) == SERVER_OK);
+        n->shard[s].net = net[s];
+    }
+    n->shards = 2;
+    c.shard = 1; ServerPeerNetwork *twin = (void *)1; CHECK(server_peer_network_new(n->host, &c, &cb, &twin) == SERVER_BUSY && !twin);
+    c.shard = 2; CHECK(server_peer_network_new(n->host, &c, &cb, &twin) == SERVER_INVALID);
+    int first = raw_connect(n->disk.config.listen.port);
+    ServerPeerNetworkStats s0, s1; uint64_t until = now_ms()+5000;
+    do { CHECK(server_peer_network_step(net[0], 10) == SERVER_OK); server_peer_network_stats(net[0], &s0); CHECK(now_ms() < until); }
+    while (!s0.accepted);
+    CHECK(!s0.pending && !s0.rejected); /* passed to shard 1 (accept 0), not started here */
+    int second = raw_connect(n->disk.config.listen.port); /* the admission is still held: refused */
+    do { CHECK(server_peer_network_step(net[0], 10) == SERVER_OK); server_peer_network_stats(net[0], &s0); CHECK(now_ms() < until); }
+    while (s0.accepted < 2);
+    CHECK(s0.accept_refused == 1 && readable_eof(second, 2000)); close(second);
+    CHECK(!readable_eof(first, 50)); /* queued, unread, open */
+    server_peer_network_quiesce(net[1]); /* shard 1 closes its queue before taking it */
+    CHECK(readable_eof(first, 2000)); close(first);
+    server_peer_network_stats(net[1], &s1); CHECK(!s1.pending && !s1.accepted);
+    int third = raw_connect(n->disk.config.listen.port); /* accept 1 maps to shard 0 */
+    do { CHECK(server_peer_network_step(net[0], 10) == SERVER_OK); server_peer_network_stats(net[0], &s0); CHECK(now_ms() < until); }
+    while (s0.accepted < 3);
+    CHECK(s0.pending == 1 && s0.accept_refused == 1); /* admitted: the dropped hand-off returned its admission */
+    close(third);
+    for (unsigned s = 0; s < 2; ++s) server_peer_network_free(net[s]);
+    server_peer_control_free(control); server_peer_host_close(n->host);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
 int main(void) {
     mesh(SERVER_POLL_AUTO); mesh(SERVER_POLL_PORTABLE);
     pending_limit(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_PORTABLE);
@@ -554,5 +681,18 @@ int main(void) {
     identity_diagnostics(SERVER_POLL_AUTO); identity_diagnostics(SERVER_POLL_PORTABLE);
     claimed_rival(SERVER_POLL_AUTO); claimed_rival(SERVER_POLL_PORTABLE);
     dial_budget_diagnostics(SERVER_POLL_AUTO); dial_budget_diagnostics(SERVER_POLL_PORTABLE);
-    puts("static peer network: 19 groups passed"); return 0;
+    shard_placement(SERVER_POLL_AUTO);
+    puts("static peer network: 20 groups passed");
+    /* The same suites with 2, 4 and 16 I/O shards per node (design §9). */
+    handoff_dropped();
+    static const unsigned counts[] = {2, 4, 16};
+    for (unsigned k = 0; k < 3; ++k) {
+        shards = counts[k];
+        mesh(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_AUTO); incoming_cleanup_gate(SERVER_POLL_AUTO);
+        owner_leave(SERVER_POLL_AUTO); identity_diagnostics(SERVER_POLL_AUTO); claimed_rival(SERVER_POLL_AUTO);
+        dial_budget_diagnostics(SERVER_POLL_AUTO); shard_placement(SERVER_POLL_AUTO);
+        printf("static peer network: %u shards, 8 groups passed\n", shards);
+    }
+    shards = 1;
+    return 0;
 }

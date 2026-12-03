@@ -301,9 +301,11 @@ done:
 }
 ServerResult server_peer_tls_free(ServerPeerTLS *tls) {
     if (!tls) return SERVER_OK;
-    if (tls->live) return SERVER_BUSY;
+    if (__atomic_load_n(&tls->live, __ATOMIC_ACQUIRE)) return SERVER_BUSY;
     SSL_CTX_free(tls->ssl); BIO_meth_free(tls->bio); free(tls); return SERVER_OK;
 }
+static ServerResult connection_open(ServerPeerTLS *, int, bool, ServerPeerTLSMode, const Peer128 *,
+                                    const ServerSocketOps *, ServerPeerTLSConnection **);
 static ServerResult connection_new(ServerPeerTLS *tls, int fd, bool dialer, ServerPeerTLSMode mode,
                                    const Peer128 *expected, const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
     if (!out) return SERVER_INVALID;
@@ -313,7 +315,17 @@ static ServerResult connection_new(ServerPeerTLS *tls, int fd, bool dialer, Serv
         (!peer128_valid(expected) || peer128_equal(expected, &tls->peer)))) return SERVER_INVALID;
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || !(flags & O_NONBLOCK)) return SERVER_INVALID;
-    if (tls->live == tls->limit) return SERVER_FULL;
+    /* live is shared by the I/O shards that create connections (design
+     * §7.2): one slot is taken with a compare-and-swap, returned on failure. */
+    uint32_t live = __atomic_load_n(&tls->live, __ATOMIC_RELAXED);
+    do { if (live >= tls->limit) return SERVER_FULL; }
+    while (!__atomic_compare_exchange_n(&tls->live, &live, live+1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    ServerResult r = connection_open(tls, fd, dialer, mode, expected, raw, out);
+    if (r != SERVER_OK) __atomic_sub_fetch(&tls->live, 1, __ATOMIC_ACQ_REL);
+    return r;
+}
+static ServerResult connection_open(ServerPeerTLS *tls, int fd, bool dialer, ServerPeerTLSMode mode,
+                                    const Peer128 *expected, const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
 #ifdef SO_NOSIGPIPE
     int one = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) return SERVER_IO;
@@ -334,7 +346,7 @@ static ServerResult connection_new(ServerPeerTLS *tls, int fd, bool dialer, Serv
     }
     BIO_set_data(bio, c); SSL_set_bio(c->ssl, bio, bio);
     if (dialer) SSL_set_connect_state(c->ssl); else SSL_set_accept_state(c->ssl);
-    tls->live++; *out = c; return SERVER_OK;
+    *out = c; return SERVER_OK;
 }
 ServerResult server_peer_tls_connection_new(ServerPeerTLS *tls, int fd, bool dialer, const Peer128 *expected,
                                            const ServerSocketOps *raw, ServerPeerTLSConnection **out) {
@@ -346,7 +358,7 @@ ServerResult server_peer_tls_seed_new(ServerPeerTLS *tls, int fd, const Peer128 
 }
 void server_peer_tls_connection_free(ServerPeerTLSConnection *c) {
     if (!c) return;
-    SSL_free(c->ssl); c->owner->live--; free(c);
+    SSL_free(c->ssl); __atomic_sub_fetch(&c->owner->live, 1, __ATOMIC_ACQ_REL); free(c);
 }
 static void fatal(ServerPeerTLSConnection *c, const char *field, int syserr) {
     c->failed = true;
