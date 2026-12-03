@@ -111,11 +111,18 @@ static PeerResult network_up(void *ctx, ServerPeerNetwork *net, const ServerPeer
     }
     return PEER_OK;
 }
+/* The route slots a peer may use: its fixed range, or the whole table. */
+static uint32_t range_first(const ServerPeerMux *m, uint32_t peer) {
+    return m->config.routes_per_peer ? peer*m->config.routes_per_peer : 0;
+}
+static uint32_t range_end(const ServerPeerMux *m, uint32_t peer) {
+    return m->config.routes_per_peer ? (peer+1)*m->config.routes_per_peer : m->config.max_routes;
+}
 static void network_down(void *ctx, ServerPeerNetwork *net, const ServerPeerInfo *info, PeerResult why) {
     ServerPeerMux *m = ctx; (void)net; MuxPeer *p = &m->peers[info->token.peer];
     assert(p->active && session_equal(&p->info.token, &info->token));
     p->active = false; p->retiring = true;
-    for (uint32_t i = 0; i < m->config.max_routes; i++) {
+    for (uint32_t i = range_first(m, info->token.peer); i < range_end(m, info->token.peer); i++) {
         RouteEntry *r = &m->routes[i];
         if (r->used && session_equal(&r->value.connection.token, &info->token)) route_down(m, r, why);
     }
@@ -135,10 +142,11 @@ static PeerResult domain_event(ServerPeerMux *m, const ServerPeerInfo *info, con
     if (!d) return PEER_FULL;
     if (d->active) return d->boot == boot ? PEER_OK : PEER_CONFLICT;
     if (d->boot == boot) return PEER_STALE; /* cannot resurrect an ended instance */
-    for (uint32_t i = 0; i < m->config.max_routes; i++) {
+    for (uint32_t i = range_first(m, info->token.peer); i < range_end(m, info->token.peer); i++) {
         RouteEntry *r = &m->routes[i];
-        if (r->used || r->value.token.generation == UINT64_MAX) continue;
-        uint64_t generation = r->value.token.generation+1;
+        uint64_t *last = m->config.route_generations ? &m->config.route_generations[i] : &r->value.token.generation;
+        if (r->used || *last == UINT64_MAX) continue;
+        uint64_t generation = ++*last;
         r->value = (ServerPeerRoute){.token = {i, generation, info->token.session}, .connection = *info,
             .remote = {info->peer, info->boot, id, boot}};
         r->used = r->active = true;
@@ -217,6 +225,7 @@ ServerResult server_peer_mux_new(const ServerPeerHost *host, const ServerPeerMux
     if (!host || !c || !cb || !cb->up || !cb->down || !cb->frame ||
         !c->max_local_domains || c->max_local_domains > 256 || !c->max_peer_domains || c->max_peer_domains > 256 ||
         !c->max_routes || c->max_routes > 65536 || !(c->network.required & PEER_CAP_DOMAIN_MUX) ||
+        (c->routes_per_peer && (uint64_t)c->routes_per_peer*server_peer_capacity(server_peer_host_config(host)) > c->max_routes) ||
         !(c->network.capabilities & PEER_CAP_DOMAIN_MUX) ||
         ((c->network.capabilities & PEER_CAP_CREDIT) && !cb->credit)) return SERVER_INVALID;
     ServerPeerMux *m = calloc(1, sizeof *m); if (!m) return SERVER_NOMEM;

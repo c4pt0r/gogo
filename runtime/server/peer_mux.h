@@ -41,6 +41,18 @@ typedef struct ServerPeerMuxConfig {
     uint32_t max_local_domains; /* 1..256 IDs retained for this process boot */
     uint32_t max_peer_domains; /* 1..256 distinct IDs per peer session */
     uint32_t max_routes; /* 1..65536 active + retiring instances, process total */
+    /* Optional, for I/O shards (design §7.2): peer slot p's routes take the
+     * fixed slots [p*routes_per_peer, (p+1)*routes_per_peer), so each shard
+     * allocates for the peers it holds without a shared allocator. 0: one
+     * pool for every peer. Needs peer capacity * routes_per_peer <= max_routes. */
+    uint32_t routes_per_peer;
+    /* Optional, max_routes entries shared by the muxes of every shard: the
+     * last generation of each route slot, so a slot's generations keep
+     * rising when its peer reconnects on another shard. A slot's entry is
+     * written only by the shard whose connection holds the peer's lease,
+     * and the lease's hand-off (under the control lock) orders the old
+     * shard's last write before the new shard's first. */
+    uint64_t *route_generations;
 } ServerPeerMuxConfig;
 typedef struct ServerPeerMuxStats {
     uint32_t local_domains, active_routes, retiring_routes;

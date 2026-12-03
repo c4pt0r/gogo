@@ -485,8 +485,73 @@ static void construction(void) {
     CHECK(server_peer_mux_local_up(mux, 0, 2) == PEER_CLOSED && server_peer_mux_step(mux, 0) == SERVER_CLOSED);
     server_peer_mux_free(mux); server_peer_host_close(n.host); n.host = NULL; destroy(&n, 1);
 }
+/* Node B runs two I/O shards (two muxes over one control), stepped by this
+ * thread; A is an ordinary node. B's routes for A take the fixed slot range
+ * of A's peer slot (design §7.2), and when A's connection moves to the other
+ * shard (accept 0 lands on shard 1, accept 1 on shard 0) the new routes reuse
+ * that range with higher generations, from the shared generation table. */
+typedef struct ShardMux { ServerPeerMux *mux; unsigned index, ups, downs; ServerPeerRoute last[2]; } ShardMux;
+static PeerResult shard_up(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route) {
+    ShardMux *x = ctx; CHECK(x->mux == mux && pid(&route->remote.peer) == 0);
+    x->last[did(route->remote.domain)] = *route; x->ups++; return PEER_OK;
+}
+static PeerResult shard_frame(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, const PeerFrame *f) {
+    (void)ctx; (void)mux; (void)route; (void)f; return PEER_OK;
+}
+static void shard_down(void *ctx, ServerPeerMux *mux, const ServerPeerRoute *route, PeerResult why) {
+    ShardMux *x = ctx; (void)why; CHECK(x->mux == mux); x->downs++;
+    CHECK(server_peer_mux_cleaned(mux, &route->token) == PEER_OK);
+}
+static void sharded_routes(ServerPollBackend backend) {
+    Node nodes[2]; prepare(nodes, 2, backend); Node *a = &nodes[0], *b = &nodes[1];
+    enum { PER_PEER = 4 };
+    /* A is B's peer slot 1, after an unreachable peer, so its range is [4, 8). */
+    ServerPeerConfig *bc = &b->disk.config; bc->peers[1] = bc->peers[0]; bc->peer_count = 2;
+    bc->peers[0] = (ServerPeerSeed){{{3}}, {{127,0,0,1}, 1}};
+    b->host = open_host(&b->disk.config);
+    ServerPeerMuxConfig c = b->config; c.routes_per_peer = PER_PEER; c.max_routes = 2*PER_PEER;
+    uint64_t generations[2*PER_PEER] = {0}; c.route_generations = generations;
+    ServerPeerControl *control; CHECK(server_peer_control_new(b->host, &c.network, 2, &control) == SERVER_OK);
+    ShardMux shard[2] = {{.index = 0}, {.index = 1}};
+    for (unsigned s = 0; s < 2; ++s) {
+        c.network.control = control; c.network.shard = s;
+        ServerPeerMuxCallbacks cb = {&shard[s], shard_up, shard_frame, shard_down, NULL, NULL};
+        CHECK(server_peer_mux_new(b->host, &c, &cb, &shard[s].mux) == SERVER_OK);
+        CHECK(server_peer_mux_local_up(shard[s].mux, 0, BOOT0) == PEER_OK); /* every shard announces local domains */
+    }
+    ServerPeerMuxConfig narrow = b->config; narrow.routes_per_peer = 17; ServerPeerMux *bad = (void *)1;
+    narrow.network.control = control; narrow.network.shard = 1;
+    ServerPeerMuxCallbacks none = {NULL, shard_up, shard_frame, shard_down, NULL, NULL};
+    CHECK(server_peer_mux_new(b->host, &narrow, &none, &bad) == SERVER_INVALID); /* two peers * 17 > 16 */
+    start(a);
+    uint64_t first[2] = {0};
+    for (unsigned round = 0; round < 3; ++round) {
+        unsigned on = server_peer_shard_for(2, round), other = 1-on; /* accept index = round */
+        uint64_t until = now_ms()+10000;
+        while (shard[on].last[0].connection.token.generation != (uint64_t)round+1 ||
+               shard[on].last[1].connection.token.generation != (uint64_t)round+1) {
+            for (unsigned s = 0; s < 2; ++s) CHECK(server_peer_mux_step(shard[s].mux, 5) == SERVER_OK);
+            CHECK(now_ms() < until);
+        }
+        for (unsigned d = 0; d < 2; ++d) {
+            const ServerPeerRoute *r = &shard[on].last[d];
+            CHECK(r->token.slot >= PER_PEER && r->token.slot < 2*PER_PEER);
+            CHECK(r->token.generation > first[d]); first[d] = r->token.generation;
+            CHECK(generations[r->token.slot] == r->token.generation);
+        }
+        ServerPeerInfo info; CHECK(server_peer_network_peer(server_peer_mux_network(shard[on].mux), 1, &info));
+        CHECK(!server_peer_network_peer(server_peer_mux_network(shard[other].mux), 1, &info));
+        unsigned downs = shard[on].downs;
+        CHECK(server_peer_mux_fail(shard[on].mux, &shard[on].last[0].token, PEER_CLOSED) == PEER_OK);
+        while (shard[on].downs < downs+2) { for (unsigned s = 0; s < 2; ++s) CHECK(server_peer_mux_step(shard[s].mux, 5) == SERVER_OK); CHECK(now_ms() < until); }
+    }
+    for (unsigned s = 0; s < 2; ++s) server_peer_mux_free(shard[s].mux);
+    server_peer_control_free(control); server_peer_host_close(b->host); b->host = NULL;
+    destroy(nodes, 2);
+}
 int main(void) {
     construction(); unsigned count = 1;
+    sharded_routes(SERVER_POLL_AUTO); count++;
     for (unsigned b = 0; b < 2; b++) {
         ServerPollBackend backend = b ? SERVER_POLL_PORTABLE : SERVER_POLL_AUTO;
         mesh(backend); count++;
