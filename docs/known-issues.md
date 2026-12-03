@@ -51,6 +51,19 @@ Targets). What changed for existing commands and scripts:
   error now exits 1 (was 2). The old names still work for one release
   (below).
 
+- **A library may name a target kind.** `//gogo:targets server` means
+  every target whose runtime is `gogo-server`: `host` and the Raspberry
+  Pi targets (`rpi`, `rpi-whisplay`, `rpi-whisplay-joy`). `gogo/peer`
+  and `gogo/resolve` now say `server`, so they build for a Pi target, and
+  the error on a board reads `available on server targets (host, rpi,
+  ...)` instead of `host only`.
+- **`tui.ButtonA` and `tui.ButtonB` are now 1000 and 1001**, the gpio
+  line aliases `gpio.ButtonA` and `gpio.ButtonB` (book 7.2), so one
+  program finds the buttons on every board. Behaviour on the StickS3 is
+  unchanged (the aliases map to G11 and G12), but a program that prints
+  them, or compares `gpio.Edge.Pin` with 11 or 12 for buttons opened
+  through them, sees 1000 and 1001.
+
 ## Breaking changes since v0.2.0
 
 Embedding hosts written for v0.2.0 (the host-port API was marked
@@ -1667,6 +1680,37 @@ LE".
   by name on a board, IR NEC between the two boards, IMU gestures,
   learning a real remote, the Cardputer's all-features-off firmware, the
   full `/sd` checklist (`examples/sddemo`), and keyboard auto-repeat.
+
+## Raspberry Pi
+
+- **Simulation only, so far.** The Raspberry Pi targets build, and run on
+  this computer with `gogo run -simulate` (`gogo-server --board P
+  --simulate`); running on the Pi itself needs the Linux board platform
+  (gpio over the kernel's character device, the LCD), which comes next.
+- **Pi 5 only in tests.** The header chip of the Pi 4 (`pinctrl-bcm2711`,
+  58 lines) and of the Pi 3 and Zero 2 W (`pinctrl-bcm2835`, 54 lines)
+  is in the `rpi` profile from their device trees; they are expected to
+  work but untested. Only 64-bit Raspberry Pi OS (aarch64) is supported.
+- **A custom HAT profile cannot run yet.** `board = "hats/x.toml"` with
+  `target = "rpi"` in `gogo.toml` is checked at build time, but running
+  it needs `gogo-server --board-file`, a later release.
+- **No i2c or spi yet.** A profile's `[i2c]` and `[spi]` entries are data
+  only until the `i2c` and `spi` ports exist; the requirement set leaves
+  them out.
+- **tui falls back to pins 11 and 12 for one release.** An image whose
+  `tui.OpenKeys` gets Busy for an alias (an older StickS3 firmware that
+  does not know the aliases) opens pins 11 and 12 instead. The fallback
+  goes in the next release.
+- **A busy program reads no script lines.** In the simulation's script
+  mode (standard input not a terminal), input lines are read only when
+  the program waits, as on gogovm, so a program that never waits sees no
+  script input. `--key` presses in a terminal reach it (the board's
+  pump reads the terminal on every pass).
+- **Fixed: `--key` debounce in `gogo run`.** `gogo-server`'s local mode
+  stamped simulated key edges from its own zero rather than the VM's
+  clock, so the port debounce held a press that came well after the
+  previous one as bounce and lost it. Edges are now stamped in the VM's
+  clock (`CLOCK_MONOTONIC`); gogovm was not affected.
 
 ## Tooling
 

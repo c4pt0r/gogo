@@ -611,6 +611,31 @@ what its target does not have, such as the keyboard on the StickS3, or
 main.gg:9:9: the "kbd" driver is not available on target sticks3 (available on host, cardputer)
 ```
 
+A **Raspberry Pi** is a board too: `rpi` is the bare 40-pin header, and
+`rpi-<hat>` a Pi with a HAT, starting with `rpi-whisplay` (a PiSugar
+Whisplay HAT: a 240x280 screen, one button and an RGB LED) and
+`rpi-whisplay-joy` (its variant with a five-way switch). What each
+provides comes from its board profile (`boards/` in the gogo source).
+Each target has a **kind**: `host`; `esp32` for the boards that run
+gogo's firmware (`sticks3`, `cardputer`); and `linux-board` for the Pi
+targets, which run your program in `gogo-server`, the same runtime as
+`host`. So `host` and the Pi targets together are the **server
+targets**, and a library that needs `gogo-server` (`gogo/peer`,
+`gogo/resolve`) names them all at once with `//gogo:targets server`.
+
+A program written for a board names the button and the LED by their
+board-neutral gpio aliases (`gpio.ButtonA`, `gpio.LedRed`, section 7.2),
+so the same source runs on a StickS3 and on a Pi. To try a Pi program on
+this computer, run it with the Pi's hardware simulated:
+
+```sh
+gogo run --target rpi-whisplay -simulate examples/whisplay
+```
+
+The button is line 17 on standard input (`17 1` presses it, `17 0`
+releases it), the LED's lines show on standard error, and the screen
+goes to the terminal at the HAT's size, 40x22 cells.
+
 ### Run a program on the board
 
 ```sh

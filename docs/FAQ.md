@@ -486,6 +486,32 @@ later. The VM itself is portable C99 with no OS dependencies; a platform
 supplies a small table of hooks (clock, memory, wake and wait, output) and
 its port drivers.
 
+### Can I run gogo on a Raspberry Pi?
+Yes, as a board target: `rpi` (the bare 40-pin header) and `rpi-<hat>`
+for a Pi with a HAT, starting with `rpi-whisplay` (a PiSugar Whisplay:
+240x280 screen, one button, RGB LED). The runtime is `gogo-server` on
+Raspberry Pi OS, run with the HAT's board profile, so a program written
+for the ESP32 boards that uses the screen, `tui`'s keys and gpio (by its
+board line aliases, `gpio.ButtonA`, `gpio.LedRed`) runs unchanged where
+the hardware exists. Today you can build for the Pi targets and run on
+this computer with the Pi simulated (`gogo run -simulate`); running on
+the Pi itself comes with the Linux board platform. The Pi 5 is the test
+hardware; the Pi 4 and Zero 2 W (64-bit OS) are expected to work but
+untested.
+
+### Why is the Pi target wide?
+Because its runtime is `gogo-server`, which runs the wide actor identity
+(the identity of servers, chapter 24). A Pi has the memory for it, and
+it gets what `gogo run` on host gets: real TCP sockets, `gogo/resolve`
+and `gogo/peer`. The compact identity stays the ESP32 firmware's.
+
+### Can a Pi join my peer cluster?
+Not yet. A Pi board runs `gogo-server`'s local mode, which is a
+one-process cluster: `gogo/peer` works between the program's own
+domains, as under `gogo run`, but the Pi is not a member of a
+multi-server cluster. Binding the board's hardware to one domain of a
+peer-mode server is a planned follow-up.
+
 ### Can a program use the USB connection?
 Not yet. On the ESP32-S3 boards the USB port is the chip's built-in
 USB-serial device, and the platform uses it for `println` output,
@@ -522,6 +548,10 @@ microphone, network, files, screen and a BLE phone over a local
 socket), and any program that embeds
 `libgogo.a` (C99; Rust, Go and mobile bindings planned), which can add its
 own peripherals as host ports.
+
+**Raspberry Pi** (in progress): the Pi as a board target (`rpi`,
+`rpi-whisplay`), with `gogo-server` as its runtime; simulated today,
+on the hardware next (see "Can I run gogo on a Raspberry Pi?").
 
 **Planned:** the Arduino Nano ESP32 (ESP32-S3 with Wi-Fi, as a native
 board), RP2040 boards (the platform layer is being reshaped so a new

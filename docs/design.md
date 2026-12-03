@@ -779,6 +779,25 @@ btn, err := port.Open("gpio", gpio.Config{Pin: 15, Mode: gpio.InputPullUp, Edge:
   the same on every board) drops an edge in the same direction that
   arrives within `DebounceMs` after an unreported opposite change
   (release bounce).
+- Board line aliases, every board: a `Pin` from 1000 up (`gpio.ButtonA`
+  1000, `ButtonB` 1001, `LedRed`/`LedGreen`/`LedBlue` 1010-1012, `Led`
+  1013) names a line through the HAL's alias table (`GpioHal.aliases`,
+  entries `GpioAlias{alias, pin, invert, bias, release}`). `gpio_open`
+  resolves it first: a missing alias is NotFound, the physical pin then
+  goes through the reserved and open checks (an alias and its pin are
+  one line: Busy). An aliased line has logical polarity (a button reads 0
+  pressed, an LED is on at `Write{1}`): the shared driver XORs `invert`
+  into write, read and `gpio_edge`, and the HAL's `config` gets the
+  output's first electrical level, so an active-low LED does not flash at
+  open. An input alias's `bias` replaces the mode's pull. Both paths
+  need the alias: `GpioPin` gains `alias` (the number events report) and
+  `invert`, written before `open`, for the edge path; the port's
+  `state[0]` packs bits 0-15 = physical pin, 16-30 = alias (0: raw pin),
+  31 = invert, for commands and close. `release` (`GPIO_RELEASE_PULL` or
+  `DRIVE`) is the HAL's rule for an inverted output at close. Tables:
+  `runtime/gpio/gpio_boards.h` (StickS3 A G11, B G12; Cardputer A G0),
+  shared by the firmware, gogovm (the host table is the StickS3's) and
+  `gogo-sim --board`; a Pi's comes from its board profile.
 - Debounce, every board: the gpio driver debounces each port's events on
   the scheduler thread, in its `PortDriver.event` hook (`gpio_event`;
   the port layer hands a driver with that hook its ring events instead of
@@ -2483,6 +2502,29 @@ error, checked only for the packages the image uses
 has: the board ports a computer emulates, its TCP sockets, `peer` and
 `resolve` (docs/plans/2026-12-01-toolchain-server.md).
 
+**Target kinds and board profiles** (docs/plans/2026-12-02-rpi-board-design.md).
+Each target has a kind: `host`, `esp32` (`sticks3`, `cardputer`: firmware,
+compact identity) or `linux-board` (`rpi`, `rpi-whisplay`,
+`rpi-whisplay-joy`: a Raspberry Pi running `gogo-server --board P`, wide
+identity). `//gogo:targets server` names every target whose runtime is
+`gogo-server` (host and the linux boards); `gogo/peer` and
+`gogo/resolve` say it. A linux-board target is a **board profile**,
+`boards/<name>.toml` (the `gogo.toml` subset, one key per field): the
+header chip per model (label and line count), reserved lines, line
+aliases, the screen, buses and `[vm]` defaults; a HAT `extends` a base
+and can only add reservations and remove buses or devices. Package
+`boards` (Go) parses and resolves them and **derives** the requirement
+set (`gpio`, `/flash`, `float`, `tcp`, `tcp_listen`, `peer`, `resolve`,
+plus `screen` with a `[screen]`), so the set is never written by hand.
+`gogo-server` gets the built-ins as C tables Go generates (`go generate
+./boards` writes `platform/linux/boards_gen.c`, `BoardProfile` in
+`platform/linux/board_profile.h`); a test fails when the file is stale,
+and another checks each derived set against `gogo-server --board P
+--simulate --provides`. The profile's `[vm]` reaches the server as flags
+the CLI writes. `gogo.toml` gains `server` and `board` (a custom
+profile, checked at build; running it needs the C parser of a later
+phase), only for a Pi target.
+
 `gogo` with no arguments prints its commands. `gogo run` on host builds a directory
 to a temporary image, runs it in `gogo-server`'s local mode (`$GOGO_SERVER`,
 next to gogo, or `<repo>/build/gogo-server`) and exits
@@ -2827,7 +2869,9 @@ can serve two devices, and the table can be a board's `static const`).
   pin the chip cannot use in that mode. `raw_edges` turns the bounce
   filter off for a HAL whose edges are clean and may come in the same
   millisecond (the unix `--key` presses); the driver's debounce
-  (`gpio_event`) still applies. `gpio_edge` must not overlap `release` of its pin: the ESP's
+  (`gpio_event`) still applies. `aliases`/`naliases` are the board's
+  line aliases (5.4); `pins[pin].alias` still names the alias at
+  `release`, for the HAL's release rule. `gpio_edge` must not overlap `release` of its pin: the ESP's
   interrupt runs on the VM's core, and a board with the interrupt on
   another core routes it to the VM's or waits out a running handler in
   `release` (gpio.h).
@@ -2882,6 +2926,22 @@ can serve two devices, and the table can be a board's `static const`).
   there, so a build without the network links none of it. The platform
   reports a boot error its own way (unix exit statuses, the ESP console
   line and idle).
+- **Linux boards: profiles as data.** A Raspberry Pi is not a firmware
+  build: `gogo-server --board P` runs the program in its local mode (one
+  domain) with the drivers profile P derives, its tables generated from
+  the profiles in `boards/` (5.9). The local hook table (`ServerLocalPorts`,
+  `runtime/server/worker.h`) gains `flash_only` (a board lists `/flash`
+  only, never `/sd`) and `pump(now_ms)`, called on every loop pass of the
+  domain, busy or not, before it decides whether to wait: the local
+  descriptor (`poll_fd`) is read only when the domain idles, so a board
+  reads its pending input in the pump too, at most once per ms (a
+  domain that never idles still sees its button). `--simulate` backs the
+  profile with the unix simulations (`server_local_board_sim`: gpio with
+  the profile's pins, reserved lines and aliases; the screen at its
+  grid; a pump that reads a terminal's `--key` presses). Local mode's
+  `platform_now_ms` is absolute `CLOCK_MONOTONIC` ms, the VM's own base
+  (`h_now`), because `gpio_event` subtracts the VM's `t0` from an event's
+  stamp.
 - **Not libgogo.** The boards do not boot through the embedding API.
   `gogo.h` is the stable surface for hosts that bring only a `gogo_host`
   and host ports; a board needs what that API hides on purpose (the

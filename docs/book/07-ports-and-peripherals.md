@@ -222,7 +222,60 @@ pins, the flash and PSRAM, the LCD and the power-management I2C bus; on
 the Cardputer ADV the USB pins, flash, LCD, SD card, keyboard I2C bus and
 interrupt and the battery ADC. `platform/esp32s3/README.md` lists them.
 Free ones include KEY1 (G11) and KEY2 (G12) on the StickS3 and the G0
-button on the Cardputer ADV (active low).
+button on the Cardputer ADV (active low). On a Raspberry Pi the pin
+numbers are BCM GPIO numbers, 0-27; the base profile keeps 0-1 (the HAT
+ID EEPROM), 2-3 (I2C1) and 7-11 (SPI0), and a HAT's profile adds the
+lines its parts use (the Whisplay: 4, 18-22 and 27). Opening a kept line
+fails with `errors.Busy`.
+
+### Board lines: aliases
+
+A pin number ties a program to one board. For the lines every board has
+in some form, `gogo/gpio` has **aliases**: numbers from 1000 up that each
+board maps to its own pin.
+
+| Alias | Value | Meaning |
+|---|---|---|
+| `gpio.ButtonA` | 1000 | the board's first button |
+| `gpio.ButtonB` | 1001 | its second button |
+| `gpio.LedRed`, `LedGreen`, `LedBlue` | 1010, 1011, 1012 | an RGB LED's three colours |
+| `gpio.Led` | 1013 | a single-colour LED |
+
+```go
+btn, err := port.Open("gpio", gpio.Config{Pin: gpio.ButtonA, Mode: gpio.InputPullUp, Edge: gpio.Both})
+led, err := port.Open("gpio", gpio.Config{Pin: gpio.LedRed, Mode: gpio.Output})
+actor.Send(led, gpio.Write{Value: 1}) // on
+```
+
+An alias has **logical polarity**, whatever the wiring: a button reads 0
+while pressed and 1 while released, and an LED is on at `Write{1}` and
+off at `Write{0}`. An active-high button or an active-low LED is
+inverted by the driver, and an LED opened through its alias starts off
+(it does not flash at the open). A plain pin number keeps the electrical
+level, as before. Other rules:
+
+- An alias the board lacks fails with `errors.NotFound`, so a program can
+  tell "no LED here" from "taken".
+- An alias and its pin are the same line: opening both is `errors.Busy`.
+- An input alias uses the board's bias (pull-up, pull-down or none) in
+  place of the pull the `Mode` asks for; the program asks for
+  `InputPullUp`, as `gogo/tui` does.
+- An `Edge` from an alias carries the alias as its `Pin` (1000, not 11).
+
+The aliases per board:
+
+| Board | `ButtonA` | `ButtonB` | LEDs |
+|---|---|---|---|
+| StickS3 | G11 (KEY1) | G12 (KEY2) | none |
+| Cardputer ADV | G0 | none | none |
+| host (`gogo run`, `gogovm`) | pin 11 | pin 12 | none |
+| `rpi` | none | none | none |
+| `rpi-whisplay` | BCM 17 (active high, no internal bias) | none | `LedRed` 25, `LedGreen` 24, `LedBlue` 23 (active low) |
+
+The host uses the StickS3's table, so script lines on pins 11 and 12
+and `--key a=11` work for programs that use the aliases. Under `gogo run
+-simulate` for a Pi target, the profile's table applies, and script lines
+are electrical: on the Whisplay `17 1` is a press.
 
 ## 7.3 Owners, commands and events
 

@@ -173,23 +173,37 @@ struct, which is also how a method with a value receiver would return it.
   shows, and puts the screen's cursor at the edit position when `focus` is
   true. It returns the editor with its scroll position; keep that one.
 
-## 19.4 Keys on both boards
+## 19.4 Keys on every board
 
-The Cardputer has a keyboard; the StickS3 has two buttons. `tui.OpenKeys`
-opens whichever the board has, and `tui.Event` turns their messages into
-one kind of key, `tui.Key{Code, Char}`:
+The Cardputer has a keyboard; the StickS3 has two buttons; a Raspberry
+Pi with a Whisplay HAT has one. `tui.OpenKeys` opens whichever the board
+has, and `tui.Event` turns their messages into one kind of key,
+`tui.Key{Code, Char}`:
 
 - **Keyboard:** `KeyUp`, `KeyDown`, `KeyLeft`, `KeyRight` (on the
   Cardputer Fn with `;` `.` `,` `/`), `KeyEnter`, `KeyEsc` (Fn+`` ` ``),
   `KeyTab`, `KeyBackspace`, `KeyDelete`, and `KeyChar` with the character
   in `Char` for the printable keys. Key releases are dropped.
-- **Buttons** (`tui.Buttons{A: tui.ButtonA, B: tui.ButtonB}`: KEY1 on G11
-  and KEY2 on G12):
+- **Two buttons** (`tui.Buttons{A: tui.ButtonA, B: tui.ButtonB}`;
+  `tui.ButtonA` and `tui.ButtonB` are the gpio aliases `gpio.ButtonA` and
+  `gpio.ButtonB`, section 7.2, so each board maps them to its own pins:
+  KEY1 on G11 and KEY2 on G12 on the StickS3):
   - pressing A is `KeyEnter`;
   - releasing B is `KeyDown`;
   - releasing B after holding it for `tui.LongPressMs` (600 ms) is `KeyEsc`.
+- **One button** (a board whose `ButtonB` is missing, such as the
+  Whisplay or the Cardputer's G0; `keys.One` is true): the key is decided
+  when A is released, from how long it was held, and nothing is sent at
+  the press:
+  - under `tui.LongPressMs` (600 ms) is `KeyDown`;
+  - 600 ms up to `tui.VeryLongPressMs` (1500 ms) is `KeyEnter`;
+  - 1500 ms or more is `KeyEsc`.
 
   Since lists wrap around, Down alone reaches every item.
+
+For one release, an image run on an older StickS3 firmware, which does
+not know the aliases and refuses them as Busy, falls back to pins 11
+and 12.
 
 `gogo/tui` declares `kbd` optional, so importing it does not make an image
 need a keyboard: one image runs on both boards. (Importing `gogo/kbd` for

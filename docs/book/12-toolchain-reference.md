@@ -112,6 +112,17 @@ A program is built for a **target**, who it runs on:
 | `host` (the default) | this computer, and a server | wide | runs the program on this computer |
 | `sticks3` | the M5StickS3 board | compact | builds, installs on the board connected (`gogo flash`), shows its output |
 | `cardputer` | the M5Cardputer board | compact | the same |
+| `rpi` | a Raspberry Pi, the bare 40-pin header | wide | `-simulate`: runs the program on this computer with the Pi simulated |
+| `rpi-whisplay` | a Raspberry Pi with a PiSugar Whisplay HAT (240x280 screen, one button, RGB LED) | wide | the same |
+| `rpi-whisplay-joy` | the Whisplay Joy variant (the Whisplay plus a five-way switch) | wide | the same |
+
+Each target has a **kind**: `host`; `esp32` (`sticks3`, `cardputer`: a
+board that runs gogo's firmware, flashed over USB); or `linux-board`
+(`rpi`, `rpi-<hat>`: a Raspberry Pi whose runtime is `gogo-server
+--board <target>`, with the HAT's board profile from `boards/` in the
+gogo source; `boards/README.md` has the profile format). `host` and the
+Pi targets are the **server targets**: their runtime is `gogo-server`,
+so they build the wide identity.
 
 Write the target once, in a file `gogo.toml` in the program's directory
 or any directory above it (the search stops at the repository root, a
@@ -122,10 +133,23 @@ directory with `.git`, or at your home directory):
 target = "sticks3"
 port   = "/dev/cu.usbmodem101"   # optional: the board's serial port
 
-[vm]                             # optional, host only: gogo run's VM limits
+[vm]                             # optional, server targets: gogo run's VM limits
 actor_memory = "64K"             # also memory, max_actors, max_ports,
                                  # max_links, handles (the vm.* key names)
 ```
+
+A Raspberry Pi target has two more keys, refused for any other target:
+
+```toml
+target = "rpi"
+server = "/opt/gogo/gogo-server"   # where gogo-server is on the Pi
+board  = "hats/myhat.toml"         # a HAT profile of your own (extends rpi)
+```
+
+`board` goes only with `target = "rpi"`, and its path is relative to
+the `gogo.toml`. The custom profile is checked at build time (what the
+program may use is derived from it); running it needs `gogo-server
+--board-file`, which comes in a later release, so `gogo run` says so.
 
 `--target T` on the command line wins over `gogo.toml` for that command;
 with neither, the target is `host`. Nothing guesses it from the program.
@@ -133,16 +157,19 @@ Values are quoted; an unknown key or target is an error naming the file
 and line (`unknown target "stick3" (in .../gogo.toml); did you mean
 "sticks3"?`). `gogo env` prints the target in use and where it came from
 (`target    sticks3 (gogo.toml at /home/you/app/gogo.toml)`, or `(--target)`,
-or `(default)`). A single `.gg` file looks for `gogo.toml` from its own
+or `(default)`) and its kind (`kind      esp32`). A single `.gg` file looks for `gogo.toml` from its own
 directory upwards.
 
 **What the target decides.**
 
-- *The actor identity* (chapter 20, 24): wide on `host`, the identity the
-  host runtime (`gogo-server`) runs; compact on a board.
+- *The actor identity* (chapter 20, 24): wide on the server targets
+  (`host` and the Pi targets), the identity `gogo-server` runs; compact
+  on an ESP32 board.
 - *What the program may use.* A library may name the only targets it
-  supports (`//gogo:targets host` in `gogo/peer` and `gogo/resolve`,
-  whose ports only the host runtime has), and a board has only its own
+  supports, by name or by the kind `server` (`//gogo:targets server` in
+  `gogo/peer` and `gogo/resolve`, whose ports only `gogo-server` has: it
+  means `host`, `rpi`, `rpi-whisplay` and `rpi-whisplay-joy`), and a
+  board has only its own
   hardware (no keyboard or `/sd` on the StickS3, no infrared receiver on
   the Cardputer). The host has what this computer can emulate of a
   board (the screen, keys, GPIO, battery, motion sensor, infrared, audio,
@@ -153,7 +180,7 @@ directory upwards.
   failure on the device:
 
   ```text
-  gogo/peer is not available on target sticks3 (host only)
+  gogo/peer is not available on target sticks3 (available on server targets (host, rpi, rpi-whisplay, rpi-whisplay-joy))
   main.gg:9:9: the "kbd" driver is not available on target sticks3 (available on host, cardputer)
   (target sticks3, from gogo.toml at /home/you/app/gogo.toml; see 'gogo help target')
   ```
@@ -164,6 +191,12 @@ directory upwards.
   runs with `gogo run --target host`. A driver of your own firmware component
   (chapter 22) is not checked here: the firmware checks it when it loads
   the image.
+
+  A Pi target provides what its profile derives: `gpio` (with the HAT's
+  button and LEDs as aliases, chapter 7.2), `/flash`, `screen` when the
+  HAT has one, `tcp`, `tcp_listen`, `gogo/resolve` and `gogo/peer`
+  (within the program's own process); never `kbd`, `/sd`, audio, the
+  IMU, infrared, Bluetooth or a board's network stack.
 - *What `gogo run` does* (the table above, and `gogo run` below).
 
 **Trying a board program without the board.** `gogo run --target host`
@@ -177,6 +210,19 @@ the board simulator (built by `make vm`; see below):
 gogo build --target sticks3 -o app.ggb app
 gogo-sim --board sticks3 app.ggb
 ```
+
+**Trying a Raspberry Pi program without the Pi.** `gogo run -simulate`
+runs it here in `gogo-server --board <target> --simulate`, with the
+Pi's hardware simulated from the profile: the gpio lines (and their
+aliases) on standard input and standard error, the screen on the
+terminal at the HAT's grid:
+
+```sh
+gogo run --target rpi-whisplay -simulate examples/whisplay
+```
+
+`gogo-sim --board rpi-whisplay` is refused with that command:
+`gogo-sim` simulates the ESP32 boards only.
 
 **`gogo run` and `gogo-server` are one runtime.** On host, `gogo run`
 runs the program in `gogo-server`'s local mode, `gogo-server APP.ggb`
@@ -369,8 +415,8 @@ package http
 ## gogo run
 
 ```text
-gogo run [-target T] [-fs-root DIR] [-port P] <dir|file.gg|file.ggb> [args...]
-Advanced: [-path dirs] [-key c=pin]... [-actor-memory SIZE] [-memory SIZE] [-max-actors N]
+gogo run [-target T] [-fs-root DIR] [-port P] [-simulate] <dir|file.gg|file.ggb> [args...]
+Advanced: [-path dirs] [-key c=pin]... [-screen MODE] [-actor-memory SIZE] [-memory SIZE] [-max-actors N]
           [-max-ports N] [-max-links N] [-bytes-handles N[/M]] [-esptool path] [-timeout seconds]
 ```
 
@@ -398,6 +444,16 @@ for `gogo build`. A file that is neither (no `.gg`, no `#!`, not an
 image) is refused: `gogo run: notes.txt: not a gogo program`. The VM
 limits can also be set in `gogo.toml`'s `[vm]` section; a flag wins.
 `-port`, `-esptool` and `-timeout` are for a board and refused here.
+
+**On a Raspberry Pi target** (`rpi`, `rpi-<hat>`): `-simulate` runs the
+program on this computer in `gogo-server --board <target> --simulate`,
+as on host but with only the board's drivers, the profile's gpio lines
+and aliases, and its screen size; `-screen ansi|text|none` picks how the
+screen is drawn, and `-key`, `-fs-root`, the VM limits and program
+arguments work as on host. Without `-simulate` the program is for the
+Pi itself. `-simulate` on another target is a usage error, and `gogo
+flash` refuses a Pi target (a Pi runs programs in `gogo-server`, not
+from flash).
 
 A file is compiled without the `.gg` files next to it. When that makes a
 name undefined, the error adds a note naming those files and saying to
@@ -652,7 +708,9 @@ Advanced: [-path dirs]
 
 Prints the version, the target in the current directory and where it
 came from (`--target`, a `gogo.toml`, or the default), the board port
-from `gogo.toml` if it names one, what `gogo run` does for the target, the
+from `gogo.toml` if it names one, the target's kind (`host`, `esp32` or
+`linux-board`), a Pi target's `board` and `server` keys when set, what
+`gogo run` does for the target, the
 package search path (where it comes from: `$GOGOPATH`, `$HOME/gogo` when
 `GOGOPATH` is unset, or `-path`) and the runtime `gogo run` would use on
 host, with where it was found:
@@ -661,6 +719,7 @@ host, with where it was found:
 $ gogo env
 version   v0.4.0 (image format 15.4)
 target    host (default)
+kind      host
 run       on this computer, in gogo-server
 GOGOPATH  /home/you/gogo ($HOME/gogo, GOGOPATH is unset)
 search    1. the build root (imports starting with its directory's name)
@@ -1199,6 +1258,24 @@ domains one at a time. Exit status: 0 after a clean stop, 1 for a usage
 or configuration error or when a domain or a rebuild failed. Program
 output is prefixed `[domain ID/BOOT] `. The full reference is
 [docs/peer-runtime.md](../peer-runtime.md); chapter 24 is the guide.
+
+**Board mode** (`--board PROFILE`, in local mode, `gogo-server [flags]
+APP.ggb`): runs the program as the board of a built-in profile (`rpi`,
+`rpi-whisplay`, `rpi-whisplay-joy`), with exactly the drivers its
+profile derives. A board always mounts `/flash` (`--fs-root DIR` serves
+`DIR/flash`; the default is `~/.local/share/gogo`) and never `/sd`.
+`--simulate` backs the board's hardware with the simulations (gpio on
+standard input with the profile's lines, reserved lines and aliases; the
+screen on the terminal at the profile's grid); `--screen` and `--key`
+need it. `--board P --simulate --provides` prints the requirement names
+the board provides, one a line, and exits (a test checks them against
+the target's set). An unknown profile is a usage error that lists the
+profiles.
+
+```sh
+gogo-server --board rpi-whisplay --simulate --fs-root /tmp/pi app.ggb
+gogo-server --board rpi-whisplay --simulate --provides
+```
 
 **Maintainer flags** (`--help-all`): `--budget N` (scheduler passes
 between control checks, 32), `--rebuild-on-usr1 ID` (`SIGUSR1` rebuilds
