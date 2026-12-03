@@ -1489,7 +1489,7 @@ $(SERVER_TLS_STAMP): FORCE
 # board's ports and one spare, design 2026-12-02 section 7.1), and 22
 # console rows for the Whisplay's panel. LINUX_BOARD (above; 0 leaves
 # it out).
-LINUX_BOARD_SRCS = platform/linux/linux_io.c platform/linux/gpio_linux.c platform/linux/st7789_linux.c platform/linux/board_local.c platform/linux/font_blob.S
+LINUX_BOARD_SRCS = platform/linux/linux_io.c platform/linux/gpio_linux.c platform/linux/st7789_linux.c platform/linux/board_local.c platform/linux/font_blob.S runtime/screen/render.c
 SERVER_BOARD_SRCS = $(if $(filter 1,$(LINUX_BOARD)),$(LINUX_BOARD_SRCS))
 SERVER_BOARD_FLAGS = $(if $(filter 1,$(LINUX_BOARD)),-DGOGO_LINUX_BOARD=1 -DCONSOLE_ROWS=22 -DGOGO_MAX_SOURCES=10u,-DGOGO_MAX_SOURCES=8u)
 SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c platform/linux/boards_gen.c $(INPUT_SRCS) $(SCREEN_SRCS) $(SERVER_BOARD_SRCS)

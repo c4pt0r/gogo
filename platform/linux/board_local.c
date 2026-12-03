@@ -59,9 +59,10 @@ const ServerLocalPorts *board_linux_start(const BoardProfile *p, char *err, size
             gpio_linux_close(&gpio);
             return NULL;
         }
+        drivers[n++] = &lcd_linux_screen_driver;
         LcdStats st;
         lcd_linux_stats(&st);
-        snprintf(screen, sizeof screen, "%ux%u console on spidev%u.%u at %u Hz", (unsigned)p->screen->cols,
+        snprintf(screen, sizeof screen, "screen and %ux%u console on spidev%u.%u at %u Hz", (unsigned)p->screen->cols,
                  (unsigned)(p->screen->rows < CONSOLE_ROWS ? p->screen->rows : CONSOLE_ROWS),
                  (unsigned)p->screen->spi_bus, (unsigned)p->screen->spi_device, (unsigned)st.hz_set);
     }
