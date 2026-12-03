@@ -37,11 +37,18 @@ typedef struct Domain {
     uint32_t index;
     pthread_t thread;
     bool started; /* controller-owned until join */
-    bool stop; /* runtime.mu, like stats and probe */
-    bool drain, quiesced; /* runtime.mu: application drain requested / finished for a process stop */
+    bool stop; /* written under runtime.mu (atomic), read by the owner without it */
+    bool drain; /* application drain requested: like stop */
+    bool quiesced; /* runtime.mu: application drain finished for a process stop */
     uint64_t drain_deadline; /* runtime.mu, monotonic ms */
-    uint64_t probe;
-    ServerDomainStats stats;
+    uint64_t probe; /* like stop */
+    ServerDomainStats stats; /* runtime.mu, except the fields in live */
+    /* The stats the owner updates on every step or pass, so it takes no
+     * runtime-wide lock for them: atomics, read by server_domain_stats. */
+    struct {
+        ServerDomainState state;
+        uint64_t step_calls, last_step_ns, cpu_ns, probe_ack, mem_used, mem_peak;
+    } live;
     /* gogo/fs: this domain's mounts, and the board that names them (an
      * image requiring /flash loads only where it is mounted). */
     struct { char prefix[8]; const VfsBackend *be; void *ctx; const VfsBackendAt *at; bool ro; } fs[2];
@@ -402,19 +409,18 @@ static int pin_thread(pthread_t thread, const ServerCpuList *l) {
 #endif
 }
 
+#define LIVE_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
+#define LIVE_GET(field) __atomic_load_n(&(field), __ATOMIC_RELAXED)
+static ServerDomainState domain_state(Domain *d) { return LIVE_GET(d->live.state); }
+/* Once per worker pass: the flags are atomics written under runtime.mu
+ * followed by a wake of d->control, which the owner acked just before. */
 static bool control(Domain *d) {
     ServerRuntime *r = d->runtime;
-    pthread_mutex_lock(&r->mu);
-    bool stop = d->stop || r->stopping;
-    d->stats.probe_ack = d->probe;
-    pthread_mutex_unlock(&r->mu);
+    bool stop = __atomic_load_n(&d->stop, __ATOMIC_SEQ_CST) || __atomic_load_n(&r->stopping, __ATOMIC_SEQ_CST);
+    LIVE_SET(d->live.probe_ack, __atomic_load_n(&d->probe, __ATOMIC_SEQ_CST));
     return stop;
 }
-static void state(Domain *d, ServerDomainState s) {
-    pthread_mutex_lock(&d->runtime->mu);
-    d->stats.state = s;
-    pthread_mutex_unlock(&d->runtime->mu);
-}
+static void state(Domain *d, ServerDomainState s) { LIVE_SET(d->live.state, s); }
 static int timeout_ms(uint64_t now, uint64_t until) {
     if (until <= now) return 0;
     uint64_t ms = (until - now + 999999u) / 1000000u;
@@ -425,7 +431,7 @@ static int timeout_ms(uint64_t now, uint64_t until) {
 static void runtime_halt(ServerRuntime *r) {
     server_peer_bridge_stop(r->peer);
     pthread_mutex_lock(&r->mu);
-    r->stopping = true;
+    __atomic_store_n(&r->stopping, true, __ATOMIC_SEQ_CST);
     for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
     pthread_mutex_unlock(&r->mu);
 }
@@ -435,7 +441,7 @@ static void app_drain_check(ServerRuntime *r) {
     pthread_mutex_lock(&r->mu);
     bool all = r->app_draining && !r->stopping;
     for (uint32_t i = 0; all && i < r->count; i++)
-        if (!r->domains[i].quiesced && !server_domain_terminal(r->domains[i].stats.state)) all = false;
+        if (!r->domains[i].quiesced && !server_domain_terminal(domain_state(&r->domains[i]))) all = false;
     pthread_mutex_unlock(&r->mu);
     if (all) runtime_halt(r);
 }
@@ -443,10 +449,11 @@ static void app_drain_check(ServerRuntime *r) {
  * the next idle wait while a drain deadline is pending. */
 static bool lifecycle(Domain *d, ServerLifecycle *phase, int *wait_ms) {
     ServerRuntime *r = d->runtime;
+    /* No runtime lock on every pass: drain is an atomic set under it. */
+    if (!__atomic_load_n(&d->drain, __ATOMIC_SEQ_CST)) return false;
     pthread_mutex_lock(&r->mu);
-    bool requested = d->drain, process = r->app_draining; uint64_t deadline = d->drain_deadline;
+    bool process = r->app_draining; uint64_t deadline = d->drain_deadline;
     pthread_mutex_unlock(&r->mu);
-    if (!requested) return false;
     uint64_t now = h_now(NULL);
     if (*phase == SERVER_LIFECYCLE_RUNNING) {
         (void)server_peer_bridge_drain_begin(r->peer, d->index, deadline);
@@ -598,14 +605,12 @@ static void *run_domain(void *ctx) {
         int result = gogo_step(d->g, d->config.step_budget);
         gogo_stats mem = GOGO_STATS_INIT;
         (void)gogo_get_stats(d->g, &mem);
-        pthread_mutex_lock(&r->mu);
-        d->stats.step_calls++;
-        d->stats.last_step_ns = clock_ns(CLOCK_MONOTONIC);
-        d->stats.cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
-        d->stats.mem_used = mem.mem_used;
-        d->stats.mem_peak = mem.mem_peak;
-        d->stats.state = result == GOGO_IDLE ? SERVER_DOMAIN_IDLE : SERVER_DOMAIN_RUNNABLE;
-        pthread_mutex_unlock(&r->mu);
+        LIVE_SET(d->live.step_calls, LIVE_GET(d->live.step_calls)+1);
+        LIVE_SET(d->live.last_step_ns, clock_ns(CLOCK_MONOTONIC));
+        LIVE_SET(d->live.cpu_ns, clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start);
+        LIVE_SET(d->live.mem_used, (uint64_t)mem.mem_used);
+        LIVE_SET(d->live.mem_peak, (uint64_t)mem.mem_peak);
+        state(d, result == GOGO_IDLE ? SERVER_DOMAIN_IDLE : SERVER_DOMAIN_RUNNABLE);
         if (result < 0 || d->main_failed) { error = result < 0 ? result : GOGO_ESTATE; break; }
         if (result == GOGO_DONE) break;
         if (result != GOGO_IDLE) continue;
@@ -645,9 +650,9 @@ end:
     pthread_mutex_lock(&r->mu);
     d->stats.error = error;
     d->stats.placement_errno = placement;
-    d->stats.cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
-    d->stats.mem_used = 0;
-    d->stats.state = error ? SERVER_DOMAIN_FAILED : stopped ? SERVER_DOMAIN_STOPPED : SERVER_DOMAIN_DONE;
+    LIVE_SET(d->live.cpu_ns, clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start);
+    LIVE_SET(d->live.mem_used, 0);
+    state(d, error ? SERVER_DOMAIN_FAILED : stopped ? SERVER_DOMAIN_STOPPED : SERVER_DOMAIN_DONE);
     d->stats.lifecycle = SERVER_LIFECYCLE_STOPPED;
     pthread_mutex_unlock(&r->mu);
 #if GOGO_WIDE_IDENTITY
@@ -884,7 +889,7 @@ static void start_domain(Domain *d) {
         pthread_mutex_lock(&d->runtime->mu);
         d->stats.error = -GOGO_E_IO;
         d->stats.placement_errno = err;
-        d->stats.state = SERVER_DOMAIN_FAILED;
+        state(d, SERVER_DOMAIN_FAILED);
         pthread_mutex_unlock(&d->runtime->mu);
     }
 }
@@ -906,7 +911,7 @@ ServerResult server_runtime_restart(ServerRuntime *r, uint32_t index) {
     if (index >= r->count) return SERVER_INVALID;
     Domain *d = &r->domains[index];
     pthread_mutex_lock(&r->mu);
-    ServerResult result = r->stopping || r->app_draining ? SERVER_CLOSED : !server_domain_terminal(d->stats.state) ? SERVER_BUSY :
+    ServerResult result = r->stopping || r->app_draining ? SERVER_CLOSED : !server_domain_terminal(domain_state(d)) ? SERVER_BUSY :
         d->stats.boot == UINT64_MAX ? SERVER_FULL : SERVER_OK;
     pthread_mutex_unlock(&r->mu);
     if (result != SERVER_OK) return result;
@@ -914,7 +919,10 @@ ServerResult server_runtime_restart(ServerRuntime *r, uint32_t index) {
     pthread_mutex_lock(&r->mu);
     uint64_t boot = d->stats.boot + 1;
     d->stats = (ServerDomainStats){ .id = d->config.id, .boot = boot };
-    d->stop = d->drain = d->quiesced = false; d->drain_deadline = 0; d->probe = 0;
+    LIVE_SET(d->live.state, SERVER_DOMAIN_NEW); LIVE_SET(d->live.step_calls, 0); LIVE_SET(d->live.last_step_ns, 0);
+    LIVE_SET(d->live.cpu_ns, 0); LIVE_SET(d->live.probe_ack, 0); LIVE_SET(d->live.mem_used, 0); LIVE_SET(d->live.mem_peak, 0);
+    __atomic_store_n(&d->stop, false, __ATOMIC_SEQ_CST); __atomic_store_n(&d->drain, false, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&d->probe, 0, __ATOMIC_SEQ_CST); d->quiesced = false; d->drain_deadline = 0;
     pthread_mutex_unlock(&r->mu);
     d->main_failed = false; d->error_length = 0;
     start_domain(d);
@@ -946,7 +954,7 @@ void server_runtime_stop(ServerRuntime *r) {
             for (uint32_t i = 0; i < r->count; i++) {
                 Domain *d = &r->domains[i];
                 if (!d->drain || r->app_deadline < d->drain_deadline) d->drain_deadline = r->app_deadline;
-                d->drain = true;
+                __atomic_store_n(&d->drain, true, __ATOMIC_SEQ_CST);
                 if (d->control) server_inbox_wake(d->control);
             }
         }
@@ -962,7 +970,7 @@ void server_runtime_stop(ServerRuntime *r) {
     }
 #endif
     pthread_mutex_lock(&r->mu);
-    r->stopping = true;
+    __atomic_store_n(&r->stopping, true, __ATOMIC_SEQ_CST);
     for (uint32_t i = 0; i < r->count; i++) if (r->domains[i].control) server_inbox_wake(r->domains[i].control);
     pthread_mutex_unlock(&r->mu);
 }
@@ -972,11 +980,11 @@ ServerResult server_domain_drain(ServerRuntime *r, uint32_t index, uint64_t boot
     pthread_mutex_lock(&r->mu);
     Domain *d = &r->domains[index];
     ServerResult result = d->stats.boot != boot ? SERVER_STALE :
-        r->stopping || r->app_draining || server_domain_terminal(d->stats.state) ? SERVER_CLOSED : SERVER_OK;
+        r->stopping || r->app_draining || server_domain_terminal(domain_state(d)) ? SERVER_CLOSED : SERVER_OK;
     if (result == SERVER_OK) {
         uint64_t deadline = deadline_after(ms ? ms : r->app_drain_ms);
         if (!d->drain || deadline < d->drain_deadline) d->drain_deadline = deadline;
-        d->drain = true; server_inbox_wake(d->control);
+        __atomic_store_n(&d->drain, true, __ATOMIC_SEQ_CST); server_inbox_wake(d->control);
     }
     pthread_mutex_unlock(&r->mu);
     return result;
@@ -989,7 +997,7 @@ ServerResult server_domain_stop(ServerRuntime *r, uint32_t index, uint64_t boot)
     pthread_mutex_lock(&r->mu);
     Domain *d = &r->domains[index];
     ServerResult result = d->stats.boot == boot ? SERVER_OK : SERVER_STALE;
-    if (result == SERVER_OK) { d->stop = true; server_inbox_wake(d->control); }
+    if (result == SERVER_OK) { __atomic_store_n(&d->stop, true, __ATOMIC_SEQ_CST); server_inbox_wake(d->control); }
     pthread_mutex_unlock(&r->mu);
     return result;
 }
@@ -998,14 +1006,20 @@ ServerResult server_domain_probe(ServerRuntime *r, uint32_t index, uint64_t boot
     pthread_mutex_lock(&r->mu);
     Domain *d = &r->domains[index];
     ServerResult result = d->stats.boot != boot ? SERVER_STALE :
-        r->stopping || server_domain_terminal(d->stats.state) ? SERVER_CLOSED : d->probe == UINT64_MAX ? SERVER_FULL : SERVER_OK;
-    if (result == SERVER_OK) { *serial = ++d->probe; server_inbox_wake(d->control); }
+        r->stopping || server_domain_terminal(domain_state(d)) ? SERVER_CLOSED : d->probe == UINT64_MAX ? SERVER_FULL : SERVER_OK;
+    if (result == SERVER_OK) { *serial = d->probe+1; __atomic_store_n(&d->probe, *serial, __ATOMIC_SEQ_CST); server_inbox_wake(d->control); }
     pthread_mutex_unlock(&r->mu);
     return result;
 }
 ServerResult server_domain_stats(ServerRuntime *r, uint32_t index, ServerDomainStats *stats) {
     if (index >= r->count || !stats) return SERVER_INVALID;
-    pthread_mutex_lock(&r->mu); *stats = r->domains[index].stats; pthread_mutex_unlock(&r->mu);
+    Domain *d = &r->domains[index];
+    pthread_mutex_lock(&r->mu); *stats = d->stats;
+    stats->state = LIVE_GET(d->live.state); stats->step_calls = LIVE_GET(d->live.step_calls);
+    stats->last_step_ns = LIVE_GET(d->live.last_step_ns); stats->cpu_ns = LIVE_GET(d->live.cpu_ns);
+    stats->probe_ack = LIVE_GET(d->live.probe_ack); stats->mem_used = LIVE_GET(d->live.mem_used);
+    stats->mem_peak = LIVE_GET(d->live.mem_peak);
+    pthread_mutex_unlock(&r->mu);
     return SERVER_OK;
 }
 ServerResult server_runtime_io_probe(ServerRuntime *r, uint64_t *serial) {
