@@ -191,8 +191,9 @@ has, and `tui.Event` turns their messages into one kind of key,
   - pressing A is `KeyEnter`;
   - releasing B is `KeyDown`;
   - releasing B after holding it for `tui.LongPressMs` (600 ms) is `KeyEsc`.
-- **One button** (a board whose `ButtonB` is missing, such as the
-  Whisplay or the Cardputer's G0; `keys.One` is true): the key is decided
+- **One button** (a board without a keyboard whose `ButtonB` is
+  missing, such as the Raspberry Pi's Whisplay HAT; `keys.One` is true;
+  the Cardputer has only `ButtonA` but uses its keyboard): the key is decided
   when A is released, from how long it was held, and nothing is sent at
   the press:
   - under `tui.LongPressMs` (600 ms) is `KeyDown`;

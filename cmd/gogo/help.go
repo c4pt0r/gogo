@@ -100,10 +100,13 @@ var commands = []cmdHelp{
 		usage:   runUsage,
 		text: `Builds a program for its target and runs it there (see 'gogo help target'):
 on host (the default), runs it on this computer, in the host runtime
-(gogo-server, as a server runs it); on a board (sticks3, cardputer),
-installs it on the board connected and shows the board's output until
-the program ends or you press Ctrl-C. Given a .ggb image (from 'gogo
-build'), runs it as it is.
+(gogo-server, as a server runs it); on an ESP32 board (sticks3,
+cardputer), installs it on the board connected and shows the board's
+output until the program ends or you press Ctrl-C; on a Raspberry Pi
+(rpi, rpi-<hat>), copies it to the Pi over ssh (port = "ssh://HOST")
+and runs it there in gogo-server in the foreground, or with -simulate
+runs it here with the Pi's hardware simulated. Given a .ggb image (from
+'gogo build'), runs it as it is.
 
 ` + programHelp + `
 

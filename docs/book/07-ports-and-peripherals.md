@@ -275,6 +275,7 @@ The aliases per board:
 | host (`gogo run`, `gogovm`) | pin 11 | pin 12 | none |
 | `rpi` | none | none | none |
 | `rpi-whisplay` | BCM 17 (active high, no internal bias) | none | `LedRed` 25, `LedGreen` 24, `LedBlue` 23 (active low) |
+| `rpi-whisplay-joy` | as `rpi-whisplay` (it extends it) | none | as `rpi-whisplay`; the five-way switch is raw gpio: up 12, right 13, down 6, left 5, centre 26 (active low, `InputPullUp`) |
 
 The host uses the StickS3's table, so script lines on pins 11 and 12
 and `--key a=11` work for programs that use the aliases. Under `gogo run
