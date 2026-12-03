@@ -1,5 +1,6 @@
 #include "peer_tls_fixture.h"
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <pthread.h>
 
 static void startup(void) {
@@ -371,6 +372,12 @@ static ssize_t read_wait(ServerPeerTLSConnection *c, void *data, size_t size) {
     while ((n = server_peer_tls_read(c, data, size)) < 0) { CHECK(errno == EAGAIN && now_ms() < until); }
     return n;
 }
+/* Waits (bounded) until fd has at least n unread bytes. */
+static void wait_bytes(int fd, int n) {
+    uint64_t until = now_ms()+5000; int got = 0;
+    while (ioctl(fd, FIONREAD, &got) == 0 && got < n) { CHECK(now_ms() < until); struct timespec t = {0, 1000000}; nanosleep(&t, NULL); }
+    CHECK(got >= n);
+}
 static void read_ahead_buffered(void) {
     TLSFixture f; fixture_new(&f); int fd[2]; tcp_pair(fd);
     TLSFault fault = {0}; ServerSocketOps raw = { .ctx=&fault, .write=fault_write };
@@ -381,7 +388,7 @@ static void read_ahead_buffered(void) {
     unsigned char one[100], two[100], three[300], got[300];
     memset(one, 1, sizeof one); memset(two, 2, sizeof two); memset(three, 3, sizeof three);
     CHECK(server_peer_tls_write(a, one, sizeof one) == sizeof one && server_peer_tls_write(a, two, sizeof two) == sizeof two);
-    struct timespec settle = {.tv_nsec = 50000000}; nanosleep(&settle, NULL); /* both records reach b's socket */
+    wait_bytes(fd[1], 2*(5+sizeof one+1+16)); /* both TLS 1.3 records (header, data, type, tag) reached b */
     CHECK(read_wait(b, got, sizeof got) == sizeof one && !memcmp(got, one, sizeof one));
     /* Record two was read ahead: no socket edge is left, it is still pending. */
     CHECK(!socket_readable(fd[1]) && server_peer_tls_pending(b));
@@ -390,7 +397,7 @@ static void read_ahead_buffered(void) {
     /* Part of a record: buffered, yet not pending until the socket brings the rest. */
     fault.chunk = 16; fault.alternate = true; fault.writes = 1; /* next write passes 16 bytes, the one after stalls */
     CHECK(server_peer_tls_write(a, three, sizeof three) == -1 && errno == EAGAIN);
-    nanosleep(&settle, NULL);
+    wait_bytes(fd[1], 16);
     CHECK(server_peer_tls_read(b, got, sizeof got) == -1 && errno == EAGAIN);
     CHECK(!server_peer_tls_pending(b) && !socket_readable(fd[1]));
     fault.chunk = 0; fault.alternate = false; uint64_t until = now_ms()+5000; ssize_t n;
