@@ -1537,8 +1537,10 @@ test-peer-worker-tsan:
 test: test-peer-worker test-peer-server
 test-peer-server: peer-server peer-worker-images
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+	GOGO_PEER_IO_THREADS=3 GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
 test-peer-server-tls: peer-server-tls peer-worker-images test-peer-discovery
 	GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
+	GOGO_PEER_IO_THREADS=3 GOGO_PEER_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_TLS_SERVER=$(CURDIR)/$(BUILD)/gogo-server GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb go test -count=1 -timeout=90s -run '^TestPeerWorkers' ./tests/dist/
 # Long-running mixed-load stability harness (tools/peersoak; not part of
 # `make test`). `peer-soak` builds the driver, image and server into
 # $(BUILD); `test-peer-soak` runs a short foreground soak (SOAK_ARGS adds

@@ -119,6 +119,7 @@ func runPeerWorkersGossip(t *testing.T, server, image string) {
 	}
 	start := func(i int) *node {
 		args := []string{"--peer-config", configs[i], "--domain", "1:" + image, "--domain", "2:" + image, "--stats-ms", "25"}
+		args = append(args, peerIOThreads()...)
 		if i == 0 || i == 3 {
 			args = append(args, "--set", "1:test.mode=probe", "--set", "1:test.target="+ids[3-i])
 		}
@@ -186,6 +187,7 @@ func runPeerWorkersDiscovery(t *testing.T, server, image string, multiple bool) 
 	}
 	start := func(i int) *node {
 		args := []string{"--peer-config", configs[i], "--domain", "1:" + image, "--domain", "2:" + image, "--stats-ms", "25"}
+		args = append(args, peerIOThreads()...)
 		if i != 1 {
 			args = append(args, "--set", "1:test.mode=probe", "--set", "1:test.target="+ids[2-i])
 		}

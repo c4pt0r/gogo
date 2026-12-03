@@ -127,7 +127,11 @@ static void usage(FILE *f, bool all) {
           "  --blocking-queue N      blocking tasks waiting for a thread, 1..65536 (default 256)\n"
           "  --blocking-bytes N      bytes the blocking tasks may hold (default 1048576)\n"
           "  --limit KEY=VALUE       one host buffer or file limit (repeatable; k/m/g suffixes); the keys\n"
-          "                          and their values: 'gogo-server limits', docs/peer-runtime.md\n\n"
+          "                          and their values: 'gogo-server limits', docs/peer-runtime.md\n"
+          "  --io-threads K          peer mode: K I/O threads (1..16, default 1), each with its own peer\n"
+          "                          connections; one connection stays on one thread, so K helps with\n"
+          "                          several peers, not one busy peer. Each thread's queues get the\n"
+          "                          full --limit values, under one process-wide total\n\n"
           "On this computer (gogo-server APP.ggb; the program's own output, gogovm's exit statuses):\n"
           "  --fs-root DIR           serve DIR/flash as /flash and DIR/sd (if there) as /sd\n"
           "  --screen MODE           the screen: ansi, text or none (default ansi on a terminal, else text)\n"
@@ -144,7 +148,9 @@ static void usage(FILE *f, bool all) {
           "Placement (Linux):\n"
           "  --cpu ID:CPU            run domain ID on that CPU\n"
           "  --numa ID:NODE          run domain ID on the CPUs of NUMA node NODE (memory first-touch)\n"
-          "  --io-cpu LIST           run the I/O thread (sockets, TLS, framing) on these CPUs, e.g. 2-3,18-19\n\n"
+          "  --io-cpu LIST           run the I/O thread (sockets, TLS, framing) on these CPUs, e.g. 2-3,18-19;\n"
+          "                          with --io-threads, one list for all of them or one per thread:\n"
+          "                          '0=2-3;1=10-11' (a thread not listed is not pinned)\n\n"
           "Operations:\n"
           "  --stats-ms N            report domain, I/O, pool and peer counters on stderr every N ms\n"
           "  --peer-diag MODE        with --stats-ms in peer mode: conflicts (default) or all\n"
@@ -348,7 +354,8 @@ static int init_id(const char *dir) {
 static bool flag_known(const char *f) {
     static const char *const known[] = { "--domain", "--peer-config", "--config", "--set", "--memory-mb",
         "--max-actors", "--cpu-limit", "--fs", "--blocking-threads", "--blocking-queue", "--blocking-bytes",
-        "--limit", "--cpu", "--numa", "--io-cpu", "--stats-ms", "--peer-diag", "--budget", "--rebuild-on-usr1", "--workers" };
+        "--limit", "--cpu", "--numa", "--io-cpu", "--io-threads", "--stats-ms", "--peer-diag", "--budget", "--rebuild-on-usr1",
+        "--workers" };
     for (size_t k = 0; k < sizeof known / sizeof *known; k++) if (!strcmp(f, known[k])) return true;
     return false;
 }
@@ -780,7 +787,9 @@ int main(int argc, char **argv) {
     ServerPeerConfig peer;
     ServerBudgetConfig limits; server_budget_config_defaults(&limits);
     bool rebuild_one = false; uint32_t rebuild_one_id = 0;
-    ServerCpuList io_cpus = {{0}}; bool io_cpu_set = false;
+    ServerCpuList io_cpus = {{0}}, io_shard_cpus[SERVER_IO_THREADS_MAX]; bool io_cpu_set = false;
+    uint64_t io_threads = 1; uint32_t io_shard_set = 0; /* --io-cpu N=LIST: bit N */
+    memset(io_shard_cpus, 0, sizeof io_shard_cpus);
     Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);
     if (!entries) return EXIT_FAIL;
     for (int i = limits_only ? 2 : 1; i < argc; i++) {
@@ -854,12 +863,34 @@ int main(int argc, char **argv) {
             if (!number(value, SIZE_MAX, &blocking_bytes) || !blocking_bytes) goto bad;
         } else if (!strcmp(option, "--stats-ms")) {
             if (!number(value, 60000, &stats_ms) || !stats_ms) goto bad;
+        } else if (!strcmp(option, "--io-threads")) {
+            if (!number(value, SERVER_IO_THREADS_MAX, &io_threads) || !io_threads) goto bad;
+            peer_only = option;
         } else if (!strcmp(option, "--io-cpu")) {
             if (io_cpu_set) { usage_error("--io-cpu given twice"); goto cleanup; }
-            if (!server_cpu_list_parse(value, &io_cpus)) goto bad;
-            int err = server_cpu_list_check(&io_cpus);
-            if (err == ENOTSUP) { usage_error("--io-cpu: pinning threads is supported on Linux only"); goto cleanup; }
-            if (err) { usage_error("--io-cpu %s: a CPU this process may not use", value); goto cleanup; }
+            if (!strchr(value, '=')) { if (!server_cpu_list_parse(value, &io_cpus)) goto bad; }
+            else {
+                /* One list per I/O thread: N=LIST;N=LIST (design §7.1). */
+                char text[512]; if (strlen(value) >= sizeof text) goto bad;
+                strcpy(text, value);
+                for (char *item = strtok(text, ";"); item; item = strtok(NULL, ";")) {
+                    char *eq = strchr(item, '='); uint64_t shard;
+                    if (!eq) goto bad;
+                    *eq = 0;
+                    if (!number(item, SERVER_IO_THREADS_MAX-1, &shard) || (io_shard_set & (1u << shard)) ||
+                        !server_cpu_list_parse(eq+1, &io_shard_cpus[shard])) goto bad;
+                    io_shard_set |= 1u << shard;
+                }
+                peer_only = option;
+            }
+            for (uint32_t k = 0; k <= SERVER_IO_THREADS_MAX; k++) {
+                const ServerCpuList *l = k < SERVER_IO_THREADS_MAX ? &io_shard_cpus[k] : &io_cpus;
+                if (k < SERVER_IO_THREADS_MAX && !(io_shard_set & (1u << k))) continue;
+                if (k == SERVER_IO_THREADS_MAX && io_shard_set) continue;
+                int err = server_cpu_list_check(l);
+                if (err == ENOTSUP) { usage_error("--io-cpu: pinning threads is supported on Linux only"); goto cleanup; }
+                if (err) { usage_error("--io-cpu %s: a CPU this process may not use", value); goto cleanup; }
+            }
             io_cpu_set = true;
         } else if (strcmp(option, "--set") && strcmp(option, "--config") && strcmp(option, "--cpu-limit") &&
                    strcmp(option, "--cpu") && strcmp(option, "--numa")) {
@@ -891,6 +922,10 @@ bad:
     }
     bool peer_mode = peer_path != NULL;
     if (!peer_mode && peer_only) { usage_error("%s is for peer mode (--peer-config), not the star", peer_only); goto cleanup; }
+    if (io_shard_set >> io_threads) {
+        usage_error("--io-cpu names an I/O thread beyond --io-threads %llu (threads are 0..%llu)",
+            (unsigned long long)io_threads, (unsigned long long)io_threads-1); goto cleanup;
+    }
     if (alias == ALIAS_PEER_TLS && !GOGO_PEER_TLS) {
         fail("this build has no TLS (make server PEER_TLS=0): build it with OpenSSL, or run gogo-server"); goto cleanup;
     }
@@ -1007,7 +1042,8 @@ invalid:
     if (peer_mode) sigaction(SIGHUP, &action, NULL);
     if (rebuild_one) sigaction(SIGUSR1, &action, NULL); /* otherwise SIGUSR1 keeps its default */
     ServerRuntimeConfig config; server_runtime_defaults(&config);
-    config.ctx = &out; config.write = output; config.io_cpus = io_cpus;
+    config.ctx = &out; config.write = output; config.io_cpus = io_cpus; config.io_threads = (uint32_t)io_threads;
+    memcpy(config.io_shard_cpus, io_shard_cpus, sizeof config.io_shard_cpus);
     config.fs_mounts = mounts; config.fs_mount_count = mount_count;
     config.fs_open = (uint32_t)fs_open; config.fs_timeout_ms = (uint32_t)fs_timeout_ms;
     if (blocking_threads) config.blocking.threads = (uint32_t)blocking_threads;
@@ -1131,6 +1167,15 @@ invalid:
                     (unsigned long long)vfs_async_percentile(&f, 50), (unsigned long long)vfs_async_percentile(&f, 99),
                     (unsigned long long)f.bytes_r, (unsigned long long)f.bytes_w, (unsigned long long)f.timeouts,
                     (unsigned long long)f.late, (unsigned long long)f.cancelled, (unsigned long long)f.nomem);
+            }
+            /* One line per I/O shard (design §7.6): its connections, frames,
+             * bytes and thread CPU time, so an imbalance is visible. */
+            for (uint32_t x = 0; peer_mode && x < server_runtime_io_shards(runtime); x++) {
+                ServerPeerShardStats sh; if (!server_runtime_io_shard_stats(runtime, x, &sh)) continue;
+                fprintf(stderr, "server io%u connections=%u rx_frames=%llu tx_frames=%llu rx_bytes=%llu tx_bytes=%llu busy_ms=%llu probe_ack=%llu\n",
+                    x, sh.connections, (unsigned long long)sh.rx_frames, (unsigned long long)sh.tx_frames,
+                    (unsigned long long)sh.rx_bytes, (unsigned long long)sh.tx_bytes,
+                    (unsigned long long)(sh.busy_ns/1000000u), (unsigned long long)sh.probe_ack);
             }
             ServerPeerNetworkStats peers;
             if (server_runtime_peer_stats(runtime, &peers)) {

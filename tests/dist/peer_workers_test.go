@@ -213,6 +213,7 @@ func startPeerWorkersPair(t *testing.T, mode, server, image, clientApp, serverAp
 		}
 		argv := []string{"--peer-config", path, "--domain", "1:" + image, "--domain", "2:" + image, "--stats-ms", "25",
 			"--set", "1:test.mode=" + app, "--set", "1:test.target=" + ids[1]}
+		argv = append(argv, peerIOThreads()...)
 		if i == 1 {
 			argv = append(argv, args...)
 		}
@@ -287,6 +288,15 @@ func waitPeerConnections(t *testing.T, n *node, want int) {
 	}
 }
 
+// peerIOThreads returns the --io-threads arguments GOGO_PEER_IO_THREADS asks
+// for (the suites also run with several I/O shards, scaling design §9).
+func peerIOThreads() []string {
+	if v := os.Getenv("GOGO_PEER_IO_THREADS"); v != "" {
+		return []string{"--io-threads", v}
+	}
+	return nil
+}
+
 func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 	root := t.TempDir()
 	key := filepath.Join(root, "key")
@@ -324,6 +334,7 @@ func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 	}
 	start := func(i int) *node {
 		args := []string{"--peer-config", configs[i], "--domain", "1:" + image, "--domain", "2:" + image, "--stats-ms", "25"}
+		args = append(args, peerIOThreads()...)
 		if i == 0 {
 			args = append(args, "--set", "1:test.mode=client", "--set", "1:test.target="+ids[1])
 		}
@@ -393,6 +404,13 @@ func runPeerWorkersProcesses(t *testing.T, server, image string, secure bool) {
 		if !strings.Contains(n.errs, "active=2") {
 			t.Fatalf("missing two shared connections: %s", n.errs)
 		}
+		// One statistics line per I/O shard; their connections add up.
+		if v := os.Getenv("GOGO_PEER_IO_THREADS"); v != "" {
+			last := fmt.Sprintf("server io%s connections=", fmt.Sprint(mustAtoi(t, v)-1))
+			if !strings.Contains(n.errs, last) {
+				t.Fatalf("missing the per-shard line %q: %s", last, n.errs)
+			}
+		}
 		for id := 1; id <= 2; id++ {
 			if !strings.Contains(n.errs, fmt.Sprintf("domain=%d boot=1 state=stopped", id)) {
 				t.Fatalf("unclean domain %d: %s", id, n.errs)
@@ -455,4 +473,13 @@ func TestPeerWorkersCLI(t *testing.T) {
 			t.Fatalf("--max-actors %s shutdown: %v\n%s", limit.max, n.err, n.errs)
 		}
 	}
+}
+
+func mustAtoi(t *testing.T, v string) int {
+	t.Helper()
+	var n int
+	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+		t.Fatalf("bad number %q", v)
+	}
+	return n
 }
