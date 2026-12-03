@@ -12,10 +12,15 @@ typedef struct ServerPeerBridge ServerPeerBridge;
 #define SERVER_PEER_DOMAINS 32u
 /* Queue, network and dispatch capacities come from the budget config; its
  * buffers are charged to nodes under process (optional; must outlive the
- * bridge). Validated with server_budget_config_check(frame_cost()). */
+ * bridge). Validated with server_budget_config_check(frame_cost()).
+ * shards: I/O threads, 1..SERVER_PEER_SHARDS_MAX (design docs/plans/
+ * 2026-12-02-server-scaling-design.md §7). Each owns its connections from
+ * the first byte and has its own TX inbox; with more than one, the TX,
+ * network RX/TX and TLS budgets get one node per shard with the full
+ * limits under a parent with the configured total. */
 ServerResult server_peer_bridge_new(const ServerPeerConfig *, const ServerReactorConfig *,
                                     const ServerBudgetConfig *, ServerBudget *process,
-                                    const uint32_t *domains, uint32_t count, ServerPeerBridge **out);
+                                    const uint32_t *domains, uint32_t count, uint32_t shards, ServerPeerBridge **out);
 size_t server_peer_bridge_frame_cost(void); /* largest queued worker frame */
 /* Before start: domains attached later do not stay alive for peers
  * (PeerDispatchConfig.passive; gogo-server's local mode). */
@@ -23,14 +28,21 @@ void server_peer_bridge_passive(ServerPeerBridge *);
 /* VM memory each domain spends on its max-calls/max-watches tables. */
 uint64_t server_peer_bridge_vm_tables(const ServerBudgetConfig *);
 ServerResult server_peer_bridge_start(ServerPeerBridge *);
-/* The I/O thread (gogo-io) once started, for placement. */
+/* An I/O shard's thread once started (gogo-io, or gogo-ioN with several),
+ * for placement; server_peer_bridge_thread is shard 0's. */
 #include <pthread.h>
+uint32_t server_peer_bridge_shards(const ServerPeerBridge *);
+bool server_peer_bridge_shard_thread(ServerPeerBridge *, uint32_t shard, pthread_t *out);
 bool server_peer_bridge_thread(ServerPeerBridge *, pthread_t *out);
 void server_peer_bridge_free(ServerPeerBridge *); /* workers must be joined */
 void server_peer_bridge_stop(ServerPeerBridge *);
 void server_peer_bridge_join(ServerPeerBridge *); /* controller only, after stop */
+/* Acknowledged (stats probe_ack) once every shard has seen it. */
 ServerResult server_peer_bridge_probe(ServerPeerBridge *, uint64_t *);
+/* Sums over the shards; probe_ack is the smallest shard acknowledgment. */
 void server_peer_bridge_stats(ServerPeerBridge *, ServerReactorStats *);
+struct ServerPeerShardStats;
+void server_peer_bridge_shard_stats(ServerPeerBridge *, uint32_t shard, struct ServerPeerShardStats *);
 void server_peer_bridge_network_stats(ServerPeerBridge *, ServerPeerNetworkStats *);
 struct ServerLocalStats;
 void server_peer_bridge_local_stats(ServerPeerBridge *, struct ServerLocalStats *);

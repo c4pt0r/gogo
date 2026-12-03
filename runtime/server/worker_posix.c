@@ -701,6 +701,10 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
     /* Both modes, before any thread or socket exists. */
     if (!cpu_list_empty(&c->io_cpus) && server_cpu_list_check(&c->io_cpus)) return SERVER_INVALID;
+    if (c->io_threads > SERVER_IO_THREADS_MAX) return SERVER_INVALID;
+    for (uint32_t i = 0; i < SERVER_IO_THREADS_MAX; i++)
+        if (!cpu_list_empty(&c->io_shard_cpus[i]) && (i >= (c->io_threads ? c->io_threads : 1) || server_cpu_list_check(&c->io_shard_cpus[i])))
+            return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
     if (c->peer && server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
 #endif
@@ -833,7 +837,8 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         for (uint32_t i = 0; i < n; i++) ids[i] = configs[i].id;
         ServerBudgetLimits process = server_budget_config_process(&c->budget);
         result = server_budget_new(NULL, "process", &process, &r->budget);
-        if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n, &r->peer);
+        if (result == SERVER_OK) result = server_peer_bridge_new(c->peer, &c->reactor, &c->budget, r->budget, ids, n,
+            c->io_threads ? c->io_threads : 1, &r->peer);
         if (result == SERVER_OK && c->local) server_peer_bridge_passive(r->peer);
     } else
 #endif
@@ -904,9 +909,12 @@ ServerResult server_runtime_start(ServerRuntime *r) {
     pthread_mutex_unlock(&r->mu);
 #if GOGO_WIDE_IDENTITY
     if (result == SERVER_OK && r->peer) result = server_peer_bridge_start(r->peer);
-    pthread_t io;
-    if (result == SERVER_OK && r->peer && server_peer_bridge_thread(r->peer, &io) && pin_thread(io, &r->config.io_cpus))
-        result = SERVER_INVALID;
+    /* Each I/O shard on its own list, or on the common one (design §7.7). */
+    for (uint32_t i = 0; result == SERVER_OK && r->peer && i < server_peer_bridge_shards(r->peer); i++) {
+        pthread_t io; const ServerCpuList *l = &r->config.io_shard_cpus[i];
+        if (cpu_list_empty(l)) l = &r->config.io_cpus;
+        if (server_peer_bridge_shard_thread(r->peer, i, &io) && pin_thread(io, l)) result = SERVER_INVALID;
+    }
 #endif
     if (result == SERVER_OK) for (uint32_t i = 0; i < r->count; i++) start_domain(&r->domains[i]);
     return result;
@@ -1045,6 +1053,18 @@ void server_runtime_io_stats(ServerRuntime *r, ServerReactorStats *stats) {
     if (r->peer) { server_peer_bridge_stats(r->peer, stats); return; }
 #endif
     server_reactor_stats(r->reactor, stats);
+}
+uint32_t server_runtime_io_shards(ServerRuntime *r) {
+#if GOGO_WIDE_IDENTITY
+    if (r->peer) return server_peer_bridge_shards(r->peer);
+#endif
+    (void)r; return 1;
+}
+bool server_runtime_io_shard_stats(ServerRuntime *r, uint32_t shard, ServerPeerShardStats *stats) {
+#if GOGO_WIDE_IDENTITY
+    if (r->peer && stats && shard < server_peer_bridge_shards(r->peer)) { server_peer_bridge_shard_stats(r->peer, shard, stats); return true; }
+#endif
+    (void)r; (void)shard; (void)stats; return false;
 }
 #if GOGO_WIDE_IDENTITY
 bool server_runtime_peer_stats(ServerRuntime *r, ServerPeerNetworkStats *stats) {

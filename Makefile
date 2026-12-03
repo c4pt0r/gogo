@@ -1520,10 +1520,14 @@ $(BUILD)/test_peer_bridge: runtime/server/test/test_peer_bridge.c $(SERVER_PEER_
 $(BUILD)/test_peer_words: runtime/server/test/test_peer_words.c $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ runtime/server/test/test_peer_words.c
+# The runtime suite runs with one I/O thread and again with three (design
+# §9: the network suites with several shards); the bridge stress test runs
+# its control side as 2 shards.
 test-peer-worker: $(BUILD)/test_peer_worker $(BUILD)/test_peer_bridge $(BUILD)/test_peer_words peer-worker-images
 	$(BUILD)/test_peer_words
 	$(BUILD)/test_peer_bridge
 	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb GOGO_PEER_COMPACT_IMAGE=$(CURDIR)/$(BUILD)/peer-compact.ggb $(BUILD)/test_peer_worker
+	GOGO_TEST_IO_THREADS=3 GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb GOGO_PEER_COMPACT_IMAGE=$(CURDIR)/$(BUILD)/peer-compact.ggb $(BUILD)/test_peer_worker
 test-peer-worker-san:
 	ASAN_OPTIONS=$(LEAK_CHECK) $(MAKE) BUILD=build/peer-worker-san EXTRA_CFLAGS="$(SAN_FLAGS)" test-peer-worker
 test-peer-worker-tsan:

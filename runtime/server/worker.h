@@ -77,6 +77,11 @@ typedef struct ServerRuntimeConfig {
      * CPUs; all zero: OS placement. start refuses (SERVER_INVALID) a list
      * server_cpu_list_check refuses. */
     ServerCpuList io_cpus;
+    /* Peer mode: I/O threads (shards, design docs/plans/2026-12-02-server-
+     * scaling-design.md §7), 1..SERVER_IO_THREADS_MAX; 0 means 1. Shard i
+     * runs on io_shard_cpus[i] when that list is set, else on io_cpus. */
+    uint32_t io_threads;
+    ServerCpuList io_shard_cpus[16];
     /* Bounded blocking pool shared by all domains (blocking.h). ops are
      * set by the runtime; threads/queue/bytes/budget hooks are the
      * caller's. Each domain incarnation is one pool client. new refuses
@@ -205,6 +210,15 @@ typedef struct ServerLocalStats {
     uint64_t sent_frames, sent_bytes, rejected_frames;
 } ServerLocalStats;
 bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats);
+#define SERVER_IO_THREADS_MAX 16u
+/* One I/O shard (design docs/plans/2026-12-02-server-scaling-design.md
+ * §7.6): its connections, frames and bytes, and its thread's CPU time. */
+typedef struct ServerPeerShardStats {
+    uint32_t connections;
+    uint64_t rx_frames, tx_frames, rx_bytes, tx_bytes, busy_ns, probe_ack;
+} ServerPeerShardStats;
+uint32_t server_runtime_io_shards(ServerRuntime *runtime);
+bool server_runtime_io_shard_stats(ServerRuntime *runtime, uint32_t shard, ServerPeerShardStats *stats);
 typedef struct ServerPeerQueueStats {
     size_t held_frames, held_bytes, channels;
     uint64_t channel_rejected;

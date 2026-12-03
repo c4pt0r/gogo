@@ -29,6 +29,11 @@ typedef struct Node {
     Capture capture;
     Peer128 id;
 } Node;
+/* GOGO_TEST_IO_THREADS: the I/O shards of every runtime these tests build
+ * (design docs/plans/2026-12-02-server-scaling-design.md §9: the suites
+ * also run with more than one). */
+static uint32_t io_threads = 1;
+static void runtime_defaults(ServerRuntimeConfig *c) { server_runtime_defaults(c); c->io_threads = io_threads; }
 static uint64_t now(void) { struct timespec t; CHECK(!clock_gettime(CLOCK_MONOTONIC, &t)); return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000; }
 static void nap(void) { struct timespec t = {0, 1000000}; nanosleep(&t, NULL); }
 static void capture(void *ctx, uint32_t domain, uint64_t boot, int stream, const char *data, size_t n) {
@@ -89,7 +94,7 @@ static void start_modes(Node *n, const void *image, size_t bytes, const char *mo
         if (!i) { d[i].settings = settings; d[i].setting_count = 2; }
         else if (second || !strcmp(mode, "credit-client")) { d[i].settings = probe_settings; d[i].setting_count = 2; }
     }
-    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    ServerRuntimeConfig config; runtime_defaults(&config);
     config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
     if (budget) config.budget = *budget;
     CHECK(server_runtime_new(&config, d, 2, &n->runtime) == SERVER_OK);
@@ -166,7 +171,7 @@ static void failed_start_test(const void *image, size_t bytes) {
         server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = image; d[i].image_bytes = bytes;
     }
     d[0].vm.mem_limit = 1024;
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
     c.write = capture; c.ctx = &nodes[0].capture;
     /* Default dispatch tables cannot fit half of 1 KiB: startup rejects them. */
     const char *field;
@@ -192,7 +197,7 @@ static void local_test(const void *image, size_t bytes) {
         domains[i].image = image; domains[i].image_bytes = bytes;
     }
     domains[0].settings = &mode; domains[0].setting_count = 1;
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &n->fixture.config;
     c.write = capture; c.ctx = &n->capture;
     CHECK(server_runtime_new(&c, domains, 3, &n->runtime) == SERVER_OK);
     CHECK(server_runtime_start(n->runtime) == SERVER_OK);
@@ -436,7 +441,7 @@ static void status_high_test(const void *image, size_t bytes) {
     strcpy(n->fixture.config.peer_name, "worker");
     ServerSetting mode = {"test.mode", "status-high"}; ServerDomainConfig d; server_domain_defaults(&d);
     d.id = UINT32_MAX; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
     CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
     wait_text(&n->capture, "high status pass"); finish(nodes);
     puts("peer worker: full uint32 domain identity in status and named resolution PASS");
@@ -454,8 +459,11 @@ static bool budget_consistent(Node *n) {
     while (server_runtime_budget_next(n->runtime, &cursor, &s)) {
         CHECK(s.used_bytes <= s.limits.bytes && s.peak_bytes <= s.limits.bytes && s.used_items <= s.limits.items);
         if (!s.parent[0]) process = s;
-        else {
-            CHECK(!strcmp(s.parent, "process")); children += s.used_bytes;
+        else if (strcmp(s.parent, "process")) {
+            /* An I/O shard's node under its parent: "net.rx.1" under "net.rx". */
+            size_t len = strlen(s.parent); CHECK(!strncmp(s.name, s.parent, len) && s.name[len] == '.');
+        } else {
+            children += s.used_bytes;
             if (!strcmp(s.name, "bridge.tx") || !strncmp(s.name, "domain.", 7)) queues += s.used_bytes;
         }
     }
@@ -496,12 +504,33 @@ static void budget_ownership_test(const void *image, size_t bytes) {
         ServerBudgetStats s; CHECK(budget_node(&nodes[0], expect[i].name, &s));
         CHECK(s.limits.bytes == expect[i].limit && s.limits.items == expect[i].items && s.limits.control_bytes == expect[i].control);
     }
+    /* Several I/O shards (design §7.4): each shard's TX, net.rx and net.tx
+     * node has the full limits, under a parent with the configured total. */
+    uint32_t shards = server_runtime_io_shards(nodes[0].runtime);
+    for (uint32_t x = 0; shards > 1 && x < shards; ++x) for (unsigned i = 0; i < sizeof expect/sizeof *expect; i++) {
+        if (strcmp(expect[i].name, "bridge.tx") && strncmp(expect[i].name, "net.", 4)) continue;
+        char name[32]; snprintf(name, sizeof name, "%s.%u", expect[i].name, x);
+        ServerBudgetStats s; CHECK(budget_node(&nodes[0], name, &s) && !strcmp(s.parent, expect[i].name));
+        CHECK(s.limits.bytes == expect[i].limit && s.limits.items == expect[i].items && s.limits.control_bytes == expect[i].control);
+    }
     ServerBudgetStats s; CHECK(!budget_node(&nodes[0], "tls", &s)); /* HMAC: no TLS sessions */
     CHECK(budget_node(&nodes[0], "blocking", &s) && !strcmp(s.parent, "process") && s.limits.bytes == 1u << 20);
     unsigned before = occurrences(&nodes[0].capture, "probe ok"); uint64_t until = now()+5000;
     while (occurrences(&nodes[0].capture, "probe ok") < before+3) { CHECK(now() < until); nap(); }
     budget_settled(&nodes[0]); budget_settled(&nodes[1]);
     CHECK(budget_node(&nodes[0], "net.tx", &s) && s.peak_bytes);
+    /* The probe is acknowledged once every shard has seen it (design §7.2). */
+    uint64_t serial; CHECK(server_runtime_io_probe(nodes[0].runtime, &serial) == SERVER_OK);
+    for (until = now()+5000;;) {
+        ServerReactorStats io; server_runtime_io_stats(nodes[0].runtime, &io); bool all = true;
+        for (uint32_t x = 0; x < shards; ++x) {
+            ServerPeerShardStats st; CHECK(server_runtime_io_shard_stats(nodes[0].runtime, x, &st));
+            if (st.probe_ack < serial) all = false;
+            CHECK(io.probe_ack <= st.probe_ack || io.probe_ack < serial);
+        }
+        if (all && io.probe_ack >= serial) break;
+        CHECK(now() < until); nap();
+    }
     CHECK(budget_node(&nodes[1], "domain.2.rx", &s) && s.peak_bytes); /* RPC requests were charged */
     ServerBudgetRefusal r; CHECK(!server_runtime_budget_refusal(nodes[0].runtime, &r));
     server_runtime_stop(nodes[0].runtime); server_runtime_join(nodes[0].runtime);
@@ -576,7 +605,7 @@ static void budget_inbound_test(const void *image, size_t bytes) {
 static void budget_validation_test(void) {
     ServerPeerConfig peer; memset(&peer, 0, sizeof peer); ServerDomainConfig d[2]; const char *field;
     for (unsigned i = 0; i < 2; i++) server_domain_defaults(&d[i]);
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &peer;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &peer;
     CHECK(server_budget_config_set(&c.budget, "process-bytes=160k", NULL) == SERVER_OK);
     peer.security = PEER_HMAC;
     CHECK(server_runtime_budget_check(&c, d, 2, &field) == SERVER_OK);
@@ -638,7 +667,7 @@ static void compact_image_test(const void *wide, size_t wide_bytes) {
     for (unsigned i = 0; i < 2; i++) {
         server_domain_defaults(&d[i]); d[i].id = i+1; d[i].image = i ? image : wide; d[i].image_bytes = i ? (size_t)n : wide_bytes;
     }
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &nodes[0].fixture.config;
     c.write = capture; c.ctx = &nodes[0].capture;
     nodes[0].runtime = (ServerRuntime *)&c;
     CHECK(server_runtime_new(&c, d, 2, &nodes[0].runtime) == SERVER_INVALID && !nodes[0].runtime);
@@ -791,7 +820,7 @@ static void resolve_budget_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
     ServerSetting mode = {"test.mode", "resolve-budget"}; ServerDomainConfig d; server_domain_defaults(&d);
     d.id = 1; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
     CHECK(server_budget_config_set(&c.budget, "process-bytes=1m", NULL) == SERVER_OK);
     c.resolve = &budget_hook;
     size_t one = server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u);
@@ -827,7 +856,7 @@ static void resolve_test(const void *image, size_t bytes) {
     Node nodes[3]; setup(nodes); Node *n = &nodes[0]; n->fixture.config.peer_count = 0;
     ServerSetting mode = {"test.mode", "resolve"}; ServerDomainConfig d; server_domain_defaults(&d);
     d.id = 1; d.image = image; d.image_bytes = bytes; d.settings = &mode; d.setting_count = 1;
-    ServerRuntimeConfig c; server_runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
+    ServerRuntimeConfig c; runtime_defaults(&c); c.peer = &n->fixture.config; c.write = capture; c.ctx = &n->capture;
     CHECK(server_runtime_new(&c, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
     wait_text(&n->capture, "resolve pass");
     ServerBlockingStats s; server_runtime_blocking_stats(n->runtime, &s);
@@ -841,7 +870,7 @@ static void resolve_test(const void *image, size_t bytes) {
 static void io_cpu_refused(const void *image, size_t bytes) {
     Node nodes[1]; setup_n(nodes, 1); Node *n = &nodes[0];
     ServerDomainConfig d; server_domain_defaults(&d); d.id = 1; d.image = image; d.image_bytes = bytes;
-    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    ServerRuntimeConfig config; runtime_defaults(&config);
     config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
 #ifdef __linux__
     cpu_set_t mask; CHECK(sched_getaffinity(0, sizeof mask, &mask) == 0);
@@ -851,6 +880,12 @@ static void io_cpu_refused(const void *image, size_t bytes) {
 #else
     CHECK(server_cpu_list_parse("0", &config.io_cpus));
 #endif
+    CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_INVALID && !n->runtime);
+    /* A shard list for a shard that does not exist is refused too. */
+    runtime_defaults(&config); config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+    config.io_threads = 2; CHECK(server_cpu_list_parse("0", &config.io_shard_cpus[2]));
+    CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_INVALID && !n->runtime);
+    config.io_threads = SERVER_IO_THREADS_MAX+1; memset(config.io_shard_cpus, 0, sizeof config.io_shard_cpus);
     CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_INVALID && !n->runtime);
     /* The listen port was never bound: a plain socket can take it. */
     int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
@@ -868,8 +903,9 @@ static void io_cpu_test(const void *image, size_t bytes) {
     char want[16]; snprintf(want, sizeof want, "%d", cpu);
     ServerDomainConfig d; server_domain_defaults(&d); d.id = 1; d.image = image; d.image_bytes = bytes;
     ServerSetting idle = {"test.mode", "local"}; d.settings = &idle; d.setting_count = 1;
-    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    ServerRuntimeConfig config; runtime_defaults(&config);
     config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+    config.io_threads = 1;
     CHECK(server_cpu_list_parse(want, &config.io_cpus));
     CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
     DIR *dir = opendir("/proc/self/task"); CHECK(dir); bool found = false;
@@ -886,13 +922,40 @@ static void io_cpu_test(const void *image, size_t bytes) {
         fclose(f);
     }
     closedir(dir); CHECK(found);
-    finish_n(nodes, 1); puts("peer worker: --io-cpu pins gogo-io PASS");
+    finish_n(nodes, 1);
+    /* One list per shard: gogo-io0 and gogo-io1 each run on their own. */
+    int other = -1; for (int i = cpu-1; i >= 0 && other < 0; i--) if (CPU_ISSET(i, &mask)) other = i;
+    if (other >= 0) {
+        setup_n(nodes, 1); n = &nodes[0];
+        runtime_defaults(&config); config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+        config.io_threads = 2; char lists[2][16]; snprintf(lists[0], 16, "%d", cpu); snprintf(lists[1], 16, "%d", other);
+        CHECK(server_cpu_list_parse(lists[0], &config.io_shard_cpus[0]) && server_cpu_list_parse(lists[1], &config.io_shard_cpus[1]));
+        CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_OK && server_runtime_start(n->runtime) == SERVER_OK);
+        unsigned pinned = 0; dir = opendir("/proc/self/task"); CHECK(dir);
+        for (struct dirent *t; (t = readdir(dir));) {
+            char path[300], line[256]; snprintf(path, sizeof path, "/proc/self/task/%s/comm", t->d_name);
+            FILE *f = fopen(path, "r"); if (!f) continue;
+            int shard = -1; if (fgets(line, sizeof line, f) && !strncmp(line, "gogo-io", 7) && line[7] >= '0' && line[7] <= '1') shard = line[7]-'0';
+            fclose(f); if (shard < 0) continue;
+            snprintf(path, sizeof path, "/proc/self/task/%s/status", t->d_name); f = fopen(path, "r"); CHECK(f);
+            while (fgets(line, sizeof line, f)) if (!strncmp(line, "Cpus_allowed_list:", 18)) {
+                char *v = line+18; while (*v == ' ' || *v == '\t') v++; v[strcspn(v, "\n")] = 0;
+                CHECK(!strcmp(v, lists[shard])); pinned |= 1u << shard;
+            }
+            fclose(f);
+        }
+        closedir(dir); CHECK(pinned == 3);
+        finish_n(nodes, 1);
+    }
+    puts("peer worker: --io-cpu pins gogo-io, one list per I/O shard PASS");
 #else
     (void)image; (void)bytes; puts("peer worker: --io-cpu skipped (Linux-only binding)");
 #endif
 }
 int main(void) {
-    const char *path = getenv("GOGO_PEER_WORKER_IMAGE"); CHECK(path);
+    const char *path = getenv("GOGO_PEER_WORKER_IMAGE"), *shards = getenv("GOGO_TEST_IO_THREADS"); CHECK(path);
+    if (shards) { io_threads = (uint32_t)strtoul(shards, NULL, 10); CHECK(io_threads >= 1 && io_threads <= SERVER_IO_THREADS_MAX); }
+    printf("peer worker: %u I/O shard(s)\n", io_threads);
     FILE *f = fopen(path, "rb"); CHECK(f); CHECK(!fseek(f, 0, SEEK_END)); long n = ftell(f); CHECK(n > 0); rewind(f);
     void *image = malloc((size_t)n); CHECK(image && fread(image, 1, (size_t)n, f) == (size_t)n); fclose(f);
     compact_image_test(image, (size_t)n);
