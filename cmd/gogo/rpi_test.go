@@ -179,7 +179,7 @@ func TestBoardFlags(t *testing.T) {
 		t.Errorf("a plain program on the simulated board: %d %q", code, out)
 	}
 	app := filepath.Join(work, "app")
-	if code, err := runCmd([]string{app}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "runs on the Raspberry Pi; to run it on this computer with the board simulated, add -simulate") {
+	if code, err := runCmd([]string{app}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "runs on the Raspberry Pi: give its ssh address, port = \"ssh://HOST\" in gogo.toml") {
 		t.Errorf("gogo run without -simulate: %d %v", code, err)
 	}
 	if code, err := runCmd([]string{"-simulate", filepath.Join(work, "host")}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "-simulate is for a Raspberry Pi target") {

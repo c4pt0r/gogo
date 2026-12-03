@@ -137,21 +137,42 @@ func runCmd(args []string) (int, error) {
 		return exitUsage, usageError("run", "-screen is for the simulated board: add -simulate", runUsage)
 	}
 	var vmArgs []string
+	var remote *sshPort // a Pi target run on the Pi
 	if tc.linuxBoard() {
 		if tc.profile != "" {
 			return exitUsage, fmt.Errorf("gogo run: %s: a custom board profile (board = in %s) needs gogo-server --board-file, which is not in this release; use a built-in target (%s)", tc.profile, tc.toml, strings.Join(boards.Names(), ", "))
 		}
-		if !*simulate {
-			return exitUsage, fmt.Errorf("gogo run: target %s (from %s) runs on the Raspberry Pi; to run it on this computer with the board simulated, add -simulate", tc.name, tc.from)
-		}
-		for _, f := range []string{"port", "esptool", "timeout"} {
+		for _, f := range []string{"esptool", "timeout"} {
 			if flagSet(fs, f) {
 				return exitUsage, usageError("run", fmt.Sprintf("-%s is for an ESP32 board target; the target is %s (from %s)", f, tc.name, tc.from), runUsage)
 			}
 		}
-		vmArgs = append(vmArgs, "--board", tc.name, "--simulate")
-		if *screenMode != "" {
-			vmArgs = append(vmArgs, "--screen", *screenMode)
+		if *simulate {
+			if flagSet(fs, "port") {
+				return exitUsage, usageError("run", "-port is for running on the Pi, not with -simulate", runUsage)
+			}
+			vmArgs = append(vmArgs, "--board", tc.name, "--simulate")
+			if *screenMode != "" {
+				vmArgs = append(vmArgs, "--screen", *screenMode)
+			}
+		} else {
+			p := *port
+			if p == "" {
+				p = tc.port
+			}
+			sp, isSSH, err := parseSSHPort(p)
+			if err != nil {
+				return exitUsage, fmt.Errorf("gogo run: %v", err)
+			}
+			if !isSSH {
+				return exitUsage, fmt.Errorf("gogo run: target %s (from %s) runs on the Raspberry Pi: give its ssh address, port = \"ssh://HOST\" in gogo.toml (or -port ssh://HOST); or, to run it on this computer with the board simulated, add -simulate", tc.name, tc.from)
+			}
+			for _, f := range []string{"key", "fs-root"} {
+				if flagSet(fs, f) {
+					return exitUsage, usageError("run", fmt.Sprintf("-%s is for this computer (host, or -simulate); on the Pi, /flash is ~/.local/share/gogo/flash", f), runUsage)
+				}
+			}
+			remote = &sp
 		}
 		// The profile's [vm] defaults, below gogo.toml's [vm] and the flags.
 		if p, err := boards.Load(tc.name); err == nil {
@@ -189,7 +210,7 @@ func runCmd(args []string) (int, error) {
 		return 0, nil
 	}
 	for _, f := range []string{"port", "esptool", "timeout"} {
-		if flagSet(fs, f) {
+		if flagSet(fs, f) && remote == nil {
 			return exitUsage, usageError("run", fmt.Sprintf("-%s is for a board target; the target is host (from %s)", f, tc.from), runUsage)
 		}
 	}
@@ -226,6 +247,16 @@ func runCmd(args []string) (int, error) {
 		return exitUsage, fmt.Errorf("gogo run: %s: not a gogo program: want a %s file, a directory of %s files or a %s image (a file of source without %s must start with #!)", target, sourceExt, sourceExt, imageExt, sourceExt)
 	} else if img, err := os.ReadFile(target); err == nil && imageIsCompact(img) {
 		return exitUsage, fmt.Errorf("gogo run: %s is built for a board (the compact identity): run it on the board with 'gogo flash %s', or on this computer by the board's rules with 'gogo-sim --board BOARD %s'; to run it here as a host program, build it for target host (gogo build)", target, target, target)
+	}
+	if remote != nil {
+		img, err := os.ReadFile(image)
+		if err != nil {
+			return exitUsage, err
+		}
+		if !imageIsWide(img) {
+			return exitUsage, fmt.Errorf("gogo run: %s is not built for a Raspberry Pi target (the wide identity): build it with --target %s", target, tc.name)
+		}
+		return sshRun(newSSHRunner(*remote), tc, img, vmArgs, progArgs)
 	}
 	if runtime.GOOS == "windows" {
 		return exitUsage, fmt.Errorf("gogo run: target host needs gogo-server, which runs on Linux and macOS; on Windows, build the program for a board (--target sticks3) and run it there")

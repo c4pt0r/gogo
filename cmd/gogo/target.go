@@ -528,16 +528,20 @@ what it may use: a board's hardware, or the host's), and what 'gogo run'
 does: on host it runs the program on this computer; on an ESP32 board it
 builds the program, installs it on the board connected ('gogo flash'),
 and shows the board's output until the program ends or you press Ctrl-C;
-for a Raspberry Pi, 'gogo run -simulate' runs it on this computer in
-gogo-server --board <target> --simulate, with the Pi's hardware simulated
-(the HAT's button and LEDs as gpio lines on standard input and stderr,
-its screen on the terminal at the HAT's size).
+for a Raspberry Pi it copies the image to the Pi over ssh (the port is
+ssh://HOST, an alias of your ~/.ssh/config works) and runs it there in
+gogo-server --board <target>, in the foreground: Ctrl-C ends it, and the
+exit status is the program's. 'gogo run -simulate' runs a Pi program on
+this computer instead, in gogo-server --board <target> --simulate, with
+the Pi's hardware simulated (the HAT's button and LEDs as gpio lines on
+standard input and stderr, its screen on the terminal at the HAT's size).
 
 Write the target once, in a file gogo.toml in the program's directory or
 any directory above it (up to the repository root or your home):
 
   target = "sticks3"
   port   = "/dev/cu.usbmodem101"   # optional: the board's serial port
+                                   # (a Raspberry Pi: "ssh://HOST")
 
   [vm]                             # optional, server targets: the VM
   actor_memory = "64K"             # limits (as 'gogo run -actor-memory';
@@ -545,7 +549,8 @@ any directory above it (up to the repository root or your home):
                                    # max_links, handles)
 
 A Raspberry Pi target may also say where gogo-server is on the Pi
-(server = "/opt/gogo/gogo-server"), and target = "rpi" may name a custom
+(server = "/opt/gogo/gogo-server"; otherwise gogo looks for it with
+command -v, in ~/.local/bin and in /usr/local/bin), and target = "rpi" may name a custom
 HAT profile of your own (board = "hats/myhat.toml", extending rpi; it is
 checked at build time, and running it needs a later release).
 
