@@ -549,8 +549,11 @@ the dispatcher. It never resets local identities or Ref counters.
 
 The host supplies an owner-local `PeerTransport`. `ready` must verify the
 exact authenticated peer, peer boot, session, connection incarnation and
-announced domain instance. It is checked when installing a route and before
-each use. The dispatcher cannot authenticate a socket by itself. Route
+announced domain instance. It is checked when installing a route and once
+per admission (one encode or decode: the target route, then each other
+route a PID of the body names); `publish` must verify the route again, so a
+fence between the check and the publish still refuses the frame. The
+dispatcher cannot authenticate a socket by itself. Route
 tokens carry a non-wrapping local generation, so queued events from an old
 connection cannot address its replacement. Frame domain IDs and boots are
 checked again before accessing any Actor. The host must fence the transport,
