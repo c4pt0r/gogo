@@ -14,8 +14,8 @@ Three of the four exit gates pass; one is missed.
 | gate (design §5) | result | numbers (before → after) |
 |---|---|---|
 | local peak moves past 2 pairs | **missed** | every point rose, but the peak is still 2 pairs: p1/p2/p4/p8-c16 = 156/191/145/101k → 296/458/423/316k (5 repetitions each, medians) |
-| no configured-peers cliff: local and loopback within 10% from 0 to 63 extra peers | **pass** | local-p1-c1 135.2 → 135.7k (+0.4%), local-p4-c16 383.9 → 412.7k (+7.5%, a noisy case), loop-tls-w4-c16 65.7 → 67.4k (+2.6%), loop-tls-w1-c1 14.7 → 13.8k (-6.1%). Before: 8.2-11x (local) and 1.5-3.6x (loopback) slower at 63 |
-| loopback +10-15% | **pass except one case** | loop-tls-w1-c1 +20.2%, fanin-tls-w4-c16 +24.9%, loop-hmac-w4-c16 +50.6%, loop-tls-w4-c16 **+8.2%** (sweep) / +9.8% (extra-peers run at 0) with the server's I/O thread on the other CCD; with `--io-cpu` on the clients' CCD it is 79.2k (+31% over the same build unpinned) |
+| no configured-peers cliff: local and loopback within 10% from 0 to 63 extra peers | **pass** | local-p1-c1 135.2 → 135.7k (+0.4%), local-p4-c16 383.9 → 412.7k (+7.5%, a noisy case), loop-tls-w4-c16 65.7 → 67.4k (+2.6%), loop-tls-w1-c1 14.7 → 13.8k (-6.1%). Before: 8.2-11x (local) and 1.5-3.7x (loopback, 12.0k vs 3.27k) slower at 63 |
+| loopback +10-15% | **pass except one case** | loop-tls-w1-c1 +20.2%, fanin-tls-w4-c16 +24.9%, loop-hmac-w4-c16 +50.6%, loop-tls-w4-c16 **+8.2%** (sweep) / +9.8% (extra-peers run at 0) with the server's I/O thread on the other CCD; with `--io-cpu` on the clients' CCD it is 79.2k (+27% over the same build unpinned in that experiment, whose pinned run had two more server CPUs) |
 | no case regresses more than 5% | **pass** | every measured case is faster than before; the smallest gain is loop-tls-w4-c16 +8.2% |
 
 On the missed gate: the bridge lock is still global (phase 2), and 1.5 lifted
@@ -308,7 +308,11 @@ affinity, or any list on a host without thread pinning, is a usage error.
 Without the flag nothing changes (the 1.9 column equals 1.8 within noise).
 Placement experiment (`part` place-off/place-io; server domains on CCD0
 `2-9,18-25`, clients on CCD1 `10-15,26-31`; place-io adds CPUs 15,31 to
-the server and passes `--io-cpu 15,31` to every process):
+the server and passes `--io-cpu 15,31` to every process, so the pinned run
+had two more CPUs in the server's set, which hold only its I/O thread; the
+domains stayed on CCD0). Unpinned is 19-21% slower than pinned; the
+measurements doc's 33% compares both processes on one CCD with two CCDs,
+a different experiment:
 
 | case | I/O thread unpinned (CCD0) | `--io-cpu 15,31` (CCD1, with the clients) |
 |---|--:|--:|

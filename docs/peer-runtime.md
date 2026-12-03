@@ -481,7 +481,7 @@ and, for the rows marked *, the [scaling phase 1 record](plans/2026-12-02-server
 With 63 configured but unreachable peers (about the route table of
 discovery's default `max-peers` 64), local and loopback Calls stay within
 10% of their rate without them (before phase 1: 8-11x slower locally,
-1.5-3.6x on loopback).
+1.5-3.7x on loopback).
 
 The Xeon same-VM row ran a tree whose benchmark clock read was about 3.5x
 dearer (fixed since; see the
@@ -506,8 +506,9 @@ node with `--numa`.
   concurrent remote sends.
 - **One I/O thread** carries all sockets, HMAC/TLS, framing and credit:
   network throughput does not grow with domains (loopback about 60-80k
-  Calls/s on the Ryzen host; about a third less when the I/O thread and the
-  peers' sockets sit on different CCDs, see `--io-cpu`).
+  Calls/s on the Ryzen host; about a fifth less when the I/O thread and the
+  peers' sockets sit on different CCDs: pinning it to the clients' CCD with
+  `--io-cpu` gave +23-27% on loopback).
 - **One bridge lock** serializes cross-domain traffic: it peaks at 2 domain
   pairs (458k Calls/s on the Ryzen host) and falls to 316k at 8 pairs.
   Independent domains scale (on the Linux host 7.5x at 8 and 12.5x at 16

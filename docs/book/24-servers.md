@@ -763,11 +763,13 @@ has the details):
   320 thousand at 16 domains), and one I/O thread carries every socket of
   a process (about 60 to 80 thousand remote Calls a second on loopback on
   the desktop, several times less on an older server CPU). Configured
-  peers that are absent cost nothing per message. On a two-socket host, keep domains that talk
+  peers that are absent cost almost nothing per message (within 10%
+  with 63 of them). On a two-socket host, keep domains that talk
   to each other on one node with `--numa`. Where the CPU's cores sit in
   groups that share a cache (AMD CCDs), put the I/O thread on the group
-  of the domains that use the network most (`--io-cpu`, `--cpu`):
-  across groups, loopback traffic is about a third slower.
+  of the processes it exchanges the most traffic with (`--io-cpu`): on
+  loopback, an I/O thread on the other group was about a fifth slower
+  (pinned next to the clients: 23-27% more Calls).
 - **Many concurrent remote sends.** Each queued frame reserves about
   4.2 KB; 16 domains with 16 Calls each in flight fill the default
   256-item queue to the I/O thread, so raise `--limit bridge-tx-items`

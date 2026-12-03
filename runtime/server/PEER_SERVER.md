@@ -26,8 +26,9 @@ The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
 `--io-cpu LIST` (Linux) pins the I/O thread `gogo-io` to a CPU list such as
 `2-3,18-19`: every CPU must be one the process may use, else it is a usage
 error, and other systems refuse the flag. Put it on the cache group (CCD)
-of the domains that use the network most; across groups loopback traffic
-loses about a third.
+of the processes it exchanges the most traffic with: on loopback, an
+unpinned I/O thread on the other CCD gave 19-21% fewer Calls than one
+pinned next to the clients (phase 1 record).
 `--max-actors N` (1..64512, default 16384) sizes every domain's actor table:
 actor and port PIDs share 65536 slots and each domain keeps 1024 ports. A
 Spawn past it ends the spawning Actor with `SystemLimit`.
