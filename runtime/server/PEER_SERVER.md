@@ -977,10 +977,13 @@ domains or the network does not, for three measured reasons:
   p50 ~60-70 us; ~19 ms over 5 ms Wi-Fi).
 - **One I/O thread per process** carries all sockets, HMAC/TLS, framing and
   credit work; loopback throughput is about the same with 1 or 16 domains.
-  The software SHA-256 of `experimental-hmac` is its largest single cost;
-  mTLS is cheaper per Call.
+  With OpenSSL's SHA-256 (builds with TLS, since scaling phase 1)
+  `experimental-hmac` is cheaper per Call than mTLS (77k against 65k
+  loopback Calls/s at 4 domains on the Ryzen host).
 - **One bridge mutex** guards route/flow state for every Send, Call and
-  drain; cross-domain throughput falls beyond 4-8 domains.
+  drain; cross-domain throughput peaks at 2 domain pairs (458k Calls/s on
+  the Ryzen host) and falls to 316k at 8 pairs
+  ([phase 1 record](../../docs/plans/2026-12-02-server-scaling.md)).
 
 The `--stats-ms` budget lines report peaks (`peak`, `peak_items`) that the
 benchmark records as queue watermarks. 16 domains with 16 remote Calls each
