@@ -53,11 +53,19 @@ func parseSSHPort(p string) (sshPort, bool, error) {
 		}
 		s.port, rest = n, rest[:i]
 	}
-	host := rest
+	host, user := rest, ""
 	if at := strings.LastIndex(rest, "@"); at >= 0 {
-		host = rest[at+1:]
+		host, user = rest[at+1:], rest[:at]
 	}
-	if host == "" || strings.ContainsAny(rest, " /\t'\"") {
+	// No option for ssh: a destination or user starting with '-' would be
+	// read as one (a cloned gogo.toml's "ssh://-oProxyCommand=..." could
+	// run a local command on an older OpenSSH), and no control characters.
+	bad := host == "" || strings.HasPrefix(host, "-") || strings.HasPrefix(user, "-") || strings.HasPrefix(rest, "-") ||
+		strings.ContainsAny(rest, " /\t'\"\\;`$|&<>")
+	for _, c := range rest {
+		bad = bad || c < 0x20 || c == 0x7f
+	}
+	if bad {
 		return s, true, fmt.Errorf("bad ssh port %q (want ssh://[user@]host[:port])", p)
 	}
 	s.dest = rest
@@ -102,7 +110,7 @@ func (r sshRunner) command(opts []string, remote string) *exec.Cmd {
 	if r.port.port != 0 {
 		args = append(args, "-p", strconv.Itoa(r.port.port))
 	}
-	args = append(args, r.port.dest, remote)
+	args = append(args, "--", r.port.dest, remote) // "--": the destination is never an option
 	return exec.Command(r.ssh, args...)
 }
 

@@ -110,7 +110,12 @@ port   = "ssh://pi5"            # or ssh://user@host:port
 
 `-port ssh://HOST` gives it for one command. gogo runs your system's
 `ssh`, so the aliases, keys and options of `~/.ssh/config` apply; gogo
-installs nothing on the Pi and listens on nothing.
+installs nothing on the Pi and listens on nothing. The port can only
+name a host: ssh options belong in `~/.ssh/config`. A user or host
+starting with `-`, or containing spaces, quotes or shell characters, is
+refused, and gogo passes `--` before the host, so a `gogo.toml` from
+someone else's repository cannot slip an option such as
+`-oProxyCommand=...` into your ssh.
 
 ```sh
 gogo run app

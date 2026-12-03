@@ -24,6 +24,12 @@ func TestParseSSHPort(t *testing.T) {
 		{"ssh://pi:0", "", 0, true, true},
 		{"ssh://pi:x", "", 0, true, true},
 		{"ssh://a b", "", 0, true, true},
+		{"ssh://-oProxyCommand=touch x", "", 0, true, true},
+		{"ssh://-oProxyCommand=id", "", 0, true, true},
+		{"ssh://-x@pi", "", 0, true, true},
+		{"ssh://pi@-oProxyCommand=id", "", 0, true, true},
+		{"ssh://pi;id", "", 0, true, true},
+		{"ssh://pi\nx", "", 0, true, true},
 	}
 	for _, c := range cases {
 		p, ssh, err := parseSSHPort(c.in)
@@ -53,7 +59,7 @@ func TestRunOverSSH(t *testing.T) {
 	// ssh [-T|-tt] [-o X]... [-p N] dest 'remote command'
 	writeFiles(t, work, map[string]string{
 		".git/HEAD": "x\n",
-		"ssh": "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -T|-t|-tt) shift ;;\n    -o|-p) shift 2 ;;\n    *) break ;;\n  esac\ndone\n" +
+		"ssh": "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -T|-t|-tt) shift ;;\n    -o|-p) shift 2 ;;\n    --) shift; break ;;\n    -*) echo \"fake ssh: option $1 before the destination\" >&2; exit 254 ;;\n    *) echo \"fake ssh: no -- before the destination\" >&2; exit 254 ;;\n  esac\ndone\n" +
 			"echo \"$1\" >> '" + dests + "'\nshift\nexec env -i HOME='" + home + "' PATH=/usr/bin:/bin sh -c \"$*\"\n",
 		"pi-home/.local/bin/gogo-server": "#!/bin/sh\necho \"gogo-server $*\"\nexit 7\n",
 		"pi-home/other/gogo-server":      "#!/bin/sh\necho \"other $*\"\nexit 0\n",
