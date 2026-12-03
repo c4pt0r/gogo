@@ -579,7 +579,10 @@ static void *run_domain(void *ctx) {
         server_peer_bridge_online(r->peer, d->index);
     }
 #endif
-    uint64_t window = clock_ns(CLOCK_MONOTONIC), window_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    /* Thread CPU time is a system call on Linux (no vDSO): it is read once
+     * per step, after it, and the throttle check uses that last value (the
+     * thread spends no CPU while it waits in between). */
+    uint64_t window = clock_ns(CLOCK_MONOTONIC), window_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID), cpu = window_cpu;
 #if GOGO_WIDE_IDENTITY
     ServerLifecycle phase = SERVER_LIFECYCLE_RUNNING;
 #endif
@@ -594,7 +597,7 @@ static void *run_domain(void *ctx) {
             if (lifecycle(d, &phase, &drain_wait)) { stopped = true; break; }
         }
 #endif
-        uint64_t now = clock_ns(CLOCK_MONOTONIC), cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        uint64_t now = clock_ns(CLOCK_MONOTONIC);
         if (local && local->pump) local->pump(now / 1000000u); /* a busy domain still reads its board's input */
         if (now - window >= 100000000u) { window = now; window_cpu = cpu; }
         if (d->config.cpu_percent < 100 && cpu - window_cpu >= (uint64_t)d->config.cpu_percent * 1000000u) {
@@ -607,7 +610,8 @@ static void *run_domain(void *ctx) {
         (void)gogo_get_stats(d->g, &mem);
         LIVE_SET(d->live.step_calls, LIVE_GET(d->live.step_calls)+1);
         LIVE_SET(d->live.last_step_ns, clock_ns(CLOCK_MONOTONIC));
-        LIVE_SET(d->live.cpu_ns, clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start);
+        cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        LIVE_SET(d->live.cpu_ns, cpu - cpu_start);
         LIVE_SET(d->live.mem_used, (uint64_t)mem.mem_used);
         LIVE_SET(d->live.mem_peak, (uint64_t)mem.mem_peak);
         state(d, result == GOGO_IDLE ? SERVER_DOMAIN_IDLE : SERVER_DOMAIN_RUNNABLE);
