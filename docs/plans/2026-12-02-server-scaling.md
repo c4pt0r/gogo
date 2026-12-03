@@ -1,10 +1,19 @@
-# Server scaling, phase 1: implementation record
+# Server scaling, phases 1 and 2: implementation record
 
-Status: phase 1 of the [server scaling design](2026-12-02-server-scaling-design.md)
-(§5, "cheap fixes, no structural change") is implemented: items 1.1, 1.2,
-1.3, 1.3b, 1.4 (with its poll change), 1.5, 1.7, 1.8 and 1.9. Item 1.6 is
-phase 2 by design; item 1.10 (the same-VM regression) was fixed separately
-(dccbd36a) and is the base of this work. Baseline and tooling:
+Status: phases 1 and 2 of the
+[server scaling design](2026-12-02-server-scaling-design.md) are
+implemented; phase 3 (I/O shards) is not.
+
+- Phase 1 (§5, "cheap fixes, no structural change"): items 1.1, 1.2, 1.3,
+  1.3b, 1.4 (with its poll change), 1.5, 1.7, 1.8 and 1.9. Item 1.6 is
+  phase 2 by design; item 1.10 (the same-VM regression) was fixed separately
+  (dccbd36a) and is the base of this work. The sections from "Result" to
+  "Deferred" below are phase 1's.
+- [Phase 2](#phase-2-the-bridge-split) (§6, the bridge split): the route,
+  connection and endpoint words, no shared lock on the per-message path,
+  item 1.6, and two worker-loop fixes the split exposed. All its gates pass.
+
+Baseline and tooling:
 [server scaling measurements](2026-12-02-server-scaling-measurements.md).
 
 ## Result
@@ -253,7 +262,7 @@ slot number — both are one frame per channel per round, and a slot order
 needs a scan or a sorted structure — cost if wrong: a consumer that relied
 on slot order (none; slots are assigned on demand) would see another order.
 
-### 1.6: phase 2 (not done, by design).
+### 1.6: done in phase 2 ([below](#16-one-validity-check-per-drained-batch-in-21)).
 
 ### 1.7 TLS read-ahead with `SSL_has_pending`: b7bbc211
 
@@ -371,3 +380,360 @@ option for both modes — cost if wrong: none.
   still O(ends) per pass without a lock; they did not show at 63 extra peers
   (loopback within 6%), so they were left.
 - The local peak gate needs phase 2 (the global bridge lock).
+
+## Phase 2: the bridge split
+
+Design §6: route state read without a lock, one control lock for the rare
+transitions, per-endpoint state for the rest. Built on phase 1 (5a99d226).
+
+### Result
+
+Every gate passes.
+
+| gate (design §6, §9; task) | result | numbers (before → after) |
+|---|---|---|
+| local peak moves past 2 pairs | **pass** | p1/p2/p4/p8/p16-c16 = 308/440/375/315/247k → 299/584/1079/1920/2429k (5 repetitions, medians); the curve rises through 16 pairs, the largest case measured (32 domains on 28 CPUs) |
+| §6 exit: 8 pairs at least 4x the 1-pair rate (target 6x) | **pass** | 6.4x (before 1.0x); 16 pairs 8.1x |
+| §6 exit: `bridge.mu` acquisitions per Call under 1 on the steady path | **pass** | 250 acquisitions in a 2 s window at 1, 8 and 16 pairs alike, all by `gogo-io`'s timed passes: 0.0004 per Call at 1 pair, 0.00007 at 8 (before: 19.4-21.7) |
+| no case regresses more than 5% | **pass** | the only case below its baseline is local-p1-c16, -2.8% in the sweep and -0.5% in an alternating A/B run (301.5 → 300.1k) |
+| 0 → 63 extra peers within 10% | **pass** | local-p1-c1 141.9 → 143.7k (+1.3%), local-p4-c16 1081.3 → 1081.7k (0.0%), loop-tls-w4-c16 74.5 → 70.1k (-5.9%), loop-tls-w1-c1 14.9 → 13.8k (-7.4%) |
+| all tests and TSan clean | **pass** | see [Tests](#tests-1) |
+
+Throughput, before (5a99d226) and after (86d2de1a), medians, ops/s:
+
+| case | before | after | change |
+|---|--:|--:|--:|
+| local-p1-c16 | 307.9k | 299.1k | -2.8% |
+| local-p2-c16 | 439.7k | 584.0k | +32.8% |
+| local-p4-c16 | 374.8k | 1079.0k | +187.9% |
+| local-p8-c16 | 315.4k | 1919.8k | +508.6% |
+| local-p16-c16 | 246.8k | 2429.0k | +884.2% |
+| local-p1-c1 | 134.7k | 144.3k | +7.1% |
+| loop-tls-w1-c1 | 14.6k | 14.7k | +0.9% |
+| loop-tls-w4-c16 | 66.6k | 70.7k | +6.2% |
+| loop-hmac-w4-c16 | 78.4k | 78.4k | 0.0% |
+| fanin-tls-w4-c16 | 62.1k | 63.3k | +1.9% |
+| local-p1-c1 +0 / +63 | 135.2k / 135.2k | 141.9k / 143.7k | +4.9% / +6.2% |
+| local-p4-c16 +0 / +63 | 435.2k / 376.5k | 1081.3k / 1081.7k | +148.5% / +187.3% |
+| loop-tls-w1-c1 +0 / +63 | 14.7k / 13.7k | 14.9k / 13.8k | +1.0% / +0.9% |
+| loop-tls-w4-c16 +0 / +63 | 65.6k / 65.8k | 74.5k / 70.1k | +13.5% / +6.5% |
+
+Latency and CPU (before → after, medians): local-p8-c16 p50 415 → 63 us,
+46.5 → 7.2 CPU us per Call; local-p16-c16 p50 1023 → 95 us, 102.6 → 10.1;
+local-p4-c16 p50 175 → 57 us; local-p1-c1 p50 7 → 6 us, 9.1 → 8.5. The
+loopback cases are bound by the one I/O thread (phase 3); they moved by the
+lock-free `outgoing_release` and the I/O passes no longer waiting for
+workers.
+
+What limits the local curve now: the per-destination inbox mutexes. At 8
+and 16 pairs they are the only locks with contention (7-9% of acquisitions
+contended, 12-17% of a thread-second waiting per worker), with 8.8 (8
+pairs) and 5.2 (16 pairs) acquisitions of all mutexes per Call, every one an
+inbox mutex. At 16 pairs 32 domains share 28 CPUs.
+
+### How it was measured
+
+- Host, pinning, tools and windows as in phase 1: the workstation, `server=2-9,18-25;
+  client=10-15,26-31; a=2-15,18-31`, `tools/peerbench -matrix scale`, 3 s
+  windows after 1 s warm-up (2 s for the extra-peers sweep). Other
+  services ran on the host; each record carries its load averages
+  (`load_before`, `load_after`).
+- A fresh baseline on origin/main at 5a99d226, built in its own tree, then
+  the same cases at each step: local-p1/p2/p4/p8/p16-c16 with 5
+  repetitions (`part` local5), the sweep local-p1-c1, loop-tls-w1-c1,
+  loop-tls-w4-c16, loop-hmac-w4-c16, fanin-tls-w4-c16 with 3 (`sweep`), and
+  local-p1-c1, local-p4-c16, loop-tls-w1-c1, loop-tls-w4-c16 with 0 and 63
+  unreachable static peers with 3 (`peers-0`, `peers-63`). Steps 2.1 and
+  2.2 ran local5 only; the baseline and the final tree ran everything.
+- local-p1-c16 was also run alternating trees, 3 rounds of 3 repetitions
+  (`ab-p1`: baseline and 2.1; `ab2-p1`: baseline, 2.2 and 2.3), because
+  its first result was 5% low (see 2.3).
+- Mutex counts: `mutexprof` (LD_PRELOAD) on local-p1/p8/p16-c16 of the
+  final tree, 2 s windows (`part` mutexprof; its throughput carries the
+  profiler's overhead). Profiles: `perf record` and `perf stat` probes
+  (`tools/peerbench/probe.sh record|stat`), not kept.
+- Raw results: `docs/benchmarks/2026-12-02-scaling-phase2.jsonl`. Every
+  record carries `set` (before, 2.1, 2.2, final), `commit` and `part`.
+
+Throughput after each step (ops/s, medians of 5):
+
+| case | before | 2.1 | 2.2 | 2.3 (final) |
+|---|--:|--:|--:|--:|
+| local-p1-c16 | 307.9k | 290.4k | 289.7k | 299.1k |
+| local-p2-c16 | 439.7k | 601.6k | 566.6k | 584.0k |
+| local-p4-c16 | 374.8k | 1099.0k | 1083.8k | 1079.0k |
+| local-p8-c16 | 315.4k | 1812.9k | 1874.6k | 1919.8k |
+| local-p16-c16 | 246.8k | 2184.8k | 2372.6k | 2429.0k |
+
+local-p2-c16 varies between runs (601.6k, 566.6k, 584.0k on trees whose
+2-pair path does not differ); read it as about 580k.
+
+### Items
+
+#### Word protocol model: a103abc8
+
+`runtime/server/test/test_peer_words.c` (part of `test-peer-worker`)
+explores every interleaving of a model of the protocol, each step one
+seq_cst load or store or one critical section: two writers (a worker's
+fail and the control thread's down, clean and reuse) and two readers (a
+sender that watches the journal, sends on two routes of one connection
+and syncs; a receiver that watches, drains and syncs), a new local pair
+whose receiver has not seen `dirty`, and the `credit_blocked` exchange.
+Explored states are memoized (11515 for the first model). Each rule also
+runs broken and must produce its violation: DOWN appended before the
+words, routes fenced one by one instead of by the connection word (both:
+a program that saw DOWN still sends), pending incremented after the check
+together with no `cleaned[]` handshake (a frame of the old generation is
+published into the reused slot; either guard alone prevents it), a
+record for a valid but uninstalled route dropped (a frame is lost), and
+`credit_blocked` stored after the last reservation attempt (the I/O thread
+sleeps with free storage).
+
+#### 2.1 the bridge split: 0013e7dc
+
+Words (design §6.2): every route slot has an atomic word `generation << 3 |
+active | fenced | retiring`, every connection one word `generation << 1 |
+fenced` (network connections by peer slot, local pairs by pair index after
+them), every endpoint one word, its boot while online and 0 otherwise. All
+seq_cst; `set_active`, `set_retiring`, `set_fenced`, `conn_fence`,
+`server_peer_bridge_online` and `_detach` store them under `bridge.mu`, and
+every transition stores them before its UP, DOWN or CHANGED event. A fence
+stores the connection word first, which closes every route of the
+connection in one store, then each route's word before its DOWN.
+`mux_up`'s "queued failure may precede" scan became a check of the
+connection word, `fence_locked` walks the active list instead of the table.
+
+Per-message path: `ready`, `reserve`, `publish` and `cancel` take no lock.
+A worker binds each route it installs (`OwnerRoute`: spec, generation,
+connection index, source boot; bound before `peer_dispatch_route_up`,
+which calls `ready`), and the check compares the route's word with its own
+copy's generation, the connection word with its connection generation,
+`stopping`, and for a local pair both endpoint words with the boots it was
+built for. `reserve` charges the route's pending and the target's RX
+pending (or `tx_pending`) first, then checks. The fields that never change
+after `server_peer_bridge_new` (`local`, `owner`, `target`, `reverse`) are
+read directly; the shared value never is. A full queue or a failed publish
+takes the lock to fence, only if the slot still holds the reserved
+generation.
+
+Drain: each record is checked the same way (item 1.6, below). A record
+whose route word is current for its generation but whose route the worker
+has not installed sets `dirty` and syncs before it is dispatched. The
+`cleaned[]` pass needs the lock, so it runs only when the retire epoch
+(bumped when a route starts retiring) moved or a retiring slot still waited
+for this endpoint at the last pass. `credit_blocked` is stored by the I/O
+thread before it retries the failed reservation once, and read (load, then
+exchange) by a worker after it released RX storage. Pending counters are
+atomics; `watchers`, late replies and the local statistics are atomics or
+per-endpoint counters (on the endpoint's own cache line) summed by readers.
+`outgoing_release`, `detach`'s record release and `flushed` no longer lock.
+
+Before → after: local-p1/p2/p4/p8/p16-c16 = 308/440/375/315/247k →
+290/602/1099/1813/2185k. local-p1-c16 fell 5.7% (fixed by 2.3).
+
+Tests (`test_peer_bridge`, white box, with dispatcher and mux stubs through
+test seams in the bridge file):
+
+- event order: a hook at every event append checks, at a DOWN, that no
+  bound route of that session is live for any endpoint, at an UP that the
+  route and connection words are live, and for local events the endpoint
+  word; driven through a connection fence of two routes (the second route
+  is closed before the first DOWN), a fenced connection's late route
+  (comes up fenced), a domain down on a live connection, a newer connection
+  on the same index, and detach/online.
+- charge first: a hook inside the word check requires the route's pending
+  to be charged already, for live and refused reservations, network and
+  local.
+- new pair: `local_routes` brings a pair up, the receiver's `dirty` is
+  cleared by hand, the sender's three frames are delivered (forced sync);
+  a frame fenced after publish is dropped with its charges returned; the
+  pair goes down, an owner that still has the route installed does not
+  mark it cleaned, both owners clean, the next generation comes up and
+  carries a frame.
+- `credit_blocked`: a hook between the flag store and the retry requires
+  the flag set and frees RX storage, and the retry must use it; with RX
+  still full, a worker drain that releases a record clears the flag and
+  wakes the I/O thread.
+- stress (fence under load, design §6.5): 16 domains each send on their
+  local pair and on network routes and drain, watching the journal; a
+  control thread fences, downs, cleans (`terminals`) and reuses 4
+  connections of 4 routes (`mux_up` asserts nothing is pending on a reused
+  slot), runs `local_routes`, and consumes the TX queue; domains also fail
+  their pair now and then. Checked: a send on a session whose DOWN the
+  domain had already seen is refused; a slot is never reused while one of
+  its records is being delivered; every terminal is cleaned once per
+  generation; after quiescing every pending counter, `tx_pending` and queue
+  is zero; the words match the control copy. 1.5 s by default
+  (`GOGO_BRIDGE_STRESS_MS`): about 1.5M local and 0.3M network sends and
+  1600 connection cycles plain, 0.5M/0.3M and 1900 cycles in 10 s under
+  TSan on macOS.
+- `words_match` (route, connection and endpoint words equal what the
+  control copy implies) after every step of the older tests too.
+
+Mutation check (not committed): each of these edits makes one of the tests
+above fail, and the unmodified file passes: no connection-word fence;
+connection word fenced after the events; DOWN before the word in
+`mux_down`; UP before the word in `mux_up`; endpoint word cleared after
+the local DOWN; charge after the check; no forced sync; `credit_blocked`
+stored after the retry; no retry; `cleaned[]` marked while the route is
+still installed.
+
+#### 1.6 one validity check per drained batch (in 2.1)
+
+The design moved it here "with a re-validation of the rest of the batch
+whenever a sync ran mid-batch". With the lock gone the per-record check is
+a handful of seq_cst loads of read-mostly lines, so each record keeps its
+own check; a route that goes down mid-batch stops at the next record.
+
+#### 2.2 no runtime lock on every worker pass: e61081e4
+
+With `bridge.mu` gone, mutexprof showed `runtime.mu` (worker_posix.c) as the
+next shared lock: every pass took it three times (`control()` for stop and
+the probe, `lifecycle()` for the drain request, the per-step statistics),
+47% contended at 8 pairs, 3 s of waiting per 2 s window across the workers.
+`stop`, `drain`, `probe` and `stopping` are now atomics, still written
+under `runtime.mu` and followed by the domain's control wake; the owner reads
+them without it. The per-step statistics (state, step calls, last step,
+CPU, memory, probe ack) are relaxed atomics that `server_domain_stats`
+fills in; `lifecycle()` takes the lock only once a drain was requested.
+
+Before → after (vs 2.1): local-p16-c16 2185 → 2373k, local-p8-c16 1813 →
+1875k; the smaller cases within noise.
+
+Tests: the existing `test-workers` and `test-peer-worker` suites (stats,
+probes, drains, restarts) and their TSan runs.
+
+#### 2.3 one thread CPU clock read per step: 86d2de1a
+
+local-p1-c16 stayed about 5% under its baseline after 2.1 and 2.2 (290k
+against 301-308k), with every bridge function cheaper in the profile. The
+cause is the worker loop: without the lock each worker makes more, shorter
+passes per frame (mutexprof: 1.09 passes per frame before, about 1.9
+after 2.1, counted by `runtime.mu`, which every pass took three times;
+`perf stat`: context switches per Call 0.59 → 0.68), and every
+pass read `CLOCK_THREAD_CPUTIME_ID` twice, a system call on Linux (no
+vDSO). The value read after a step now also serves the next pass's
+cpu-percent throttle check (a waiting thread spends no CPU).
+
+Before → after: alternating A/B of local-p1-c16, 2 rounds of 3: baseline
+301.5k, 2.2 290.1k, 2.3 300.1k; in the sweep 289.7 → 299.1k (2.2 → 2.3),
+local-p16-c16 2373 → 2429k.
+
+Tests: `test-workers` (the throttle and statistics tests) passed.
+
+### Rulings
+
+Ruling: the connection word is keyed by the network peer slot (the local
+pairs after them) and holds the lease generation, not the session — because
+the lease claims a new generation only after every route of the previous
+one was cleaned (`claim` needs the lease free), so (slot, generation)
+names one connection — cost if wrong: a route on a second connection
+sharing slot and generation would be closed early (fail closed), never
+admitted wrongly. The white-box tests that reused a generation with a
+different session were changed to use a new connection.
+
+Ruling: the route word keeps the generation's low 61 bits — 3 flag bits
+in one 64-bit word — cost if wrong: after 2^61 route ups of one slot an old
+generation could match; local pairs stop at 2^61 (the mux's own limit is
+2^64 as before).
+
+Ruling: the hot path reads the worker's own bound route copy, and
+`bound` is set before `peer_dispatch_route_up` — because the dispatcher's
+`route_up` calls `ready`, and the copy is what makes the check need no
+shared value — cost if wrong: none found; a route the dispatcher refuses is
+unbound again before the next call.
+
+Ruling: item 1.6 is a per-record lock-free check, not a batched one — the
+design batched it to save locks; without the lock there is nothing to
+batch and DOWN ordering holds per record — cost if wrong: about five
+loads per record.
+
+Ruling: the design's "checks the words again after publishing" is read as
+the second check inside `publish`, before the frame enters the inbox; a
+fence after that is caught by the consumer (drain or the I/O thread's
+`tx_live`), as the design says — cost if wrong: a frame published in the
+same instant as a fence returns OK to its sender and is dropped by the
+consumer, exactly as a fence just after publishing was under the lock.
+
+Ruling: the control lock keeps its name `bridge.mu` (the design calls it
+`control.mu`) — it is that lock, now off the per-message path; renaming
+it changes no behavior — cost if wrong: a reader of the design looks for
+`control.mu` in the code.
+
+Ruling: pending counters use seq_cst, not the table's "relaxed increments,
+release on the last decrement" — the rule text says seq_cst, the model
+relies on it, and x86 read-modify-writes are full barriers anyway — cost
+if wrong: a few cycles per message on ARM.
+
+Ruling: `credit_blocked` is retried once and left set when the retry
+succeeds — clearing it could lose another grant's flag — cost if wrong:
+one spurious I/O wake after the next RX release.
+
+Ruling: the `cleaned[]` pass runs on an epoch change or an owed slot, not
+every batch — it needs `bridge.mu`, which the steady path must not take —
+cost if wrong: an endpoint that missed an epoch would never mark a slot
+cleaned; `attach` forces a first pass and an owed slot is retried every
+batch until done.
+
+Ruling: `fence_locked` walks the active list, not per-connection route
+lists (design §6.3) — an inactive route was fenced when it went down or
+retired, so only active ones can need it, and fences are rare — cost if
+wrong: a fence costs O(active routes) instead of O(routes of the
+connection).
+
+Ruling: the white-box tests reach the dispatcher, mux and three ordering
+points through macros in `peer_bridge_posix.c` that default to the real
+calls — the tests compile that file — cost if wrong: none at run time; the
+seams are visible in the source.
+
+Ruling: the worker statistics use relaxed atomics and the flags
+seq_cst atomics written under `runtime.mu` (2.2) instead of a per-domain
+lock — readers already copy under `runtime.mu`, and the owner must take
+nothing shared per pass — cost if wrong: a stats snapshot can mix fields
+of two consecutive steps.
+
+Ruling: one thread CPU clock read per step (2.3) — the throttle's view
+lags by the time spent in one poll, which is not CPU time — cost if wrong:
+the cpu-percent throttle may allow one more step per window.
+
+### Tests
+
+- macOS (M3 Ultra): `make test` passed; the 31 peer and server `-san` and
+  `-tsan` targets passed, except that the first `test-peer-worker-san` run
+  caught a heap overflow in the new `credit_blocked` test (a record written
+  past a 64-byte reservation; test only), fixed in 634ee993, after which
+  `test-peer-worker`, `-san` and `-tsan` passed. The TSan stress with
+  `GOGO_BRIDGE_STRESS_MS=10000`: 470k local and 340k network sends, 1883
+  connection cycles, no report.
+- Linux (workstation, tests on CPUs 10-15,26-31 under `setarch -R`, the
+  soak on the others): the 31 `-san`/`-tsan` targets passed (the
+  `test-peer-worker` ones with 634ee993). `make test` aborted at
+  `test_peer_bridge` on the first run (glibc `free(): invalid pointer`,
+  the same overflow) and passed after the fix. The TSan stress for 20 s:
+  2.5M local and 1.6M network sends, 9312 connection cycles, 37264
+  terminals, no report; the plain 1.5 s run makes 5.2M local sends.
+- Soak: `tools/peersoak` 1 h smoke on the workstation (CPUs 2-9,18-25, the
+  defaults: 4 nodes plus a transient one, 3 domains each, faults
+  hup/kill/term/join) on 634ee993: PASS, 0 violations, 76 faults, 56 quiet
+  checks ok, 14.8M Calls and 7.4M sink messages with no gap or duplicate,
+  RSS at most 16 MiB per process. One node's quiet-window RSS rose from
+  15.7 to 16.7 MiB over the hour (slope 1.0 MiB/h, 12 windows; the others
+  0); the driver does not count it as a violation, and a longer run would
+  tell whether it levels off.
+- VM core size (`make vmsize`): 34427 bytes, unchanged (no file under
+  `runtime/vm` changed).
+
+### Deferred
+
+- The budget root's atomics (design §6.2 "hot-path fields"): every queued
+  frame still charges the process node with compare-and-swap loops. At 16
+  pairs `add` and `server_budget_release` are about 2% of the process's
+  cycles; per-endpoint counters would need a new way to enforce the
+  process cap.
+- Per-connection route lists and per-shard active lists (§6.3), waking the
+  owning shard (§6.4): phase 3, with the shards.
+- The inbox mutex is now the most taken lock (5-14 acquisitions per Call)
+  and the only contended one at 8 and 16 pairs.
+- Step 2.1 is one commit: the words, their lock-free readers and the
+  tests of their ordering rules are one protocol; the model test came
+  first on its own.
