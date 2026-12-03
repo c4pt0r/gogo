@@ -202,14 +202,6 @@ void server_runtime_blocking_stats(ServerRuntime *runtime, ServerBlockingStats *
 /* A domain's gogo/fs counters, summed over its boots (false: no mounts). */
 bool server_domain_fs_stats(ServerRuntime *runtime, uint32_t index, VfsAsyncStats *stats);
 void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
-#if GOGO_WIDE_IDENTITY
-struct ServerPeerNetworkStats;
-bool server_runtime_peer_stats(ServerRuntime *runtime, struct ServerPeerNetworkStats *stats);
-typedef struct ServerLocalStats {
-    uint32_t active_channels; /* bidirectional VM pairs, excludes same-VM sends */
-    uint64_t sent_frames, sent_bytes, rejected_frames;
-} ServerLocalStats;
-bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats);
 #define SERVER_IO_THREADS_MAX 16u
 /* One I/O shard (design docs/plans/2026-12-02-server-scaling-design.md
  * §7.6): its connections, frames and bytes, and its thread's CPU time. */
@@ -219,6 +211,14 @@ typedef struct ServerPeerShardStats {
 } ServerPeerShardStats;
 uint32_t server_runtime_io_shards(ServerRuntime *runtime);
 bool server_runtime_io_shard_stats(ServerRuntime *runtime, uint32_t shard, ServerPeerShardStats *stats);
+#if GOGO_WIDE_IDENTITY
+struct ServerPeerNetworkStats;
+bool server_runtime_peer_stats(ServerRuntime *runtime, struct ServerPeerNetworkStats *stats);
+typedef struct ServerLocalStats {
+    uint32_t active_channels; /* bidirectional VM pairs, excludes same-VM sends */
+    uint64_t sent_frames, sent_bytes, rejected_frames;
+} ServerLocalStats;
+bool server_runtime_local_stats(ServerRuntime *runtime, ServerLocalStats *stats);
 typedef struct ServerPeerQueueStats {
     size_t held_frames, held_bytes, channels;
     uint64_t channel_rejected;
