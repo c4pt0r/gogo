@@ -20,5 +20,8 @@ void gpio_unix_set_level(int pin, int level);
  * the default; borrowed). */
 void gpio_unix_set_aliases(const GpioAlias *aliases, uint32_t n);
 void gpio_unix_set_reserved(const uint32_t *mask);
+/* Before any VM runs: the pins are 0..n-1 (at most GPIO_UNIX_NPINS, the
+ * default). */
+void gpio_unix_set_npins(uint32_t n);
 
 #endif

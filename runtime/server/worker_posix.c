@@ -588,6 +588,7 @@ static void *run_domain(void *ctx) {
         }
 #endif
         uint64_t now = clock_ns(CLOCK_MONOTONIC), cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (local && local->pump) local->pump(now / 1000000u); /* a busy domain still reads its board's input */
         if (now - window >= 100000000u) { window = now; window_cpu = cpu; }
         if (d->config.cpu_percent < 100 && cpu - window_cpu >= (uint64_t)d->config.cpu_percent * 1000000u) {
             state(d, SERVER_DOMAIN_THROTTLED);
@@ -772,12 +773,13 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         }
         d->board.mounts = d->fs_count ? d->mount_list : NULL;
         if (c->local) {
-            /* /flash and /sd always, mounted or not; the local ports beside the domain's. */
+            /* /flash and /sd always (a Linux board: /flash only), mounted or
+             * not; the local ports beside the domain's. */
             static const VmMount unmounted[2] = { { .prefix = "/flash" }, { .prefix = "/sd" } };
             const uint32_t mount_cap = sizeof d->mount_list / sizeof *d->mount_list;
             const uint32_t port_cap = sizeof d->local_ports / sizeof *d->local_ports;
             uint32_t k = d->fs_count;
-            for (uint32_t m = 0; m < 2; m++) {
+            for (uint32_t m = 0; m < (c->local->flash_only ? 1u : 2u); m++) {
                 bool have = false;
                 for (uint32_t j = 0; j < d->fs_count; j++) have |= !strcmp(d->fs[j].prefix, unmounted[m].prefix);
                 if (have) continue;
@@ -1031,6 +1033,25 @@ bool server_runtime_peer_stats(ServerRuntime *r, ServerPeerNetworkStats *stats) 
     if (!r->peer || !stats) return false;
     server_peer_bridge_network_stats(r->peer, stats); return true;
 }
+size_t server_local_provides(const ServerLocalPorts *local, const char **out, size_t cap) {
+    size_t n = 0;
+#if GOGO_WIDE_IDENTITY
+    const PortDriver *const *own = peer_ports; /* local mode is a peer domain (server_main.c) */
+#else
+    const PortDriver *const *own = ports;
+#endif
+    for (const PortDriver *const *q = own; *q; q++, n++) if (n < cap) out[n] = (*q)->name;
+    for (const PortDriver *const *q = local->ports; *q; q++, n++) if (n < cap) out[n] = (*q)->name;
+    if (n < cap) out[n] = "/flash";
+    n++;
+    if (!local->flash_only) { if (n < cap) out[n] = "/sd"; n++; }
+#if GOGO_FLOAT
+    if (n < cap) out[n] = PORT_REQ_FLOAT;
+    n++;
+#endif
+    return n;
+}
+
 bool server_runtime_local_stats(ServerRuntime *r, ServerLocalStats *stats) {
     if (!r->peer || !stats) return false;
     server_peer_bridge_local_stats(r->peer, stats); return true;

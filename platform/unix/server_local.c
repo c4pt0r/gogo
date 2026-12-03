@@ -9,11 +9,13 @@
 #include "input_unix.h"
 #include "input_int.h"
 #include "screen_unix.h"
+#include "board_profile.h"
 #include "actor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <poll.h>
 
 /* ---- the platform functions of the unix ports ---- */
 
@@ -117,3 +119,45 @@ const ServerLocalPorts server_local_ports = {
     .ports = local_drivers, .attach = attach, .detach = detach, .idle = idle,
     .poll_fd = poll_fd, .readable = readable, .config_get = config_get,
 };
+
+/* ---- a simulated board (gogo-server --board P --simulate) ----
+ * The profile's drivers only (gpio, and the screen if it has one), backed
+ * by the same simulations: gpio from standard input with the profile's
+ * pins, reserved lines and aliases; the screen on the terminal at the
+ * profile's grid. /flash only. */
+
+static const PortDriver *board_drivers[3];
+static ServerLocalPorts board_ports;
+
+/* The pump (ServerLocalPorts.pump): a terminal's keys are read on every
+ * loop pass, at most once per millisecond, so --key presses reach a
+ * program that never lets the domain idle, as a real board's edges do. A
+ * script (standard input not a terminal) is still read only when the
+ * program waits, so its lines keep their order against the program's. */
+static uint64_t pump_last;
+static void board_pump(uint64_t now_ms) {
+    if (now_ms == pump_last) return;
+    pump_last = now_ms;
+    int fd = input_unix_poll_fd();
+    if (fd < 0) return;
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (poll(&p, 1, 0) == 1 && p.revents) input_unix_read_tty();
+}
+
+const ServerLocalPorts *server_local_board_sim(const BoardProfile *p) {
+    gpio_unix_set_npins(p->lines);
+    gpio_unix_set_reserved(p->reserved);
+    gpio_unix_set_aliases(p->aliases, p->naliases);
+    size_t n = 0;
+    board_drivers[n++] = &gpio_unix_driver;
+    if (p->screen) {
+        screen_unix_set_size(p->screen->cols, p->screen->rows);
+        board_drivers[n++] = &screen_unix_driver;
+    }
+    board_drivers[n] = NULL;
+    board_ports = server_local_ports;
+    board_ports.ports = board_drivers;
+    board_ports.flash_only = true;
+    board_ports.pump = board_pump;
+    return &board_ports;
+}

@@ -82,7 +82,7 @@ $(DRIVERS_STAMP): FORCE
 	@mkdir -p $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != '$(DRIVER_SRCS)' ]; then echo '$(DRIVER_SRCS)' > $@; fi
 PLAT_HDRS = $(wildcard runtime/ble/*.h) $(wildcard runtime/dist/*.h) $(wildcard platform/unix/*.h) runtime/gpio/gpio.h runtime/board/board_main.h runtime/board/board_ports.h runtime/embed/ports.h runtime/embed/inbox.h runtime/include/gogo.h runtime/embed/fs_dir.h $(wildcard runtime/net/*.h) $(wildcard runtime/vfs/*.h) $(wildcard runtime/input/*.h) $(wildcard runtime/stream/*.h) $(wildcard runtime/screen/*.h) $(wildcard runtime/console/*.h)
-PLAT_HDRS += $(SERVER_HDRS)
+PLAT_HDRS += $(SERVER_HDRS) $(wildcard platform/linux/*.h)
 
 # The "tls" port (runtime/net/tls/, spec HTTPS): mbedTLS 4.x from ESP-IDF's source tree,
 # built here with runtime/net/tls/config (gogo_*_config.h) into its own static library,
@@ -1432,8 +1432,8 @@ $(SERVER_TLS_STAMP): FORCE
 # Local mode (gogo-server APP.ggb, 'gogo run' on host) adds the board ports a
 # computer can emulate (platform/unix/server_local.c): the screen, GPIO and
 # the input simulations, and one more event source per domain for them.
-SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c $(INPUT_SRCS) $(SCREEN_SRCS)
-SERVER_LOCAL_FLAGS = $(filter-out -DGOGO_MAX_SOURCES=%,$(SERVER_WORKER_FLAGS)) -DGOGO_MAX_SOURCES=8u -Iruntime/input -Iruntime/gpio -Iruntime/screen -Iruntime/console
+SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c platform/linux/boards_gen.c $(INPUT_SRCS) $(SCREEN_SRCS)
+SERVER_LOCAL_FLAGS = $(filter-out -DGOGO_MAX_SOURCES=%,$(SERVER_WORKER_FLAGS)) -DGOGO_MAX_SOURCES=8u -Iruntime/input -Iruntime/gpio -Iruntime/screen -Iruntime/console -Iplatform/linux
 $(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_TLS_FLAGS) $(SERVER_LOCAL_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_TLS_SRCS) $(SERVER_TLS_LIBS)

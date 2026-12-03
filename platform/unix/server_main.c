@@ -29,6 +29,7 @@
 #include "../../runtime/server/peer_network.h"
 #include "../../runtime/server/peer_bridge.h"
 #include "server_local.h"
+#include "board_profile.h"
 #include "input_unix.h"
 #include "screen_unix.h"
 #include "image.h"
@@ -126,7 +127,14 @@ static void usage(FILE *f, bool all) {
           "  --screen MODE           the screen: ansi, text or none (default ansi on a terminal, else text)\n"
           "  --key C=PIN             key C presses simulated GPIO input pin PIN (0..63; repeatable)\n"
           "  --actor-memory SIZE, --memory SIZE, --max-actors N, --max-ports N, --bytes-handles N[/M]\n"
-          "                          the VM's limits, as for 'gogo run' ('gogo help run')\n\n"
+          "                          the VM's limits, as for 'gogo run' ('gogo help run')\n"
+          "  --board PROFILE         run as board PROFILE (rpi, rpi-whisplay, rpi-whisplay-joy): its\n"
+          "                          drivers only, /flash always (--fs-root, default\n"
+          "                          ~/.local/share/gogo), never /sd\n"
+          "  --simulate              with --board: the board's hardware simulated here (gpio from\n"
+          "                          standard input, the screen on the terminal); --screen and --key\n"
+          "                          need it\n"
+          "  --provides              with --board: print the requirement names it provides, and exit\n\n"
           "Placement (Linux):\n"
           "  --cpu ID:CPU            run domain ID on that CPU\n"
           "  --numa ID:NODE          run domain ID on the CPUs of NUMA node NODE (memory first-touch)\n"
@@ -140,6 +148,7 @@ static void usage(FILE *f, bool all) {
           "Examples:\n"
           "  gogo build -o app.ggb app\n"
           "  gogo-server app.ggb                     # what 'gogo run app' does\n"
+          "  gogo-server --board rpi-whisplay --simulate app.ggb   # a Pi program, here\n"
           "  gogo-server init-id /var/lib/gogo/state\n"
           "  gogo-server --peer-config /etc/gogo/peer.conf --domain 1:app.ggb --domain 2:app.ggb\n"
           "  gogo-server --star --domain 1:hub.ggb --config 1:hub.conf\n", f);
@@ -171,7 +180,7 @@ static void fail(const char *fmt, ...) {
 
 /* The flags that take no value; all other flags take one. */
 static bool flag_is_switch(const char *f) {
-    static const char *const sw[] = { "--help", "--help-all", "--star", "--print-limits" };
+    static const char *const sw[] = { "--help", "--help-all", "--star", "--print-limits", "--simulate", "--provides" };
     for (size_t i = 0; i < sizeof sw / sizeof sw[0]; i++) if (!strcmp(f, sw[i])) return true;
     return false;
 }
@@ -454,19 +463,52 @@ static void *local_fs_alloc(void *ctx, size_t n) { (void)ctx; return malloc(n ? 
 static void local_fs_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
 static const gogo_host local_fs_host = { .size = sizeof(gogo_host), .alloc = local_fs_alloc, .free = local_fs_free };
 
+/* --board NAME: the built-in profile, or a usage error naming them. */
+static const BoardProfile *board_named(const char *name) {
+    const BoardProfile *p = board_profile_find(name);
+    if (!p) {
+        char names[256] = "";
+        for (uint32_t i = 0; i < board_profile_count; i++)
+            snprintf(names + strlen(names), sizeof names - strlen(names), "%s%s", i ? ", " : "", board_profiles[i].name);
+        usage_error("unknown board %s (the boards are %s)", name, names);
+    }
+    return p;
+}
+
+/* gogo-server --board P [--simulate] --provides: the requirement names the
+ * board's local domain provides, one a line (what 'gogo' checks a target's
+ * set against). */
+static int local_provides(int argc, char **argv) {
+    const BoardProfile *profile = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--board") && i + 1 < argc) {
+            if (!(profile = board_named(argv[++i]))) return EXIT_FAIL;
+        } else if (strcmp(argv[i], "--simulate") && strcmp(argv[i], "--provides")) {
+            return usage_error("--provides takes only --board PROFILE and --simulate");
+        }
+    }
+    if (!profile) return usage_error("--provides needs --board PROFILE");
+    const char *names[64];
+    size_t n = server_local_provides(server_local_board_sim(profile), names, 64);
+    for (size_t i = 0; i < n && i < 64; i++) printf("%s\n", names[i]);
+    return EXIT_OK;
+}
+
 static int local_main(int argc, char **argv, int image_at) {
     const char *fs_root = NULL, *path = argv[image_at];
     int64_t fs_quota = -1;
     uint64_t actor_memory = 0, memory = 0, max_actors = 0, max_ports = 0, max_links = 0, handles = 0, per_actor = 0;
-    bool memory_set = false;
+    bool memory_set = false, simulate = false, screen_set = false, key_set = false;
+    const BoardProfile *profile = NULL;
     for (int i = 1; i < image_at; i++) {
         const char *option = argv[i];
         if (!strcmp(option, "-h") || !strcmp(option, "--help")) { usage(stdout, false); return EXIT_OK; }
         if (!strcmp(option, "--help-all")) { usage(stdout, true); return EXIT_OK; }
+        if (!strcmp(option, "--simulate")) { simulate = true; continue; }
         bool local = !strcmp(option, "--fs-root") || !strcmp(option, "--fs-quota") || !strcmp(option, "--screen") ||
             !strcmp(option, "--key") || !strcmp(option, "--actor-memory") || !strcmp(option, "--memory") ||
             !strcmp(option, "--max-actors") || !strcmp(option, "--max-ports") || !strcmp(option, "--max-links") ||
-            !strcmp(option, "--bytes-handles");
+            !strcmp(option, "--bytes-handles") || !strcmp(option, "--board");
         if (!local && (flag_is_switch(option) || flag_known(option)))
             return usage_error("%s is for a server (--star or --peer-config, with --domain); '%s APP.ggb' runs one "
                                "program on this computer", option, prog);
@@ -475,12 +517,16 @@ static int local_main(int argc, char **argv, int image_at) {
         const char *value = argv[++i];
         uint64_t v;
         if (!strcmp(option, "--fs-root")) fs_root = value;
-        else if (!strcmp(option, "--fs-quota")) {
+        else if (!strcmp(option, "--board")) {
+            if (!(profile = board_named(value))) return EXIT_FAIL;
+        } else if (!strcmp(option, "--fs-quota")) {
             if (!local_num(value, true, (uint64_t)INT64_MAX, &v)) return usage_error("bad --fs-quota %s", value);
             fs_quota = (int64_t)v;
         } else if (!strcmp(option, "--screen")) {
             if (!screen_unix_set_mode(value)) return usage_error("bad --screen %s (want ansi, text or none)", value);
+            screen_set = true;
         } else if (!strcmp(option, "--key")) {
+            key_set = true;
             char c, tail; int pin;
             if (sscanf(value, "%c=%d%c", &c, &pin, &tail) != 2 || !input_unix_add_key(c, pin))
                 return usage_error("bad --key %s (want <char>=<pin>, pin 0..63)", value);
@@ -504,6 +550,31 @@ static int local_main(int argc, char **argv, int image_at) {
                 (slash && (!local_num(slash + 1, false, 0xFFFF, &per_actor) || !per_actor)))
                 return usage_error("bad --bytes-handles %s (want N or N/M, 1..65535)", value);
         } else return usage_error("unknown flag %s", option);
+    }
+    /* --board: the board's own drivers, simulated here or (Linux) real. */
+    const ServerLocalPorts *local_ports = &server_local_ports;
+    if (simulate && !profile) return usage_error("--simulate goes with --board PROFILE");
+    if (profile && !simulate) {
+        if (screen_set || key_set) return usage_error("--screen and --key simulate a board's hardware: add --simulate");
+        fail("--board %s on its hardware needs the Linux board platform, not in this build; "
+             "add --simulate to run the program here with the board simulated", profile->name);
+        return EXIT_FAIL;
+    }
+    if (profile) local_ports = server_local_board_sim(profile);
+    /* A board always has /flash: --fs-root, else ~/.local/share/gogo. */
+    char board_root[PATH_MAX];
+    if (profile && !fs_root) {
+        const char *home = getenv("HOME");
+        if (!home || !*home || snprintf(board_root, sizeof board_root, "%s/.local/share/gogo", home) >= (int)sizeof board_root) {
+            fail("--board needs --fs-root DIR (no $HOME for the default ~/.local/share/gogo)");
+            return EXIT_FAIL;
+        }
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof parent, "%s/.local", home);
+        (void)mkdir(parent, 0755);
+        snprintf(parent, sizeof parent, "%s/.local/share", home);
+        (void)mkdir(parent, 0755);
+        fs_root = board_root;
     }
     /* The image: a wide one (target host). */
     Entry entry; memset(&entry, 0, sizeof entry);
@@ -561,7 +632,7 @@ static int local_main(int argc, char **argv, int image_at) {
         }
         mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/flash", .quota = -1,
             .backend = fs_dir_vfs(dirs[0]), .backend_ctx = dirs[0], .backend_at = fs_dir_at() };
-        if (!stat(sd, &st) && S_ISDIR(st.st_mode) && (dirs[1] = fs_dir_open(&local_fs_host, NULL, sd, fs_quota, NULL)))
+        if (!profile && !stat(sd, &st) && S_ISDIR(st.st_mode) && (dirs[1] = fs_dir_open(&local_fs_host, NULL, sd, fs_quota, NULL)))
             mounts[mount_count++] = (ServerFsMount){ .domain = 1, .prefix = "/sd", .quota = -1,
                 .backend = fs_dir_vfs(dirs[1]), .backend_ctx = dirs[1], .backend_at = fs_dir_at() };
     }
@@ -581,7 +652,7 @@ static int local_main(int argc, char **argv, int image_at) {
     for (int attempt = 0; attempt < 5 && rc != SERVER_OK; attempt++) {
         if (attempt && !local_peer_config(&lp, &peer)) break; /* a new port: the last one was taken */
         ServerRuntimeConfig config; server_runtime_defaults(&config);
-        config.write = local_output; config.local = &server_local_ports; config.peer = &peer;
+        config.write = local_output; config.local = local_ports; config.peer = &peer;
         config.fs_mounts = mounts; config.fs_mount_count = mount_count;
         config.fs_open = 4; /* a board's (and gogovm's) open files */
         if (pthread_sigmask(SIG_BLOCK, &signals, &old)) break;
@@ -624,7 +695,8 @@ done:
 /* A flag's name without its dashes is a switch (no value). */
 static bool switch_name(const char *a) {
     while (*a == '-') a++;
-    return !strcmp(a, "h") || !strcmp(a, "help") || !strcmp(a, "help-all") || !strcmp(a, "star") || !strcmp(a, "print-limits");
+    return !strcmp(a, "h") || !strcmp(a, "help") || !strcmp(a, "help-all") || !strcmp(a, "star") || !strcmp(a, "print-limits") ||
+        !strcmp(a, "simulate") || !strcmp(a, "provides");
 }
 /* Where the program image is (local mode: the first argument that is not
  * a flag, a flag's value or a command), or 0. Arguments after it are the
@@ -645,6 +717,8 @@ int main(int argc, char **argv) {
     set_prog(argv[0]);
     int image_at = image_index(argc, argv);
     if (!long_flags(image_at ? image_at : argc, argv)) return EXIT_FAIL;
+    for (int i = 1; i < argc && !image_at; i++)
+        if (!strcmp(argv[i], "--provides")) return local_provides(argc, argv);
     if (image_at) return local_main(argc, argv, image_at);
     if (argc < 2) return usage_error("missing a mode: --peer-config FILE or --star, with --domain ID:APP.ggb");
     if (argc > 1024) return usage_error("too many arguments (at most 1023)");

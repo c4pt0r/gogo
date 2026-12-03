@@ -12,4 +12,11 @@
 /* The hooks a local domain runs with (ServerRuntimeConfig.local). */
 extern const ServerLocalPorts server_local_ports;
 
+/* The hooks of board profile p simulated on this computer (gogo-server
+ * --board P --simulate): p's drivers only (gpio with p's pins, reserved
+ * lines and aliases; the screen at p's grid when p has one) and /flash
+ * only. Call once, before the runtime is made. */
+struct BoardProfile;
+const ServerLocalPorts *server_local_board_sim(const struct BoardProfile *p);
+
 #endif

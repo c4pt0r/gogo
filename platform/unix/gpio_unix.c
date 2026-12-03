@@ -74,6 +74,8 @@ void gpio_unix_set_aliases(const GpioAlias *aliases, uint32_t n) {
 
 void gpio_unix_set_reserved(const uint32_t *mask) { gpio_unix_hal.reserved = mask; }
 
+void gpio_unix_set_npins(uint32_t n) { gpio_unix_hal.npins = n && n < GPIO_UNIX_NPINS ? n : GPIO_UNIX_NPINS; }
+
 const PortDriver gpio_unix_driver = GPIO_DRIVER(&gpio_unix_hal);
 
 /* ---- input (the shared reader, input_unix.c, calls this) ---- */

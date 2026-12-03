@@ -33,7 +33,19 @@ typedef struct ServerLocalPorts {
     void (*readable)(void);
     /* sys.Config for a key no setting has: its value's length (-1: none). */
     int32_t (*config_get)(const uint8_t *key, uint32_t len, uint8_t *out, uint32_t cap);
+    /* Optional (NULL: none): called on every loop pass of the domain, busy
+     * or not, before it decides whether to wait, with the monotonic now in
+     * ms; must not block (a board reads its pending gpio edges here, so a
+     * domain that never idles still sees them). */
+    void (*pump)(uint64_t now_ms);
+    /* true: the board lists /flash only, never /sd (a Linux board); false:
+     * /flash and /sd, mounted or not. */
+    bool flash_only;
 } ServerLocalPorts;
+/* The requirement names a local domain with these hooks provides (its
+ * drivers, the local ones, its mounts, float), into out[0..cap); the
+ * count, which may exceed cap. */
+size_t server_local_provides(const ServerLocalPorts *local, const char **out, size_t cap);
 typedef struct ServerDomainConfig {
     uint32_t id;
     const void *image;

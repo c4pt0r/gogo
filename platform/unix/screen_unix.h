@@ -16,6 +16,10 @@ bool screen_unix_set_mode(const char *name);
  * safe (input_unix.c's fatal-signal handler calls it). */
 void screen_unix_restore(void);
 
+/* Before any VM runs: a simulated board's grid, both the default size and
+ * the largest (default 40 x 11, up to 255 x 32). */
+void screen_unix_set_size(uint8_t cols, uint8_t rows);
+
 extern const PortDriver screen_unix_driver;
 
 #endif

@@ -25,8 +25,9 @@
  *    shown.
  *  - none: nothing is drawn (the port still works).
  *
- * The grid is 40 x 11 by default (the boards' size); Config may ask for up
- * to 255 x 32. */
+ * The grid is 40 x 11 by default (the ESP32 boards' size); Config may ask
+ * for up to 255 x 32. A simulated board (gogo-server --board P --simulate)
+ * sets its own size, which is then both the default and the largest. */
 #include "screen_unix.h"
 
 #include <stdio.h>
@@ -165,7 +166,12 @@ static void u_close(void) {
     }
 }
 
-static const ScreenHw unix_screen_hw = { 40, 11, SCREEN_MAX_COLS, SCREEN_MAX_ROWS, SCREEN_A_ALL, u_open, u_present, u_close };
+static ScreenHw unix_screen_hw = { 40, 11, SCREEN_MAX_COLS, SCREEN_MAX_ROWS, SCREEN_A_ALL, u_open, u_present, u_close };
+
+void screen_unix_set_size(uint8_t cols, uint8_t rows) {
+    unix_screen_hw.def_cols = unix_screen_hw.max_cols = cols;
+    unix_screen_hw.def_rows = unix_screen_hw.max_rows = rows;
+}
 
 static int s_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32_t n) {
     (void)index;
