@@ -1515,7 +1515,13 @@ SERVER_PEER_BRIDGE_TEST_SRCS = $(filter-out runtime/server/peer_bridge_posix.c,$
 $(BUILD)/test_peer_bridge: runtime/server/test/test_peer_bridge.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_WORKER_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ runtime/server/test/test_peer_bridge.c $(SERVER_PEER_BRIDGE_TEST_SRCS)
-test-peer-worker: $(BUILD)/test_peer_worker $(BUILD)/test_peer_bridge peer-worker-images
+# The bridge's word protocol as a model: every interleaving of 2 writers and
+# 2 readers (design §6.5), with each rule also broken to show it is checked.
+$(BUILD)/test_peer_words: runtime/server/test/test_peer_words.c $(FLAGS_STAMP)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ runtime/server/test/test_peer_words.c
+test-peer-worker: $(BUILD)/test_peer_worker $(BUILD)/test_peer_bridge $(BUILD)/test_peer_words peer-worker-images
+	$(BUILD)/test_peer_words
 	$(BUILD)/test_peer_bridge
 	GOGO_PEER_WORKER_IMAGE=$(CURDIR)/$(BUILD)/peer-worker.ggb GOGO_PEER_COMPACT_IMAGE=$(CURDIR)/$(BUILD)/peer-compact.ggb $(BUILD)/test_peer_worker
 test-peer-worker-san:
