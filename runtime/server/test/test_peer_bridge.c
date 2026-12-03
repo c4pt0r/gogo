@@ -126,7 +126,10 @@ static uint64_t cleaned_count;
 static PeerResult stub_cleaned(void *xp, const ServerPeerRouteToken *t) {
     IoShard *x = xp; ServerPeerBridge *b = x->bridge;
     /* Only the shard that controls the route reports it cleaned (§7.3). */
-    pthread_mutex_lock(&b->mu); CHECK(b->routes[t->slot].shard == x->index); pthread_mutex_unlock(&b->mu);
+    pthread_mutex_lock(&b->mu); CHECK(b->routes[t->slot].shard == x->index);
+    /* CLEANED may free the lease and a new connection may bring the slot
+     * up at once: the route must have stopped retiring before it. */
+    CHECK(!b->routes[t->slot].retiring && !(LOAD(&b->route_words[t->slot]) & WORD_RETIRING)); pthread_mutex_unlock(&b->mu);
     CHECK(t->slot < NETWORK*4 && __atomic_load_n(&cleaned_generation[t->slot], __ATOMIC_RELAXED) < t->generation);
     __atomic_store_n(&cleaned_generation[t->slot], t->generation, __ATOMIC_RELAXED);
     __atomic_add_fetch(&cleaned_count, 1, __ATOMIC_RELAXED); return PEER_OK;

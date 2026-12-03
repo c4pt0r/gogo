@@ -900,16 +900,24 @@ static void announcements(IoShard *x) {
  * collect them (a route is never both: fail_requested needs it active,
  * retiring needs it inactive), the mux calls after it, one more lock only
  * if something was cleaned. No lock at all while both lists are empty. */
+/* A clean retiring route stops retiring in the same critical section that
+ * picks it, before its CLEANED reaches the mux: CLEANED can release the
+ * peer's lease, after which a new connection (on any shard) may bring the
+ * slot up again, and mux_up requires a slot that is no longer retiring.
+ * Only this shard cleans its routes, so the CLEANED that follows cannot be
+ * overtaken; a refused one (a token the mux no longer has) leaves nothing
+ * to retire. */
 static void terminals(IoShard *x) {
     ServerPeerBridge *b = x->bridge;
     if (!LOAD(&x->failing_count) && !LOAD(&x->retiring_count)) return;
-    TerminalWork *w = x->terminal_work; uint32_t n = 0; bool cleaned = false;
+    TerminalWork *w = x->terminal_work; uint32_t n = 0, fails;
     pthread_mutex_lock(&b->mu);
     while (x->failing.count) {
         SharedRoute *s = &b->routes[x->failing.at[x->failing.count-1]];
         w[n++] = (TerminalWork){.token=s->value.token, .why=s->reason, .slot=(uint32_t)(s-b->routes), .fail=true};
         set_fail_requested(b, s, false);
     }
+    fails = n;
     for (uint32_t k = 0; k < x->retiring.count; ++k) {
         uint32_t slot = x->retiring.at[k]; SharedRoute *s = &b->routes[slot];
         if (LOAD(&s->pending)) continue;
@@ -920,16 +928,10 @@ static void terminals(IoShard *x) {
         }
         if (clean) { assert(n < b->network_capacity); w[n++] = (TerminalWork){.token=s->value.token, .slot=slot}; }
     }
+    for (uint32_t k = fails; k < n; ++k) set_retiring(b, &b->routes[w[k].slot], false);
     pthread_mutex_unlock(&b->mu);
-    for (uint32_t k = 0; k < n; ++k) if (w[k].fail) (void)BRIDGE_MUX_FAIL(x, &w[k].token, w[k].why);
-    for (uint32_t k = 0; k < n; ++k) if (!w[k].fail) {
-        if (BRIDGE_MUX_CLEANED(x, &w[k].token) == PEER_OK) cleaned = true;
-        else w[k].slot = UINT32_MAX;
-    }
-    if (!cleaned) return;
-    pthread_mutex_lock(&b->mu);
-    for (uint32_t k = 0; k < n; ++k) if (!w[k].fail && w[k].slot != UINT32_MAX) set_retiring(b, &b->routes[w[k].slot], false);
-    pthread_mutex_unlock(&b->mu);
+    for (uint32_t k = 0; k < fails; ++k) (void)BRIDGE_MUX_FAIL(x, &w[k].token, w[k].why);
+    for (uint32_t k = fails; k < n; ++k) (void)BRIDGE_MUX_CLEANED(x, &w[k].token);
 }
 /* Private sessions bind both worker instances. They never enter TLS/wire
  * negotiation and cannot collide with remote-peer routes: their peer is self,
