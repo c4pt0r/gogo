@@ -835,8 +835,32 @@ static void resolve_test(const void *image, size_t bytes) {
     finish(nodes);
     puts("peer worker: host name resolution on the blocking pool PASS");
 }
-/* --io-cpu in peer mode: gogo-io runs on the listed CPU (Linux). */
+/* --io-cpu in peer mode: a list the host refuses is refused by new, before
+ * gogo-io starts or the listener binds; gogo-io runs on the listed CPU
+ * (Linux). */
+static void io_cpu_refused(const void *image, size_t bytes) {
+    Node nodes[1]; setup_n(nodes, 1); Node *n = &nodes[0];
+    ServerDomainConfig d; server_domain_defaults(&d); d.id = 1; d.image = image; d.image_bytes = bytes;
+    ServerRuntimeConfig config; server_runtime_defaults(&config);
+    config.peer = &n->fixture.config; config.write = capture; config.ctx = &n->capture;
+#ifdef __linux__
+    cpu_set_t mask; CHECK(sched_getaffinity(0, sizeof mask, &mask) == 0);
+    int outside = -1; for (int i = 0; i < 1024 && outside < 0; i++) if (i >= CPU_SETSIZE || !CPU_ISSET(i, &mask)) outside = i;
+    char text[16]; snprintf(text, sizeof text, "%d", outside);
+    CHECK(server_cpu_list_parse(text, &config.io_cpus));
+#else
+    CHECK(server_cpu_list_parse("0", &config.io_cpus));
+#endif
+    CHECK(server_runtime_new(&config, &d, 1, &n->runtime) == SERVER_INVALID && !n->runtime);
+    /* The listen port was never bound: a plain socket can take it. */
+    int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_port = htons(n->fixture.config.listen.port)};
+    CHECK(!bind(fd, (struct sockaddr *)&a, sizeof a)); close(fd);
+    finish_n(nodes, 1); puts("peer worker: an unusable --io-cpu list is refused before gogo-io starts PASS");
+}
 static void io_cpu_test(const void *image, size_t bytes) {
+    io_cpu_refused(image, bytes);
 #ifdef __linux__
     Node nodes[1]; setup_n(nodes, 1); Node *n = &nodes[0];
     cpu_set_t mask; CHECK(sched_getaffinity(0, sizeof mask, &mask) == 0);

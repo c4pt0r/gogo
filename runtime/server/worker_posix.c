@@ -352,8 +352,9 @@ bool server_cpu_list_parse(const char *text, ServerCpuList *out) {
     memset(out, 0, sizeof *out);
     const char *p = text; bool any = false;
     while (p && *p) {
+        if (*p < '0' || *p > '9') return false; /* strtol would skip spaces and take a sign */
         char *end; long lo = strtol(p, &end, 10), hi = lo;
-        if (end == p || *p == '-' || *p == '+' || lo < 0 || lo > 1023) return false;
+        if (end == p || lo > 1023) return false;
         p = end;
         if (*p == '-') {
             p++; if (*p < '0' || *p > '9') return false;
@@ -688,6 +689,8 @@ ServerResult server_runtime_new(const ServerRuntimeConfig *c, const ServerDomain
         c->blocking.max_input < SERVER_RESOLVE_NAME_MAX || c->blocking.max_output < SERVER_RESOLVE_ADDRESSES * 4u ||
         c->blocking.max_bytes < server_blocking_task_cost(SERVER_RESOLVE_NAME_MAX, SERVER_RESOLVE_ADDRESSES * 4u) ||
         c->reactor.prefix_bytes != 2 || c->reactor.max_frame_bytes != DIST_FRAME_MAX) return SERVER_INVALID;
+    /* Both modes, before any thread or socket exists. */
+    if (!cpu_list_empty(&c->io_cpus) && server_cpu_list_check(&c->io_cpus)) return SERVER_INVALID;
 #if GOGO_WIDE_IDENTITY
     if (c->peer && server_runtime_budget_check(c, configs, n, NULL) != SERVER_OK) return SERVER_INVALID;
 #endif

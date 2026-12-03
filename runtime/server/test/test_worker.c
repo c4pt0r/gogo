@@ -251,7 +251,8 @@ static void io_affinity(Image image) {
     ServerCpuList l;
     CHECK(server_cpu_list_parse("2-5,18", &l) && l.bits[0] == 0x4003cu && !l.bits[1]);
     CHECK(server_cpu_list_parse("1023", &l) && l.bits[15] == UINT64_C(1) << 63);
-    const char *bad[] = {"", "-1", "2-", "5-2", "1024", "1,", ",1", "a", "1 2", "+1", "2--3"};
+    const char *bad[] = {"", "-1", "2-", "5-2", "1024", "1,", ",1", "a", "1 2", "+1", "2--3",
+        " 1", "1, 2", "1,-2", "1,+2", "1- 2", "1-+2", "\t1", "1 "};
     for (unsigned i = 0; i < sizeof bad/sizeof *bad; i++) CHECK(!server_cpu_list_parse(bad[i], &l));
     ServerDomainConfig d; config(&d, image, 0, NULL, 0);
     ServerRuntimeConfig c; server_runtime_defaults(&c); c.reactor.max_connections = 16; c.write = capture;
