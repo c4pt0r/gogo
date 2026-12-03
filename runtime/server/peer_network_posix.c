@@ -1853,6 +1853,14 @@ void server_peer_network_free(ServerPeerNetwork *n) {
     if (!n) return;
     if (n->reactor) server_peer_network_stop(n);
     else if (n->listener >= 0) close(n->listener);
+    ServerPeerControl *c = n->control;
+    /* Unregistered before the RX inbox goes: other shards wake it (hand-offs,
+     * gossip, admissions) through the control block. */
+    if (c) {
+        lock(c);
+        if (c->networks[n->shard] == n) { c->networks[n->shard] = NULL; c->closed[n->shard] = true; handoff_close_locked(c, n->shard); }
+        unlock(c);
+    }
     server_reactor_free(n->reactor); server_inbox_free(n->rx);
 #if GOGO_PEER_TLS
     if (n->ends) for (uint32_t i = 0; i < n->capacity; i++) {
@@ -1865,13 +1873,7 @@ void server_peer_network_free(ServerPeerNetwork *n) {
     server_budget_free(n->tls_budget);
     free(n->tls_keys); free(n->tls_slots);
 #endif
-    ServerPeerControl *c = n->control;
-    if (c) {
-        lock(c);
-        if (c->networks[n->shard] == n) { c->networks[n->shard] = NULL; c->closed[n->shard] = true; handoff_close_locked(c, n->shard); }
-        unlock(c);
-        if (c->owned) server_peer_control_free(c);
-    }
+    if (c && c->owned) server_peer_control_free(c);
     free(n->ends); free(n->active_end); free(n->handoff_scratch); free(n->events); free(n);
 }
 ServerResult server_peer_network_new(const ServerPeerHost *h, const ServerPeerNetworkConfig *c,
