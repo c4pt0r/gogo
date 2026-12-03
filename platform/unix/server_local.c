@@ -24,13 +24,14 @@ void platform_write_err(const char *s, size_t n) {
     fwrite(s, 1, n, stderr);
 }
 
+/* CLOCK_MONOTONIC milliseconds, the VM's own base (the worker's h_now):
+ * the simulated ports stamp events with it (gpio_unix.c's key edges), and
+ * gpio_event turns a stamp into VM time by subtracting the VM's t0, so it
+ * must not count from anything else. */
 uint64_t platform_now_ms(void) {
-    static uint64_t start;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-    if (!start) start = now ? now : 1;
-    return now - start;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 /* The domain's wake, set while it is attached. Only the domain's thread

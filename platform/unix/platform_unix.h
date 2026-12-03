@@ -25,7 +25,7 @@ extern const PortDriver *const unix_base_ports[];
 void platform_write(const char *s, size_t n);
 void platform_write_err(const char *s, size_t n);
 extern void (*platform_unix_err_hook)(const char *, size_t);  /* test-only stderr capture */
-uint64_t platform_now_ms(void);          /* ms since first use, or the simulated clock */
+uint64_t platform_now_ms(void);          /* ms since first use, or the simulated clock (gogo-server local mode: CLOCK_MONOTONIC ms, the VM base) */
 uint32_t platform_random(void);
 void platform_wait(uint32_t ms);         /* latched: see platform_notify */
 void platform_notify(void);              /* any thread, async-signal-safe */
