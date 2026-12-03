@@ -77,7 +77,7 @@ static void on_signal(int signal) {
     else interrupted = signal == SIGTERM ? 2 : 1;
 }
 /* A board's hang-up (its ssh session closed): a stop, like SIGTERM, so the
- * hardware is left in its safe state; the process then dies by SIGHUP. */
+ * hardware is left in its safe state. */
 static void on_hangup(int signal) { (void)signal; interrupted = 3; }
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -711,7 +711,11 @@ static int local_main(int argc, char **argv, int image_at) {
 #if GOGO_LINUX_BOARD
         if (board_real) board_linux_stop();   /* the LCD dark, before dying by the signal */
 #endif
-        int sig = stopped_by == 2 ? SIGTERM : stopped_by == 3 ? SIGHUP : SIGINT; /* die by it, as gogovm does */
+        int sig = stopped_by == 2 ? SIGTERM : stopped_by == 3 ? SIGHUP : SIGINT;
+        /* A board exits with 128+N instead: over ssh (gogo run to a Pi) a
+         * death by signal reaches the OpenSSH client as its own 255. */
+        if (profile) return 128 + sig;
+        /* Die by it, as gogovm does. */
         signal(sig, SIG_DFL); raise(sig);
     }
 done:

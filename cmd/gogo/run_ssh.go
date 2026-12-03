@@ -14,7 +14,13 @@ package main
 //  3. run it in the foreground, gogo-server --board <target>, with a
 //     terminal on the Pi (ssh -tt), so Ctrl-C reaches the program there
 //     and a dropped connection hangs it up (gogo-server stops the board
-//     cleanly on SIGHUP too). The exit status is the program's.
+//     cleanly on SIGHUP too). The exit status is the program's; a stop by
+//     signal N gives 128+N (Ctrl-C: 130), as on host: gogo-server in board
+//     mode exits with that status rather than dying by the signal, because
+//     the OpenSSH client turns a remote death by signal into its own 255.
+//     The remote command is gogo-server alone, so the remote shell execs
+//     it and it is the session leader that a hang-up signals (a wrapping
+//     shell would take the SIGHUP itself).
 //
 // $GOGO_SSH names another ssh program (the tests' fake).
 

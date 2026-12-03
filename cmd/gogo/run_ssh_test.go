@@ -3,12 +3,64 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+// TestMain: with $GOGO_TEST_FAKE_SSH set, this test binary is a fake ssh
+// (fakeSSH) instead of the tests.
+func TestMain(m *testing.M) {
+	if os.Getenv("GOGO_TEST_FAKE_SSH") != "" {
+		os.Exit(fakeSSH(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeSSH behaves as the OpenSSH client for 'gogo run': ssh [-T|-tt]
+// [-o X] [-p N] -- DEST COMMAND... runs the command with sh -c in the
+// environment of a non-interactive ssh command on the Pi ($HOME is
+// $GOGO_TEST_FAKE_HOME, PATH without ~/.local/bin), and exits with its
+// status; when the remote command died by a signal, it exits 255, as the
+// real client does (it ignores the server's exit-signal).
+func fakeSSH(args []string) int {
+	for len(args) > 0 && args[0] != "--" {
+		switch args[0] {
+		case "-T", "-t", "-tt":
+			args = args[1:]
+		case "-o", "-p":
+			args = args[2:]
+		default:
+			os.Stderr.WriteString("fake ssh: unexpected " + args[0] + " before --\n")
+			return 254
+		}
+	}
+	if len(args) < 3 {
+		os.Stderr.WriteString("fake ssh: want -- DEST COMMAND\n")
+		return 254
+	}
+	cmd := exec.Command("/bin/sh", "-c", strings.Join(args[2:], " "))
+	cmd.Env = []string{"HOME=" + os.Getenv("GOGO_TEST_FAKE_HOME"), "PATH=/usr/bin:/bin"}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 255
+		}
+		return exit.ExitCode()
+	}
+	if err != nil {
+		return 254
+	}
+	return 0
+}
 
 func TestParseSSHPort(t *testing.T) {
 	cases := []struct {
@@ -112,5 +164,40 @@ func TestRunOverSSH(t *testing.T) {
 	// A serial port is not a Pi's.
 	if code, err := runCmd([]string{"-port", "/dev/cu.x", filepath.Join(work, "app")}); code != exitUsage || err == nil || !strings.Contains(err.Error(), "give its ssh address") {
 		t.Errorf("a serial port for a Pi: %d %v", code, err)
+	}
+}
+
+// A program on the Pi stopped by a signal (Ctrl-C on the Pi's terminal, a
+// hang-up) gives 'gogo run' the status 128+N: gogo-server in board mode
+// exits with it (TestBoardSignalStatus) and ssh carries it. Were it to
+// die by the signal, the client would exit 255, as the fake ssh does; the
+// remote command must be gogo-server alone (no wrapping shell), so it
+// gets the hang-up itself.
+func TestRunOverSSHSignal(t *testing.T) {
+	work := t.TempDir()
+	home := filepath.Join(work, "pi-home")
+	writeFiles(t, work, map[string]string{
+		".git/HEAD":                      "x\n",
+		"pi-home/.local/bin/gogo-server": "#!/bin/sh\nexit 1\n",
+		"app/gogo.toml":                  "target = \"rpi-whisplay\"\nport = \"ssh://pi\"\n",
+		"app/main.gg":                    "package main\n\nfunc main() { println(\"hi\") }\n",
+	})
+	if err := os.Chmod(filepath.Join(home, ".local", "bin", "gogo-server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOGO_SSH", os.Args[0])
+	t.Setenv("GOGO_TEST_FAKE_SSH", "1")
+	t.Setenv("GOGO_TEST_FAKE_HOME", home)
+	for _, c := range []struct {
+		sig  string
+		want int
+	}{{"INT", 130}, {"HUP", 129}, {"TERM", 143}} {
+		// gogo-server's board mode: 128+N after the stop.
+		os.WriteFile(filepath.Join(home, ".local", "bin", "gogo-server"),
+			[]byte(fmt.Sprintf("#!/bin/sh\necho stopped by SIG%s\nexit %d\n", c.sig, c.want)), 0o755)
+		code, err := runCmd([]string{filepath.Join(work, "app")})
+		if err != nil || code != c.want {
+			t.Errorf("remote stop by SIG%s: gogo run %d %v, want %d", c.sig, code, err, c.want)
+		}
 	}
 }

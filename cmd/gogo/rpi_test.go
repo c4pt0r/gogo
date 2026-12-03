@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,4 +285,51 @@ func main() {
 		t.Errorf("a busy program missed key presses:\n%s", got)
 	}
 	cmd.Wait()
+}
+
+// A board stopped by SIGINT, SIGTERM or SIGHUP exits 128+N after leaving
+// the hardware safe, rather than dying by the signal: over ssh the OpenSSH
+// client would turn a death by signal into its own 255 (gogo run to a Pi
+// then reports the program's status, 130 for Ctrl-C).
+func TestBoardSignalStatus(t *testing.T) {
+	server := realServer(t)
+	work := t.TempDir()
+	writeFiles(t, work, map[string]string{
+		"prog/main.gg": "package main\n\nimport \"gogo/actor\"\n\nfunc main() {\n\tprintln(\"waiting\")\n\tactor.Sleep(60000)\n}\n",
+	})
+	image := filepath.Join(work, "prog.ggb")
+	if err := build([]string{"--target", "rpi", "-o", image, filepath.Join(work, "prog")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sig  syscall.Signal
+		want int
+	}{{syscall.SIGINT, 130}, {syscall.SIGTERM, 143}, {syscall.SIGHUP, 129}} {
+		out := filepath.Join(work, "out")
+		f, err := os.Create(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(server, "--board", "rpi", "--simulate", "--fs-root", filepath.Join(work, "fs"), image)
+		cmd.Stdout, cmd.Stderr = f, f
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if b, _ := os.ReadFile(out); strings.Contains(string(b), "waiting") {
+				break
+			}
+			if time.Now().After(deadline) {
+				cmd.Process.Kill()
+				t.Fatal("the program never started")
+			}
+		}
+		cmd.Process.Signal(c.sig)
+		err = cmd.Wait()
+		f.Close()
+		ws, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
+		if ws.Signaled() || ws.ExitStatus() != c.want {
+			t.Errorf("%v: %v (signaled %v), want exit %d", c.sig, err, ws.Signaled(), c.want)
+		}
+	}
 }

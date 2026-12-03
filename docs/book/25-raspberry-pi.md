@@ -133,8 +133,12 @@ builds the image, then makes three ssh connections:
 3. **It runs the program in the foreground**: `gogo-server --board
    rpi-whisplay` with a terminal on the Pi. The output streams back,
    Ctrl-C ends the program, and `gogo run`'s exit status is the
-   program's. If the connection drops, the Pi side hangs up and
-   `gogo-server` stops the program cleanly.
+   program's; a program stopped by a signal gives 128 plus the signal's
+   number, as on host (130 for Ctrl-C). If the connection drops, the Pi
+   side hangs up and `gogo-server` stops the program cleanly. (In board
+   mode `gogo-server` exits with 128+N after a stop by signal instead of
+   dying by the signal: the ssh client would report a remote death by
+   signal as its own failure, 255.)
 
 `/flash` is `~/.local/share/gogo/flash` on the Pi. There is no `/sd`.
 VM flags (`-memory`, `-max-actors` and so on, or `gogo.toml`'s `[vm]`)
