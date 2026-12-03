@@ -125,9 +125,9 @@ static void *run(void *ctx) {
         }
         server_inbox_ack(x->commands);
         if (stopped) break;
-        /* Other shards' changes do not wake shard 0, which reports the
-         * shared diagnostics: it refreshes them often. */
-        CHECK(server_peer_network_step(x->net, n->shards > 1 && !x->index ? 20 : 1000) == SERVER_OK);
+        /* A change to the shared diagnostics on another shard wakes shard 0,
+         * which reports them. */
+        CHECK(server_peer_network_step(x->net, 1000) == SERVER_OK);
         ServerPeerNetworkStats stats; server_peer_network_stats(x->net, &stats);
         bool done = server_peer_network_drained(x->net);
         uint32_t cursor = 0, capacity = server_peer_network_diag_capacity(x->net); ServerPeerDiag d;

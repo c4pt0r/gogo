@@ -100,6 +100,7 @@ struct ServerPeerControl {
     bool owned; /* created by its only network */
     uint64_t serial; /* atomic, bumped by unlock_changed: a shard re-plans its dials when it moved */
     uint64_t diag_serial; /* atomic */
+    uint64_t diag_woken; /* mu: the diag_serial shard 0 was last woken for */
     uint64_t members_epoch; /* atomic copy of members.epoch */
     Remote *remote;
     Rival rivals[SERVER_PEER_RIVALS];
@@ -171,7 +172,16 @@ static uint64_t after(uint64_t now, uint32_t ms) { return now > UINT64_MAX-ms ? 
 #define LOAD(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
 static void lock(ServerPeerControl *c) { pthread_mutex_lock(&c->mu); }
-static void unlock(ServerPeerControl *c) { pthread_mutex_unlock(&c->mu); }
+/* mu held. Shard 0 reports the shared diagnostics: another shard's change
+ * to them wakes it (under mu, so shard 0's inbox cannot be freed meanwhile;
+ * a shard leaves the block before freeing its inbox). */
+static void diag_wake_locked(ServerPeerControl *c) {
+    if (c->shards < 2 || !c->networks[0]) return;
+    uint64_t serial = __atomic_load_n(&c->diag_serial, __ATOMIC_RELAXED);
+    if (serial == c->diag_woken) return;
+    c->diag_woken = serial; server_inbox_wake(c->networks[0]->rx);
+}
+static void unlock(ServerPeerControl *c) { diag_wake_locked(c); pthread_mutex_unlock(&c->mu); }
 /* After a change that can start or stop a dial (a lease, a candidate's
  * address or attempts, the admission count): every shard re-plans. Only
  * such changes bump the serial; an unlock without one must not, or every
@@ -1169,8 +1179,8 @@ static void activated(ServerPeerNetwork *n, uint32_t slot) {
                                    c->members.capacity*sizeof *c->member_seen);
 #endif
     pending_done_locked(n);
-    unlock_changed(c);
     diag_changed(c);
+    unlock_changed(c);
     assert(n->stats.pending); n->stats.pending--; n->stats.active++; n->stats.authenticated++;
     if (e->info.negotiated.capabilities & PEER_CAP_HEARTBEAT) {
         PeerResult result = peer_heartbeat_init(&e->heartbeat, monotonic_ms(), n->heartbeat_ms, n->heartbeat_timeout_ms);
