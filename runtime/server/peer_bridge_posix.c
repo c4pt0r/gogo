@@ -1115,10 +1115,11 @@ static void *run_io(void *ctx) {
             if (!queued.used_items) { server_peer_mux_leave(x->mux); leaving = true; }
         }
         /* Nothing left to flush after LEAVE (no peers, or all sent): shard
-         * 0 passes without waiting once every shard has drained, and polls
-         * briefly while the others finish (each wakes it when it does). */
+         * 0 passes without waiting once every shard has drained. Until then
+         * it waits like the others: each shard stores drained and then wakes
+         * shard 0, whose inbox latches a wake that comes before its poll. */
         bool flushed = leaving && server_peer_mux_drained(x->mux);
-        int wait = !flushed || x->index ? 50 : shards_drained(b) ? 0 : 5;
+        int wait = flushed && !x->index && shards_drained(b) ? 0 : 50;
         if (flushed && !LOAD(&x->drained)) { STORE(&x->drained, true); wake_shard(&b->shard[0]); }
         if (draining) { uint64_t now = now_ms(); if (now >= deadline) continue;
             if (deadline-now < (uint64_t)wait) wait = (int)(deadline-now); }
