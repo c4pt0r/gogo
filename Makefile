@@ -137,6 +137,27 @@ lint:
 test-examples: vm server $(BUILD)/gogovm_mcu gogo-cmd
 	tools/examples.sh $(BUILD)
 
+# A Linux build: the compiler's target is Linux (so a cross build for
+# linux/arm64 counts). It has the Linux board platform (platform/linux,
+# gogo-server --board PROFILE on a Raspberry Pi). LINUX_BOARD=0 leaves it out.
+LINUX_BOARD ?= $(if $(findstring linux,$(shell $(CC) -dumpmachine 2>/dev/null)),1,0)
+
+# The Linux board platform's gpio (platform/linux/gpio_linux.c) over a fake
+# kernel (Linux only: it needs <linux/gpio.h>; under qemu for arm64 in CI).
+LINUX_BOARD_TEST_SRCS = runtime/vm/test/test_main.c runtime/vm/test/test_host.c platform/linux/test/test_gpio_linux.c platform/linux/gpio_linux.c
+.PHONY: test-linux-board
+ifeq ($(LINUX_BOARD),1)
+test: test-linux-board
+test-linux-board: $(BUILD)/test_gpio_linux
+	$(QEMU) $(BUILD)/test_gpio_linux
+else
+test-linux-board:
+	@echo "test-linux-board: skipped (not a Linux build)"
+endif
+$(BUILD)/test_gpio_linux: $(LINUX_BOARD_TEST_SRCS) $(VM_SRCS) $(wildcard runtime/vm/*.h) $(wildcard runtime/vm/test/*.h) $(PLAT_HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iruntime/vm -Iruntime/net -Iruntime/stream -Iruntime/vm/test -Iruntime/gpio -Iruntime/include -Iplatform/unix -Iplatform/linux -o $@ $(LINUX_BOARD_TEST_SRCS) $(VM_SRCS)
+
 # The Raspberry Pi targets on this computer (docs/plans/2026-12-02-rpi-board-design.md
 # section 16, "simulate e2e"): gogo-server --board P --simulate registers
 # exactly each profile's derived set, the Whisplay demo runs on the
