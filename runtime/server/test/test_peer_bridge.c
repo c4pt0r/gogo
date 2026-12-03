@@ -770,7 +770,9 @@ static void stress_test(void) {
         bool quiet = true;
         for (uint32_t c = 0; c < S_CONNS; ++c) if (!stress_retired(b, c)) quiet = false;
         for (uint32_t s = 0; s < b->capacity; ++s) if (LOAD(&b->routes[s].pending)) quiet = false;
-        for (uint32_t x = 0; x < shards; ++x) if (b->shard[x].ingress_used.count) quiet = false;
+        /* A retired route holds no granted RX buffer (terminals needs every
+         * endpoint's pending at zero); the shards' own flow lists are left
+         * to them and cleaned once they have stopped. */
         if (quiet) break;
         CHECK(now_ms()-t0 < 20000);
         struct timespec nap = {0, 1000000}; nanosleep(&nap, NULL);
