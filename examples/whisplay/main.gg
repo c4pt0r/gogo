@@ -25,10 +25,9 @@
 // "17 0" lines, with "sleep 700" between them for a long press; the LED
 // lines (25, 24, 23, active low) show as "gpio: pin N = V" on stderr.
 //
-// The screen is optional (below): without one the demo runs on the
-// console alone.
-//
-//gogo:optional screen
+// The screen is required (gogo/tui needs the "screen" driver), so the
+// program builds for the boards that have one; if the screen is taken
+// when it starts, the demo still runs on the console.
 package main
 
 import (

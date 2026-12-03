@@ -1,0 +1,89 @@
+// The LCD's cost, for tools/rpi-acceptance.sh -m (design 2026-12-02
+// section 10.2): opens the screen and, for the second argument's seconds
+// (default 60), either
+//
+//	idle   draws once and waits;
+//	clock  redraws one row (a clock line) once a second;
+//	full   redraws the whole screen, every cell changed, as fast as the
+//	       port answers (each frame waits for its Done), the worst case.
+//
+// The script reads the render thread's CPU time (gogo-lcd, in
+// /proc/<pid>/task) before and after, and the server's frame statistics
+// (GOGO_LCD_STATS=1).
+package main
+
+import (
+	"gogo/actor"
+	"gogo/port"
+	"gogo/screen"
+	"gogo/strconv"
+	"gogo/sys"
+	"gogo/tui"
+)
+
+type tick struct{}
+
+func main() {
+	args := sys.Args()
+	mode, secs := "idle", 60
+	if len(args) > 0 {
+		mode = args[0]
+	}
+	if len(args) > 1 {
+		secs, _ = strconv.Atoi(args[1])
+	}
+	s, ok := tui.Open(screen.Config{})
+	if !ok {
+		println("measure: no screen")
+		return
+	}
+	println("measure:", mode, "for", secs, "s on", s.Cols, "x", s.Rows)
+	start := actor.Now()
+	end := start + int64(secs)*1000
+	frames := 0
+	f := tui.NewFrame(s)
+	tui.Clear(f)
+	tui.PrintAt(f, 0, 0, "measure "+mode)
+	tui.Flush(s)
+	self := actor.Self()
+	switch mode {
+	case "clock":
+		actor.SendAfter(self, tick{}, 1000)
+		for actor.Now() < end {
+			msg := actor.Receive()
+			if _, is := msg.(tick); is {
+				n := (actor.Now() - start) / 1000
+				f := tui.NewFrame(s)
+				tui.PrintAt(f, 0, 2, "uptime "+strconv.Itoa(int(n))+" s     ")
+				tui.Flush(s)
+				frames++
+				actor.SendAfter(self, tick{}, 1000)
+			}
+		}
+	case "full":
+		for actor.Now() < end {
+			f := tui.NewFrame(s)
+			letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+			ch := letters[frames%26 : frames%26+1]
+			line := ""
+			for i := 0; i < s.Cols; i++ {
+				line += ch
+			}
+			tui.Color(f, frames%8, (frames+4)%8)
+			for y := 0; y < s.Rows; y++ {
+				tui.PrintAt(f, 0, y, line)
+			}
+			tui.Flush(s)
+			frames++
+			for {
+				if d, is := actor.Receive().(port.Done); is && d.From == s.Port {
+					break
+				}
+			}
+		}
+	default:
+		actor.Sleep(secs * 1000)
+	}
+	println("measure: frames sent", frames)
+	tui.Close(s)
+}

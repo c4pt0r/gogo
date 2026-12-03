@@ -3,7 +3,7 @@
 # The Raspberry Pi board acceptance (docs/plans/2026-12-02-rpi-board-design.md
 # section 16), against a Pi with a Whisplay HAT over ssh:
 #
-#   tools/rpi-acceptance.sh [-i] [HOST]      (HOST default pi5-whisplay)
+#   tools/rpi-acceptance.sh [-i | -m] [HOST]      (HOST default pi5-whisplay)
 #
 # Needs: this tree's gogo (make gogo-cmd: build/gogo); gogo-server for the
 # Pi in ~/.local/bin/gogo-server there (a linux/arm64 build: make server
@@ -25,12 +25,18 @@
 #      busy domain (the pump): each burst gives one delivery;
 #   4. after every run: the backlight and LED lines are inputs pulled up
 #      (dark), and no gogo-server is left.
+#   5. the screen port opens on the LCD (40x22) and a full redraw runs.
 # With -i, then the steps a person checks at the Pi (gogo run, Ctrl-C to
 # end each): the console program (button presses, LED colours) and the
 # Whisplay demo (screen, button, LED).
+# With -m instead: the LCD's cost (design section 10.2), three 60 s runs
+# of tools/rpi-acceptance/measure (idle, a clock row a second, a full
+# redraw every frame): the render thread's CPU (gogo-lcd's utime+stime in
+# /proc) and the server's frame statistics.
 set -u
-inter=0
+inter=0 measure=0
 [ "${1:-}" = "-i" ] && { inter=1; shift; }
+[ "${1:-}" = "-m" ] && { measure=1; shift; }
 host=${1:-pi5-whisplay}
 cd "$(dirname "$0")/.." || exit 2
 gogo=build/gogo
@@ -42,7 +48,7 @@ ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 srv='$HOME/.local/bin/gogo-server'
 
-for p in leds edges console; do
+for p in leds edges console measure; do
     "$gogo" build --target rpi-whisplay -o "$tmp/$p.ggb" "tools/rpi-acceptance/$p" || exit 2
 done
 "$gogo" build --target rpi-whisplay -o "$tmp/whisplay.ggb" examples/whisplay || exit 2
@@ -50,6 +56,19 @@ scp -q "$tmp"/*.ggb "$host:/tmp/" || exit 2
 ssh "$host" "test -x $srv" || { echo "rpi-acceptance: no ~/.local/bin/gogo-server on $host" >&2; exit 2; }
 ssh "$host" 'systemctl is-active --quiet whisplay-status' && {
     echo "rpi-acceptance: whisplay-status holds the HAT's lines: sudo systemctl stop whisplay-status" >&2; exit 2; }
+
+if [ $measure = 1 ]; then
+    for mode in idle clock full; do
+        ssh "$host" "GOGO_LCD_STATS=1 $srv --board rpi-whisplay --fs-root /tmp/gogo-acc /tmp/measure.ggb $mode 60 > /tmp/acc-m.out 2>&1 &
+sleep 2; pid=\$(pgrep -nx gogo-server); tid=\$(grep -lx gogo-lcd /proc/\$pid/task/*/comm | head -1 | cut -d/ -f5)
+t0=\$(awk '{print \$14 + \$15}' /proc/\$pid/task/\$tid/stat); d0=\$(awk '{print \$14 + \$15}' /proc/\$pid/stat); sleep 50
+t1=\$(awk '{print \$14 + \$15}' /proc/\$pid/task/\$tid/stat); d1=\$(awk '{print \$14 + \$15}' /proc/\$pid/stat)
+hz=\$(getconf CLK_TCK); echo \"cpu: render thread \$(( (t1 - t0) * 1000 / hz )) ms, whole process \$(( (d1 - d0) * 1000 / hz )) ms, in 50 s\"
+while pgrep -x gogo-server >/dev/null; do sleep 1; done; cat /tmp/acc-m.out" > "$tmp/m-$mode"
+        echo "== $mode"; grep -E '^(cpu|lcd|measure):' "$tmp/m-$mode"
+    done
+    exit 0
+fi
 
 dark() {   # dark WHAT: the backlight and LED lines pulled up, no server left
     out=$(ssh "$host" 'pinctrl get 22-25; pgrep -x gogo-server || true')
@@ -99,6 +118,13 @@ sleep 0.5; pinctrl set 26 pd; sleep 3; pinctrl set 26 pd; cat /tmp/acc-e.out" > 
     else bad "edges ($mode): $vals"; cat "$tmp/e-$mode"; fi
 done
 dark "edges"
+
+# 5. the screen port on the LCD
+ssh "$host" "GOGO_LCD_STATS=1 $srv --board rpi-whisplay --fs-root /tmp/gogo-acc /tmp/measure.ggb full 3 2>&1" > "$tmp/scr"
+if grep -q 'measure: full for 3 s on 40 x 22' "$tmp/scr" && grep -q 'lcd: .* full frames [1-9]' "$tmp/scr"; then
+    ok "screen port: 40x22 on the LCD, full redraws drawn ($(grep -o 'full frames [0-9]*, [0-9.]* ms each' "$tmp/scr"))"
+else bad "screen port:"; cat "$tmp/scr"; fi
+dark "screen"
 
 if [ $inter = 1 ]; then
     cat > "$tmp/gogo.toml" <<EOF

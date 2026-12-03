@@ -45,5 +45,7 @@ a long press); the LED's lines 25, 24 and 23 are active low and show as
 `gpio: pin N = V` on standard error (0 is on). The screen goes to the
 terminal at 40x22.
 
-The screen is optional (`//gogo:optional screen` in `main.gg`): on a
-board without one, the demo runs on the console alone.
+The demo needs a board with a screen (gogo/tui requires the `screen`
+driver), so it builds for rpi-whisplay and the StickS3 but not for the
+bare `rpi` target. If the screen is taken when it starts, it runs on
+the console alone.
