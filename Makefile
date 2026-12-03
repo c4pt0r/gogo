@@ -992,7 +992,7 @@ test-peer-mux-tsan:
 test: test-peer-network
 $(BUILD)/test_peer_network: runtime/server/test/test_peer_network.c runtime/server/test/peer_host_fixture.h $(SERVER_PEER_NETWORK_SRCS) $(SERVER_HDRS) $(PEER_HDRS) $(FLAGS_STAMP)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_network.c $(SERVER_PEER_NETWORK_SRCS)
+	$(CC) $(CFLAGS) -DSERVER_PEER_NETWORK_TEST_HOOKS -Iruntime/server -pthread -o $@ runtime/server/test/test_peer_network.c $(SERVER_PEER_NETWORK_SRCS)
 test-peer-network: $(BUILD)/test_peer_network
 	$(BUILD)/test_peer_network
 test-peer-network-san:

@@ -1305,8 +1305,13 @@ static void receive(ServerPeerNetwork *n, uint32_t slot, const uint8_t *data, si
         if (r != PEER_OK && r != PEER_STALE) end_fail(n, slot, r);
     }
 }
+#ifdef SERVER_PEER_NETWORK_TEST_HOOKS
+void (*server_peer_network_test_before_ack)(ServerPeerNetwork *);
+#define BEFORE_ACK(n) do { if (server_peer_network_test_before_ack) server_peer_network_test_before_ack(n); } while (0)
+#else
+#define BEFORE_ACK(n) ((void)0)
+#endif
 static void pump(ServerPeerNetwork *n, uint64_t now) {
-    handoffs(n, now);
     for (uint32_t i = 0; i < n->capacity; i++) {
         PeerEnd *e = &n->ends[i];
         if (e->state >= END_CONNECTING && e->state <= END_DISCOVERY && now >= e->deadline) end_fail(n, i, PEER_TIMEOUT);
@@ -1324,7 +1329,12 @@ static void pump(ServerPeerNetwork *n, uint64_t now) {
             receive(n, t->session_slot, server_message_data(m), server_message_length(m));
         server_message_release(m); m = next;
     }
+    BEFORE_ACK(n);
     server_inbox_ack(n->rx);
+    /* After the ack: shard 0 signals a hand-off through this inbox's wake,
+     * which the ack consumes; one stored before it is taken here, one
+     * stored after it wakes the next poll. */
+    handoffs(n, now);
     reap(n);
     for (uint32_t i = 0; i < n->capacity; i++) output(n, i);
 #if GOGO_PEER_TLS

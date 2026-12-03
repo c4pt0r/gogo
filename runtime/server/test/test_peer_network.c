@@ -671,6 +671,45 @@ static void handoff_dropped(void) {
     server_peer_control_free(control); server_peer_host_close(n->host);
     for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
 }
+/* A hand-off published while shard 1 is between taking its RX messages and
+ * acknowledging its inbox wake (the ack consumes the wake that signalled
+ * it) must be taken before that pass polls: the client has already sent
+ * bytes, so the poll returns at once if the socket is watched, and waits
+ * the full second if the hand-off still sits in the queue. */
+extern void (*server_peer_network_test_before_ack)(ServerPeerNetwork *);
+static ServerPeerNetwork *wake_nets[2];
+static int wake_fd = -1; static uint16_t wake_port;
+static void publish_before_ack(ServerPeerNetwork *net) {
+    if (net != wake_nets[1] || wake_fd >= 0) return;
+    wake_fd = raw_connect(wake_port);
+    static const uint8_t junk[16] = {0xff}; CHECK(send(wake_fd, junk, sizeof junk, 0) == (ssize_t)sizeof junk);
+    ServerPeerNetworkStats s0; uint64_t until = now_ms()+5000;
+    do { CHECK(server_peer_network_step(wake_nets[0], 10) == SERVER_OK); server_peer_network_stats(wake_nets[0], &s0); CHECK(now_ms() < until); }
+    while (!s0.accepted);
+    CHECK(!s0.pending && !s0.rejected); /* passed to shard 1 */
+}
+static void handoff_wake(void) {
+    Node nodes[3]; prepare(nodes); Node *n = &nodes[0]; n->disk.config.peer_count = 0;
+    n->host = open_host(&n->disk.config);
+    ServerPeerNetworkConfig c; server_peer_network_defaults(&c); ServerPeerCallbacks cb = {n, up, frame, down};
+    ServerPeerControl *control; CHECK(server_peer_control_new(n->host, &c, 2, &control) == SERVER_OK);
+    for (unsigned s = 0; s < 2; ++s) {
+        c.control = control; c.shard = s; CHECK(server_peer_network_new(n->host, &c, &cb, &wake_nets[s]) == SERVER_OK);
+    }
+    CHECK(server_peer_network_step(wake_nets[1], 0) == SERVER_OK); /* settle the first pass */
+    wake_port = n->disk.config.listen.port; wake_fd = -1;
+    server_peer_network_test_before_ack = publish_before_ack;
+    uint64_t began = now_ms();
+    CHECK(server_peer_network_step(wake_nets[1], 1000) == SERVER_OK);
+    uint64_t took = now_ms()-began;
+    server_peer_network_test_before_ack = NULL;
+    CHECK(wake_fd >= 0);
+    if (took >= 500) { fprintf(stderr, "handoff_wake: the pass polled %llu ms with a hand-off queued\n", (unsigned long long)took); CHECK(false); }
+    close(wake_fd);
+    for (unsigned s = 0; s < 2; ++s) server_peer_network_free(wake_nets[s]);
+    server_peer_control_free(control); server_peer_host_close(n->host);
+    for (unsigned i = 0; i < 3; i++) { pthread_mutex_destroy(&nodes[i].mu); remove_tree(nodes[i].disk.root); }
+}
 int main(void) {
     mesh(SERVER_POLL_AUTO); mesh(SERVER_POLL_PORTABLE);
     pending_limit(SERVER_POLL_AUTO); pending_limit(SERVER_POLL_PORTABLE);
@@ -684,7 +723,7 @@ int main(void) {
     shard_placement(SERVER_POLL_AUTO);
     puts("static peer network: 20 groups passed");
     /* The same suites with 2, 4 and 16 I/O shards per node (design §9). */
-    handoff_dropped();
+    handoff_dropped(); handoff_wake();
     static const unsigned counts[] = {2, 4, 16};
     for (unsigned k = 0; k < 3; ++k) {
         shards = counts[k];
