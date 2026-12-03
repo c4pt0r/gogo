@@ -322,7 +322,8 @@ func TestGpioConstants(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]int64{"Input": 0, "InputPullUp": 1, "InputPullDown": 2, "Output": 3,
-		"None": 0, "Rising": 1, "Falling": 2, "Both": 3}
+		"None": 0, "Rising": 1, "Falling": 2, "Both": 3,
+		"ButtonA": 1000, "ButtonB": 1001, "LedRed": 1010, "LedGreen": 1011, "LedBlue": 1012, "Led": 1013}
 	got := map[string]int64{}
 	for _, name := range pkg.Scope().Names() {
 		if c, ok := pkg.Scope().Lookup(name).(*types.Const); ok {

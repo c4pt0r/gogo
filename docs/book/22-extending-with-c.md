@@ -718,20 +718,32 @@ int gpio_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32
     const GpioHal *h = hal_of(p);
     if (!h || n != 4) return -1;
     int32_t pin = cfg[0], mode = cfg[1], edge = cfg[2];
-    if (pin < 0 || (uint32_t)pin >= h->npins || mode < GPIO_INPUT || mode > GPIO_OUTPUT ||
-        edge < GPIO_EDGE_NONE || edge > GPIO_BOTH) return -1;
+    if (mode < GPIO_INPUT || mode > GPIO_OUTPUT || edge < GPIO_EDGE_NONE || edge > GPIO_BOTH) return -1;
+    uint32_t alias = 0, invert = 0;
+    if (pin >= (int32_t)GPIO_ALIAS_BASE && pin <= 0x7FFF) {
+        const GpioAlias *a = gpio_alias_find(h, (uint32_t)pin);
+        if (!a) return GOGO_E_NOTFOUND;   /* the board lacks the line */
+        alias = (uint32_t)pin;
+        invert = a->invert != 0;
+        pin = a->pin;
+        if (mode != GPIO_OUTPUT && a->bias >= GPIO_INPUT && a->bias <= GPIO_PULLDOWN) mode = a->bias;
+    }
+    if (pin < 0 || (uint32_t)pin >= h->npins || pin > 0xFFFF) return -1;
     GpioPin *s = &h->pins[pin];
     if (reserved(h, (uint32_t)pin) || s->open) return -1;
     bool watch = watched((uint32_t)mode, (uint32_t)edge);
     uint16_t deb = (uint16_t)(cfg[3] > 0 ? (cfg[3] > 65535 ? 65535 : cfg[3]) : 20);
-    if (h->config(h->ctx, (uint32_t)pin, mode, watch, &deb) != 0) return -1;
+    s->alias = (uint16_t)alias;   /* before config: release reads it (gpio.h) */
+    s->invert = (uint8_t)invert;
+    /* An output starts off: logical 0, so electrical `invert`. */
+    if (h->config(h->ctx, (uint32_t)pin, mode, watch, (int)invert, &deb) != 0) return -1;
     /* A debounced input needs the driver's event source in this VM (it
      * may hold a value): refused with TooMany if no source slot is free. */
     if (watch && deb && !src_slot(vm) && !port_add_source(vm, &gpio_source, NULL)) {
         h->release(h->ctx, (uint32_t)pin, mode, watch);
         return GOGO_E_TOOMANY;
     }
-    p->state[0] = (uint32_t)pin;
+    p->state[0] = (uint32_t)pin | alias << 16 | invert << 31;
     p->state[1] = (uint32_t)mode << 4 | (uint32_t)edge << 6 | (uint32_t)deb << 16;   /* deb: gpio_event */
     s->vm = vm;
     s->index = index;
@@ -739,20 +751,24 @@ int gpio_open(struct Vm *vm, Port *p, uint16_t index, const int32_t *cfg, uint32
     s->debounce_ms = h->raw_edges ? 0 : deb;   /* the bounce filter's window */
     s->mode = (uint8_t)mode;
     s->edge = (uint8_t)edge;
-    s->level = (uint8_t)(h->read(h->ctx, (uint32_t)pin) != 0);
+    s->level = (uint8_t)((h->read(h->ctx, (uint32_t)pin) != 0) ^ invert);
     s->settled = 1;
     vm_barrier();                 /* the slot is whole before gpio_edge sees it open */
     s->open = 1;
     return 0;
-}
-```
+}```
 
-Three things to notice. Every refusal but one is `return -1`, which
+Three things to notice. Most refusals are `return -1`, which
 `port.Open` reports as `errors.Busy` (section 22.6): a pin out of range,
-a reserved pin, a pin already open; a debounced input that finds no free
-event-source slot returns `GOGO_E_TOOMANY` (the debounce, below). The
-port's state words keep the pin, mode and edge (`PIN(p)`, `MODE(p)`,
-`EDGE(p)` read them back) and the debounce window (below). And the
+a reserved pin, a pin already open; a board line alias the board lacks
+(`gpio.LedRed` on a board without an LED, book 7.2) returns
+`GOGO_E_NOTFOUND`, and a debounced input that finds no free event-source
+slot returns `GOGO_E_TOOMANY` (the debounce, below). An alias is turned
+into its pin first, with the board's invert flag and bias, so everything
+after it is the same for a raw pin and an alias. The port's state words
+keep the pin, the alias and its invert flag (`PIN(p)`, `ALIAS(p)`,
+`INV(p)`), the mode and edge (`MODE(p)`, `EDGE(p)`) and the debounce
+window (below). And the
 per-pin slot `s` is shared with the interrupt handler, so the driver
 fills it completely, then publishes it with `vm_barrier()` before
 setting `open`.
@@ -764,9 +780,8 @@ void gpio_command(struct Vm *vm, Port *p, uint32_t type, const int32_t *f, uint3
     (void)vm;
     const GpioHal *h = hal_of(p);
     if (type != TYPE_GPIO_WRITE || n != 1 || MODE(p) != GPIO_OUTPUT) return;
-    h->write(h->ctx, PIN(p), f[0] != 0);
-}
-```
+    h->write(h->ctx, PIN(p), (int)((f[0] != 0) ^ INV(p)));
+}```
 
 ```c
 void gpio_close(struct Vm *vm, Port *p) {
@@ -802,7 +817,7 @@ bool gpio_edge(const GpioHal *hal, uint32_t pin, int level, uint32_t now_ms) {
     if (pin >= hal->npins) return false;
     GpioPin *s = &hal->pins[pin];
     if (!s->open || s->mode == GPIO_OUTPUT) return false;
-    uint8_t lv = level != 0;
+    uint8_t lv = (uint8_t)((level != 0) ^ s->invert);
     if (lv == s->level) return false;
     s->level = lv;
     uint32_t since = s->settled ? UINT32_MAX : now_ms - s->changed_ms;
@@ -813,13 +828,12 @@ bool gpio_edge(const GpioHal *hal, uint32_t pin, int level, uint32_t now_ms) {
     PortEvent e;
     e.port = s->index;
     e.gen = s->gen;
-    e.a = (int32_t)pin;
+    e.a = (int32_t)(s->alias ? s->alias : pin);
     e.b = lv;
     e.time_ms = now_ms;
     evq_push(s->vm, &e);
     return true;
-}
-```
+}```
 
 It never locks and never allocates, so it is safe in an interrupt handler.
 The event names the port by index and generation: if the port was closed

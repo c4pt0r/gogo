@@ -26,6 +26,8 @@
 #define LCD_PIN_CS   37
 #define LCD_PIN_RST  33
 #define LCD_PIN_BL   38
+/* gpio line aliases (runtime/gpio/gpio_boards.h): ButtonA is G0. */
+#define BOARD_GPIO_ALIASES GPIO_ALIASES_CARDPUTER
 #define HAS_PM1 0
 #define HAS_SD  1
 #define HAS_KBD 1
@@ -82,6 +84,8 @@
 #define LCD_PIN_CS   41
 #define LCD_PIN_RST  21
 #define LCD_PIN_BL   38
+/* gpio line aliases (runtime/gpio/gpio_boards.h): ButtonA KEY1 G11, ButtonB KEY2 G12. */
+#define BOARD_GPIO_ALIASES GPIO_ALIASES_STICKS3
 #define HAS_PM1 1
 #define HAS_SD  0
 #define HAS_KBD 0

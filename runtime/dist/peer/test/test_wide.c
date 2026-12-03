@@ -725,8 +725,8 @@ static void io_events(ValueImage image) {
     CHECK(evq_push(vm, &current)); port_drain(vm, 0); CHECK(port_at(vm, 1)->state[0] == 1);
     value_finish(&f);
 }
-static int gpio_config(void *ctx, uint32_t pin, int mode, bool watch, uint16_t *deb) {
-    (void)ctx; CHECK(pin == 0 && mode == GPIO_INPUT && watch); *deb = 0; return 0;
+static int gpio_config(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *deb) {
+    (void)ctx; (void)level; CHECK(pin == 0 && mode == GPIO_INPUT && watch); *deb = 0; return 0;
 }
 static int gpio_read(void *ctx, uint32_t pin) { (void)ctx; CHECK(pin == 0); return 0; }
 static void gpio_release(void *ctx, uint32_t pin, int mode, bool watch) {

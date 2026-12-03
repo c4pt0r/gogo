@@ -17,6 +17,7 @@
  * so 26-37 are all refused. A pin the chip cannot use in the mode asked
  * (an input-only pin as an output) is refused by config. */
 #include "gpio.h"
+#include "gpio_boards.h"
 #include "platform_esp.h"
 #include "board.h"
 
@@ -29,6 +30,7 @@
 
 static const uint32_t reserved[2] = { (uint32_t)(BOARD_RESERVED_MASK), (uint32_t)((BOARD_RESERVED_MASK) >> 32) };
 
+static const GpioAlias aliases[] = { BOARD_GPIO_ALIASES };   /* board.h, gpio_boards.h */
 static const GpioHal gpio_esp_hal;
 static GpioPin pins[NPINS];     /* the driver's per-pin state (gpio.h) */
 static bool isr_service;
@@ -39,9 +41,11 @@ static void gpio_isr(void *arg) {
     if (gpio_edge(&gpio_esp_hal, pin, level, (uint32_t)platform_esp_ms())) platform_notify();
 }
 
-static int h_config(void *ctx, uint32_t pin, int mode, bool watch, uint16_t *debounce_ms) {
+static int h_config(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *debounce_ms) {
     (void)ctx;
     (void)debounce_ms;
+    /* An output's first level is latched before the pin becomes an output. */
+    if (mode == GPIO_OUTPUT && GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) gpio_set_level((gpio_num_t)pin, level != 0);
     if (mode == GPIO_OUTPUT ? !GPIO_IS_VALID_OUTPUT_GPIO((int)pin) : !GPIO_IS_VALID_GPIO((int)pin)) return -1;
     if (watch && !isr_service) {
         esp_err_t err = gpio_install_isr_service(0);
@@ -84,7 +88,8 @@ static void h_release(void *ctx, uint32_t pin, int mode, bool watch) {
 }
 
 static const GpioHal gpio_esp_hal = {
-    .npins = NPINS, .reserved = reserved, .pins = pins, .config = h_config, .write = h_write, .read = h_read,
+    .npins = NPINS, .reserved = reserved, .pins = pins, .aliases = aliases,
+    .naliases = sizeof aliases / sizeof aliases[0], .config = h_config, .write = h_write, .read = h_read,
     .release = h_release,
 };
 

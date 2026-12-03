@@ -15,8 +15,8 @@
 #include <string.h>
 
 static GpioPin pins[8];
-static int f_config(void *ctx, uint32_t pin, int mode, bool watch, uint16_t *deb) {
-    (void)ctx; (void)pin; (void)mode; (void)watch; (void)deb;
+static int f_config(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *deb) {
+    (void)ctx; (void)pin; (void)mode; (void)watch; (void)level; (void)deb;
     return 0;
 }
 static void f_write(void *ctx, uint32_t pin, int level) { (void)ctx; (void)pin; (void)level; }
@@ -87,8 +87,8 @@ TEST(gpio_edge_match_and_filter) {
 /* ---- debounce (gpio_event and the driver's event source) ---- */
 
 /* A HAL that lowers every debounce to 0, as the unix script mode does. */
-static int f_config_nodeb(void *ctx, uint32_t pin, int mode, bool watch, uint16_t *deb) {
-    (void)ctx; (void)pin; (void)mode; (void)watch;
+static int f_config_nodeb(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *deb) {
+    (void)ctx; (void)pin; (void)mode; (void)watch; (void)level;
     *deb = 0;
     return 0;
 }
@@ -420,4 +420,150 @@ TEST(gpio_pin_above_255) {
     gpio_close(&vm, &p);
     CHECK_EQ(released_pin, 256u);
     CHECK(!many[256].open);
+}
+
+/* ---- board line aliases ---- */
+
+/* A HAL that records what the driver asked of it, with three aliases: an
+ * active-high button with no bias (the Whisplay's), an active-low LED, and
+ * an active-low button that keeps the program's pull. */
+static GpioPin apins[32];
+static int a_mode, a_level, a_wrote = -1, a_read_level;
+static uint32_t a_pin, a_released, a_released_alias;
+static int a_config(void *ctx, uint32_t pin, int mode, bool watch, int level, uint16_t *deb) {
+    (void)ctx; (void)watch; (void)deb;
+    a_pin = pin; a_mode = mode; a_level = level;
+    return 0;
+}
+static void a_write(void *ctx, uint32_t pin, int level) { (void)ctx; (void)pin; a_wrote = level; }
+static int a_read(void *ctx, uint32_t pin) { (void)ctx; (void)pin; return a_read_level; }
+static void a_release(void *ctx, uint32_t pin, int mode, bool watch) {
+    (void)ctx; (void)mode; (void)watch;
+    a_released = pin;
+    a_released_alias = apins[pin].alias;
+}
+static const GpioAlias a_table[] = {
+    { GPIO_BUTTON_A, 17, 1, GPIO_INPUT, GPIO_RELEASE_DEFAULT },
+    { GPIO_LED_RED, 25, 1, GPIO_BIAS_ASKED, GPIO_RELEASE_PULL },
+    { GPIO_BUTTON_B, 11, 0, GPIO_BIAS_ASKED, GPIO_RELEASE_DEFAULT },
+};
+static const uint32_t a_reserved[1] = { 1u << 22 };
+static const GpioHal a_hal = { .npins = 28, .reserved = a_reserved, .pins = apins, .aliases = a_table,
+                               .naliases = 3, .config = a_config, .write = a_write, .read = a_read,
+                               .release = a_release, .raw_edges = true };
+static const PortDriver a_drv = GPIO_DRIVER(&a_hal);
+
+static void a_port(Port *p) {
+    memset(p, 0, sizeof *p);
+    p->drv = &a_drv;
+}
+
+TEST(gpio_alias_resolve_and_refuse) {
+    CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
+    events();
+    memset(apins, 0, sizeof apins);
+    Port p, q;
+    a_port(&p);
+    a_port(&q);
+    int32_t missing[4] = { GPIO_LED_GREEN, GPIO_OUTPUT, GPIO_EDGE_NONE, 0 };
+    CHECK_EQ(gpio_open(&vm, &p, 0, missing, 4), GOGO_E_NOTFOUND);   /* the board lacks it */
+    int32_t far[4] = { 999, GPIO_INPUT, GPIO_EDGE_NONE, 0 };
+    CHECK_EQ(gpio_open(&vm, &p, 0, far, 4), -1);                     /* not an alias, no such pin: Busy */
+    int32_t res[4] = { 22, GPIO_OUTPUT, GPIO_EDGE_NONE, 0 };
+    CHECK_EQ(gpio_open(&vm, &p, 0, res, 4), -1);                     /* reserved */
+    int32_t btn[4] = { GPIO_BUTTON_A, GPIO_PULLUP, GPIO_BOTH, 0 };
+    CHECK_EQ(gpio_open(&vm, &p, 0, btn, 4), 0);
+    CHECK_EQ(a_pin, 17u);
+    CHECK_EQ(a_mode, GPIO_INPUT);                                    /* the alias's bias, not the pull asked */
+    CHECK_EQ(p.state[0] & 0xFFFFu, 17u);                              /* state[0]: pin, alias, invert */
+    CHECK_EQ(p.state[0] >> 16 & 0x7FFFu, (uint32_t)GPIO_BUTTON_A);
+    CHECK_EQ(p.state[0] >> 31, 1u);
+    int32_t raw[4] = { 17, GPIO_INPUT, GPIO_EDGE_NONE, 0 };
+    CHECK_EQ(gpio_open(&vm, &q, 1, raw, 4), -1);                     /* the same line: Busy */
+    gpio_close(&vm, &p);
+    CHECK_EQ(a_released, 17u);
+    CHECK_EQ(a_released_alias, (uint32_t)GPIO_BUTTON_A);             /* the HAL sees the alias at release */
+    CHECK_EQ(gpio_open(&vm, &q, 1, raw, 4), 0);                      /* free again, as a raw pin */
+    CHECK_EQ(a_mode, GPIO_INPUT);
+    CHECK_EQ(q.state[0], 17u);
+    gpio_close(&vm, &q);
+    CHECK_EQ(a_released_alias, 0u);
+    int32_t keep[4] = { GPIO_BUTTON_B, GPIO_PULLUP, GPIO_EDGE_NONE, 0 };
+    CHECK_EQ(gpio_open(&vm, &q, 1, keep, 4), 0);
+    CHECK_EQ(a_pin, 11u);
+    CHECK_EQ(a_mode, GPIO_PULLUP);                                   /* GPIO_BIAS_ASKED: the mode asked */
+    gpio_close(&vm, &q);
+}
+
+TEST(gpio_alias_inverts_edges_and_reads) {
+    CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
+    events();
+    memset(apins, 0, sizeof apins);
+    Port p;
+    a_port(&p);
+    a_read_level = 0;                                                /* released: the pull-down holds it low */
+    int32_t btn[4] = { GPIO_BUTTON_A, GPIO_INPUT, GPIO_BOTH, 0 };
+    CHECK_EQ(gpio_open(&vm, &p, 3, btn, 4), 0);
+    CHECK_EQ(apins[17].level, 1);                                    /* logical: released reads 1 */
+    CHECK(!gpio_edge(&a_hal, 17, 0, 10));                            /* no change */
+    CHECK(gpio_edge(&a_hal, 17, 1, 20));                             /* pressed: high on the wire */
+    PortEvent e;
+    CHECK(evq_pop(&vm, &e));
+    CHECK_EQ(e.a, GPIO_BUTTON_A);                                    /* the number the program opened */
+    CHECK_EQ(e.b, 0);                                                /* pressed reads 0 */
+    CHECK(gpio_edge(&a_hal, 17, 0, 90));
+    CHECK(evq_pop(&vm, &e));
+    CHECK_EQ(e.b, 1);
+    gpio_close(&vm, &p);
+}
+
+TEST(gpio_alias_inverts_outputs) {
+    CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
+    memset(apins, 0, sizeof apins);
+    Port p;
+    a_port(&p);
+    int32_t led[4] = { GPIO_LED_RED, GPIO_OUTPUT, GPIO_EDGE_NONE, 0 }, on = 1, off = 0;
+    CHECK_EQ(gpio_open(&vm, &p, 0, led, 4), 0);
+    CHECK_EQ(a_pin, 25u);
+    CHECK_EQ(a_mode, GPIO_OUTPUT);
+    CHECK_EQ(a_level, 1);                                            /* starts off: high for active low */
+    gpio_command(&vm, &p, TYPE_GPIO_WRITE, &on, 1);
+    CHECK_EQ(a_wrote, 0);                                            /* on: low on the wire */
+    gpio_command(&vm, &p, TYPE_GPIO_WRITE, &off, 1);
+    CHECK_EQ(a_wrote, 1);
+    gpio_close(&vm, &p);
+    CHECK_EQ(a_released_alias, (uint32_t)GPIO_LED_RED);
+    int32_t raw[4] = { 25, GPIO_OUTPUT, GPIO_EDGE_NONE, 0 };         /* the raw pin: electrical */
+    CHECK_EQ(gpio_open(&vm, &p, 0, raw, 4), 0);
+    CHECK_EQ(a_level, 0);
+    gpio_command(&vm, &p, TYPE_GPIO_WRITE, &on, 1);
+    CHECK_EQ(a_wrote, 1);
+    gpio_close(&vm, &p);
+}
+
+/* The debounced delivery reports the alias too (gpio_event's port_deliver). */
+static const PortDriver *const a_list[] = { &a_drv, NULL };
+TEST(gpio_alias_debounced_delivery) {
+    CHECK_EQ(test_vm_init(&vm, NULL, 16), 0);
+    evq_reset(&vm);
+    memset(apins, 0, sizeof apins);
+    port_set_drivers(&vm, a_list);
+    Actor *a = actor_new(&vm, 64);
+    CHECK(a != NULL);
+    a->state = A_WAITING;
+    a_read_level = 0;
+    int32_t cfg[4] = { GPIO_BUTTON_A, GPIO_INPUT, GPIO_BOTH, 20 };
+    term pid = port_open_with(&vm, a, &a_drv, cfg, 4);
+    CHECK(pid != T_NIL);
+    CHECK(gpio_edge(&a_hal, 17, 1, (uint32_t)vm.t0 + 5));
+    port_drain(&vm, 5);
+    const Msg *m = a->mbox_head;
+    CHECK(m != NULL);
+    if (m) {
+        CHECK_EQ(m->data[1], (uint32_t)TYPE_GPIO_EDGE);
+        CHECK_EQ(m->data[2], term_from_int(GPIO_BUTTON_A));
+        CHECK_EQ(term_to_int(m->data[3]), 0);
+    }
+    while (runq_pop(&vm)) {}
+    actor_exit(&vm, a, R_NORMAL, T_EMPTYSTR);
 }

@@ -1,0 +1,25 @@
+// gpio line aliases on the host's table (the StickS3's): ButtonA is pin
+// 11, so its Edges carry 1000; opening pin 11 as well is Busy (the same
+// line); an LED the board lacks is NotFound.
+package main
+
+import (
+	"gogo/actor"
+	"gogo/errors"
+	"gogo/gpio"
+	"gogo/port"
+)
+
+func main() {
+	a, err := port.Open("gpio", gpio.Config{Pin: gpio.ButtonA, Mode: gpio.InputPullUp, Edge: gpio.Both})
+	println("ButtonA", err == nil)
+	_, err = port.Open("gpio", gpio.Config{Pin: 11, Mode: gpio.Input})
+	println("pin 11 busy", errors.Is(err, errors.Busy))
+	_, err = port.Open("gpio", gpio.Config{Pin: gpio.LedRed, Mode: gpio.Output})
+	println("LedRed not found", errors.Is(err, errors.NotFound))
+	for i := 0; i < 2; i++ {
+		e := actor.Receive().(gpio.Edge)
+		println("edge", e.Pin, e.Value)
+	}
+	port.Close(a)
+}

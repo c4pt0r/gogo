@@ -14,4 +14,11 @@ extern const PortDriver gpio_unix_driver;
  * port on it listens for that edge. Called by the stdin reader (input_unix.c). */
 void gpio_unix_set_level(int pin, int level);
 
+/* Before any VM runs: the board line aliases the simulation resolves
+ * (default: the host's, GPIO_ALIASES_HOST in gpio_boards.h; borrowed),
+ * and the pins it refuses as reserved (bit p of mask[p / 32]; NULL: none,
+ * the default; borrowed). */
+void gpio_unix_set_aliases(const GpioAlias *aliases, uint32_t n);
+void gpio_unix_set_reserved(const uint32_t *mask);
+
 #endif

@@ -101,6 +101,7 @@
 #include "module.h"
 #include "config.h"
 #include "gpio_unix.h"
+#include "gpio_boards.h"
 #include "input_unix.h"
 #include "input_int.h"
 #include "net_unix.h"
@@ -454,14 +455,19 @@ static int usage_error(const char *what, const char *arg) {
 }
 
 /* The boards gogo-sim models (cmd/gogo/firmware.go fwBoards, board.h):
- * the hardware each lacks, left out as --without does, and the board
+ * the hardware each lacks, left out as --without does, its gpio line
+ * aliases (the firmware's own tables, gpio_boards.h), and the board
  * firmware's parameter defaults (config.h's board configuration). */
+static const GpioAlias sticks3_aliases[] = { GPIO_ALIASES_STICKS3 };
+static const GpioAlias cardputer_aliases[] = { GPIO_ALIASES_CARDPUTER };
 static const struct {
     const char *name;
     const char *lacks;
+    const GpioAlias *aliases;
+    uint32_t naliases;
 } sim_boards[] = {
-    { "sticks3", "kbd,/sd" },
-    { "cardputer", "ir_rx" },
+    { "sticks3", "kbd,/sd", sticks3_aliases, sizeof sticks3_aliases / sizeof sticks3_aliases[0] },
+    { "cardputer", "ir_rx", cardputer_aliases, sizeof cardputer_aliases / sizeof cardputer_aliases[0] },
 };
 
 /* The flags that take no value (all others take one), for -x -> --x. */
@@ -656,8 +662,10 @@ int main(int argc, char **argv) {
     char lacks[128];
     if (board) {
         for (size_t i = 0; i < sizeof sim_boards / sizeof sim_boards[0]; i++)
-            if (strcmp(board, sim_boards[i].name) == 0)
+            if (strcmp(board, sim_boards[i].name) == 0) {
                 snprintf(lacks, sizeof lacks, "%s%s%s", sim_boards[i].lacks, without ? "," : "", without ? without : "");
+                gpio_unix_set_aliases(sim_boards[i].aliases, sim_boards[i].naliases);
+            }
         without = lacks;
     }
     if (sim && net_fd < 0) {

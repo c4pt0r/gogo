@@ -277,13 +277,20 @@ in `cmd/gogo/flash.go`.
   ring, then notifies, never locking or allocating. For a single-edge pin
   `gpio_edge` also drops an edge that comes less than the debounce time
   after the previous level change (a key release's bounce). The 49 pin
-  slots (`GpioPin`, 20 B each) are this file's static storage. Refused
+  slots (`GpioPin`, 24 B each) are this file's static storage. Refused
   pins (`board.h` `BOARD_RESERVED_MASK`): StickS3 19-20 (USB), 26-37 (in-package flash and octal
   PSRAM of the ESP32-S3-PICO-1-N8R8), 21, 38-41, 45 (LCD), 47-48 (M5PM1
   I2C), 42 and 46 (IR), 14-18 (codec I2S); Cardputer ADV 19-20 (USB), 26-32
   (flash), 33-38 (LCD), 12, 14, 39, 40 (SD card), 8-9 (I2C bus), 10 (battery
   ADC), 11 (keyboard INT), 44 (IR LED), 41-43 and 46 (codec I2S).
   The Cardputer's G0 button is free (Input, active low).
+  Board line aliases (`gogo/gpio` `ButtonA` ... `Led`; `board.h`
+  `BOARD_GPIO_ALIASES`, tables in `runtime/gpio/gpio_boards.h`, which the
+  simulators share): StickS3 `ButtonA` = G11 (KEY1), `ButtonB` = G12
+  (KEY2); Cardputer ADV `ButtonA` = G0, no `ButtonB`. Both buttons are
+  active low with the internal pull-up, so an alias reads 0 pressed as
+  the raw pin does. Neither board has an LED alias. A missing alias is
+  NotFound at open.
 - `i2c_bus.c`: the board's one shared I2C master bus, created on first use
   (before the VM starts, or on the scheduler thread; never in an ISR):
   Cardputer ADV port 0, SDA G8, SCL G9 (TCA8418 keyboard, BMI270, ES8311); StickS3

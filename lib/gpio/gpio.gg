@@ -9,6 +9,21 @@
 // each change, debounced. Its Open fails with errors.TooMany in the rare
 // VM whose event-source slots are all taken (the debounce needs one).
 //
+// Board lines. Pin numbers below 1000 are the board's own (GPIO numbers on
+// the ESP32 boards, BCM numbers on a Raspberry Pi). The constants ButtonA,
+// ButtonB, LedRed, LedGreen, LedBlue and Led name a board's button or LED
+// without its pin number, so one program runs on every board that has
+// the line: port.Open("gpio", gpio.Config{Pin: gpio.ButtonA, Mode:
+// gpio.InputPullUp, Edge: gpio.Both}). Opening a line the board lacks
+// fails with errors.NotFound; opening the same line twice (by its alias
+// and its pin number) fails with errors.Busy. An alias has logical
+// polarity, whatever the wiring: a button reads 0 while pressed and 1
+// while released, and an LED is on at Write{Value: 1} and off at
+// Write{Value: 0}. An input alias takes the board's bias (pull-up,
+// pull-down or none) in place of the Mode's pull. An Edge from an alias
+// carries the alias as its Pin. A plain pin number keeps the electrical
+// level. Book section 7.2 lists each board's aliases.
+//
 // The struct types Config, Write and Edge have fixed type indices 6-8 in
 // every image (TYPE_GPIO_* in runtime/vm/opcodes.h); keep their field
 // order in sync with compiler.reservedTypes.
@@ -48,4 +63,14 @@ const (
 	Rising  = 1
 	Falling = 2
 	Both    = 3
+)
+
+// Board line aliases (see the package comment): values above any pin.
+const (
+	ButtonA  = 1000
+	ButtonB  = 1001
+	LedRed   = 1010
+	LedGreen = 1011
+	LedBlue  = 1012
+	Led      = 1013 // a single-colour LED
 )
