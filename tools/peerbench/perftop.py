@@ -19,7 +19,7 @@ import sys
 def cls(comm):
     if comm.startswith("gogo-d"):
         return "workers"
-    if comm in ("gogo-io", "gogo-blocking"):
+    if comm.startswith("gogo-io") or comm == "gogo-blocking":
         return comm
     return "other"
 

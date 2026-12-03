@@ -21,7 +21,7 @@ def cls(name):
     name = re.sub(r"-\d+$", "", name)
     if name.startswith("gogo-d"):
         return "workers"
-    if name == "gogo-io":
+    if name.startswith("gogo-io"):
         return "io"
     if name == "gogo-blocking":
         return "blocking"

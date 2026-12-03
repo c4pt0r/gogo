@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -112,8 +113,12 @@ func main() {
 	flag.BoolVar(&c.fs, "fs", false, "give every domain /flash on a directory under -out (--fs) and run the gogo/fs load role")
 	flag.Var(&sets, "set", "extra soak.KEY=VALUE application setting for every domain (repeatable)")
 	flag.Var(&extra, "arg", "extra gogo-server argument (repeatable)")
+	ioThreads := flag.Int("io-threads", 0, "gogo-server --io-threads for every process (I/O shards; 0: the default)")
 	flag.Parse()
 	c.appSettings, c.extraArgs = sets, extra
+	if *ioThreads > 0 {
+		c.extraArgs = append(c.extraArgs, "--io-threads", strconv.Itoa(*ioThreads))
+	}
 	c.faults = map[string]bool{}
 	for _, f := range strings.Split(faults, ",") {
 		if f = strings.TrimSpace(f); f != "" && f != "none" {

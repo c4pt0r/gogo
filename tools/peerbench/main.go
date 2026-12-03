@@ -11,7 +11,9 @@
 // add: -matrix scale (topology fanin: one server, N client processes; mode
 // send: Send rounds), -cpus (taskset per process), -args (extra gogo-server
 // arguments), -extra-peers (unreachable static peers), -size, -env (e.g.
-// LD_PRELOAD of `make mutexprof`), and -probe, a command run against each
+// LD_PRELOAD of `make mutexprof`), -io-threads and -server-args (the
+// measured process only: I/O shards and their --io-cpu lists, scaling phase
+// 3; threads io is their sum, io_max the busiest), and -probe, a command run against each
 // process during the window (tools/peerbench/probe.sh: perf stat/trace/
 // record, futex waits, mutexprof). Per-thread context switches are recorded
 // on Linux. tools/peerbench/statsum.py, perftop.py and mutexprof/report.py
@@ -102,6 +104,7 @@ type Case struct {
 var (
 	optCPUs       = map[string]string{} // process name (server, client, client2.., a, all) -> taskset CPU list
 	optArgs       []string              // extra gogo-server arguments for every process
+	optServerArgs []string              // extra arguments for the measured process: server, or a (local cases)
 	optExtraPeers int                   // unreachable static peers added to every config (route table size)
 	optProbe      string                // shell command run against each probed process during the window
 	optProbeProcs = map[string]bool{}   // process names to probe (empty: all)
@@ -222,6 +225,9 @@ func (p *proc) start(binary string, statsMS int) error {
 		args = append(args, d.place...)
 	}
 	args = append(args, optArgs...)
+	if p.name == "server" || p.name == "a" {
+		args = append(args, optServerArgs...)
+	}
 	bin := p.host.Dir + "/" + p.host.Build + "/" + binary
 	if list := cpuList(p.name); list != "" {
 		args = append([]string{"-c", list, bin}, args...)
@@ -825,8 +831,11 @@ func summarizeThreads(t map[string]float64) map[string]float64 {
 		switch {
 		case strings.HasPrefix(k, "gogo-d"):
 			s["workers"] += v
-		case k == "gogo-io":
+		case strings.HasPrefix(k, "gogo-io"): // gogo-io, or gogo-io0.. with I/O shards
 			s["io"] += v
+			if v > s["io_max"] {
+				s["io_max"] = v
+			}
 		case k == "main":
 			s["main"] += v
 		default:
@@ -1291,6 +1300,8 @@ func main() {
 	summary := flag.Bool("summary", false, "print a markdown table of the JSONL files given as arguments and exit")
 	cpus := flag.String("cpus", "", "taskset CPU lists per process, e.g. server=2-9,18-25;client=10-15 (names: server, client, client2.., a, all)")
 	extraArgs := flag.String("args", "", "extra gogo-server arguments for every process (space separated), e.g. --limit bridge-tx-items=4096")
+	ioThreads := flag.Int("io-threads", 0, "gogo-server --io-threads for the measured process (server, or a in local cases); 0: its default")
+	serverArgs := flag.String("server-args", "", "extra gogo-server arguments for the measured process only, e.g. --io-cpu '0=2-3;1=4-5'")
 	flag.IntVar(&optExtraPeers, "extra-peers", 0, "add N unreachable static peers to every config (grows the bridge route table)")
 	flag.StringVar(&optProbe, "probe", "", "shell command run against each probed process during the window; {pid} {name} {case} {rep} {ms} {sec}")
 	probeProcs := flag.String("probe-procs", "", "comma-separated process names to probe (default: all local)")
@@ -1309,6 +1320,10 @@ func main() {
 		}
 	}
 	optArgs = strings.Fields(*extraArgs)
+	optServerArgs = strings.Fields(*serverArgs)
+	if *ioThreads > 0 {
+		optServerArgs = append([]string{"--io-threads", strconv.Itoa(*ioThreads)}, optServerArgs...)
+	}
 	for _, kv := range strings.Split(*envFlag, ";") {
 		if kv != "" {
 			optEnv = append(optEnv, kv)
@@ -1359,7 +1374,7 @@ func main() {
 		"git_head": command("git", "rev-parse", "HEAD"), "git_status": command("git", "status", "--short"), "build": *build,
 		"go": runtime.Version(), "image_sha256": fileHash(filepath.Join(*build, "peer-bench.ggb")), "matrix": *matrixName,
 		"ms": *ms, "warm_ms": *warm, "reps": *reps, "stats_ms": *statsMS,
-		"cpus": optCPUs, "args": optArgs, "env": optEnv, "extra_peers": optExtraPeers, "probe": optProbe,
+		"cpus": optCPUs, "args": optArgs, "server_args": optServerArgs, "io_threads": *ioThreads, "env": optEnv, "extra_peers": optExtraPeers, "probe": optProbe,
 		"latency_note": "fixture histogram upper bounds: exact <32us, then 16 buckets per power of two (<=6.25%); includes about one server.clock_us read (clock_read_ns); open loop measures from ticket issue, pacer lateness separate",
 		"load_note":    "closed: one Call in flight per client Actor; open: fixed arrival per client domain, conc = in-flight cap, latency from scheduled time, capped requests counted as failed"}
 	_ = enc.Encode(env)
