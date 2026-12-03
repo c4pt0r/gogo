@@ -1708,6 +1708,17 @@ LE".
   connections (find `gogo-server`, copy the image, run) at about 100-300
   ms each, and copies the image every time. An ssh `ControlMaster`
   removes most of the cost.
+- **`gogo run` to a Pi runs with a terminal on the Pi (`ssh -tt`).** So
+  Ctrl-C and a dropped connection reach the program, but the program's
+  standard error arrives merged into standard output, lines end with
+  `\r\n`, and standard input piped into `gogo run` is echoed by the Pi's
+  terminal and read through it (a script of input lines is not passed
+  through unchanged).
+- **Every Linux `gogo-server` has the board build's settings.** A Linux
+  build (x86-64 too, not only arm64) includes the board platform, so its
+  local mode has 10 event sources per domain and a 22-row console grid,
+  where the macOS build has 8 and 11. Host programs see no difference
+  unless they need more than 8 sources (it only allows more).
 - **gpio-sim coverage only in CI.** The gpio driver's tests against the
   kernel's gpio-sim (`make test-gpio-sim`) run in the CI job where the
   runner's kernel has the module; they have not been run elsewhere (the

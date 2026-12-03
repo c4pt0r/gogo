@@ -144,6 +144,12 @@ builds the image, then makes three ssh connections:
 VM flags (`-memory`, `-max-actors` and so on, or `gogo.toml`'s `[vm]`)
 and the program's arguments are passed on as on host.
 
+The terminal on the Pi (`ssh -tt`) has side effects: the program's
+standard error arrives mixed into standard output, lines end with
+`\r\n`, and input piped into `gogo run` goes through the Pi's terminal,
+which echoes it. Run the program interactively, or redirect inside the
+program's own files, when the exact bytes matter.
+
 Each ssh connection costs about 100-300 ms. An ssh `ControlMaster` in
 your ssh config removes most of it.
 
