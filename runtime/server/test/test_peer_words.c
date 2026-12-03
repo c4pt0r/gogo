@@ -28,6 +28,9 @@ typedef struct Rules {
     bool flag_after_retry; /* break: credit_blocked stored after the last reservation attempt */
     bool no_release_wake;  /* break: a refused reserve's uncharge does not wake the receiver */
     bool no_backstop;      /* break: local_routes does not wake an owner that owes a cleaned pass */
+    bool no_drain_check;   /* break: the receiver trusts the I/O thread's lock-free check */
+    bool private_generation; /* break: a shard starts a slot's generations from its own counter */
+    bool one_flag;         /* break: one credit_blocked flag for all shards, its waker wakes one shard */
 } Rules;
 static Rules rules;
 static unsigned found;   /* union of violations over all interleavings */
@@ -358,6 +361,155 @@ static unsigned m4_run(Rules r) {
     m.installed_r = m.wake_r = true; m.epoch = 1; m4_search(&m); return found;
 }
 
+/* ---- model 5: an I/O thread delivers a network frame without the lock ----
+ * I (an I/O shard) checks the route word (a load), then publishes the frame
+ * into R's queue (design §6.2 on the I/O side: no bridge lock per frame). F
+ * fences the connection: the connection word, the route word, then DOWN. R
+ * watches the journal and drains: it re-checks the words for every record
+ * (the rule) or trusts the I/O thread's check (broken). A frame published
+ * after its check raced with the fence must not reach a program that has
+ * seen DOWN. */
+typedef struct M5 {
+    uint32_t word, conn; int events, queued, delivered;
+    int i_pc, f_pc, r_pc, r_seen, r_c, r_w;
+    unsigned violation;
+} M5;
+static bool m5_step(M5 *m, int t) {
+    switch (t) {
+    case 0: /* I */
+        if (m->i_pc == 0) { m->i_pc = m->word == LIVE(1) ? 1 : 2; return true; }
+        if (m->i_pc == 1) { m->queued++; m->i_pc = 2; return true; }
+        return false;
+    case 1: /* F */
+        if (m->f_pc == 0) { m->conn |= 1u; m->f_pc = 1; return true; }
+        if (m->f_pc == 1) { m->word = FENCED(m->word); m->f_pc = 2; return true; }
+        if (m->f_pc == 2) { m->events++; m->f_pc = 3; return true; }
+        return false;
+    case 2: /* R: observe, take, check (two loads), deliver */
+        if (m->r_pc == 0) { if (!m->queued) return false; m->r_seen = m->events; m->queued--; m->r_pc = 1; return true; }
+        if (m->r_pc == 1) { m->r_c = (int)m->conn; m->r_pc = 2; return true; }
+        if (m->r_pc == 2) { m->r_w = (int)m->word; m->r_pc = 3; return true; }
+        if (m->r_pc == 3) {
+            if (rules.no_drain_check || ((uint32_t)m->r_c == CONN(1) && (uint32_t)m->r_w == LIVE(1))) {
+                if (m->r_seen) m->violation |= V_EVENT_ORDER;
+                m->delivered++;
+            }
+            m->r_pc = 0; return true;
+        }
+        return false;
+    }
+    return false;
+}
+static void m5_search(const M5 *m) {
+    if (!seen_add(m)) return;
+    for (int t = 0; t < 3; ++t) {
+        M5 next; memcpy(&next, m, sizeof next);
+        if (!m5_step(&next, t)) continue;
+        if (next.violation) { found |= next.violation; continue; }
+        m5_search(&next);
+    }
+}
+static unsigned m5_run(Rules r) {
+    rules = r; found = 0; visited = 0; seen_reset(sizeof(M5)); M5 m; memset(&m, 0, sizeof m);
+    m.word = LIVE(1); m.conn = CONN(1); m5_search(&m); return found;
+}
+
+/* ---- model 6: a route slot moves between I/O shards ----
+ * Shard A holds the slot's route (generation 1) and its connection's lease.
+ * W, a worker, has the route installed; it uninstalls it and marks the slot
+ * cleaned for the generation it saw. A retires the route once W's cleaned
+ * matches, releases the lease, and B (another shard) claims it and brings
+ * the slot up with the next generation: from the shared counter (the rule)
+ * or from its own, which starts at 0 (broken). The worker then installs B's
+ * route. A's terminals check for B's later retirement compares cleaned with
+ * B's generation: a repeated generation would find W's old mark and reuse
+ * the slot while W still has the new route installed. */
+typedef struct M6 {
+    int shared, own_b, gen, word_live, cleaned, installed, retiring, lease; /* lease: 0 A, 1 free, 2 B */
+    int a_pc, b_pc, w_pc;
+    unsigned violation;
+} M6;
+static bool m6_step(M6 *m, int t) {
+    switch (t) {
+    case 0: /* A: down, then retire once cleaned, then release */
+        if (m->a_pc == 0) { m->word_live = 0; m->retiring = 1; m->a_pc = 1; return true; }
+        if (m->a_pc == 1) { if (m->cleaned != m->gen) return false; m->retiring = 0; m->a_pc = 2; return true; }
+        if (m->a_pc == 2) { m->lease = 1; m->a_pc = 3; return true; }
+        return false;
+    case 1: /* B: claim, up with the next generation, later down and retire */
+        if (m->b_pc == 0) { if (m->lease != 1) return false; m->lease = 2; m->b_pc = 1; return true; }
+        if (m->b_pc == 1) {
+            m->gen = rules.private_generation ? ++m->own_b : ++m->shared;
+            m->word_live = 1; m->b_pc = 2; return true;
+        }
+        if (m->b_pc == 2) { m->word_live = 0; m->retiring = 1; m->b_pc = 3; return true; }
+        if (m->b_pc == 3) { /* terminals: reuse once every endpoint cleaned this generation */
+            if (m->cleaned != m->gen) return false;
+            if (m->installed) m->violation |= V_REUSE;
+            m->retiring = 0; m->b_pc = 4; return true;
+        }
+        return false;
+    case 2: /* W (w_pc: the generation it has installed, or last uninstalled):
+             * uninstall a dead route, then mark it cleaned; install a live one */
+        if (m->installed && !m->word_live) { m->installed = 0; return true; }
+        if (!m->installed && m->cleaned != m->w_pc) { m->cleaned = m->w_pc; return true; }
+        if (!m->installed && m->word_live && m->b_pc >= 2) { m->installed = 1; m->w_pc = m->gen; return true; }
+        return false;
+    }
+    return false;
+}
+static void m6_search(const M6 *m) {
+    if (!seen_add(m)) return;
+    for (int t = 0; t < 3; ++t) {
+        M6 next; memcpy(&next, m, sizeof next);
+        if (!m6_step(&next, t)) continue;
+        if (next.violation) { found |= next.violation; continue; }
+        m6_search(&next);
+    }
+}
+static unsigned m6_run(Rules r) {
+    rules = r; found = 0; visited = 0; seen_reset(sizeof(M6)); M6 m; memset(&m, 0, sizeof m);
+    m.shared = m.gen = 1; m.word_live = 1; m.installed = 1; m.w_pc = 1; m6_search(&m); return found;
+}
+
+/* ---- model 7: credit_blocked with two I/O shards ----
+ * A worker's RX storage holds two buffers, both used by queued frames. Each
+ * shard fails to reserve for a grant, stores its own flag, retries, and
+ * sleeps until woken. The worker releases the frames one by one and after
+ * each release wakes every shard whose flag is set (the rule). Broken: one
+ * flag for all shards, cleared by the worker, which wakes one shard. No
+ * shard may sleep with free storage. */
+typedef struct M7 {
+    int used; bool flag[2], wake[2], granted[2];
+    int pc[2], w_pc;
+} M7;
+static bool m7_step(M7 *m, int t) {
+    if (t < 2) switch (m->pc[t]) {
+        case 0: if (m->used < 2) { m->used++; m->granted[t] = true; m->pc[t] = 9; } else m->pc[t] = 1; return true;
+        case 1: m->flag[rules.one_flag ? 0 : t] = true; m->pc[t] = 2; return true;
+        case 2: if (m->used < 2) { m->used++; m->granted[t] = true; m->pc[t] = 9; } else m->pc[t] = 3; return true;
+        case 3: if (!m->wake[t]) return false; m->wake[t] = false; m->pc[t] = 0; return true;
+        default: return false;
+    }
+    switch (m->w_pc) {
+    case 0: case 2: m->used--; m->w_pc++; return true;
+    case 1: case 3:
+        if (rules.one_flag) { if (m->flag[0]) { m->flag[0] = false; m->wake[0] = true; } }
+        else for (int s = 0; s < 2; ++s) if (m->flag[s]) { m->flag[s] = false; m->wake[s] = true; }
+        m->w_pc++; return true;
+    default: return false;
+    }
+}
+static void m7_search(const M7 *m) {
+    if (!seen_add(m)) return;
+    bool any = false;
+    for (int t = 0; t < 3; ++t) { M7 next; memcpy(&next, m, sizeof next); if (m7_step(&next, t)) { any = true; m7_search(&next); } }
+    if (!any) for (int s = 0; s < 2; ++s) if (!m->granted[s] && m->used < 2) found |= V_LOST_WAKE;
+}
+static unsigned m7_run(Rules r) {
+    rules = r; found = 0; visited = 0; seen_reset(sizeof(M7)); M7 m; memset(&m, 0, sizeof m); m.used = 2; m7_search(&m); return found;
+}
+
 int main(void) {
     Rules keep = {0}, r;
     CHECK(m1_run(keep) == 0); uint64_t n1 = visited;
@@ -382,6 +534,15 @@ int main(void) {
     r = keep; r.no_release_wake = true; CHECK(m4_run(r) == 0);
     r = keep; r.no_release_wake = r.no_backstop = true; CHECK(m4_run(r) & V_STUCK);
     printf("peer words: a retiring pair's idle receiver is woken to finish cleaning, %llu states PASS\n", (unsigned long long)n4);
+    CHECK(m5_run(keep) == 0); uint64_t n5 = visited;
+    r = keep; r.no_drain_check = true; CHECK(m5_run(r) & V_EVENT_ORDER);
+    printf("peer words: lock-free I/O delivery is safe because the drain checks again, %llu states PASS\n", (unsigned long long)n5);
+    CHECK(m6_run(keep) == 0); uint64_t n6 = visited;
+    r = keep; r.private_generation = true; CHECK(m6_run(r) & V_REUSE);
+    printf("peer words: a slot moving between shards keeps rising generations, %llu states PASS\n", (unsigned long long)n6);
+    CHECK(m7_run(keep) == 0); uint64_t n7 = visited;
+    r = keep; r.one_flag = true; CHECK(m7_run(r) & V_LOST_WAKE);
+    printf("peer words: a worker wakes every shard whose credit_blocked is set, %llu states PASS\n", (unsigned long long)n7);
     free(seen.at);
     return 0;
 }
