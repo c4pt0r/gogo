@@ -28,6 +28,7 @@
  */
 #include "platform_esp.h"
 #include "board.h"
+#include "st7789_init.h"
 
 #include <string.h>
 
@@ -48,8 +49,6 @@
 #define LCD_HZ 40000000
 #define COL_START 40
 #define ROW_START 53
-
-#define MADCTL_LANDSCAPE 0x6C
 
 static spi_device_handle_t dev;
 
@@ -74,27 +73,10 @@ static int cmd(uint8_t c, const uint8_t *p, size_t n) {
     return send(1, p, n);
 }
 
-/* Panel_ST7789.hpp:52-83: {cmd, n, params...}, delay flag 0x80 on n. */
-static const uint8_t init_cmds[] = {
-    0xB7, 1, 0x35,                                    /* GCTRL */
-    0xBB, 1, 0x28,                                    /* VCOMS */
-    0xC0, 1, 0x0C,                                    /* LCMCTRL */
-    0xC2, 2, 0x01, 0xFF,                              /* VDVVRHEN */
-    0xC3, 1, 0x10,                                    /* VRHS */
-    0xC4, 1, 0x20,                                    /* VDVSET */
-    0xD0, 2, 0xA4, 0xA1,                              /* PWCTRL1 */
-    0xB0, 2, 0x00, 0xC0,                              /* RAMCTRL: MSB-first pixels */
-    0xE0, 14, 0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32, 0x44,
-              0x42, 0x06, 0x0E, 0x12, 0x14, 0x17,     /* PVGAMCTRL */
-    0xE1, 14, 0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x31, 0x54,
-              0x47, 0x0E, 0x1C, 0x17, 0x1B, 0x1E,     /* NVGAMCTRL */
-    0x11, 0x80, 130,                                  /* SLPOUT, 130 ms */
-    0x38, 0,                                          /* IDMOFF */
-    0x3A, 1, 0x55,                                    /* COLMOD RGB565 */
-    0x36, 1, MADCTL_LANDSCAPE,                        /* MADCTL */
-    0x21, 0,                                          /* INVON */
-    0x29, 0,                                          /* DISPON */
-};
+/* Panel_ST7789.hpp:52-83, then MADCTL 0x6C, INVON and DISPON: the shared
+ * table st7789_init_m5 (runtime/screen/st7789_init.h; {cmd, n, params...},
+ * ST7789_DELAY on n). */
+#define init_cmds st7789_init_m5
 
 int lcd_init(void) {
     gpio_config_t out = {
@@ -134,7 +116,7 @@ int lcd_init(void) {
 
     for (size_t i = 0; i < sizeof init_cmds;) {
         uint8_t c = init_cmds[i], n = init_cmds[i + 1];
-        if (n & 0x80) {
+        if (n & ST7789_DELAY) {
             if (cmd(c, NULL, 0) != 0) return -1;
             delay_ms(init_cmds[i + 2]);
             i += 3;
