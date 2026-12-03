@@ -68,6 +68,8 @@ bool server_cpu_list_parse(const char *text, ServerCpuList *out);
 /* 0 when every CPU of the list may run this process (Linux), EINVAL when
  * one may not, ENOTSUP where threads cannot be pinned. */
 int server_cpu_list_check(const ServerCpuList *list);
+/* Peer mode: the most I/O threads (equal to SERVER_PEER_SHARDS_MAX). */
+#define SERVER_IO_THREADS_MAX 16u
 typedef struct ServerRuntimeConfig {
     ServerReactorConfig reactor; /* v1 transport; the peer runtime takes TX limits from budget */
     ServerBudgetConfig budget;   /* peer runtime host-buffer capacities (budget.h) */
@@ -81,7 +83,7 @@ typedef struct ServerRuntimeConfig {
      * scaling-design.md §7), 1..SERVER_IO_THREADS_MAX; 0 means 1. Shard i
      * runs on io_shard_cpus[i] when that list is set, else on io_cpus. */
     uint32_t io_threads;
-    ServerCpuList io_shard_cpus[16];
+    ServerCpuList io_shard_cpus[SERVER_IO_THREADS_MAX];
     /* Bounded blocking pool shared by all domains (blocking.h). ops are
      * set by the runtime; threads/queue/bytes/budget hooks are the
      * caller's. Each domain incarnation is one pool client. new refuses
@@ -202,7 +204,6 @@ void server_runtime_blocking_stats(ServerRuntime *runtime, ServerBlockingStats *
 /* A domain's gogo/fs counters, summed over its boots (false: no mounts). */
 bool server_domain_fs_stats(ServerRuntime *runtime, uint32_t index, VfsAsyncStats *stats);
 void server_runtime_io_stats(ServerRuntime *runtime, ServerReactorStats *stats);
-#define SERVER_IO_THREADS_MAX 16u
 /* One I/O shard (design docs/plans/2026-12-02-server-scaling-design.md
  * §7.6): its connections, frames and bytes, and its thread's CPU time. */
 typedef struct ServerPeerShardStats {

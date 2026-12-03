@@ -788,7 +788,7 @@ int main(int argc, char **argv) {
     ServerBudgetConfig limits; server_budget_config_defaults(&limits);
     bool rebuild_one = false; uint32_t rebuild_one_id = 0;
     ServerCpuList io_cpus = {{0}}, io_shard_cpus[SERVER_IO_THREADS_MAX]; bool io_cpu_set = false;
-    uint64_t io_threads = 1; uint32_t io_shard_set = 0; /* --io-cpu N=LIST: bit N */
+    uint64_t io_threads = 1; uint32_t io_shard_set = 0; /* --io-cpu N=LIST: bit N */ bool io_threads_set = false;
     memset(io_shard_cpus, 0, sizeof io_shard_cpus);
     Entry *entries = calloc(MAX_DOMAINS, sizeof *entries);
     if (!entries) return EXIT_FAIL;
@@ -864,7 +864,9 @@ int main(int argc, char **argv) {
         } else if (!strcmp(option, "--stats-ms")) {
             if (!number(value, 60000, &stats_ms) || !stats_ms) goto bad;
         } else if (!strcmp(option, "--io-threads")) {
+            if (io_threads_set) { usage_error("--io-threads given twice"); goto cleanup; }
             if (!number(value, SERVER_IO_THREADS_MAX, &io_threads) || !io_threads) goto bad;
+            io_threads_set = true;
             peer_only = option;
         } else if (!strcmp(option, "--io-cpu")) {
             if (io_cpu_set) { usage_error("--io-cpu given twice"); goto cleanup; }

@@ -1301,7 +1301,7 @@ func main() {
 	cpus := flag.String("cpus", "", "taskset CPU lists per process, e.g. server=2-9,18-25;client=10-15 (names: server, client, client2.., a, all)")
 	extraArgs := flag.String("args", "", "extra gogo-server arguments for every process (space separated), e.g. --limit bridge-tx-items=4096")
 	ioThreads := flag.Int("io-threads", 0, "gogo-server --io-threads for the measured process (server, or a in local cases); 0: its default")
-	serverArgs := flag.String("server-args", "", "extra gogo-server arguments for the measured process only, e.g. --io-cpu '0=2-3;1=4-5'")
+	serverArgs := flag.String("server-args", "", "extra gogo-server arguments for the measured process only, split at spaces without shell quoting, e.g. --io-cpu 0=2-3;1=4-5")
 	flag.IntVar(&optExtraPeers, "extra-peers", 0, "add N unreachable static peers to every config (grows the bridge route table)")
 	flag.StringVar(&optProbe, "probe", "", "shell command run against each probed process during the window; {pid} {name} {case} {rep} {ms} {sec}")
 	probeProcs := flag.String("probe-procs", "", "comma-separated process names to probe (default: all local)")

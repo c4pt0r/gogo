@@ -11,6 +11,10 @@
 #if GOGO_WIDE_IDENTITY
 #include "peer_bridge.h"
 #include "wide.h"
+/* One I/O thread per peer network shard; io_shard_cpus has one list each. */
+_Static_assert(SERVER_IO_THREADS_MAX == SERVER_PEER_SHARDS_MAX, "I/O threads and peer shards");
+_Static_assert(sizeof ((ServerRuntimeConfig *)0)->io_shard_cpus / sizeof (ServerCpuList) == SERVER_IO_THREADS_MAX,
+               "a CPU list per I/O thread");
 #endif
 #include <errno.h>
 #include <limits.h>

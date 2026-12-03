@@ -105,6 +105,7 @@ func TestServerModeUsageErrors(t *testing.T) {
 		{[]string{"--star", "--max-actors", "61441", "--domain", "1:" + image}, "--max-actors must be 1..61440"},
 		{[]string{"limits", "--domain", "1:" + image}, "limits takes only --limit"},
 		{[]string{"init-id"}, "init-id takes one argument"},
+		{[]string{"--io-threads", "2", "--io-threads", "3", "--domain", "1:" + image}, "--io-threads given twice"},
 	} {
 		code, out, errs := runServer(t, server, c.args...)
 		lines := strings.Split(strings.TrimSuffix(errs, "\n"), "\n")
