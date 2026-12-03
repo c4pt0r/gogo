@@ -11,7 +11,8 @@ implemented; phase 3 (I/O shards) is not.
   "Deferred" below are phase 1's.
 - [Phase 2](#phase-2-the-bridge-split) (§6, the bridge split): the route,
   connection and endpoint words, no shared lock on the per-message path,
-  item 1.6, and two worker-loop fixes the split exposed. All its gates pass.
+  item 1.6, two worker-loop fixes the split exposed, and a review fix (a
+  retiring pair's idle receiver, 2.4). All its gates pass.
 
 Baseline and tooling:
 [server scaling measurements](2026-12-02-server-scaling-measurements.md).
@@ -399,7 +400,7 @@ Every gate passes.
 | 0 → 63 extra peers within 10% | **pass** | local-p1-c1 141.9 → 143.7k (+1.3%), local-p4-c16 1081.3 → 1081.7k (0.0%), loop-tls-w4-c16 74.5 → 70.1k (-5.9%), loop-tls-w1-c1 14.9 → 13.8k (-7.4%) |
 | all tests and TSan clean | **pass** | see [Tests](#tests-1) |
 
-Throughput, before (5a99d226) and after (86d2de1a), medians, ops/s:
+Throughput, before (5a99d226) and after (79ede84f), medians, ops/s:
 
 | case | before | after | change |
 |---|--:|--:|--:|
@@ -445,15 +446,20 @@ inbox mutex. At 16 pairs 32 domains share 28 CPUs.
   local-p1-c1, local-p4-c16, loop-tls-w1-c1, loop-tls-w4-c16 with 0 and 63
   unreachable static peers with 3 (`peers-0`, `peers-63`). Steps 2.1 and
   2.2 ran local5 only; the baseline and the final tree ran everything.
-- local-p1-c16 was also run alternating trees, 3 rounds of 3 repetitions
-  (`ab-p1`: baseline and 2.1; `ab2-p1`: baseline, 2.2 and 2.3), because
+- local-p1-c16 was also run alternating trees, 3 repetitions per round
+  (`ab-p1`: baseline and 2.1, 3 rounds; `ab2-p1`: baseline, 2.2 and 2.3,
+  2 rounds), because
   its first result was 5% low (see 2.3).
 - Mutex counts: `mutexprof` (LD_PRELOAD) on local-p1/p8/p16-c16 of the
   final tree, 2 s windows (`part` mutexprof; its throughput carries the
   profiler's overhead). Profiles: `perf record` and `perf stat` probes
   (`tools/peerbench/probe.sh record|stat`), not kept.
 - Raw results: `docs/benchmarks/2026-12-02-scaling-phase2.jsonl`. Every
-  record carries `set` (before, 2.1, 2.2, final), `commit` and `part`.
+  record carries `set` (before, 2.1, 2.2, final, 2.4), `commit` and `part`. The
+  `commit` fields name the trees as measured, before the branch was rebased
+  onto 6f537646: 0013e7dc, e61081e4 and 86d2de1a are now b2d34929,
+  d55516f0 and 79ede84f, with the same bridge and worker code (the rebase
+  merged an unrelated `pump` call into the worker loop).
 
 Throughput after each step (ops/s, medians of 5):
 
@@ -470,7 +476,7 @@ local-p2-c16 varies between runs (601.6k, 566.6k, 584.0k on trees whose
 
 ### Items
 
-#### Word protocol model: a103abc8
+#### Word protocol model: 2f184972
 
 `runtime/server/test/test_peer_words.c` (part of `test-peer-worker`)
 explores every interleaving of a model of the protocol, each step one
@@ -479,7 +485,7 @@ fail and the control thread's down, clean and reuse) and two readers (a
 sender that watches the journal, sends on two routes of one connection
 and syncs; a receiver that watches, drains and syncs), a new local pair
 whose receiver has not seen `dirty`, and the `credit_blocked` exchange.
-Explored states are memoized (11515 for the first model). Each rule also
+Explored states are memoized (12393 for the first model after 2.4). Each rule also
 runs broken and must produce its violation: DOWN appended before the
 words, routes fenced one by one instead of by the connection word (both:
 a program that saw DOWN still sends), pending incremented after the check
@@ -489,7 +495,7 @@ record for a valid but uninstalled route dropped (a frame is lost), and
 `credit_blocked` stored after the last reservation attempt (the I/O thread
 sleeps with free storage).
 
-#### 2.1 the bridge split: 0013e7dc
+#### 2.1 the bridge split: b2d34929
 
 Words (design §6.2): every route slot has an atomic word `generation << 3 |
 active | fenced | retiring`, every connection one word `generation << 1 |
@@ -576,7 +582,7 @@ connection word fenced after the events; DOWN before the word in
 `mux_down`; UP before the word in `mux_up`; endpoint word cleared after
 the local DOWN; charge after the check; no forced sync; `credit_blocked`
 stored after the retry; no retry; `cleaned[]` marked while the route is
-still installed.
+still installed. (2.4 adds two more: no release wake, no backstop.)
 
 #### 1.6 one validity check per drained batch (in 2.1)
 
@@ -585,7 +591,7 @@ whenever a sync ran mid-batch". With the lock gone the per-record check is
 a handful of seq_cst loads of read-mostly lines, so each record keeps its
 own check; a route that goes down mid-batch stops at the next record.
 
-#### 2.2 no runtime lock on every worker pass: e61081e4
+#### 2.2 no runtime lock on every worker pass: d55516f0
 
 With `bridge.mu` gone, mutexprof showed `runtime.mu` (worker_posix.c) as the
 next shared lock: every pass took it three times (`control()` for stop and
@@ -603,7 +609,7 @@ Before → after (vs 2.1): local-p16-c16 2185 → 2373k, local-p8-c16 1813 →
 Tests: the existing `test-workers` and `test-peer-worker` suites (stats,
 probes, drains, restarts) and their TSan runs.
 
-#### 2.3 one thread CPU clock read per step: 86d2de1a
+#### 2.3 one thread CPU clock read per step: 79ede84f
 
 local-p1-c16 stayed about 5% under its baseline after 2.1 and 2.2 (290k
 against 301-308k), with every bridge function cheaper in the profile. The
@@ -620,6 +626,44 @@ Before → after: alternating A/B of local-p1-c16, 2 rounds of 3: baseline
 local-p16-c16 2373 → 2429k.
 
 Tests: `test-workers` (the throttle and statistics tests) passed.
+
+#### 2.4 review fix: a retiring pair's idle receiver: 297d9217, ff601553
+
+Review finding (Important, liveness). A sender that has not synced yet
+keeps sending on a retiring local pair; each refused `reserve` charges the
+receiver's RX pending, sees the dead word and uncharges. A receiver whose
+`cleaned[]` pass ran inside such a window saw its pending charged, owed
+another pass (`retire_left`), and had nothing queued to wake it: an idle
+receiver slept in `poll`, the pair stayed retiring, and Calls between the
+two domains failed until some unrelated route change woke it. The stress
+test missed it because every domain drains continuously; the model missed
+it because its receiver re-checked pending in a blocking guard instead of
+running only when woken.
+
+Fix: `uncharge` (a refused reserve, `cancel`) wakes the target when the
+RX pending it returns reaches zero on a retiring route (both sides
+seq_cst, as `record_done` already did for the sender's charge), and
+`local_routes` wakes an owner that still owes its pass with nothing
+pending, for both slots of a retiring pair, as a backstop (at most once per
+I/O pass).
+
+Tests. The model (297d9217) gained model 4: the receiver runs its pass
+only when woken and gates it on the retire epoch or an owed slot, the
+sender charges the route and the receiver's RX pending per refused
+reserve; without both wakes it finds the pair stuck (90 states), either
+wake alone suffices. Model 1's reuse became three steps (terminals
+snapshot, `mux_cleaned`, `mux_up`), still with no violation. The white-box
+`retiring_pair_test` (ff601553) drains the receiver inside a refused
+reserve's charge window through the live hook (it then owes a pass, with
+nothing pending), checks that the uncharge woke it, consumes that wake
+without draining, checks that the next `local_routes` wakes it again, then
+that the pair comes back as generation 2 and carries a frame. Without the
+release wake it fails at the first wake check; without the backstop at the
+second.
+
+Cost: local-p1-c16 and local-p8-c16 alternating with 2.3, 2 rounds of 3
+(`part` ab3): 303.0k → 301.5k (-0.5%) and 1909k → 1927k (+0.9%), within
+noise; the wake is off the steady path (it needs a retiring route).
 
 ### Rulings
 
@@ -693,33 +737,42 @@ nothing shared per pass — cost if wrong: a stats snapshot can mix fields
 of two consecutive steps.
 
 Ruling: one thread CPU clock read per step (2.3) — the throttle's view
-lags by the time spent in one poll, which is not CPU time — cost if wrong:
-the cpu-percent throttle may allow one more step per window.
+lags by the CPU the thread spends between the end of one step and the
+next check (`server_peer_bridge_drain`, `lifecycle`, the local pump; the
+poll itself costs none) — cost if wrong: the cpu-percent throttle may allow
+one more step per window.
 
 ### Tests
 
 - macOS (M3 Ultra): `make test` passed; the 31 peer and server `-san` and
   `-tsan` targets passed, except that the first `test-peer-worker-san` run
   caught a heap overflow in the new `credit_blocked` test (a record written
-  past a 64-byte reservation; test only), fixed in 634ee993, after which
+  past a 64-byte reservation; test only), fixed in 06b49970, after which
   `test-peer-worker`, `-san` and `-tsan` passed. The TSan stress with
   `GOGO_BRIDGE_STRESS_MS=10000`: 470k local and 340k network sends, 1883
   connection cycles, no report.
 - Linux (workstation, tests on CPUs 10-15,26-31 under `setarch -R`, the
   soak on the others): the 31 `-san`/`-tsan` targets passed (the
-  `test-peer-worker` ones with 634ee993). `make test` aborted at
+  `test-peer-worker` ones with 06b49970). `make test` aborted at
   `test_peer_bridge` on the first run (glibc `free(): invalid pointer`,
   the same overflow) and passed after the fix. The TSan stress for 20 s:
   2.5M local and 1.6M network sends, 9312 connection cycles, 37264
   terminals, no report; the plain 1.5 s run makes 5.2M local sends.
 - Soak: `tools/peersoak` 1 h smoke on the workstation (CPUs 2-9,18-25, the
   defaults: 4 nodes plus a transient one, 3 domains each, faults
-  hup/kill/term/join) on 634ee993: PASS, 0 violations, 76 faults, 56 quiet
+  hup/kill/term/join) on 06b49970: PASS, 0 violations, 76 faults, 56 quiet
   checks ok, 14.8M Calls and 7.4M sink messages with no gap or duplicate,
   RSS at most 16 MiB per process. One node's quiet-window RSS rose from
   15.7 to 16.7 MiB over the hour (slope 1.0 MiB/h, 12 windows; the others
   0); the driver does not count it as a violation, and a longer run would
   tell whether it levels off.
+- After the review fix (2.4, on the branch rebased onto 6f537646): macOS
+  `make test` and the 31 peer and server `-san`/`-tsan` targets passed
+  again; Linux (CPUs 2-15,18-31, TSan under `setarch -R`)
+  `test-peer-worker` and `test-workers` with their `-san` and `-tsan`
+  variants passed, and the 20 s TSan stress ran 1.8M local and 1.2M
+  network sends and 7233 connection cycles with no report. The soak above
+  ran before 2.4.
 - VM core size (`make vmsize`): 34427 bytes, unchanged (no file under
   `runtime/vm` changed).
 
