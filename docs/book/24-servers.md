@@ -757,12 +757,14 @@ has the details):
   threads) and a controller.
 - **Throughput.** Work that stays inside its domain scales with the
   domains: 12.5x at 16 domains on a 16-core desktop, 20x at 24 on a
-  24-core server. Traffic between domains does not: one lock guards the
-  cross-domain queues, so it peaks at 4 busy domains (2 pairs, about 460
-  thousand Calls a second on the desktop) and falls slowly beyond (about
-  320 thousand at 16 domains), and one I/O thread carries every socket of
-  a process (about 60 to 80 thousand remote Calls a second on loopback on
-  the desktop, several times less on an older server CPU). Configured
+  24-core server. Calls between the domains of one process scale too: on
+  the desktop about 300 thousand a second with 2 domains (1 pair), 1.9
+  million with 16 (6.4x) and 2.4 million with 32, each costing 6 to 10
+  microseconds of CPU; a Call inside one domain is still cheaper (no
+  encoding, no wakeup). One I/O thread carries every socket of a process
+  (about 60 to 80 thousand remote Calls a second on loopback on the
+  desktop, several times less on an older server CPU), so network
+  throughput needs more processes, not more domains. Configured
   peers that are absent cost almost nothing per message (within 10%
   with 63 of them). On a two-socket host, keep domains that talk
   to each other on one node with `--numa`. Where the CPU's cores sit in

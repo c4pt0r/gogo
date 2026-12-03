@@ -3442,6 +3442,26 @@ fences that connection or local domain pair (fail-close), and its Calls
 and watches fail with `NoConnection`. Every host buffer is charged to a
 budget tree (`--limit`) before allocation.
 
+**Shared route state.** No lock is shared per message between domains
+(scaling phase 2); the only locks a message takes are the destination
+inbox's. Ownership:
+
+| state | written by | read per message by | protection |
+|---|---|---|---|
+| route word: generation, active, fenced, retiring | the I/O thread, or a worker that fences, under the bridge mutex | sending and draining workers | one atomic per route slot |
+| connection word: generation, fenced | the same | the same | one atomic per connection; one store fences all its routes |
+| endpoint word: the domain's boot while online | that domain's worker, under the mutex | workers sending to it | one atomic per domain |
+| pending counts per route and per inbox | senders (charged before the check), consumers | cleanup | atomics |
+| route values, the event journal, names, statistics | transitions, under the mutex | route installs, status ports | the bridge mutex (rare) |
+| wire credit and flow tables | the I/O thread | the I/O thread | single owner |
+
+Words are seq_cst and stored before the UP, DOWN or CHANGED event of the
+transition, so a program that saw DOWN cannot send on that connection.
+A route slot is reused only after every domain has removed the route and
+marked it cleaned. The protocol has a model check over all interleavings
+and white-box ordering tests
+([record](plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)).
+
 **Lifecycle.** Stop and rebuild run a cooperative application drain
 (stages, one deadline), then tear the VM down without running actor
 code; a rebuilt domain is a new DomainBoot with empty names and

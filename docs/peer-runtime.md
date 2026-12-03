@@ -448,6 +448,7 @@ and are on Wi-Fi; box-1 is dedicated (quiet) and wired.
 | network namespace fault injection: 18 scenarios (partitions, delay/loss, late replies, reconnect storms, wrong credentials, half-open handshakes, slow consumer, kill -9, remote OOM, shutdown races), 3 runs; ASan/UBSan/LSan subset | workstation | 54/54; 24/24 |
 | identity churn (`GOGO_PEER_CHURN_SCALE=1000`) | macOS | 0 B memory deviation |
 | soak pilots with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s): 90 min; 30 min ASan; 25 min ASan stress; 20 min with 8 processes x 4 domains | workstation | 0 violations; no RSS trend |
+| bridge word protocol (scaling phase 2): every interleaving of a model with 2 writers and 2 readers, each rule also broken; white-box ordering tests; 16 domains sending while connections and local pairs are fenced, cleaned and reused, plain and Clang TSan ([record](plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)) | Mac, workstation | pass |
 | **24-hour soak** | workstation | **PLACEHOLDER: result to be added by the coordinator when the run (`/tmp/gogo-soak-24h`) finishes. Until then no run longer than 90 minutes has been completed.** |
 | v1 compatibility, MCU builds and image sizes | both hosts, ESP-IDF 6.1 builds (not flashed) | pass; VM core +360 B |
 | performance matrix (1-16 domains, 3 s windows) | Mac, workstation, LAN | [measured, not guaranteed](plans/2026-11-30-peer-performance.md) |
@@ -466,16 +467,16 @@ failure.
 Short closed-loop runs, 64-byte Calls (W = domains per process); details
 and every case in the [performance record](plans/2026-11-30-peer-performance.md),
 the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1)
-and, for the rows marked *, the [scaling phase 1 record](plans/2026-12-02-server-scaling.md)
-(Ryzen only; the Xeon numbers of those rows predate it).
+and, for the rows marked *, the [scaling record](plans/2026-12-02-server-scaling.md)
+(phases 1 and 2; Ryzen only; the Xeon numbers of those rows predate it).
 
 | | Ryzen 9 9950X (shared) | Xeon E5-2650 v4 x2 (quiet) |
 |---|--:|--:|
 | independent CPU loops, W=1 / 16 | 33.2M / 416M (12.5x) | 10.0M / 137M (13.7x); 24: 20.3x; 48 threads: 23.4x |
 | same-VM Calls, 4 per domain, W=1 / 16 | 470k / 6.08M | 88.7k / 1.21M |
-| cross-domain Calls*, 16 per client domain, 1 / 2 / 4 / 8 domain pairs | 296k / 458k / 423k / 316k | 31k (2 pairs) |
-| loopback mTLS*, W=4, 16 per client domain | 65k across CCDs, 79k with `--io-cpu` on the clients' CCD | 10.7k (W=1) |
-| loopback HMAC*, W=4, 16 per client domain | 77k across CCDs, 96k with `--io-cpu` | |
+| cross-domain Calls*, 16 per client domain, 1 / 2 / 4 / 8 / 16 domain pairs | 299k / 584k / 1.08M / 1.92M / 2.43M | 31k (2 pairs) |
+| loopback mTLS*, W=4, 16 per client domain | 71k across CCDs, 79k with `--io-cpu` on the clients' CCD (phase 1) | 10.7k (W=1) |
+| loopback HMAC*, W=4, 16 per client domain | 78k across CCDs, 96k with `--io-cpu` (phase 1) | |
 | loopback mTLS*, one Call in flight | 14.7k (p50 67 us) | 1.26k (HMAC, p50 799 us) |
 
 With 63 configured but unreachable peers (about the route table of
@@ -509,10 +510,12 @@ node with `--numa`.
   Calls/s on the Ryzen host; about a fifth less when the I/O thread and the
   peers' sockets sit on different CCDs: pinning it to the clients' CCD with
   `--io-cpu` gave +23-27% on loopback).
-- **One bridge lock** serializes cross-domain traffic: it peaks at 2 domain
-  pairs (458k Calls/s on the Ryzen host) and falls to 316k at 8 pairs.
-  Independent domains scale (on the Linux host 7.5x at 8 and 12.5x at 16
-  workers).
+- **Cross-domain traffic scales with domain pairs** (6.4x the 1-pair rate
+  at 8 pairs and 8.1x at 16 on the Ryzen host; no lock is shared per
+  message since scaling phase 2). What limits it now is each destination
+  domain's inbox mutex (7-9% of its acquisitions contended at 8-16 pairs)
+  and the cores; independent domains scale as before (7.5x at 8 and 12.5x
+  at 16 workers).
 - **Credit round trips.** A Call on an idle channel costs three network
   round trips (credit request/grant, request, reply credit).
 - **Reconnect backoff** doubles from 250 ms to a fixed 30 s cap (jittered),

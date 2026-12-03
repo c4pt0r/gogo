@@ -981,10 +981,14 @@ domains or the network does not, for three measured reasons:
   With OpenSSL's SHA-256 (builds with TLS, since scaling phase 1)
   `experimental-hmac` is cheaper per Call than mTLS (77k against 65k
   loopback Calls/s at 4 domains on the Ryzen host).
-- **One bridge mutex** guards route/flow state for every Send, Call and
-  drain; cross-domain throughput peaks at 2 domain pairs (458k Calls/s on
-  the Ryzen host) and falls to 316k at 8 pairs
-  ([phase 1 record](../../docs/plans/2026-12-02-server-scaling.md)).
+- **Per-destination inbox mutexes** are the only locks a Send, Call or
+  drain shares with other domains. The bridge mutex guards only route
+  transitions (up, down, fence, retire), events, names and statistics;
+  each message checks atomic route, connection and endpoint words instead
+  (scaling phase 2). Cross-domain throughput grows with domain pairs:
+  299k / 584k / 1.08M / 1.92M / 2.43M Calls/s at 1 / 2 / 4 / 8 / 16 pairs
+  on the Ryzen host, where the inbox mutexes are 7-9% contended at 8-16
+  pairs ([scaling record](../../docs/plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)).
 
 The `--stats-ms` budget lines report peaks (`peak`, `peak_items`) that the
 benchmark records as queue watermarks. 16 domains with 16 remote Calls each

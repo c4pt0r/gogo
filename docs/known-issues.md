@@ -1094,22 +1094,21 @@ rebuilt:
   remote domain, faster than the peer grants credit, fails that whole peer
   session with NoConnection (messages already accepted are not replayed).
   *Workaround:* pace streams, for example a Call every few dozen Sends.
-- **`gogo-server` communication does not scale with workers.** Domains that
-  only compute (or only message within their own VM) scale with workers,
-  but traffic between domains of one process is serialized by one bridge
-  lock and all network traffic by one I/O thread; a remote Call with
-  nothing else in flight also costs three round trips because of
-  demand-driven wire credit. Measured on the Ryzen development machine:
-  cross-domain Call throughput peaks at 4 domains (2 pairs, about 460k
-  Calls/s) and falls to about 320k at 16, loopback stays at about 60-80k
-  Calls/s whatever the domain count. The default 256-item process TX queue
-  is filled by 16 domains x 16 concurrent remote Calls; more concurrent
-  senders fence the peer session (fail-close).
-  *Workaround:* keep chatty Actors in one domain, pin the I/O thread near
-  the busiest domains and sockets with `--io-cpu`, and raise
-  `bridge-tx-items` for many concurrent remote sends. See the
+- **`gogo-server` network traffic does not scale with workers.** Domains
+  that compute, and since scaling phase 2 Calls between domains of one
+  process, scale with workers (on the Ryzen development machine 299k
+  cross-domain Calls/s with 1 pair, 1.92M with 8, 2.43M with 16), but all
+  network traffic goes through one I/O thread: loopback stays at about
+  60-80k Calls/s whatever the domain count. A remote Call with nothing else
+  in flight also costs three round trips because of demand-driven wire
+  credit. The default 256-item process TX queue is filled by 16 domains x
+  16 concurrent remote Calls; more concurrent senders fence the peer
+  session (fail-close).
+  *Workaround:* run several processes for more network throughput, pin the
+  I/O thread near the busiest domains and sockets with `--io-cpu`, and
+  raise `bridge-tx-items` for many concurrent remote sends. See the
   [performance record](plans/2026-11-30-peer-performance.md) and the
-  [scaling phase 1 record](plans/2026-12-02-server-scaling.md).
+  [scaling record](plans/2026-12-02-server-scaling.md).
 - **`gogo-server` budgets do not count kernel or library memory.** The
   `--limit` tree covers host buffers only: kernel socket buffers, OpenSSL's
   real allocations (estimated by `tls-connection-bytes`) and thread stacks

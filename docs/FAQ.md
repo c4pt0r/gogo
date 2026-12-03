@@ -762,8 +762,10 @@ or mutual TLS) per pair, with static peers or discovery from seeds.
 Programs are built for target `host` (plain `gogo build`), which makes a
 PID name the exact process, domain and actor instance, so an address
 from before a restart never reaches the new instance. Work that stays in
-its domain scales with the cores; traffic between domains is serialized
-by one lock and network traffic by one I/O thread. One VM never runs its
+its domain scales with the cores, and so do messages between the domains
+of one process (no lock is shared per message: 6.4x the 1-pair rate at 8
+domain pairs on a 16-core desktop); network traffic still goes through
+one I/O thread per process. One VM never runs its
 actors on several threads: that would cost locks in every build,
 boards included. See also the
 [peer runtime reference](peer-runtime.md).

@@ -642,7 +642,9 @@ Runtime lifecycle and observability:
   failure. The current host still adapts the VM's textual crash report.
 - Worker `probe_ack` means its control loop responded; it does not promise
   business readiness or an Actor's progress. `step_calls`, `last_step_ns`,
-  `cpu_ns`, memory use/peak and state give separate observations. Reactor
+  `cpu_ns`, memory use/peak and state give separate observations; the owner
+  updates them (and reads its stop, drain and probe flags) without the
+  runtime lock, so one snapshot may mix two consecutive steps. Reactor
   `probe_ack` is acknowledged only by the I/O thread. A deliberately stalled
   owner is tested while the reactor and another owner continue responding.
 - Stop wakes owners; each closes its own ports and releases its receive
