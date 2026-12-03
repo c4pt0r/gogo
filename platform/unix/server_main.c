@@ -30,6 +30,9 @@
 #include "../../runtime/server/peer_bridge.h"
 #include "server_local.h"
 #include "board_profile.h"
+#if GOGO_LINUX_BOARD
+#include "board_local.h"
+#endif
 #include "input_unix.h"
 #include "screen_unix.h"
 #include "image.h"
@@ -73,6 +76,9 @@ static void on_signal(int signal) {
     else if (signal == SIGUSR1) rebuild_one_requested = 1;
     else interrupted = signal == SIGTERM ? 2 : 1;
 }
+/* A board's hang-up (its ssh session closed): a stop, like SIGTERM, so the
+ * hardware is left in its safe state; the process then dies by SIGHUP. */
+static void on_hangup(int signal) { (void)signal; interrupted = 3; }
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
@@ -376,6 +382,9 @@ static void local_output(void *ctx, uint32_t id, uint64_t boot, int stream, cons
     (void)ctx; (void)id; (void)boot;
     if (stream == 2) { fflush(stdout); fwrite(data, 1, n, stderr); }
     else fwrite(data, 1, n, stdout);
+#if GOGO_LINUX_BOARD
+    board_linux_output(stream, data, n);   /* and on the board's LCD console, if it has one */
+#endif
 }
 /* A size flag (K, M or G suffix when size) at most max, into *v. */
 static bool local_num(const char *s, bool size, uint64_t max, uint64_t *v) {
@@ -556,24 +565,29 @@ static int local_main(int argc, char **argv, int image_at) {
     if (simulate && !profile) return usage_error("--simulate goes with --board PROFILE");
     if (profile && !simulate) {
         if (screen_set || key_set) return usage_error("--screen and --key simulate a board's hardware: add --simulate");
+#if !GOGO_LINUX_BOARD
         fail("--board %s on its hardware needs the Linux board platform, not in this build; "
              "add --simulate to run the program here with the board simulated", profile->name);
         return EXIT_FAIL;
+#endif
     }
-    if (profile) local_ports = server_local_board_sim(profile);
-    /* A board always has /flash: --fs-root, else ~/.local/share/gogo. */
+    bool board_real = false;
+    if (profile && simulate) local_ports = server_local_board_sim(profile);
+    /* A board always has /flash: --fs-root, else ~/.local/share/gogo,
+     * made with its parents. */
     char board_root[PATH_MAX];
-    if (profile && !fs_root) {
+    if (profile) {
         const char *home = getenv("HOME");
-        if (!home || !*home || snprintf(board_root, sizeof board_root, "%s/.local/share/gogo", home) >= (int)sizeof board_root) {
+        if (!fs_root && (!home || !*home || snprintf(board_root, sizeof board_root, "%s/.local/share/gogo", home) >= (int)sizeof board_root)) {
             fail("--board needs --fs-root DIR (no $HOME for the default ~/.local/share/gogo)");
             return EXIT_FAIL;
         }
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof parent, "%s/.local", home);
-        (void)mkdir(parent, 0755);
-        snprintf(parent, sizeof parent, "%s/.local/share", home);
-        (void)mkdir(parent, 0755);
+        if (fs_root && snprintf(board_root, sizeof board_root, "%s", fs_root) >= (int)sizeof board_root) {
+            fail("--fs-root too long");
+            return EXIT_FAIL;
+        }
+        for (char *q = board_root + 1; *q; q++)
+            if (*q == '/') { *q = 0; (void)mkdir(board_root, 0755); *q = '/'; }
         fs_root = board_root;
     }
     /* The image: a wide one (target host). */
@@ -641,12 +655,24 @@ static int local_main(int argc, char **argv, int image_at) {
     struct sigaction action = {0}; action.sa_handler = on_signal; sigemptyset(&action.sa_mask);
     action.sa_flags = SA_RESTART;
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
+    if (profile) {
+        struct sigaction hup = action; hup.sa_handler = on_hangup;
+        sigaction(SIGHUP, &hup, NULL);
+    }
+#if GOGO_LINUX_BOARD
+    if (profile && !simulate) {
+        char err[512];
+        if (!(local_ports = board_linux_start(profile, err, sizeof err))) { fail("%s", err); goto done; }
+        board_real = true;
+    }
+#endif
     ServerPeerConfig peer;
     if (!local_peer_make(&lp, &peer)) { fail("cannot set up the program's peer identity in a temporary directory"); goto done; }
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN); /* a closed socket or pipe is an error, not death */
     sigset_t signals, old;
     sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
+    if (profile) sigaddset(&signals, SIGHUP);
     ServerRuntime *runtime = NULL;
     ServerResult rc = SERVER_IO;
     for (int attempt = 0; attempt < 5 && rc != SERVER_OK; attempt++) {
@@ -682,13 +708,20 @@ static int local_main(int argc, char **argv, int image_at) {
     if (stopped_by) {
         local_peer_remove(&lp); free((void *)entry.config.image);
         fs_dir_close(dirs[0]); fs_dir_close(dirs[1]);
-        int sig = stopped_by == 2 ? SIGTERM : SIGINT; /* die by it, as gogovm does */
+#if GOGO_LINUX_BOARD
+        if (board_real) board_linux_stop();   /* the LCD dark, before dying by the signal */
+#endif
+        int sig = stopped_by == 2 ? SIGTERM : stopped_by == 3 ? SIGHUP : SIGINT; /* die by it, as gogovm does */
         signal(sig, SIG_DFL); raise(sig);
     }
 done:
     local_peer_remove(&lp);
     free((void *)entry.config.image);
     fs_dir_close(dirs[0]); fs_dir_close(dirs[1]);
+#if GOGO_LINUX_BOARD
+    if (board_real) board_linux_stop();
+#endif
+    (void)board_real;
     return result;
 }
 

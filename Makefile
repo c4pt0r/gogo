@@ -1471,9 +1471,19 @@ $(SERVER_TLS_STAMP): FORCE
 # Local mode (gogo-server APP.ggb, 'gogo run' on host) adds the board ports a
 # computer can emulate (platform/unix/server_local.c): the screen, GPIO and
 # the input simulations, and one more event source per domain for them.
-SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c platform/linux/boards_gen.c $(INPUT_SRCS) $(SCREEN_SRCS)
-SERVER_LOCAL_FLAGS = $(filter-out -DGOGO_MAX_SOURCES=%,$(SERVER_WORKER_FLAGS)) -DGOGO_MAX_SOURCES=8u -Iruntime/input -Iruntime/gpio -Iruntime/screen -Iruntime/console -Iplatform/linux
-$(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP)
+# A Linux build (the compiler's target, so a cross build for linux/arm64
+# counts) also has the board platform (platform/linux: gogo-server --board
+# PROFILE on a Raspberry Pi): the gpio uAPI v2 backend, the ST7789 LCD and
+# the embedded console font, two more event sources per domain (the
+# board's ports and one spare, design 2026-12-02 section 7.1), and 22
+# console rows for the Whisplay's panel. LINUX_BOARD (above; 0 leaves
+# it out).
+LINUX_BOARD_SRCS = platform/linux/linux_io.c platform/linux/gpio_linux.c platform/linux/st7789_linux.c platform/linux/board_local.c platform/linux/font_blob.S
+SERVER_BOARD_SRCS = $(if $(filter 1,$(LINUX_BOARD)),$(LINUX_BOARD_SRCS))
+SERVER_BOARD_FLAGS = $(if $(filter 1,$(LINUX_BOARD)),-DGOGO_LINUX_BOARD=1 -DCONSOLE_ROWS=22 -DGOGO_MAX_SOURCES=10u,-DGOGO_MAX_SOURCES=8u)
+SERVER_LOCAL_SRCS = platform/unix/server_local.c platform/unix/screen_unix.c platform/unix/input_unix.c platform/unix/gpio_unix.c runtime/gpio/gpio.c platform/linux/boards_gen.c $(INPUT_SRCS) $(SCREEN_SRCS) $(SERVER_BOARD_SRCS)
+SERVER_LOCAL_FLAGS = $(filter-out -DGOGO_MAX_SOURCES=%,$(SERVER_WORKER_FLAGS)) $(SERVER_BOARD_FLAGS) -Iruntime/input -Iruntime/gpio -Iruntime/screen -Iruntime/console -Iplatform/linux
+$(BUILD)/gogo-server: platform/unix/server_main.c runtime/server/peer_tls_openssl.c $(SERVER_PEER_DISCOVERY_SRCS) $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_HDRS) $(LIB_HDRS) $(PEER_HDRS) $(PLAT_HDRS) $(FLAGS_STAMP) $(SERVER_TLS_STAMP) $(if $(SERVER_BOARD_SRCS),runtime/console/font/gogo12.font)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(SERVER_TLS_FLAGS) $(SERVER_LOCAL_FLAGS) -DGOGO_WIDE_IDENTITY=1 -o $@ platform/unix/server_main.c $(SERVER_PEER_WORKER_SRCS) $(SERVER_LOCAL_SRCS) $(SERVER_TLS_SRCS) $(SERVER_TLS_LIBS)
 
