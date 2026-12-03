@@ -2,7 +2,9 @@
 
 Status: reviewed 2026-12-02. The review's 19 findings (2 critical, 9
 important, 8 minor) are folded in, and section 21 maps each one to where
-it is answered. Nothing is implemented yet. Base: b2ca3baa. The owner's
+it is answered. Phases 1 to 3 are implemented: the record is
+[2026-12-02-rpi-board.md](2026-12-02-rpi-board.md), with the rulings
+taken and the design details found wrong. Base: b2ca3baa. The owner's
 fixed decisions are in section 2. Every other choice is a
 recommendation; section 20 lists the open questions, which the reviewer
 accepted with the amendments noted there.
