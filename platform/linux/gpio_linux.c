@@ -294,6 +294,20 @@ void gpio_linux_pump(GpioLinux *g, uint64_t now_ms) {
     gpio_linux_service(g, 0);
 }
 
+void gpio_linux_emergency(GpioLinux *g) {
+    for (uint32_t pin = 0; pin < GPIO_LINUX_MAX_LINES && pin < g->hal.npins; pin++) {
+        if (g->held[pin] >= 0) {
+            const GpioAlias *a = gpio_alias_find(&g->hal, g->pins[pin].alias);
+            gpio_linux_set(g, g->held[pin], a ? a->invert : 0);
+        }
+        const GpioPin *s = &g->pins[pin];
+        if (g->fd[pin] < 0 || s->mode != GPIO_OUTPUT || !s->alias || !s->invert) continue;
+        const GpioAlias *a = gpio_alias_find(&g->hal, s->alias);
+        if (a && a->release == GPIO_RELEASE_DRIVE) gpio_linux_set(g, g->fd[pin], 1);
+        else set_config(g, g->fd[pin], GPIO_PULLUP, false, 0);
+    }
+}
+
 void gpio_linux_close(GpioLinux *g) {
     for (uint32_t i = 0; i < GPIO_LINUX_MAX_LINES; i++) {
         if (g->fd[i] >= 0) g->io->close(g->fd[i]);

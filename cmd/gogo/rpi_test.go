@@ -287,7 +287,7 @@ func main() {
 	cmd.Wait()
 }
 
-// A board stopped by SIGINT, SIGTERM or SIGHUP exits 128+N after leaving
+// A board stopped by SIGINT, SIGTERM, SIGHUP or SIGQUIT exits 128+N after leaving
 // the hardware safe, rather than dying by the signal: over ssh the OpenSSH
 // client would turn a death by signal into its own 255 (gogo run to a Pi
 // then reports the program's status, 130 for Ctrl-C).
@@ -304,7 +304,7 @@ func TestBoardSignalStatus(t *testing.T) {
 	for _, c := range []struct {
 		sig  syscall.Signal
 		want int
-	}{{syscall.SIGINT, 130}, {syscall.SIGTERM, 143}, {syscall.SIGHUP, 129}} {
+	}{{syscall.SIGINT, 130}, {syscall.SIGTERM, 143}, {syscall.SIGHUP, 129}, {syscall.SIGQUIT, 131}} {
 		out := filepath.Join(work, "out")
 		f, err := os.Create(out)
 		if err != nil {

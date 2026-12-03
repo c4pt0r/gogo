@@ -189,10 +189,13 @@ An alias the board lacks (`gpio.ButtonB` on the Whisplay) fails with
   with `pinctrl get`), so the LED stays dark after the program ends. A
   profile may instead say `release = "drive"` to keep it driven off.
 
-When `gogo-server` stops, normally, on Ctrl-C or on a dropped ssh
-connection (SIGHUP), it puts the panel to sleep (DISPOFF, SLPIN) and
-pulls the backlight line to its off level, so a stopped program leaves a
-dark panel. The backlight comes on with the first frame after start; it
+When `gogo-server` stops, normally, on Ctrl-C, SIGTERM, SIGQUIT (Ctrl-\)
+or on a dropped ssh connection (SIGHUP), it puts the panel to sleep
+(DISPOFF, SLPIN) and pulls the backlight line to its off level, so a
+stopped program leaves a dark panel. If it crashes (SIGSEGV, SIGBUS,
+SIGILL, SIGFPE, an abort), a last-moment handler still pulls the
+backlight and the LED lines to off before the process dies; the panel
+is not put to sleep then. Only SIGKILL leaves them as they were. The backlight comes on with the first frame after start; it
 is on or off only (GPIO22 has no hardware PWM, so there is no
 brightness).
 

@@ -55,6 +55,9 @@ int lcd_linux_start(GpioLinux *g, const LinuxIo *io, const BoardScreen *s, char 
 void lcd_linux_write(const char *s, size_t n, uint8_t color);
 /* Ends the render thread, sleeps the panel, turns the backlight off. */
 void lcd_linux_stop(void);
+/* After a crash: the backlight line pulled to off (one ioctl; async-
+ * signal-safe). */
+void lcd_linux_emergency(void);
 /* The `screen` port on the LCD (after lcd_linux_start). */
 extern const PortDriver lcd_linux_screen_driver;
 bool lcd_linux_started(void);

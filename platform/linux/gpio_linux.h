@@ -76,6 +76,10 @@ int gpio_linux_service(GpioLinux *g, int timeout_ms);
 void gpio_linux_pump(GpioLinux *g, uint64_t now_ms);
 /* Closes every request and the chip (process end). */
 void gpio_linux_close(GpioLinux *g);
+/* After a crash: every open output put in its safe state as at release
+ * (an inverted alias pulled to off, a "drive" one driven off), with
+ * ioctl only: async-signal-safe. Nothing is closed or freed. */
+void gpio_linux_emergency(GpioLinux *g);
 
 /* A line the platform itself holds (the screen's DC, RST, backlight), as
  * an output at level; its request fd, or -1 (a message logged). */

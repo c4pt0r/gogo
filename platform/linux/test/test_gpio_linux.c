@@ -449,3 +449,28 @@ TEST(linux_gpio_held_lines) {
     CHECK_EQ(h->line[22].value, 1);   /* an active-low backlight stays off */
     gpio_linux_close(&g);
 }
+
+/* After a crash: open inverted LED outputs go to their safe state with
+ * ioctls only (pulled up, or driven off for "drive"), nothing closed. */
+TEST(linux_gpio_emergency) {
+    FChip *h = pi5();
+    open_board();
+    Port r, gr, raw;
+    int32_t on = 1;
+    CHECK_EQ(open_port(&r, GPIO_LED_RED, GPIO_OUTPUT, GPIO_EDGE_NONE), 0);
+    CHECK_EQ(open_port(&gr, GPIO_LED_GREEN, GPIO_OUTPUT, GPIO_EDGE_NONE), 0);
+    CHECK_EQ(open_port(&raw, 12, GPIO_OUTPUT, GPIO_EDGE_NONE), 0);
+    gpio_command(&vm, &r, TYPE_GPIO_WRITE, &on, 1);
+    gpio_command(&vm, &gr, TYPE_GPIO_WRITE, &on, 1);
+    gpio_command(&vm, &raw, TYPE_GPIO_WRITE, &on, 1);
+    gpio_linux_emergency(&g);
+    CHECK_EQ(h->line[25].flags, GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_UP);   /* red: pulled off */
+    CHECK_EQ(h->line[24].flags, GPIO_V2_LINE_FLAG_OUTPUT);                                   /* green: "drive" */
+    CHECK_EQ(h->line[24].value, 1);                                                          /* ... off */
+    CHECK_EQ(h->line[12].value, 1);                                                          /* a raw output: left */
+    CHECK(g.fd[25] >= 0);
+    gpio_close(&vm, &r);
+    gpio_close(&vm, &gr);
+    gpio_close(&vm, &raw);
+    gpio_linux_close(&g);
+}

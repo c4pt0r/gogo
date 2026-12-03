@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/gpio.h>
 #include <linux/spi/spidev.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -348,6 +349,15 @@ void lcd_linux_stats(LcdStats *out) {
     pthread_mutex_lock(&lcd.mu);
     *out = lcd.stats;
     pthread_mutex_unlock(&lcd.mu);
+}
+
+void lcd_linux_emergency(void) {
+    if (lcd.bl < 0 || !lcd.s) return;
+    struct gpio_v2_line_config c;
+    memset(&c, 0, sizeof c);
+    c.flags = GPIO_V2_LINE_FLAG_INPUT |
+              (lcd.s->backlight_active_low ? GPIO_V2_LINE_FLAG_BIAS_PULL_UP : GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN);
+    lcd.io->ioctl(lcd.bl, GPIO_V2_LINE_SET_CONFIG_IOCTL, &c);
 }
 
 void lcd_linux_stop(void) {

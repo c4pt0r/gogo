@@ -78,7 +78,7 @@ static void on_signal(int signal) {
 }
 /* A board's hang-up (its ssh session closed): a stop, like SIGTERM, so the
  * hardware is left in its safe state. */
-static void on_hangup(int signal) { (void)signal; interrupted = 3; }
+static void on_hangup(int signal) { interrupted = signal == SIGQUIT ? 4 : 3; }
 static uint64_t now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
@@ -656,8 +656,9 @@ static int local_main(int argc, char **argv, int image_at) {
     action.sa_flags = SA_RESTART;
     sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
     if (profile) {
+        /* A board stops cleanly on a hang-up and on SIGQUIT (Ctrl-\) too. */
         struct sigaction hup = action; hup.sa_handler = on_hangup;
-        sigaction(SIGHUP, &hup, NULL);
+        sigaction(SIGHUP, &hup, NULL); sigaction(SIGQUIT, &hup, NULL);
     }
 #if GOGO_LINUX_BOARD
     if (profile && !simulate) {
@@ -672,7 +673,7 @@ static int local_main(int argc, char **argv, int image_at) {
     signal(SIGPIPE, SIG_IGN); /* a closed socket or pipe is an error, not death */
     sigset_t signals, old;
     sigemptyset(&signals); sigaddset(&signals, SIGINT); sigaddset(&signals, SIGTERM);
-    if (profile) sigaddset(&signals, SIGHUP);
+    if (profile) { sigaddset(&signals, SIGHUP); sigaddset(&signals, SIGQUIT); }
     ServerRuntime *runtime = NULL;
     ServerResult rc = SERVER_IO;
     for (int attempt = 0; attempt < 5 && rc != SERVER_OK; attempt++) {
@@ -711,7 +712,7 @@ static int local_main(int argc, char **argv, int image_at) {
 #if GOGO_LINUX_BOARD
         if (board_real) board_linux_stop();   /* the LCD dark, before dying by the signal */
 #endif
-        int sig = stopped_by == 2 ? SIGTERM : stopped_by == 3 ? SIGHUP : SIGINT;
+        int sig = stopped_by == 2 ? SIGTERM : stopped_by == 3 ? SIGHUP : stopped_by == 4 ? SIGQUIT : SIGINT;
         /* A board exits with 128+N instead: over ssh (gogo run to a Pi) a
          * death by signal reaches the OpenSSH client as its own 255. */
         if (profile) return 128 + sig;

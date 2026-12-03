@@ -10,6 +10,7 @@
 #include "actor.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +19,17 @@ static const PortDriver *drivers[3];
 static ServerLocalPorts ports;
 static InputState input_state;
 static bool started;
+
+/* A crash (SIGSEGV, SIGBUS, SIGILL, SIGFPE, an abort) would leave the
+ * LED and the backlight as they were, lit: put the lines in their safe
+ * state with plain ioctls (async-signal-safe) and die by the signal. */
+static const int fatal_signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+static void on_fatal(int sig) {
+    gpio_linux_emergency(&gpio);
+    lcd_linux_emergency();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 static bool attach(Vm *vm, void (*wake)(void *), void *ctx) {
     gpio.wake = wake;
@@ -78,6 +90,12 @@ const ServerLocalPorts *board_linux_start(const BoardProfile *p, char *err, size
         .readable = readable, .config_get = server_local_ports.config_get, .pump = pump, .flash_only = true,
     };
     started = true;
+    struct sigaction fatal;
+    memset(&fatal, 0, sizeof fatal);
+    fatal.sa_handler = on_fatal;
+    sigemptyset(&fatal.sa_mask);
+    fatal.sa_flags = SA_RESETHAND;
+    for (size_t i = 0; i < sizeof fatal_signals / sizeof fatal_signals[0]; i++) sigaction(fatal_signals[i], &fatal, NULL);
     return &ports;
 }
 
