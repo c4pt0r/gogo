@@ -155,9 +155,11 @@ static void credit_hook(void *bp) {
 }
 static int64_t expect_charged = -1; /* a slot whose reserve must be charged before validation */
 static uint32_t live_checked;
+static int64_t drain_in_window = -1; /* an endpoint drained inside one charge window */
 static void live_hook(void *bp, uint32_t slot) {
     ServerPeerBridge *b = bp;
     if (expect_charged == (int64_t)slot) { CHECK(LOAD(&b->routes[slot].pending) > 0); live_checked++; }
+    if (drain_in_window >= 0) { uint32_t i = (uint32_t)drain_in_window; drain_in_window = -1; server_peer_bridge_drain(b, i); }
 }
 
 /* ---- helpers ---- */
@@ -431,6 +433,40 @@ static void new_pair_test(void) {
     fake_free(b);
 }
 static bool fd_readable(int fd) { struct pollfd p = {.fd = fd, .events = POLLIN}; return poll(&p, 1, 0) == 1; }
+/* Review finding (liveness): a retiring local pair whose receiver drains
+ * once, inside a refused reserve's charge window, sees its RX pending
+ * charged and owes another cleaned[] pass; nothing is queued for it, so
+ * only a wake makes it run. The releasing sender wakes the receiver when
+ * the RX pending it returns reaches zero on a retiring route, and
+ * local_routes wakes an owner that still owes a pass with nothing pending
+ * (backstop). Each wake is checked on its own with the receiver idle. */
+static void retiring_pair_test(void) {
+    ServerPeerBridge *b = fake(); Endpoint *e0 = &b->endpoints[0], *e1 = &b->endpoints[1];
+    local_routes(b); bind_all(b);
+    OwnerRoute *o = installed_at(e0, NETWORK); CHECK(o); PeerRouteSpec spec = o->spec;
+    fail(e0, &spec, PEER_CLOSED); local_routes(b); /* fenced, retired: epoch bumped, owners woken */
+    CHECK(b->routes[NETWORK].retiring && b->routes[NETWORK+1].retiring);
+    /* e0 has not synced yet and sends: its refused reserve charges e1's RX
+     * pending, and e1 drains (the wake from the retire) in that window. */
+    drain_in_window = 1; PeerReservation r; CHECK(reserve(e0, &spec, 8, &r) == PEER_CLOSED); CHECK(drain_in_window < 0);
+    CHECK(e1->retire_left && e1->cleaned[NETWORK+1] != 1 && !e1->pending[NETWORK+1]);
+    CHECK(fd_readable(server_inbox_fd(e1->rx))); /* the uncharge woke it */
+    /* Backstop, on its own: e1's wake consumed without a drain; e0 cleans;
+     * the I/O pass wakes e1, which still owes its pass. */
+    server_inbox_ack(e1->rx); CHECK(!fd_readable(server_inbox_fd(e1->rx)));
+    server_peer_bridge_drain(b, 0); CHECK(e0->cleaned[NETWORK] == 1);
+    local_routes(b); CHECK(b->routes[NETWORK].retiring);
+    CHECK(fd_readable(server_inbox_fd(e1->rx)));
+    /* e1 drains only because it was woken; then the pair comes back. */
+    server_peer_bridge_drain(b, 1); CHECK(e1->cleaned[NETWORK+1] == 1 && !e1->retire_left);
+    local_routes(b);
+    CHECK(b->routes[NETWORK].active && b->routes[NETWORK].value.token.generation == 2);
+    server_peer_bridge_drain(b, 0); server_peer_bridge_drain(b, 1);
+    o = installed_at(e0, NETWORK); CHECK(o && o->generation == 2);
+    memset(delivered, 0, sizeof delivered);
+    CHECK(send_one(e0, &o->spec) == PEER_OK); server_peer_bridge_drain(b, 1); CHECK(delivered[1] == 1);
+    fake_free(b);
+}
 /* credit_blocked (design §6.2): the I/O owner stores the flag before it
  * retries the reservation, so storage released in between is used; a
  * worker that releases RX storage afterwards clears it and wakes the owner. */
@@ -608,6 +644,7 @@ int main(void) {
     charge_first_test(); puts("peer bridge: reservations charged before the word check PASS");
     new_pair_test(); puts("peer bridge: valid but not installed record forces a sync and is delivered PASS");
     credit_blocked_test(); puts("peer bridge: credit_blocked before the retry, cleared by the releasing worker PASS");
+    retiring_pair_test(); puts("peer bridge: a retiring pair's idle receiver is woken to finish cleaning PASS");
     stress_test(); puts("peer bridge: fence, down and reuse under 16 sending domains PASS");
     return 0;
 }

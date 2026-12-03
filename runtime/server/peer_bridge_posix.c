@@ -451,10 +451,18 @@ static void charge(Endpoint *e, SharedRoute *route) {
     if (route->local) ADD(&e->bridge->endpoints[route->target].pending[route->reverse], 1);
     else ADD(&e->hot.tx_pending, 1);
 }
+/* A refused or cancelled local reservation returns the target's RX charge.
+ * If that was the last one on a retiring pair, the target may have run its
+ * cleaned[] pass inside the charge window and now owes another, with
+ * nothing queued to wake it: wake it (both sides seq_cst, as in
+ * record_done). */
 static void uncharge(Endpoint *e, SharedRoute *route) {
     size_t left = SUB(&route->pending, 1); assert(left != SIZE_MAX); (void)left;
-    if (route->local) { left = SUB(&e->bridge->endpoints[route->target].pending[route->reverse], 1); assert(left != SIZE_MAX); }
-    else { left = SUB(&e->hot.tx_pending, 1); assert(left != SIZE_MAX); }
+    if (route->local) {
+        Endpoint *target = &e->bridge->endpoints[route->target];
+        left = SUB(&target->pending[route->reverse], 1); assert(left != SIZE_MAX);
+        if (!left && (LOAD(&e->bridge->route_words[route->reverse]) & WORD_RETIRING)) server_inbox_wake(target->rx);
+    } else { left = SUB(&e->hot.tx_pending, 1); assert(left != SIZE_MAX); }
 }
 static bool ready(void *ctx, const PeerRouteSpec *s) {
     Endpoint *e = ctx; ServerPeerBridge *b = e->bridge; OwnerRoute *o = bound_route(e, s);
@@ -868,9 +876,14 @@ static Peer128 local_session(ServerPeerBridge *b, uint32_t slot, uint64_t genera
     }
     uint8_t digest[32]; sha256_final(&hash, digest); Peer128 id; memcpy(id.bytes, digest, 16); return id;
 }
+/* Also the backstop of uncharge's wake: an owner that still owes its
+ * cleaned[] pass while nothing is pending for the slot is woken (once per
+ * I/O pass at most) rather than left to sleep. */
 static bool local_cleaned(ServerPeerBridge *b, SharedRoute *r) {
     Endpoint *e = &b->endpoints[r->owner]; uint32_t slot = r->value.token.slot;
-    return !LOAD(&r->pending) && !LOAD(&e->pending[slot]) && (!e->attached || e->cleaned[slot] == r->value.token.generation);
+    if (LOAD(&r->pending) || LOAD(&e->pending[slot])) return false;
+    if (!e->attached || e->cleaned[slot] == r->value.token.generation) return true;
+    server_inbox_wake(e->rx); return false;
 }
 static void local_routes(ServerPeerBridge *b) {
     pthread_mutex_lock(&b->mu); bool changed = false;
@@ -882,7 +895,8 @@ static void local_routes(ServerPeerBridge *b) {
             set_fail_requested(b, a, false); set_fail_requested(b, z, false); changed = true;
             assert(b->local_stats.active_channels); b->local_stats.active_channels--;
         }
-        if (a->retiring && local_cleaned(b, a) && local_cleaned(b, z)) { set_retiring(b, a, false); set_retiring(b, z, false); }
+        if (a->retiring) { bool ca = local_cleaned(b, a), cz = local_cleaned(b, z); /* both: each may wake its owner */
+            if (ca && cz) { set_retiring(b, a, false); set_retiring(b, z, false); } }
         if (LOAD(&b->stopping) || LOAD(&b->draining) || a->active || a->retiring || a->value.token.generation >= UINT64_MAX >> WORD_SHIFT ||
             !b->endpoints[a->owner].online || !b->endpoints[a->target].online) continue;
         uint64_t generation = a->value.token.generation+1;
