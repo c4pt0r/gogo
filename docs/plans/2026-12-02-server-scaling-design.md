@@ -1,6 +1,9 @@
 # Server scaling design (peer runtime, Linux)
 
-Status: design for review. Nothing here is implemented. Input:
+Status: approved. Phase 1 is implemented, see the
+[phase 1 record](2026-12-02-server-scaling.md) (three of its four exit
+gates pass; the local peak stays at 2 pairs); phases 2 and 3 are not.
+Input:
 [server scaling measurements](2026-12-02-server-scaling-measurements.md)
 (the "measurements" below; H1-H7 and the ranked bottlenecks are theirs).
 Related: [peer runtime design](2026-11-29-peer-runtime-design.md),

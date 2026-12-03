@@ -758,10 +758,12 @@ has the details):
 - **Throughput.** Work that stays inside its domain scales with the
   domains: 12.5x at 16 domains on a 16-core desktop, 20x at 24 on a
   24-core server. Traffic between domains does not: one lock guards the
-  cross-domain queues and falls off beyond 4 to 8 busy domains, and one
-  I/O thread carries every socket of a process (about 45 to 75 thousand
-  remote Calls a second on loopback on the desktop, several times less
-  on an older server CPU). On a two-socket host, keep domains that talk
+  cross-domain queues, so it peaks at 4 busy domains (2 pairs, about 460
+  thousand Calls a second on the desktop) and falls slowly beyond (about
+  320 thousand at 16 domains), and one I/O thread carries every socket of
+  a process (about 60 to 80 thousand remote Calls a second on loopback on
+  the desktop, several times less on an older server CPU). Configured
+  peers that are absent cost nothing per message. On a two-socket host, keep domains that talk
   to each other on one node with `--numa`. Where the CPU's cores sit in
   groups that share a cache (AMD CCDs), put the I/O thread on the group
   of the domains that use the network most (`--io-cpu`, `--cpu`):

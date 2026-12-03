@@ -1086,15 +1086,17 @@ rebuilt:
   but traffic between domains of one process is serialized by one bridge
   lock and all network traffic by one I/O thread; a remote Call with
   nothing else in flight also costs three round trips because of
-  demand-driven wire credit. Measured on two development machines:
-  cross-domain Call throughput falls beyond 4-8 domains, loopback stays at
-  about 45-75k Calls/s whatever the domain count. The default 256-item
-  process TX queue is filled by 16 domains x 16 concurrent remote Calls;
-  more concurrent senders fence the peer session (fail-close).
-  *Workaround:* keep chatty Actors in one domain, use mTLS rather than
-  `experimental-hmac` for throughput, and raise `bridge-tx-items` for many
-  concurrent remote sends. See the
-  [performance record](plans/2026-11-30-peer-performance.md).
+  demand-driven wire credit. Measured on the Ryzen development machine:
+  cross-domain Call throughput peaks at 4 domains (2 pairs, about 460k
+  Calls/s) and falls to about 320k at 16, loopback stays at about 60-80k
+  Calls/s whatever the domain count. The default 256-item process TX queue
+  is filled by 16 domains x 16 concurrent remote Calls; more concurrent
+  senders fence the peer session (fail-close).
+  *Workaround:* keep chatty Actors in one domain, pin the I/O thread near
+  the busiest domains and sockets with `--io-cpu`, and raise
+  `bridge-tx-items` for many concurrent remote sends. See the
+  [performance record](plans/2026-11-30-peer-performance.md) and the
+  [scaling phase 1 record](plans/2026-12-02-server-scaling.md).
 - **`gogo-server` budgets do not count kernel or library memory.** The
   `--limit` tree covers host buffers only: kernel socket buffers, OpenSSL's
   real allocations (estimated by `tls-connection-bytes`) and thread stacks

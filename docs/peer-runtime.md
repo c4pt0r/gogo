@@ -464,16 +464,24 @@ failure.
 ### Performance on the test hosts
 
 Short closed-loop runs, 64-byte Calls (W = domains per process); details
-and every case in the [performance record](plans/2026-11-30-peer-performance.md)
-and the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1).
+and every case in the [performance record](plans/2026-11-30-peer-performance.md),
+the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1)
+and, for the rows marked *, the [scaling phase 1 record](plans/2026-12-02-server-scaling.md)
+(Ryzen only; the Xeon numbers of those rows predate it).
 
 | | Ryzen 9 9950X (shared) | Xeon E5-2650 v4 x2 (quiet) |
 |---|--:|--:|
 | independent CPU loops, W=1 / 16 | 33.2M / 416M (12.5x) | 10.0M / 137M (13.7x); 24: 20.3x; 48 threads: 23.4x |
 | same-VM Calls, 4 per domain, W=1 / 16 | 470k / 6.08M | 88.7k / 1.21M |
-| cross-domain Calls, W=2, 16 per client domain | 154k | 31k |
-| loopback mTLS, W=1, 16 per client domain | 76k | 10.7k |
-| loopback HMAC, one Call in flight | 14.1k (p50 71 us) | 1.26k (p50 799 us) |
+| cross-domain Calls*, 16 per client domain, 1 / 2 / 4 / 8 domain pairs | 296k / 458k / 423k / 316k | 31k (2 pairs) |
+| loopback mTLS*, W=4, 16 per client domain | 65k across CCDs, 79k with `--io-cpu` on the clients' CCD | 10.7k (W=1) |
+| loopback HMAC*, W=4, 16 per client domain | 77k across CCDs, 96k with `--io-cpu` | |
+| loopback mTLS*, one Call in flight | 14.7k (p50 67 us) | 1.26k (HMAC, p50 799 us) |
+
+With 63 configured but unreachable peers (about the route table of
+discovery's default `max-peers` 64), local and loopback Calls stay within
+10% of their rate without them (before phase 1: 8-11x slower locally,
+1.5-3.6x on loopback).
 
 The Xeon same-VM row ran a tree whose benchmark clock read was about 3.5x
 dearer (fixed since; see the
@@ -497,11 +505,13 @@ node with `--numa`.
   default process TX queue is full; raise `bridge-tx-items` for more
   concurrent remote sends.
 - **One I/O thread** carries all sockets, HMAC/TLS, framing and credit:
-  network throughput does not grow with domains (loopback about 45-75k
-  Calls/s on the test hosts).
-- **One bridge lock** serializes cross-domain traffic; it falls beyond 4-8
-  domains. Independent domains scale (on the Linux host 7.5x at 8 and 12.5x
-  at 16 workers).
+  network throughput does not grow with domains (loopback about 60-80k
+  Calls/s on the Ryzen host; about a third less when the I/O thread and the
+  peers' sockets sit on different CCDs, see `--io-cpu`).
+- **One bridge lock** serializes cross-domain traffic: it peaks at 2 domain
+  pairs (458k Calls/s on the Ryzen host) and falls to 316k at 8 pairs.
+  Independent domains scale (on the Linux host 7.5x at 8 and 12.5x at 16
+  workers).
 - **Credit round trips.** A Call on an idle channel costs three network
   round trips (credit request/grant, request, reply credit).
 - **Reconnect backoff** doubles from 250 ms to a fixed 30 s cap (jittered),
