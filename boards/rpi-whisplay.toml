@@ -1,0 +1,58 @@
+# A Raspberry Pi with a PiSugar Whisplay HAT: a 1.69" 240x280 ST7789
+# LCD on SPI0 CE0, one button and an RGB LED (pins from the vendor's
+# whisplay.py, BOARD numbers converted to BCM). The format is in
+# boards/README.md.
+name     = "rpi-whisplay"
+extends  = "rpi"
+describe = "Raspberry Pi with a PiSugar Whisplay HAT (240x280 LCD, button, RGB LED)"
+
+[gpio]
+reserved = "4 18 19 20 21 22 27"   # LCD RST, codec I2S, backlight, LCD DC
+
+[button_a]                 # gpio.ButtonA
+line   = "17"
+active = "high"            # the HAT's level when pressed
+bias   = "none"            # an external pull-down on the HAT
+
+[led_red]                  # gpio.LedRed: on = Write{1} in the program
+line    = "25"
+active  = "low"
+release = "pull"           # at close: an input pulled to the off level
+
+[led_green]
+line    = "24"
+active  = "low"
+release = "pull"
+
+[led_blue]
+line    = "23"
+active  = "low"
+release = "pull"
+
+[screen]
+driver           = "st7789"
+spi              = "0.0"
+hz               = "100000000"   # asked for; the controller rounds down
+dc               = "27"
+reset            = "4"
+backlight        = "22"
+backlight_active = "low"
+width            = "240"
+height           = "280"
+offset_x         = "0"           # panel RAM column of the visible area
+offset_y         = "20"          # panel RAM row of the visible area
+madctl           = "0xC0"
+invert           = "yes"
+init             = "st7789-whisplay"   # a named init table compiled into the driver
+cols             = "40"          # cells of 6x12
+rows             = "22"
+margin_x         = "0"
+margin_y         = "8"           # keeps the rounded corners off the text
+frame_ms         = "20"
+
+[i2c]
+buses    = "1"
+reserved = "1:0x1a"        # the WM8960 codec
+
+[spi]
+devices = "0.1"            # 0.0 is the screen's

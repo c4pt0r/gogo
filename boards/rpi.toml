@@ -1,0 +1,21 @@
+# The bare Raspberry Pi: the 40-pin header, its buses and the lines the
+# kernel or the HAT ID EEPROM own. Every rpi-<hat> profile extends it. The
+# format is in boards/README.md.
+name     = "rpi"
+describe = "Raspberry Pi, the bare 40-pin header (BCM GPIO 0-27)"
+
+[header]
+lines = "28"   # BCM 0-27: the gpio port's pins
+# The header's gpiochip, by label and line count: Pi 5 (checked on
+# hardware), Pi 4, Pi 3 and Zero 2 W (from their device trees, untested).
+chips = "pinctrl-rp1:54 pinctrl-bcm2711:58 pinctrl-bcm2835:54"
+
+[gpio]
+# 0-1 HAT ID EEPROM, 2-3 I2C1 (the i2c port's), 7-11 SPI0 (the spi port's).
+reserved = "0 1 2 3 7 8 9 10 11"
+
+[i2c]
+buses = "1"
+
+[spi]
+devices = "0.0 0.1"

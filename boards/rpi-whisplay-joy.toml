@@ -1,0 +1,9 @@
+# The Whisplay Joy variant: the Whisplay HAT plus a five-way switch.
+# The switch is not a key source yet (a kbd driver over profile-named
+# gpio keys is a follow-up); a program opens its lines as raw gpio
+# inputs: up 12, right 13, down 6, left 5, centre 26, each active low
+# (pressed reads 0) with the internal pull-up (gpio.InputPullUp). The
+# format is in boards/README.md.
+name     = "rpi-whisplay-joy"
+extends  = "rpi-whisplay"
+describe = "Raspberry Pi with a PiSugar Whisplay Joy HAT (Whisplay plus a five-way switch on BCM 5 6 12 13 26)"
