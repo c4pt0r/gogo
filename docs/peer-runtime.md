@@ -528,6 +528,14 @@ node with `--numa`.
   loopback). Several peers do: one server with 16 client processes reached
   62.8k / 125.8k / 285.5k Calls/s with 1 / 2 / 4 I/O threads (scaling
   phase 3). `--io-threads` stays 1 by default.
+- **I/O threads do not isolate peers.** With `--io-threads K` the threads
+  still share the parent budgets (`bridge.tx`, `net.rx`, `net.tx`, `tls`)
+  and the process budget: one peer's burst on one thread can use up a
+  parent, and then sessions on the other threads are fenced when they
+  cannot queue, exactly as with one thread. Each thread's own node gets
+  the full configured limit, so there is no per-thread share to lower;
+  per-connection limits (`connection-tx-bytes`, `channel-items`) are what
+  bound one peer.
 - **Cross-domain traffic scales with domain pairs** (6.4x the 1-pair rate
   at 8 pairs and 8.1x at 16 on the Ryzen host; no lock is shared per
   message since scaling phase 2). What limits it now is each destination
