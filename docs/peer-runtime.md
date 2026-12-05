@@ -31,8 +31,12 @@ Contents: [model](#model) · [program API](#program-api) ·
   domain has a uint32 DomainID and a **DomainBoot** that grows on every
   restart of that domain. Actors never migrate between domains;
   `actor.Spawn` creates in the caller's domain.
-- One **I/O thread** (`gogo-io`) owns every socket: one authenticated TCP
-  connection per remote peer, carrying all domains of both processes.
+- **I/O threads** own the sockets: one authenticated TCP connection per
+  remote peer, carrying all domains of both processes. By default one
+  thread (`gogo-io`) owns them all; with `--io-threads K` each of K threads
+  (`gogo-io0` ..) owns its own connections from their first byte, so a
+  server with many peers uses several cores, while one peer's traffic
+  stays on one thread ([I/O threads](../runtime/server/PEER_SERVER.md#io-threads)).
   Domains of the same process talk through bounded in-memory queues.
 - A **blocking pool** (`gogo-blocking`, 4 threads by default) runs host
   calls that block (today: host name resolution).
@@ -161,7 +165,8 @@ the two exclude each other.
 | `--max-actors N` | 16384 | live Actors per domain, 1..64512 (actor and port PIDs share 65536 slots; 1024 ports) |
 | `--cpu-limit ID:PCT` | 100 | CPU time budget of one domain, 1..100% of a core |
 | `--cpu ID:CPU`, `--numa ID:NODE` | OS placement | Linux thread affinity |
-| `--io-cpu LIST` | OS placement | Linux affinity of the I/O thread (`gogo-io`), a CPU list such as `2-3,18-19`; every CPU must be one the process may use, and other systems refuse the flag |
+| `--io-threads K` | 1 | I/O threads, 1..16; a connection stays on the thread it started on (accepted ones are spread over the threads, a dialed peer goes to the thread of its slot) |
+| `--io-cpu LIST` | OS placement | Linux affinity of the I/O threads, a CPU list such as `2-3,18-19` for all of them, or one list per thread: `0=2-3;1=10-11` (a thread not listed is not pinned); every CPU must be one the process may use, and other systems refuse the flag |
 | `--blocking-threads N` | 4 | 1..64 |
 | `--blocking-queue N` | 256 | 1..65536 waiting tasks |
 | `--blocking-bytes N` | 1048576 | task memory, at least one resolve task |
@@ -218,7 +223,7 @@ tree before it is allocated. Byte values take `k`, `m`, `g` suffixes
 | `process-control-bytes` | `auto` (1/8 of `process-bytes`) | only with a finite `process-bytes`; with mTLS it must hold one `tls-connection-bytes` session plus two frames |
 | `total-bytes` | 0 (unchecked) | at least `process-bytes` + every domain's `--memory-mb` |
 | `domain-rx-items` / `domain-rx-bytes` | 256 / 2 MiB | each domain's receive inbox, incl. buffers reserved for granted credit |
-| `bridge-tx-items` / `bridge-tx-bytes` | 256 / 2 MiB | the process queue from domains to the I/O thread |
+| `bridge-tx-items` / `bridge-tx-bytes` | 256 / 2 MiB | the queue from domains to the I/O thread (per I/O thread, see below) |
 | `channel-items` / `channel-bytes` | 64 / 256 KiB | per channel (source domain instance to destination domain instance); at most the queue limits |
 | `net-rx-items` / `net-rx-bytes` | 4096 / 16 MiB | framed bytes read from sockets; 1/8 reserved for control |
 | `net-tx-items` / `net-tx-bytes` | 8192 / 32 MiB | socket write queues; 1/8 reserved for control |
@@ -228,7 +233,12 @@ tree before it is allocated. Byte values take `k`, `m`, `g` suffixes
 
 A frame reserves about 4.2 KiB whatever its payload, so `bridge-tx-items`
 bounds concurrent remote sends: 16 domains each with 16 Calls waiting for
-credit fill the default 256 items exactly. Details:
+credit fill the default 256 items exactly. With `--io-threads K` above 1,
+`bridge-tx-*`, `net-rx-*`, `net-tx-*` and the TLS sessions are limits *per
+I/O thread*: each thread's queue gets the full value, and a parent node
+keeps the configured total for all of them together (`bridge.tx.0`,
+`net.rx.0`, ... under `bridge.tx`, `net.rx`, ...). `connection-tx-bytes` is
+per connection and `max-pending` per process, as before. Details:
 [resource budgets](../runtime/server/PEER_SERVER.md#resource-budgets).
 
 ## Metrics (`--stats-ms`)
@@ -239,7 +249,8 @@ printed once when a domain ends.
 | Line | Fields |
 |---|---|
 | `server domain=` | `boot`, `state` (`new`, `starting`, `runnable`, `idle`, `throttled`, `done`, `stopped`, `failed`), `error`, `placement_errno`, `steps` (step calls), `cpu_ns`, `probe_ack` (the worker answered a control probe), `mem_peak` (VM bytes), `lifecycle` (`running`, `draining`, `flushing`, `quiesced`, `stopped`), `drain_timeout`, `drain_pending` |
-| `server io_probe_ack=` | the I/O thread answered; `active` (open sockets, including pending and discovery), `rx_frames`, `tx_bytes`, `tx_held_bytes`, `tx_connection_peak`, `tx_refused_connection`, `tx_refused_shared` |
+| `server io_probe_ack=` | the I/O threads answered (the smallest acknowledgment of all of them); `active` (open sockets, including pending and discovery), `rx_frames`, `tx_bytes`, `tx_held_bytes`, `tx_connection_peak`, `tx_refused_connection`, `tx_refused_shared`, summed over the I/O threads |
+| `server ioN` | one per I/O thread N: `connections`, `rx_frames`, `tx_frames`, `rx_bytes`, `tx_bytes`, `busy_ms` (the thread's CPU time, Linux), `probe_ack` |
 | `server blocking` | `threads`, `busy`, `queued`, `completed`, `held_bytes`, `peak_bytes`, `submitted`, `refused_queue`, `refused_bytes`, `refused_domain`, `expired`, `canceled`, `late_dropped` |
 | `server discovery=` | `static`, `joining`, `joined` or `bootstrap`; `peers` (authenticated business peers), `members`, `syncs`, `served`, `failed`, `rejected`, `anti_entropy`, `delta_tx`, `delta_rx`, `delta_dropped` |
 | `server leave_received=` | `leave_tombstones`, `leave_unrecorded` |
@@ -449,6 +460,7 @@ and are on Wi-Fi; box-1 is dedicated (quiet) and wired.
 | identity churn (`GOGO_PEER_CHURN_SCALE=1000`) | macOS | 0 B memory deviation |
 | soak pilots with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s): 90 min; 30 min ASan; 25 min ASan stress; 20 min with 8 processes x 4 domains | workstation | 0 violations; no RSS trend |
 | bridge word protocol (scaling phase 2): every interleaving of a model with 2 writers and 2 readers, each rule also broken; white-box ordering tests; 16 domains sending while connections and local pairs are fenced, cleaned and reused, plain and Clang TSan ([record](plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)) | Mac, workstation | pass |
+| I/O shards (scaling phase 3): the network suites with 2, 4 and 16 shards per node (placement, a reconnect moving between shards, a passed socket dropped unread, rivals on another shard), the runtime and process suites with 3 I/O threads, the bridge stress test with 2 control shards, three more word models, plain and Clang TSan; a 2-hour `tools/peersoak` run with `--io-threads 4` ([record](plans/2026-12-02-server-scaling.md#phase-3-io-shards)) | Mac, workstation | pass (0 violations, 149 faults, RSS at most 18.6 MiB) |
 | 24-hour soak with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s), code 7a3ce899 ([record](plans/2026-11-30-peer-soak.md#results)) | box-1 | 0 violations in 24 h: 1769 faults, 269M Calls, no sink gap or duplicate; never-killed node flat after warm-up (52 KiB/h) |
 | v1 compatibility, MCU builds and image sizes | both hosts, ESP-IDF 6.1 builds (not flashed) | pass; VM core +360 B |
 | performance matrix (1-16 domains, 3 s windows) | Mac, workstation, LAN | [measured, not guaranteed](plans/2026-11-30-peer-performance.md) |
@@ -468,7 +480,7 @@ Short closed-loop runs, 64-byte Calls (W = domains per process); details
 and every case in the [performance record](plans/2026-11-30-peer-performance.md),
 the [box-1 record](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1)
 and, for the rows marked *, the [scaling record](plans/2026-12-02-server-scaling.md)
-(phases 1 and 2; Ryzen only; the Xeon numbers of those rows predate it).
+(phases 1 to 3; Ryzen only; the Xeon numbers of those rows predate it).
 
 | | Ryzen 9 9950X (shared) | Xeon E5-2650 v4 x2 (quiet) |
 |---|--:|--:|
@@ -478,6 +490,7 @@ and, for the rows marked *, the [scaling record](plans/2026-12-02-server-scaling
 | loopback mTLS*, W=4, 16 per client domain | 71k across CCDs, 79k with `--io-cpu` on the clients' CCD (phase 1) | 10.7k (W=1) |
 | loopback HMAC*, W=4, 16 per client domain | 78k across CCDs, 96k with `--io-cpu` (phase 1) | |
 | loopback mTLS*, one Call in flight | 14.7k (p50 67 us) | 1.26k (HMAC, p50 799 us) |
+| fan-in mTLS*, one server, 16 client processes, `--io-threads` 1 / 2 / 4 | 62.8k / 125.8k / 285.5k | |
 
 With 63 configured but unreachable peers (about the route table of
 discovery's default `max-peers` 64), local and loopback Calls stay within
@@ -503,13 +516,18 @@ node with `--numa`.
   256 KiB, queued to one remote domain faster than credit returns fences
   the whole session. Pace streams (a Call every few dozen Sends).
 - **`bridge.tx` 256 items.** At 16 domains x 16 concurrent remote Calls the
-  default process TX queue is full; raise `bridge-tx-items` for more
+  default TX queue is full (one queue per I/O thread: it is the sends to
+  the peers of one thread that count); raise `bridge-tx-items` for more
   concurrent remote sends.
-- **One I/O thread** carries all sockets, HMAC/TLS, framing and credit:
-  network throughput does not grow with domains (loopback about 60-80k
-  Calls/s on the Ryzen host; about a fifth less when the I/O thread and the
-  peers' sockets sit on different CCDs: pinning it to the clients' CCD with
-  `--io-cpu` gave +23-27% on loopback).
+- **One connection, one I/O thread.** A peer's connection stays on the
+  I/O thread it started on, which carries its sockets, HMAC/TLS, framing
+  and credit: one peer's traffic does not grow with domains or
+  `--io-threads` (loopback about 60-80k Calls/s on the Ryzen host; about a
+  fifth less when the I/O thread and the peers' sockets sit on different
+  CCDs: pinning it to the clients' CCD with `--io-cpu` gave +23-27% on
+  loopback). Several peers do: one server with 16 client processes reached
+  62.8k / 125.8k / 285.5k Calls/s with 1 / 2 / 4 I/O threads (scaling
+  phase 3). `--io-threads` stays 1 by default.
 - **Cross-domain traffic scales with domain pairs** (6.4x the 1-pair rate
   at 8 pairs and 8.1x at 16 on the Ryzen host; no lock is shared per
   message since scaling phase 2). What limits it now is each destination

@@ -571,7 +571,8 @@ aid for benchmarks (`runtime/server/bench/peer`), comparable only between
 domains of one process, and not a wall clock. Host threads are named for
 per-thread accounting (`ps`, `/proc/PID/task/*/comm`, `perf`): `gogo-dN` for
 the owner of domain N, `gogo-reactor` (v1 reactor), `gogo-io` (peer I/O
-owner) and `gogo-blocking` (blocking pool).
+owner; with `--io-threads K` above 1, one per I/O shard: `gogo-io0` ..
+`gogo-ioK-1`) and `gogo-blocking` (blocking pool).
 The CLI limits each image to 16 MiB and their total to 64 MiB; the runtime
 copies images and settings before starting workers. It supports 1–256
 domains and at most 128 settings per domain. The default VM allocation limit
@@ -603,7 +604,11 @@ stall an owner. Blocking host work goes through the
 `--io-cpu LIST` pins the I/O thread (peer `gogo-io`, star `gogo-reactor`)
 to a CPU list (`ServerRuntimeConfig.io_cpus`, `server_cpu_list_parse`); the
 runtime refuses a list `server_cpu_list_check` refuses (a CPU outside the
-process's affinity, or a non-Linux host).
+process's affinity, or a non-Linux host). In peer mode `--io-threads K`
+(`ServerRuntimeConfig.io_threads`, 1..16, default 1) runs K I/O shards
+([PEER_SERVER.md](PEER_SERVER.md#io-threads)); `--io-cpu` then takes one
+list for every shard, or one per shard as `0=2-3;1=10-11`
+(`io_shard_cpus[i]`; a shard without its own list uses `io_cpus`).
 
 `--cpu ID:CPU` requests Linux thread affinity. `--numa ID:NODE` restricts the
 worker to CPUs of that node, intersected with its allowed CPU set, before
@@ -645,7 +650,10 @@ Runtime lifecycle and observability:
   `cpu_ns`, memory use/peak and state give separate observations; the owner
   updates them (and reads its stop, drain and probe flags) without the
   runtime lock, so one snapshot may mix two consecutive steps. Reactor
-  `probe_ack` is acknowledged only by the I/O thread. A deliberately stalled
+  `probe_ack` is acknowledged only by the I/O thread; with I/O shards, the
+  process line reports the smallest acknowledgment, so a probe counts as
+  answered once every shard has seen it, and each `server ioN` line has
+  its shard's own. A deliberately stalled
   owner is tested while the reactor and another owner continue responding.
 - Stop wakes owners; each closes its own ports and releases its receive
   inbox. A borrowed reactor survives an individual owner's exit. Whole

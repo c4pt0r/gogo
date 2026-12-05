@@ -227,8 +227,9 @@ platform, not by VM threads:
   from whatever thread its host program uses.
 
 A server is different: `gogo-server` runs several VMs in one process, each
-still single-threaded on a thread of its own, plus one I/O thread for
-all sockets and a small pool for host calls that block (name lookups);
+still single-threaded on a thread of its own, plus I/O threads for the
+sockets (one by default; `--io-threads K` gives each of K threads its own
+connections) and a small pool for host calls that block (name lookups);
 see the next question.
 
 Some operations still run synchronously on the scheduler thread and pause
@@ -764,8 +765,11 @@ PID name the exact process, domain and actor instance, so an address
 from before a restart never reaches the new instance. Work that stays in
 its domain scales with the cores, and so do messages between the domains
 of one process (no lock is shared per message: 6.4x the 1-pair rate at 8
-domain pairs on a 16-core desktop); network traffic still goes through
-one I/O thread per process. One VM never runs its
+domain pairs on a 16-core desktop). Network traffic uses one I/O thread
+by default; `--io-threads K` spreads the connections over K threads, so a
+server with many peers uses more cores (4.5x the Calls with 4 threads
+and 16 client processes on that desktop), while one peer's connection
+stays on one thread, about one core. One VM never runs its
 actors on several threads: that would cost locks in every build,
 boards included. See also the
 [peer runtime reference](peer-runtime.md).

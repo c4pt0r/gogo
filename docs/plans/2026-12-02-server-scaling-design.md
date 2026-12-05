@@ -1,9 +1,10 @@
 # Server scaling design (peer runtime, Linux)
 
-Status: approved. Phases 1 and 2 are implemented, see the
+Status: approved. Phases 1, 2 and 3 are implemented, see the
 [implementation record](2026-12-02-server-scaling.md) (phase 1: three of
 its four exit gates pass, the local peak stayed at 2 pairs; phase 2: every
-gate passes, 6.4x the 1-pair rate at 8 pairs); phase 3 is not.
+gate passes, 6.4x the 1-pair rate at 8 pairs; phase 3: every gate passes, 4.55x the single-thread rate at 4 I/O threads with 16 peers); the
+standing credit window (§8) is not.
 Input:
 [server scaling measurements](2026-12-02-server-scaling-measurements.md)
 (the "measurements" below; H1-H7 and the ranked bottlenecks are theirs).

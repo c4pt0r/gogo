@@ -298,8 +298,8 @@ rival connection for a peer may arrive on another thread than the active
 session) names a `PeerLeaseGuard`, a lock the owners share. Every lease write
 (dial reservation, claim, ACTIVE, fence, cleaned) and every read by a session
 that does not hold the lease happens inside it; the holder reads its lease on
-every frame without it, because no other session writes a held lease. Boards
-leave the guard NULL.
+every frame without it, because no other session writes a held lease. With
+one owner thread the guard is NULL.
 
 Validation includes independent Python AUTH/READY vectors, full HELLO/AUTH
 byte mutations, reflection/replay, out-of-order frames, timeout/counter

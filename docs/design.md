@@ -3406,9 +3406,10 @@ never migrate and `actor.Spawn` creates in the caller's domain; another
 domain is reached only by messages, which the sender's thread encodes
 into a host buffer and the receiver's thread decodes (the dist codec's
 value rules, frames of at most 4096 bytes), with no socket between
-domains of one process. One I/O thread (`gogo-io`) owns every socket,
-TLS or HMAC, framing and wire credit; a bounded pool (`gogo-blocking`)
-runs host calls that block (`getaddrinfo` for `gogo/resolve`).
+domains of one process. I/O threads own the sockets, TLS or HMAC,
+framing and wire credit: one (`gogo-io`) by default, or K *shards* with
+`--io-threads K` (below); a bounded pool (`gogo-blocking`) runs host calls
+that block (`getaddrinfo` for `gogo/resolve`).
 Background threads never touch a VM heap: cross-thread work is bounded
 host buffers tagged with full incarnation/generation tokens, checked by
 the owner before delivery.
@@ -3448,12 +3449,12 @@ inbox's. Ownership:
 
 | state | written by | read per message by | protection |
 |---|---|---|---|
-| route word: generation, active, fenced, retiring | the I/O thread, or a worker that fences, under the bridge mutex | sending and draining workers | one atomic per route slot |
+| route word: generation, active, fenced, retiring | the I/O shard of the route's connection (local pairs: shard 0), or a worker that fences, under the bridge mutex | sending and draining workers, the I/O shards | one atomic per route slot |
 | connection word: generation, fenced | the same | the same | one atomic per connection; one store fences all its routes |
 | endpoint word: the domain's boot while online | that domain's worker, under the mutex | workers sending to it | one atomic per domain |
 | pending counts per route and per inbox | senders (charged before the check), consumers | cleanup | atomics |
 | route values, the event journal, names, statistics | transitions, under the mutex | route installs, status ports | the bridge mutex (rare) |
-| wire credit and flow tables | the I/O thread | the I/O thread | single owner |
+| wire credit and flow tables | the I/O shard of the connection | that shard | single owner |
 
 Words are seq_cst and stored before the UP, DOWN or CHANGED event of the
 transition, so a program that saw DOWN cannot send on that connection.
@@ -3461,6 +3462,24 @@ A route slot is reused only after every domain has removed the route and
 marked it cleaned. The protocol has a model check over all interleavings
 and white-box ordering tests
 ([record](plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)).
+
+**I/O shards** (scaling phase 3). With `--io-threads K`, each shard is a
+whole peer network for the connections it owns, on its own thread: a
+connection belongs to one shard from its first byte (shard 0's listener
+hands each accepted socket over before reading it; a dialed peer belongs
+to the shard its slot maps to), and nothing is handed over later, so one
+peer's traffic stays on one core. Peer-keyed state (session leases,
+candidates, identity diagnostics, membership, the handshake count) is
+shared under a control lock that shards take at handshakes and failures,
+not per frame; a lease is read without it only by the session holding
+it. A worker queues a remote frame on the TX queue of the route's shard,
+and the I/O side checks a route by its words, without the bridge mutex.
+Peer p's routes keep the slots [64p, 64p+64), with generations shared
+across shards, so a peer that reconnects on another shard reuses its
+slots safely. Each shard's queues get the full budget limits under a
+parent with the total. Shard 0 also runs discovery, diagnostics, local
+pairs and the drain deadline
+([record](plans/2026-12-02-server-scaling.md#phase-3-io-shards)).
 
 **Lifecycle.** Stop and rebuild run a cooperative application drain
 (stages, one deadline), then tear the VM down without running actor

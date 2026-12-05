@@ -28,7 +28,9 @@ The existing per-domain `--config`, `--set`, `--cpu`, `--numa`,
 error, and other systems refuse the flag. Put it on the cache group (CCD)
 of the processes it exchanges the most traffic with: on loopback, an
 unpinned I/O thread on the other CCD gave 19-21% fewer Calls than one
-pinned next to the clients (phase 1 record).
+pinned next to the clients (phase 1 record). `--io-threads K` runs K I/O
+threads ([I/O threads](#io-threads)); `--io-cpu` then takes one list for
+all of them or one per thread, `0=2-3;1=10-11`.
 `--max-actors N` (1..64512, default 16384) sizes every domain's actor table:
 actor and port PIDs share 65536 slots and each domain keeps 1024 ports. A
 Spawn past it ends the spawning Actor with `SystemLimit`.
@@ -370,7 +372,11 @@ rival table and never evict an authenticated one; among them one-shot
 claims are replaced first, so a flood of random boots cannot displace a
 rival that keeps reconnecting (`conflicts_dropped` counts evictions and
 refused observations). The I/O thread builds the snapshot outside the bridge
-mutex and holds it only to swap buffers.
+mutex and holds it only to swap buffers. With several I/O threads, the first
+(`gogo-io0`) reports everything above and its own pending connections, and
+each other thread its pending connections; `peer.Diagnostics` and
+`--peer-diag all` list them one after the other (a pending entry's `slot`
+is then thread × connection slots + slot).
 An entry is 208 bytes on 64-bit macOS/Linux; the two preallocated snapshot
 buffers hold 2*(3*max-peers + max-pending + seeds + 2*members + 48) entries:
 about 230 KiB with the discovery defaults (64 peers, 64 pending) and 0.86 MiB
@@ -600,7 +606,8 @@ credit only for frames already in its bounded queue, up to 16 outstanding
 units per channel. The receiver reserves actual maximum-frame buffers from
 the destination inbox before granting credit. If storage is occupied, the
 request waits; other channels continue. A worker releasing storage wakes the
-I/O owner to grant pending requests. Data without granted credit closes that
+I/O owner to grant pending requests (every I/O thread that is waiting for
+storage, with several). Data without granted credit closes that
 exact peer session. Older servers without CREDIT fail capability negotiation.
 
 The network TX budget reserves one eighth of its item/byte capacity, and one
@@ -612,10 +619,10 @@ keeps the original host frame queued without consuming a sequence number.
 Accepted frames are never replayed after reconnect.
 
 On 64-bit Linux, fixed flow descriptors add 48 KiB per receiver worker and
-20 KiB for process TX, separately from payload budgets. They are assigned on
-demand (256 per worker RX and 256 process TX). The conservative grant scheme
-adds a request/grant round trip for cold or empty channels and reserves full
-frame capacity even for small payloads. Window and allocation optimizations
+20 KiB for process TX, per I/O thread, separately from payload budgets. They
+are assigned on demand (256 per worker RX and 256 process TX, per thread).
+The conservative grant scheme adds a request/grant round trip for cold or
+empty channels and reserves full frame capacity even for small payloads. Window and allocation optimizations
 remain subject to later measurements. See the [wire contract and bounds](../../docs/plans/2026-11-29-peer-flow-control.md).
 
 `--stats-ms` also reports `queue_frames`, `queue_bytes`, `queue_channels` and
@@ -662,6 +669,61 @@ remain cooperative: the transport deadline cannot cancel a stuck callback.
 The embedding API can stop/restart one domain independently; `server_domain_drain`
 and `SIGHUP` (below) do so gracefully. See the
 [wire, lifecycle and basic validation record](../../docs/plans/2026-11-29-peer-shutdown.md).
+
+## I/O threads
+
+`--io-threads K` (1..16, default 1) runs K I/O threads, *shards*, instead of
+one `gogo-io` ([design §7](../../docs/plans/2026-12-02-server-scaling-design.md#7-phase-3-io-shards)).
+Each shard is a whole peer network for the connections it owns: its own
+poller, sockets, TLS or HMAC, framing, credit, heartbeats, process TX queue
+and flow tables, statistics and thread (`gogo-io0` .. `gogo-ioK-1`).
+
+- **A connection belongs to one shard from its first byte.** Shard 0 owns
+  the listener and hands each accepted socket, before reading from it, to
+  the next shard in a weighted round robin (shard 0 once per round of
+  2K-1, every other shard twice); a peer this process dials is dialed by
+  the shard its peer slot maps to in the same sequence. Nothing moves
+  after that: a reconnect is a new connection and may land on another
+  shard. So one busy peer uses one shard, about one core: K helps with
+  several peers (a hub with many clients), not with one hot pair.
+- **Peer-keyed state is shared** under one control lock: each peer's
+  session lease (a rival connection for a peer may arrive on any shard and
+  is refused as with one thread), candidates and dial backoff, identity
+  diagnostics, membership and the count of pending handshakes (still at
+  most `max-pending` for the process). A shard takes that lock at
+  handshakes, failures and membership frames, not per frame.
+- **Shard 0 also** runs discovery, anti-entropy, the diagnostics snapshot,
+  the local domain pairs and the drain deadline; each shard sends gossip
+  and LEAVE on its own connections, and a drain completes when every shard
+  has drained.
+- **Domains send to the shard of the route**: a worker queues a remote
+  frame on the TX queue of the shard that owns the route's connection.
+  Traffic between local domains never touches an I/O thread.
+- **Budgets** (above): each shard's queues get the full limits, under one
+  parent per kind with the configured total.
+- **Statistics**: `--stats-ms` prints `server ioN connections= rx_frames=
+  tx_frames= rx_bytes= tx_bytes= busy_ms= probe_ack=` per shard, so an
+  imbalance is visible; `io_probe_ack` on the process line is the smallest
+  shard acknowledgment.
+
+Placement: without `--io-cpu` the OS places the shards. With it, give each
+shard its own CPUs (`0=2,18;1=3,19;...`) on the cache group of the domains
+and peers it serves most; with 4 shards, one core each gave 7% more Calls
+on the 16-client case below and nothing measurable on the others. Each
+extra shard costs a thread and about 0.6 MiB of resident memory (idle,
+with 64 configured peers), and its queues are charged to the budgets.
+
+Measured on the Ryzen host (16 cores, loopback mTLS, 64-byte Calls, the
+server on 8 cores and the clients on 6; [record](../../docs/plans/2026-12-02-server-scaling.md#phase-3-io-shards)):
+
+| Calls/s | 1 I/O thread | 2 | 4 |
+|---|--:|--:|--:|
+| one server, 16 client processes (16 connections) | 62.8k | 125.8k | 285.5k |
+| one server, 4 client processes (the clients' threads saturate) | 63.5k | 129.0k | 235.7k |
+| two processes, 4 domains each (one connection) | 70.9k | 65.5k | 70.2k |
+
+Calls between local domains do not change with K (they never use an I/O
+thread).
 
 ## Application lifecycle
 
@@ -806,13 +868,19 @@ node of one budget tree before allocation and released after it is freed:
 |------|---------|---------------|
 | `process` | everything below | unlimited (`process-bytes`) |
 | `domain.<id>.rx` | one worker's RX inbox, incl. reserved credit buffers | 256 items, 2 MiB |
-| `bridge.tx` | process TX inbox from workers to the I/O owner | 256 items, 2 MiB |
+| `bridge.tx` | process TX inbox from workers to the I/O owner (per I/O thread, see below) | 256 items, 2 MiB |
 | `net.rx` | network RX inbox (framed bytes from sockets); 1/8 kept for control | 4096 items, 16 MiB |
 | `net.tx` | socket TX, incl. handshake/heartbeat/LEAVE/credit frames | 8192 items, 32 MiB |
 | `tls` | 64 KiB per TLS session, from admission to free | sessions × 64 KiB |
 | `discovery` | member storage of each discovery exchange | `max-discovery` exchanges |
 | `blocking` | blocking-pool tasks (resolve lookups, gogo/fs requests): header, copied input, reserved answer | `--blocking-bytes` (1 MiB); items = domains × 64 (× 2 with `--fs`) + threads |
 | `fs` | gogo/fs results gathered between 64 KiB pieces (ReadFile, ReadDir) | unlimited (the process cap applies); only with `--fs` |
+
+With `--io-threads K` above 1, `bridge.tx`, `net.rx`, `net.tx` and `tls`
+are parents that keep the configured totals, and each I/O thread has its
+own child with the same full limits (`bridge.tx.0`, `net.rx.0`, `net.tx.0`,
+`tls.0`, ...): a burst one I/O thread could take still fits on one busy
+thread, and the parent bounds their sum. `discovery` stays one node.
 
 A charge covers header plus reserved capacity, and stays while a buffer is
 reserved, queued, detached for decoding/writing or waiting for credit.
@@ -976,8 +1044,10 @@ domains or the network does not, for three measured reasons:
   `CREDIT_REQUEST`/`CREDIT_GRANT`, so a Call with nothing else in flight
   costs three network round trips and three frames per direction (loopback
   p50 ~60-70 us; ~19 ms over 5 ms Wi-Fi).
-- **One I/O thread per process** carries all sockets, HMAC/TLS, framing and
-  credit work; loopback throughput is about the same with 1 or 16 domains.
+- **One I/O thread per connection** carries its socket, HMAC/TLS, framing
+  and credit work; loopback throughput between two processes is about the
+  same with 1 or 16 domains, and with 1 or 4 I/O threads. A server with
+  several peers grows with `--io-threads` ([I/O threads](#io-threads)).
   With OpenSSL's SHA-256 (builds with TLS, since scaling phase 1)
   `experimental-hmac` is cheaper per Call than mTLS (77k against 65k
   loopback Calls/s at 4 domains on the Ryzen host).

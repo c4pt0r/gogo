@@ -1243,8 +1243,8 @@ The help groups the flags by task:
 |---|---|
 | Start | `--domain ID:APP.ggb`; `--config ID:FILE`, `--set ID:KEY=VALUE` (the domain's `sys.Config` settings, at most 128) |
 | Cluster | `--peer-config FILE`, `--star` |
-| Resources | `--memory-mb N` (64), `--max-actors N` (16384; at most 64512 in peer mode, 61440 in the star), `--cpu-limit ID:PCT` (100), `--fs ID:/flash=DIR[,quota=BYTES][,ro]`, `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` (4, 256, 1 MiB), `--limit KEY=VALUE` |
-| Placement | `--cpu ID:CPU`, `--numa ID:NODE`, `--io-cpu LIST` (the I/O thread, for example `2-3,18-19`) (Linux only) |
+| Resources | `--memory-mb N` (64), `--max-actors N` (16384; at most 64512 in peer mode, 61440 in the star), `--cpu-limit ID:PCT` (100), `--fs ID:/flash=DIR[,quota=BYTES][,ro]`, `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` (4, 256, 1 MiB), `--limit KEY=VALUE`, `--io-threads K` (peer mode: I/O threads, 1..16, default 1; one connection stays on one) |
+| Placement | `--cpu ID:CPU`, `--numa ID:NODE`, `--io-cpu LIST` (the I/O threads, for example `2-3,18-19`, or one list per thread: `0=2-3;1=10-11`) (Linux only) |
 | Operations | `--stats-ms N` (statistics on standard error), `--peer-diag all` (with it, in peer mode: every diagnostic entry) |
 
 `--limit KEY=VALUE` sets one host buffer budget or file limit; the help

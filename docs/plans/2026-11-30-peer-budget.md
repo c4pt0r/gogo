@@ -49,6 +49,14 @@ process            cap = process-bytes (default unlimited), control = process-co
                    server_runtime_budget() + server_budget_new()
 ```
 
+With `--io-threads K` above 1 (scaling phase 3), `bridge.tx`, `net.rx`,
+`net.tx` and `tls` become parents with the configured totals, and each I/O
+shard gets its own child with the full limits (`bridge.tx.0`, `net.rx.0`,
+`net.tx.0`, `tls.0`, ...): one hot shard can still absorb a burst of the
+size one I/O thread could, while the parent bounds the sum. `discovery`
+stays one node (shard 0 runs discovery; an inbound discovery exchange
+accepted on another shard charges it too).
+
 Inbox and reactor nodes are created and freed by their owner (an inbox node
 lives until the last inbox reference, so detached buffers that outlive
 `server_inbox_free` stay charged). Each component keeps its own equivalent

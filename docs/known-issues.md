@@ -1094,21 +1094,25 @@ rebuilt:
   remote domain, faster than the peer grants credit, fails that whole peer
   session with NoConnection (messages already accepted are not replayed).
   *Workaround:* pace streams, for example a Call every few dozen Sends.
-- **`gogo-server` network traffic does not scale with workers.** Domains
-  that compute, and since scaling phase 2 Calls between domains of one
-  process, scale with workers (on the Ryzen development machine 299k
-  cross-domain Calls/s with 1 pair, 1.92M with 8, 2.43M with 16), but all
-  network traffic goes through one I/O thread: loopback stays at about
-  60-80k Calls/s whatever the domain count. A remote Call with nothing else
-  in flight also costs three round trips because of demand-driven wire
-  credit. The default 256-item process TX queue is filled by 16 domains x
-  16 concurrent remote Calls; more concurrent senders fence the peer
-  session (fail-close).
-  *Workaround:* run several processes for more network throughput, pin the
-  I/O thread near the busiest domains and sockets with `--io-cpu`, and
-  raise `bridge-tx-items` for many concurrent remote sends. See the
+- **One busy peer connection uses one core in `gogo-server`.** Domains
+  that compute, Calls between domains of one process (scaling phase 2:
+  299k cross-domain Calls/s with 1 pair, 1.92M with 8, 2.43M with 16 on the
+  Ryzen development machine) and, with `--io-threads K` (phase 3), traffic
+  with several peers scale with cores: one server with 16 client processes
+  went from 62.8k to 285.5k Calls/s over loopback mTLS with 4 I/O threads.
+  But a connection belongs to one I/O thread, so the traffic of one peer
+  stays at about 60-80k Calls/s on loopback whatever K is, and
+  `--io-threads` stays 1 by default. A remote Call with nothing else in
+  flight also costs three round trips because of demand-driven wire
+  credit. The default 256-item TX queue (per I/O thread) is filled by 16
+  domains x 16 concurrent remote Calls to peers on one thread; more
+  concurrent senders fence the peer session (fail-close).
+  *Workaround:* `--io-threads` for a server with several peers (a hub);
+  for one hot pair, several processes. Pin I/O threads near the busiest
+  domains and sockets with `--io-cpu`, and raise `bridge-tx-items` for many
+  concurrent remote sends. See the
   [performance record](plans/2026-11-30-peer-performance.md) and the
-  [scaling record](plans/2026-12-02-server-scaling.md).
+  [scaling record](plans/2026-12-02-server-scaling.md#phase-3-io-shards).
 - **`gogo-server` budgets do not count kernel or library memory.** The
   `--limit` tree covers host buffers only: kernel socket buffers, OpenSSL's
   real allocations (estimated by `tls-connection-bytes`) and thread stacks

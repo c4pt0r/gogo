@@ -39,7 +39,7 @@ cores run gogo code at once:
   │ └──────┬──────┘   └──────┬──────┘   └──────┬──────┘              │
   │        └────── bounded queues ─────────────┘                     │
   │                         │                                        │
-  │  I/O thread gogo-io: every socket, TLS or HMAC, framing, credit  │
+  │  I/O thread gogo-io (or K: --io-threads): sockets, TLS, credit   │
   │  blocking pool gogo-blocking: host name lookups                  │
   └─────────────────────────┼────────────────────────────────────────┘
                             │ one authenticated TCP connection per peer
@@ -607,7 +607,8 @@ Each domain is sized by options that apply to every domain:
 | `--cpu-limit ID:PCT` | 100 | CPU time of domain ID, 1..100% of one core, measured per 100 ms window (a soft quota) |
 | `--config ID:FILE`, `--set ID:KEY=VALUE` | | settings of domain ID for `sys.Config`, at most 128 |
 | `--cpu ID:CPU`, `--numa ID:NODE` | the OS's | Linux only: pin domain ID's thread to a CPU or to a NUMA node's CPUs (elsewhere the domain fails to start) |
-| `--io-cpu LIST` | the OS's | Linux only: run the process's I/O thread (sockets, TLS, framing) on these CPUs, for example `2-3,18-19`; a CPU the process may not use, or another OS, is a usage error |
+| `--io-threads K` | 1 | I/O threads, 1..16 (24.9): each owns its own peer connections |
+| `--io-cpu LIST` | the OS's | Linux only: run the process's I/O threads (sockets, TLS, framing) on these CPUs, for example `2-3,18-19`, or one list per thread, `0=2-3;1=10-11`; a CPU the process may not use, or another OS, is a usage error |
 | `--blocking-threads N`, `--blocking-queue N`, `--blocking-bytes N` | 4, 256, 1 MiB | the pool of host threads for lookups (24.8) |
 
 Every host buffer that carries traffic (each domain's inbox, the queue
@@ -753,28 +754,42 @@ has the details):
   mappings.
 - **Domains.** One thread and one VM each; an empty domain is about
   0.36 MiB of VM memory with the default table (16384 slots x 24 bytes
-  of it). A process also has one I/O thread, the blocking pool (4
-  threads) and a controller.
+  of it). A process also has one I/O thread (or K, below), the blocking
+  pool (4 threads) and a controller.
 - **Throughput.** Work that stays inside its domain scales with the
   domains: 12.5x at 16 domains on a 16-core desktop, 20x at 24 on a
   24-core server. Calls between the domains of one process scale too: on
   the desktop about 300 thousand a second with 2 domains (1 pair), 1.9
   million with 16 (6.4x) and 2.4 million with 32, each costing 6 to 10
   microseconds of CPU; a Call inside one domain is still cheaper (no
-  encoding, no wakeup). One I/O thread carries every socket of a process
-  (about 60 to 80 thousand remote Calls a second on loopback on the
-  desktop, several times less on an older server CPU), so network
-  throughput needs more processes, not more domains. Configured
-  peers that are absent cost almost nothing per message (within 10%
-  with 63 of them). On a two-socket host, keep domains that talk
-  to each other on one node with `--numa`. Where the CPU's cores sit in
-  groups that share a cache (AMD CCDs), put the I/O thread on the group
-  of the processes it exchanges the most traffic with (`--io-cpu`): on
-  loopback, an I/O thread on the other group was about a fifth slower
-  (pinned next to the clients: 23-27% more Calls).
+  encoding, no wakeup). Configured peers that are absent cost almost
+  nothing per message (within 10% with 63 of them). On a two-socket
+  host, keep domains that talk to each other on one node with `--numa`.
+- **I/O threads.** One I/O thread carries every socket of a process by
+  default (about 60 to 80 thousand remote Calls a second on loopback on
+  the desktop, several times less on an older server CPU).
+  `--io-threads K` gives the process K of them, each owning the
+  connections it started with: accepted connections are dealt out in
+  turn, a peer this process dials goes to the thread of its slot, and a
+  connection never moves. So K helps a server with several peers (a hub
+  that many clients call): on the desktop one server with 16 client
+  processes went from about 63 thousand remote Calls a second to 126
+  thousand with 2 threads and 286 thousand with 4. It does not help one
+  busy pair of processes: their one connection stays on one thread, so
+  for that, run more processes. Each thread's queues get the full `--limit` values,
+  under one total. Watch the `server ioN` lines of `--stats-ms`: one
+  thread far busier than the others means its peers carry most traffic.
+- **Placement.** Where the CPU's cores sit in groups that share a cache
+  (AMD CCDs), put the I/O threads on the group of the processes they
+  exchange the most traffic with (`--io-cpu`; one list per thread with
+  `0=2-3;1=10-11`): on loopback, an I/O thread on the other group was
+  about a fifth slower (pinned next to the clients: 23-27% more Calls).
+  With 4 I/O threads, giving each its own core gave 7% more Calls on the
+  16-client case and nothing measurable with fewer clients; leaving them
+  to the OS is a reasonable start.
 - **Many concurrent remote sends.** Each queued frame reserves about
   4.2 KB; 16 domains with 16 Calls each in flight fill the default
-  256-item queue to the I/O thread, so raise `--limit bridge-tx-items`
+  256-item queue to an I/O thread, so raise `--limit bridge-tx-items`
   beyond that.
 
 **Tested on** macOS 15 (Apple M3 Ultra, kqueue), Linux 6.17 (Ryzen 9

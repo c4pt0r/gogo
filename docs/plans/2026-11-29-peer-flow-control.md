@@ -71,16 +71,20 @@ Current fixed bounds:
 
 | Resource | Limit |
 |---|---|
-| Worker RX / process TX inbox | 256 items, 2 MiB each |
+| Worker RX / process TX inbox | 256 items, 2 MiB each; with I/O shards one TX inbox per shard, each with the full limit |
 | Host channel within an inbox | 64 items, 256 KiB |
 | Request + unused-grant window | 16 units per channel |
-| Ingress demand descriptors | 256 per worker |
-| Egress descriptors | 256 process-wide |
+| Ingress demand descriptors | 256 per worker per I/O shard |
+| Egress descriptors | 256 per I/O shard |
 | Maximum complete wire frame | 4096 bytes |
 
 Descriptors are preallocated but assigned only on demand. On 64-bit Linux,
-they add 48 KiB per worker and 20 KiB process-wide, besides the previously
-implemented inbox channel tables. Payload bytes remain in existing budgets.
+they add 48 KiB per worker and 20 KiB for egress, per I/O shard, besides the
+previously implemented inbox channel tables. Payload bytes remain in
+existing budgets. With `--io-threads K` (scaling phase 3) each shard keeps
+its own egress and ingress descriptors for the connections it owns; grants
+from different shards to one destination inbox are not coordinated, and the
+inbox's channel round-robin keeps them fair.
 
 The worker server withholds one eighth of network TX item and byte capacity,
 and one eighth of each connection's byte capacity, from Actor frames and
