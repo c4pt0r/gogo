@@ -664,6 +664,11 @@ All of it is measurement-only. No runtime source changed.
   - per-thread context switches (`thread_ctxsw`) and CPU lists in every
     record.
   - a fix so that two peers of one case never get the same port.
+  - added with phase 3: `-io-threads K` and `-server-args` (the measured
+    process only: `--io-threads` and, for example, per-shard `--io-cpu`
+    lists); the thread summary counts every `gogo-io*` thread as `io` and
+    the busiest as `io_max`. `tools/peersoak -io-threads K` runs the soak
+    with K I/O threads per node.
 - `tools/peerbench/probe.sh MODE PID SEC [BASE]`. Modes:
   - `stat`: `perf stat --per-thread`.
   - `trace`: `perf trace -s`.
