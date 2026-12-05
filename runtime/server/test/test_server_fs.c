@@ -140,8 +140,10 @@ static ServerRuntime *runtime(ServerDomainConfig *d, ServerSetting *modes[], uin
 }
 static ServerDomainStats dstats(ServerRuntime *r, uint32_t i) { ServerDomainStats s; server_domain_stats(r, i, &s); return s; }
 
-/* A writer stuck on the medium for 2 s: the domain's 10 ms ticker fires
- * at least 150 times and its Call latency stays where it was. */
+/* A writer stuck on the medium for 2 s: the domain's 10 ms ticker keeps
+ * firing (at least 100 times; a stall would give almost none, and a slow
+ * sanitizer CI runner has given 148) and its Call latency stays where it
+ * was. */
 static void nonblocking(void) {
     out_reset();
     Medium m; medium_new(&m);
@@ -164,7 +166,7 @@ static void nonblocking(void) {
     printf("server fs nonblocking: held %llu ms, ticks %ld, call max %ld us (baseline %ld us)\n",
            (unsigned long long)held_ms, ticks, worst, baseline);
     CHECK(held_ms >= 1900);
-    CHECK(ticks >= 150);
+    CHECK(ticks >= 100);
     CHECK(worst <= baseline + 20000);   /* scheduling noise only: no 2 s stall */
     CHECK(line(0, "write 0", buf, sizeof buf, 5000));
     CHECK(line(0, "nonblock done", buf, sizeof buf, 5000));

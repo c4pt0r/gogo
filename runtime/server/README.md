@@ -956,7 +956,7 @@ pool queuing instead of Busy, a budget refusal that allocates nothing,
 read-only mount, ReadDir in pieces, the slot table's cap and a detach with
 a request stuck on the medium. `test-server-fs` runs domains on gated
 directories: a medium held for 2 s while the same domain's 10 ms timer
-fires (at least 150 times) and its Call latency stays put; a domain
+fires (at least 100 times) and its Call latency stays put; a domain
 stopped and restarted under a stuck request; fs-timeout-ms isolating a
 stuck domain from another domain's file calls and lookups; configuration
 refusals; and the golden fs programs on `gogo-server`, in the star and peer mode,
