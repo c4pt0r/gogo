@@ -781,7 +781,8 @@ has the details):
 9950X) and Linux 6.12 (a two-socket Xeon E5-2650 v4 server), both with
 epoll: unit, sanitizer and multi-process tests on each, two and three
 physical hosts (static and discovery, HMAC and TLS), network fault
-injection on Linux, and soak runs of up to 90 minutes. Not tested: four
+injection on Linux, and a 24-hour soak with faults injected throughout
+(no message lost, duplicated or replayed). Not tested: four
 or more hosts, WAN links, IPv6 or NAT, more than 8 processes or 16
 domains per process under message load. The
 [tested environment](../peer-runtime.md#tested-environment) lists every

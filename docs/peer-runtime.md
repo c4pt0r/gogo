@@ -449,7 +449,7 @@ and are on Wi-Fi; box-1 is dedicated (quiet) and wired.
 | identity churn (`GOGO_PEER_CHURN_SCALE=1000`) | macOS | 0 B memory deviation |
 | soak pilots with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s): 90 min; 30 min ASan; 25 min ASan stress; 20 min with 8 processes x 4 domains | workstation | 0 violations; no RSS trend |
 | bridge word protocol (scaling phase 2): every interleaving of a model with 2 writers and 2 readers, each rule also broken; white-box ordering tests; 16 domains sending while connections and local pairs are fenced, cleaned and reused, plain and Clang TSan ([record](plans/2026-12-02-server-scaling.md#phase-2-the-bridge-split)) | Mac, workstation | pass |
-| **24-hour soak** | workstation | **PLACEHOLDER: result to be added by the coordinator when the run (`/tmp/gogo-soak-24h`) finishes. Until then no run longer than 90 minutes has been completed.** |
+| 24-hour soak with `tools/peersoak` (5 processes x 3 domains, mTLS discovery, faults every 8-40 s), code 7a3ce899 ([record](plans/2026-11-30-peer-soak.md#results)) | box-1 | 0 violations in 24 h: 1769 faults, 269M Calls, no sink gap or duplicate; never-killed node flat after warm-up (52 KiB/h) |
 | v1 compatibility, MCU builds and image sizes | both hosts, ESP-IDF 6.1 builds (not flashed) | pass; VM core +360 B |
 | performance matrix (1-16 domains, 3 s windows) | Mac, workstation, LAN | [measured, not guaranteed](plans/2026-11-30-peer-performance.md) |
 | quiet performance matrix, 24/48 domains, NUMA placement | box-1 | [measured](plans/2026-11-30-peer-box1.md#3-quiet-performance-matrix-on-box-1); see [performance](#performance-on-the-test-hosts) |

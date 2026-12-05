@@ -1125,8 +1125,9 @@ rebuilt:
   (macOS 15/kqueue, Linux 6.17 and 6.12/epoll, one LAN on which every host
   pair crossed at least one Wi-Fi hop, Linux network namespaces), with at
   most 8 communicating processes and 16 domains per process under message
-  load (380 idle processes of 32 domains in the capacity run) and soak runs
-  of at most 90 minutes (a 24-hour run is pending); see the
+  load (380 idle processes of 32 domains in the capacity run) and one
+  24-hour soak (before the 2026-12-02 scaling work, which was soaked for
+  1-2 hours per phase); see the
   [tested environment](peer-runtime.md#tested-environment).
 - **`gogo-server` messaging is much slower on older server CPUs.** On a
   Broadwell Xeon (E5-2650 v4) with current Linux mitigations a syscall

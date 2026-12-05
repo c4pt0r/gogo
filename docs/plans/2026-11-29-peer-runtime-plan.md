@@ -210,7 +210,7 @@ flowchart TD
 | 08 | 完成 | 发现、反熵、LEAVE、mTLS、心跳、身份诊断；netns 故障注入 18 场景 54/54 |
 | 09 | 完成 | 内存 transport、通道额度、wire credit |
 | 10 | 完成 | 名称/Ready、服务目录、factory、blocking pool、统一预算、应用生命周期 |
-| 11 | 除 24 小时稳定性外完成 | 兼容门槛、性能矩阵、容量审核、参考文档；soak 第 1 次 9h11m PASS（提前停止），第 2 次 24h 于 2026-12-02 在 box-1 运行，见 [soak](2026-11-30-peer-soak.md) |
+| 11 | 完成 | 兼容门槛、性能矩阵、容量审核、参考文档；soak 第 1 次 9h11m PASS（提前停止），第 2 次 24h PASS（box-1，2026-12-02 至 12-03，0 违规，1769 次故障注入），见 [soak](2026-11-30-peer-soak.md) |
 
 计划外但同期完成：服务器异步文件 I/O（[记录](2026-12-01-host-async-fs.md)）、`gogo/journal`（[记录](2026-12-01-journal.md)）、toolchain 重构与 `gogo-server` 合并（[记录](2026-12-01-toolchain.md)、[服务器](2026-12-01-toolchain-server.md)）。
 
